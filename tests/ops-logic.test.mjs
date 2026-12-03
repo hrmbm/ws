@@ -2466,7 +2466,7 @@ test('Report ATK compact Nama Item width, uniform Report 2 & 3 dept column width
   assert.ok(compactSlice.includes('width: auto;'), 'atk-compact-table must not stretch Nama Item to 100%');
   assert.ok(compactSlice.includes('max-width: 240px;'), 'Nama Item column must be capped cleanly');
   assert.ok(compactSlice.includes('border-bottom: 1px solid var(--line);'));
-  assert.ok(compactSlice.includes('border-right: 1px solid var(--line);'));
+  assert.ok(!compactSlice.includes('border-right: 1px solid var(--line);'), 'Screen tables must use horizontal row lines only (no vertical column borders)');
 
   const stockViewSlice = opsViewsText.slice(
     opsViewsText.indexOf('export async function renderStationeryStockView'),
@@ -2487,14 +2487,34 @@ test('Report ATK compact Nama Item width, uniform Report 2 & 3 dept column width
   assert.ok(deptRuleSlice.includes('min-width: 104px;'));
   assert.ok(deptRuleSlice.includes('max-width: 104px;'));
 
-  // 3 & 4. Stock Movement Input has grid borders and second Rincian Barang card with required columns
+  // Row-only borders (no vertical column lines) on matrix & grid screen tables
+  const matrixRuleSlice = workspaceCss.slice(
+    workspaceCss.indexOf('.atk-matrix-table th,'),
+    workspaceCss.indexOf('.atk-matrix-table thead th')
+  );
+  assert.ok(!matrixRuleSlice.includes('border-right: 1px solid var(--line);'));
+  const gridRuleSlice = workspaceCss.slice(
+    workspaceCss.indexOf('.ops-stack .atk-grid-table th,'),
+    workspaceCss.indexOf('.ops-stack .atk-grid-table thead th')
+  );
+  assert.ok(gridRuleSlice.includes('border-bottom: 1px solid var(--line);'));
+  assert.ok(!gridRuleSlice.includes('border-right: 1px solid var(--line);'));
+
+  // Sidebar PWA install button above Sign Out must be removed
+  const indexHtml = fs.readFileSync('index.html', 'utf8');
+  assert.ok(!indexHtml.includes('id="pwa-install-btn-sidebar"'), 'Sidebar PWA install button above Sign Out must be removed');
+  assert.ok(indexHtml.includes('id="pwa-install-btn-topbar"'), 'Topbar PWA install button remains available');
+
+  // 3 & 4. Stock Movement Input uses Report-Driver-style 2-card switcher so only 1 table shows per view
   assert.ok(workspaceCss.includes('.ops-stack .atk-grid-table'));
   const mvViewSlice = opsViewsText.slice(
     opsViewsText.indexOf('export async function renderStationeryInputView'),
     opsViewsText.indexOf('function renderAtkBarChartSvg')
   );
-  assert.equal((mvViewSlice.match(/class="table-wrap atk-grid-wrap"/g) || []).length, 2);
-  assert.equal((mvViewSlice.match(/class="atk-grid-table"/g) || []).length, 2);
+  assert.ok(mvViewSlice.includes('class="drv-report-cards"'));
+  assert.ok(mvViewSlice.includes('data-atk-input-card="orders"'));
+  assert.ok(mvViewSlice.includes('data-atk-input-card="lines"'));
+  assert.ok(mvViewSlice.includes('${activeBodyCardHtml}'));
   assert.ok(mvViewSlice.includes('Rincian Barang'));
   assert.ok(mvViewSlice.includes('id="ops-atk-lines-search"'));
   assert.ok(mvViewSlice.includes('id="ops-atk-lines-tbody"'));

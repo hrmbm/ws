@@ -2987,6 +2987,7 @@ export async function renderStationeryInputView(host, ctx) {
   const itemById = new Map(items.map(it => [it.id, it]));
   const todayIso = getLocalTodayIso();
   const isRootAdmin = Boolean(ctx?.profile?.isRootAdmin || isRootAdminAccount(ctx?.profile || {}));
+  const activeCard = host.dataset.atkInputCard === 'lines' ? 'lines' : 'orders';
   let mvSearchQuery = host.dataset.atkMvSearch || '';
   let linesSearchQuery = host.dataset.atkLinesSearch || '';
 
@@ -3079,16 +3080,15 @@ export async function renderStationeryInputView(host, ctx) {
   const filteredOrders = filterStationeryOrders(allOrders, mvSearchQuery);
   const filteredLines = filterStationeryOrderLines(allOrderLines, linesSearchQuery);
 
-  host.innerHTML = `
-    <div class="ops-stack">
+  const activeBodyCardHtml = activeCard === 'orders'
+    ? `
       <div class="card ops-card">
         <div class="ops-head">
           <div>
-            <h2>Order Barang &amp; Stock Movement (<span id="ops-atk-mv-count">${filteredOrders.length}</span>)</h2>
+            <h3>Order Barang (<span id="ops-atk-mv-count">${filteredOrders.length}</span>)</h3>
           </div>
           <div class="ops-actions">
             <input id="ops-atk-mv-search" type="search" class="input" value="${esc(mvSearchQuery)}" placeholder="Cari nomor order, tanggal, departemen, status, item..." aria-label="Cari order barang">
-            <button type="button" class="btn btn-primary" id="ops-atk-open-modal">+ Tambah Transaksi</button>
           </div>
         </div>
         <div class="table-wrap atk-grid-wrap" style="margin-top:12px">
@@ -3109,7 +3109,8 @@ export async function renderStationeryInputView(host, ctx) {
           </table>
         </div>
       </div>
-
+    `
+    : `
       <div class="card ops-card">
         <div class="ops-head">
           <div>
@@ -3139,8 +3140,39 @@ export async function renderStationeryInputView(host, ctx) {
           </table>
         </div>
       </div>
+    `;
+
+  host.innerHTML = `
+    <div class="ops-stack">
+      <div class="card ops-card">
+        <div class="ops-head">
+          <div>
+            <h2>Stock Movement Input</h2>
+          </div>
+          <div class="ops-actions">
+            <button type="button" class="btn btn-primary" id="ops-atk-open-modal">+ Tambah Transaksi</button>
+          </div>
+        </div>
+        <div class="drv-report-cards" role="tablist" aria-label="Pilih tampilan Stock Movement">
+          <button type="button" class="drv-report-card ${activeCard === 'orders' ? 'is-active' : ''}" data-atk-input-card="orders" role="tab" aria-selected="${activeCard === 'orders'}">
+            <div class="drv-report-card-title">1. Order Barang (${allOrders.length})</div>
+          </button>
+          <button type="button" class="drv-report-card ${activeCard === 'lines' ? 'is-active' : ''}" data-atk-input-card="lines" role="tab" aria-selected="${activeCard === 'lines'}">
+            <div class="drv-report-card-title">2. Rincian Barang (${allOrderLines.length})</div>
+          </button>
+        </div>
+      </div>
+
+      ${activeBodyCardHtml}
     </div>
   `;
+
+  host.querySelectorAll('[data-atk-input-card]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      host.dataset.atkInputCard = btn.dataset.atkInputCard || 'orders';
+      renderStationeryInputView(host, ctx);
+    });
+  });
 
   const mvTbody = host.querySelector('#ops-atk-mv-tbody');
   const mvCountEl = host.querySelector('#ops-atk-mv-count');

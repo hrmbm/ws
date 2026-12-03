@@ -68,4 +68,15 @@
 - [x] Add `flattenStationeryOrderLines` / `filterStationeryOrderLines` and render the `Rincian Barang` card in Stock Movement Input with partial search filtering.
 - [x] Executed full unit test suite (`83/83` passed via `node --test tests/*.mjs`), `node --check` on all JS modules, `compile_applet` + `lint_applet`, and restarted dev server cleanly.
 
+## Phase 6: Row-Only Table Borders, Sidebar Install Cleanup & Stock Movement Switcher Cards
+- [x] Audited CSS (`workspace.css`, `app.css`), `index.html`, `driver-reports.js`, and `ops-views.js`:
+  - Found vertical `border-right` lines in `.stf-matrix-table`, `.stf-meal-table`, `.atk-matrix-table`, `.atk-compact-table`, and `.atk-grid-table`; Candidate List (`.data-table`) uses horizontal `border-bottom` row lines only.
+  - Identified `#pwa-install-btn-sidebar` directly above `#logout-btn` (`Sign Out`) in `/index.html`.
+  - Reviewed `renderDriverReportsView` `.drv-report-cards` 2-card switcher pattern to switch between `1. Order Barang` and `2. Rincian Barang` in `renderStationeryInputView` so only 1 table renders at a time.
+- [x] Remove vertical column borders across all screen tables and ensure horizontal row lines consistently.
+- [x] Remove `#pwa-install-btn-sidebar` above Sign Out (keeping topbar & login PWA install triggers).
+- [x] Convert `renderStationeryInputView` to render top clickable `.drv-report-cards` switcher cards + single active table.
+- [x] Executed full unit test suite (`83/83` passed via `node --test tests/*.mjs`), `node --check` on all JS modules, `compile_applet` + `lint_applet`, and restarted dev server cleanly.
+
+
 

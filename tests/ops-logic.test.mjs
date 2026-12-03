@@ -94,6 +94,8 @@ import {
   generateOrderBarangNumber,
   normalizeStationeryOrders,
   filterStationeryOrders,
+  flattenStationeryOrderLines,
+  filterStationeryOrderLines,
   reversePostedOrderStockEffect
 } from '../assets/js/stationery-logic.js';
 
@@ -2449,6 +2451,122 @@ test('Stock Movement Order Barang auto-numbering, legacy date/dept normalization
   assert.ok(opsViewsText.includes('ops-atk-order-unpost'));
   assert.ok(opsViewsText.includes('Post</button>'));
   assert.ok(opsViewsText.includes('Simpan Draft'));
+});
+
+test('Report ATK compact Nama Item width, uniform Report 2 & 3 dept column width, grid borders, and Stock Movement Rincian Barang card', () => {
+  const workspaceCss = fs.readFileSync('assets/css/workspace.css', 'utf8');
+  const opsViewsText = fs.readFileSync('assets/js/ops-views.js', 'utf8');
+
+  // 1. Report Stock Periodik & Purchase Plan Suggestion use atk-compact-wrap + bounded Nama Item + grid borders
+  assert.ok(workspaceCss.includes('.ops-stack .atk-compact-wrap'));
+  const compactSlice = workspaceCss.slice(
+    workspaceCss.indexOf('.ops-stack .atk-compact-wrap'),
+    workspaceCss.indexOf('.atk-pr-decision-wrap')
+  );
+  assert.ok(compactSlice.includes('width: auto;'), 'atk-compact-table must not stretch Nama Item to 100%');
+  assert.ok(compactSlice.includes('max-width: 240px;'), 'Nama Item column must be capped cleanly');
+  assert.ok(compactSlice.includes('border-bottom: 1px solid var(--line);'));
+  assert.ok(compactSlice.includes('border-right: 1px solid var(--line);'));
+
+  const stockViewSlice = opsViewsText.slice(
+    opsViewsText.indexOf('export async function renderStationeryStockView'),
+    opsViewsText.indexOf('function formatIndoLongDate')
+  );
+  assert.ok(stockViewSlice.includes('class="table-wrap atk-compact-wrap"'));
+  const planViewSlice = opsViewsText.slice(
+    opsViewsText.indexOf('export async function renderStationeryReportsView'),
+    opsViewsText.indexOf('export async function renderStationeryMaterialsView')
+  );
+  assert.ok(planViewSlice.includes('class="table-wrap atk-compact-wrap"'));
+
+  // 2. Consistent department column width across Report 2 (Barang Keluar Per Departemen) & Report 3 (Barang Terfavorit)
+  const deptRuleStart = workspaceCss.indexOf('.atk-matrix-table.atk-matrix-fit th.col-dept-fit');
+  const deptRuleSlice = workspaceCss.slice(deptRuleStart, deptRuleStart + 320);
+  assert.ok(deptRuleSlice.includes('tfoot th.col-dept-fit'));
+  assert.ok(deptRuleSlice.includes('width: 104px;'));
+  assert.ok(deptRuleSlice.includes('min-width: 104px;'));
+  assert.ok(deptRuleSlice.includes('max-width: 104px;'));
+
+  // 3 & 4. Stock Movement Input has grid borders and second Rincian Barang card with required columns
+  assert.ok(workspaceCss.includes('.ops-stack .atk-grid-table'));
+  const mvViewSlice = opsViewsText.slice(
+    opsViewsText.indexOf('export async function renderStationeryInputView'),
+    opsViewsText.indexOf('function renderAtkBarChartSvg')
+  );
+  assert.equal((mvViewSlice.match(/class="table-wrap atk-grid-wrap"/g) || []).length, 2);
+  assert.equal((mvViewSlice.match(/class="atk-grid-table"/g) || []).length, 2);
+  assert.ok(mvViewSlice.includes('Rincian Barang'));
+  assert.ok(mvViewSlice.includes('id="ops-atk-lines-search"'));
+  assert.ok(mvViewSlice.includes('id="ops-atk-lines-tbody"'));
+  assert.ok(
+    mvViewSlice.includes('<th>Tanggal</th>') &&
+    mvViewSlice.includes('<th>Type</th>') &&
+    mvViewSlice.includes('<th>Departemen</th>') &&
+    mvViewSlice.includes('<th>Item</th>') &&
+    mvViewSlice.includes('<th class="num">Qty</th>') &&
+    mvViewSlice.includes('<th class="c">Satuan</th>') &&
+    mvViewSlice.includes('<th>Keterangan</th>') &&
+    mvViewSlice.includes('<th class="c">Status</th>')
+  );
+
+  // Functional flattening & filtering across posted and draft orders
+  const sampleOrders = normalizeStationeryOrders({
+    movements: [
+      {
+        id: 'mv-line-1',
+        tx_date: '2026-12-01',
+        tx_type: 'OUT',
+        item_id: 'stk-1',
+        item_code: '10001',
+        item_name: 'KERTAS HVS A4',
+        qty: 3,
+        unit: 'RIM',
+        sloc_canonical: 'HR GA',
+        notes: 'Rutin bulanan',
+        reference_no: 'OB-20261201-001'
+      },
+      {
+        id: 'mv-line-2',
+        tx_date: '2026-12-01',
+        tx_type: 'IN',
+        item_id: 'stk-2',
+        item_code: '10002',
+        item_name: 'PULPEN HITAM',
+        qty: 12,
+        unit: 'PCS',
+        sloc_canonical: 'PURCHASING',
+        notes: 'Datang vendor',
+        reference_no: 'OB-20261201-002'
+      }
+    ],
+    drafts: [
+      {
+        id: 'draft-line-1',
+        order_no: 'OB-20261202-001',
+        tx_date: '2026-12-02',
+        department: 'F & A',
+        tx_type: 'OUT',
+        status: 'draft',
+        lines: [
+          { item_id: 'stk-1', item_code: '10001', item_name: 'KERTAS HVS A4', qty: 2, unit: 'RIM', notes: 'Audit' }
+        ]
+      }
+    ]
+  });
+
+  const flatLines = flattenStationeryOrderLines(sampleOrders);
+  assert.equal(flatLines.length, 3);
+  assert.equal(flatLines[0].status, 'draft');
+  assert.equal(flatLines[0].department, 'F & A');
+  assert.equal(flatLines[0].item_name, 'KERTAS HVS A4');
+  assert.equal(flatLines[0].qty, 2);
+  assert.equal(flatLines[0].unit, 'RIM');
+  assert.equal(flatLines[0].notes, 'Audit');
+  assert.equal(flatLines[0].type_label, 'Barang Keluar');
+
+  assert.equal(filterStationeryOrderLines(flatLines, 'posted').length, 2);
+  assert.equal(filterStationeryOrderLines(flatLines, 'barang masuk').length, 1);
+  assert.equal(filterStationeryOrderLines(flatLines, 'audit').length, 1);
 });
 
 

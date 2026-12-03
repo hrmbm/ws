@@ -1661,6 +1661,73 @@ export function filterStationeryOrders(orders = [], query = '') {
   });
 }
 
+export function flattenStationeryOrderLines(orders = [], settings = DEFAULT_OPS_SETTINGS) {
+  const flat = [];
+  for (const ord of (Array.isArray(orders) ? orders : [])) {
+    if (!ord) continue;
+    const ordStatus = ord.status === 'draft' ? 'draft' : 'posted';
+    const ordDept = resolveCanonicalSloc(ord.department || 'HR GA', settings);
+    const ordDate = String(ord.tx_date || '').slice(0, 10);
+    for (let idx = 0; idx < (ord.lines || []).length; idx++) {
+      const l = ord.lines[idx];
+      if (!l) continue;
+      const lineType = normText(l.tx_type || ord.tx_type || 'OUT');
+      const typeLabel = lineType === 'IN'
+        ? 'Barang Masuk'
+        : (lineType === 'ADJUSTMENT' ? 'Penyesuaian' : 'Barang Keluar');
+      const dept = resolveCanonicalSloc(l.sloc_canonical || l.sloc_raw || ordDept, settings);
+      flat.push({
+        id: l.id || `${ord.key}-line-${idx + 1}`,
+        order_key: ord.key,
+        order_no: ord.order_no,
+        tx_date: String(l.tx_date || ordDate).slice(0, 10),
+        tx_type: lineType,
+        type_label: typeLabel,
+        department: dept,
+        sloc_raw: String(l.sloc_raw || l.sloc_canonical || dept).trim(),
+        item_id: l.item_id || '',
+        item_code: String(l.item_code || '').trim(),
+        item_name: String(l.item_name || '-').trim(),
+        qty: Math.abs(Number(l.qty || 0)),
+        unit: String(l.unit || '-').trim() || '-',
+        notes: String(l.notes || '').trim(),
+        status: ordStatus
+      });
+    }
+  }
+  return flat.sort((a, b) => {
+    const dCmp = String(b.tx_date || '').localeCompare(String(a.tx_date || ''));
+    if (dCmp !== 0) return dCmp;
+    if (a.status !== b.status) return a.status === 'draft' ? -1 : 1;
+    const oCmp = String(b.order_no || '').localeCompare(String(a.order_no || ''));
+    if (oCmp !== 0) return oCmp;
+    return String(a.item_name || '').localeCompare(String(b.item_name || ''));
+  });
+}
+
+export function filterStationeryOrderLines(lines = [], query = '') {
+  const cleanQ = String(query || '').trim().toLowerCase();
+  if (!cleanQ) return [...(lines || [])];
+  const tokens = cleanQ.split(/\s+/).filter(Boolean);
+  return (lines || []).filter(ln => {
+    const hay = [
+      ln.tx_date,
+      ln.type_label,
+      ln.tx_type,
+      ln.department,
+      ln.sloc_raw,
+      ln.item_name,
+      ln.item_code,
+      ln.qty,
+      ln.unit,
+      ln.notes,
+      ln.status,
+      ln.order_no
+    ].map(v => String(v ?? '').toLowerCase()).join(' ');
+    return tokens.every(tok => hay.includes(tok));
+  });
+}
+
 export function reversePostedOrderStockEffect({
   items = [],
   ledger = [],

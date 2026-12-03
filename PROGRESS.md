@@ -59,3 +59,13 @@
 - [x] Verified Candidate List import sample extended fields, Stock Movement Order Barang Post/Draft/Unpost workflow, SLOC alias search, and Lead Register WhatsApp Final Interview (`Sent to OS`, PIC `Samsul Hariyadi`) regression tests.
 - [x] Executed `compile_applet` + `lint_applet` (passed), restarted dev server cleanly, and verified HTTP 200 & MIME headers on `/` (`text/html`), `/manifest.webmanifest` (`application/manifest+json`), `/sw.js` (`application/javascript`, `no-store`), `/api/version`, and `/assets/img/pwa-192.png` (`image/png`).
 
+## Phase 5: Report ATK, Purchase Plan & Stock Movement Table Refinements
+- [x] Audited `workspace.css` & `ops-views.js`:
+  - `.atk-compact-table` used `width: 100%` without outer grid lines, causing `Nama Item` to expand into all remaining width (~700px) in `1. Report Stock Periodik` and `Purchase Plan Suggestion` and leaving rows without separating borders.
+  - `.atk-matrix-table.atk-matrix-fit` used `width: 1%` on `.col-dept-fit` with `min-width: 100%`, causing uneven department column widths across departments and between Tab 2 (`Barang Keluar Per Departemen`) and Tab 3 (`Barang Terfavorit`).
+  - `renderStationeryInputView` lacked grid lines matching the report tables and needed a second `Rincian Barang` card showing `Tanggal`, `Type`, `Departemen`, `Item`, `Qty`, `Satuan`, `Keterangan`, `Status` with separating lines.
+- [x] Apply CSS width constraints, consistent `104px` department columns across Tab 2 & 3, and row/cell grid borders across Report Stock Periodik, Purchase Plan Suggestion, and Stock Movement Input.
+- [x] Add `flattenStationeryOrderLines` / `filterStationeryOrderLines` and render the `Rincian Barang` card in Stock Movement Input with partial search filtering.
+- [x] Executed full unit test suite (`83/83` passed via `node --test tests/*.mjs`), `node --check` on all JS modules, `compile_applet` + `lint_applet`, and restarted dev server cleanly.
+
+

@@ -4052,6 +4052,8 @@ table th[data-no-sort="true"]::after {
 .atk-matrix-wrap {
   max-height: 66vh;
   overflow: auto;
+  width: fit-content;
+  max-width: 100%;
   border: 1px solid var(--line);
   border-radius: 10px;
   background: #ffffff;
@@ -4072,6 +4074,16 @@ table th[data-no-sort="true"]::after {
   padding: 6px 8px;
   background: #ffffff;
   vertical-align: middle;
+}
+
+.atk-matrix-table th:last-child,
+.atk-matrix-table td:last-child {
+  border-right: 0;
+}
+
+.atk-matrix-table:not(:has(tfoot)) tbody tr:last-child td,
+.atk-matrix-table tfoot tr:last-child th {
+  border-bottom: 0;
 }
 
 .atk-matrix-table thead th {
@@ -4113,7 +4125,7 @@ table th[data-no-sort="true"]::after {
 
 .atk-matrix-table.atk-matrix-fit {
   width: auto;
-  min-width: 100%;
+  min-width: 0;
   table-layout: auto;
 }
 
@@ -4145,15 +4157,22 @@ table th[data-no-sort="true"]::after {
 }
 
 .atk-matrix-table.atk-matrix-fit th.col-dept-fit,
-.atk-matrix-table.atk-matrix-fit td.col-dept-fit {
-  width: 1%;
+.atk-matrix-table.atk-matrix-fit td.col-dept-fit,
+.atk-matrix-table.atk-matrix-fit tfoot th.col-dept-fit {
+  width: 104px;
+  min-width: 104px;
+  max-width: 104px;
+  box-sizing: border-box;
 }
 
 .atk-matrix-table.atk-matrix-fit thead th.col-dept-fit {
   white-space: normal;
   word-break: normal;
-  overflow-wrap: normal;
+  overflow-wrap: break-word;
   text-align: center;
+  font-size: 11px;
+  line-height: 1.2;
+  padding: 6px 5px;
 }
 
 .atk-matrix-table.atk-matrix-fit td.col-dept-fit,
@@ -5065,21 +5084,60 @@ tr.is-row-saved td {
 /* ============================================================================
  * Compact Content-Fit ATK & Plan PR Tables + Purchase Decision Controls
  * ============================================================================ */
+.ops-stack .atk-compact-wrap,
+.ops-stack .table-wrap:has(> .atk-compact-table) {
+  max-height: 66vh;
+  overflow: auto;
+  width: fit-content;
+  max-width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #ffffff;
+}
+
 .ops-stack .atk-compact-table {
-  width: 100%;
+  width: auto;
+  min-width: 0;
+  max-width: 100%;
   table-layout: auto;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
 
 .ops-stack .atk-compact-table th,
 .ops-stack .atk-compact-table td {
-  padding: 7px 6px;
+  padding: 6px 8px;
   font-size: 12px;
+  background: #ffffff;
   vertical-align: middle;
+  border-right: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+
+.ops-stack .atk-compact-table th:last-child,
+.ops-stack .atk-compact-table td:last-child {
+  border-right: 0;
+}
+
+.ops-stack .atk-compact-table tbody tr:last-child td {
+  border-bottom: 0;
 }
 
 .ops-stack .atk-compact-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--canvas);
+  font-weight: 700;
+  color: var(--ink);
   white-space: normal;
   line-height: 1.22;
+}
+
+.ops-stack .atk-compact-table tbody tr:hover td {
+  background: #faf8f4;
 }
 
 .ops-stack .atk-compact-table th.col-tight,
@@ -5109,7 +5167,9 @@ tr.is-row-saved td {
 
 .ops-stack .atk-compact-table th.col-item,
 .ops-stack .atk-compact-table td.col-item {
+  width: auto;
   min-width: 160px;
+  max-width: 240px;
   white-space: normal;
 }
 
@@ -5136,18 +5196,70 @@ tr.is-row-saved td {
   color: var(--teal-dark);
 }
 
-#ops-atk-mv-search {
+#ops-atk-mv-search,
+#ops-atk-lines-search {
   min-width: 260px;
 }
 
-.ops-card:has(#ops-atk-mv-tbody) table {
+.ops-stack .atk-grid-wrap {
+  max-height: 60vh;
+  overflow: auto;
   width: 100%;
-  border-collapse: collapse;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #ffffff;
 }
 
-.ops-card:has(#ops-atk-mv-tbody) th,
-.ops-card:has(#ops-atk-mv-tbody) td {
-  padding: 9px 12px;
+.ops-stack .atk-grid-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ops-stack .atk-grid-table th,
+.ops-stack .atk-grid-table td {
+  padding: 8px 10px;
+  background: #ffffff;
+  vertical-align: middle;
+  border-right: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+
+.ops-stack .atk-grid-table th:last-child,
+.ops-stack .atk-grid-table td:last-child {
+  border-right: 0;
+}
+
+.ops-stack .atk-grid-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.ops-stack .atk-grid-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--canvas);
+  font-weight: 700;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.ops-stack .atk-grid-table th.num,
+.ops-stack .atk-grid-table td.num {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.ops-stack .atk-grid-table th.c,
+.ops-stack .atk-grid-table td.c {
+  text-align: center;
+  white-space: nowrap;
+}
+
+.ops-stack .atk-grid-table tbody tr:hover td {
+  background: #faf8f4;
 }
 
 /* ============================================================================

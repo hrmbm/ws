@@ -99,6 +99,8 @@ import {
   generateOrderBarangNumber,
   normalizeStationeryOrders,
   filterStationeryOrders,
+  flattenStationeryOrderLines,
+  filterStationeryOrderLines,
   reversePostedOrderStockEffect
 } from './stationery-logic.js?v=20261124-hrga-workspace-22';
 import {
@@ -2986,6 +2988,7 @@ export async function renderStationeryInputView(host, ctx) {
   const todayIso = getLocalTodayIso();
   const isRootAdmin = Boolean(ctx?.profile?.isRootAdmin || isRootAdminAccount(ctx?.profile || {}));
   let mvSearchQuery = host.dataset.atkMvSearch || '';
+  let linesSearchQuery = host.dataset.atkLinesSearch || '';
 
   document.getElementById('ops-atk-modal')?.remove();
   document.getElementById('ops-atk-edit-modal')?.remove();
@@ -3011,6 +3014,7 @@ export async function renderStationeryInputView(host, ctx) {
     settings: state.settings
   });
   const orderByKey = new Map(allOrders.map(ord => [ord.key, ord]));
+  const allOrderLines = flattenStationeryOrderLines(allOrders, state.settings);
 
   const renderOrderRowsHtml = list => {
     const colSpan = 6;
@@ -3034,7 +3038,7 @@ export async function renderStationeryInputView(host, ctx) {
           <td class="nowrap" data-sort-value="${esc(ord.tx_date || '')}">${esc(ord.tx_date)}</td>
           <td class="nowrap"><b>${esc(ord.department)}</b></td>
           <td class="num nowrap"><b>${ord.item_count}</b> item</td>
-          <td class="nowrap">${statusBadge}</td>
+          <td class="c nowrap">${statusBadge}</td>
           <td class="nowrap">
             <div class="row-actions">
               ${editBtnHtml}
@@ -3047,7 +3051,33 @@ export async function renderStationeryInputView(host, ctx) {
     }).join('');
   };
 
+  const renderLineRowsHtml = list => {
+    const colSpan = 8;
+    if (!list.length) {
+      return `<tr><td colspan="${colSpan}" class="empty">${linesSearchQuery.trim() ? 'Tidak ada rincian barang yang cocok dengan pencarian.' : 'Belum ada rincian barang.'}</td></tr>`;
+    }
+    return list.slice(0, 300).map(ln => {
+      const typePillCls = ln.tx_type === 'IN' ? 'teal' : (ln.tx_type === 'ADJUSTMENT' ? 'muted' : 'gold');
+      const statusBadge = ln.status === 'draft'
+        ? '<span class="pill gold">draft</span>'
+        : '<span class="pill green">posted</span>';
+      return `
+        <tr data-order-key="${esc(ln.order_key)}" class="emp-row-clickable">
+          <td class="nowrap">${esc(ln.tx_date)}</td>
+          <td class="nowrap"><span class="pill ${typePillCls}">${esc(ln.type_label)}</span></td>
+          <td class="nowrap"><b>${esc(ln.department)}</b></td>
+          <td><b>${esc(ln.item_name)}</b></td>
+          <td class="num nowrap"><b>${ln.qty}</b></td>
+          <td class="c nowrap">${esc(ln.unit || '-')}</td>
+          <td>${esc(ln.notes || '-')}</td>
+          <td class="c nowrap">${statusBadge}</td>
+        </tr>
+      `;
+    }).join('');
+  };
+
   const filteredOrders = filterStationeryOrders(allOrders, mvSearchQuery);
+  const filteredLines = filterStationeryOrderLines(allOrderLines, linesSearchQuery);
 
   host.innerHTML = `
     <div class="ops-stack">
@@ -3061,20 +3091,50 @@ export async function renderStationeryInputView(host, ctx) {
             <button type="button" class="btn btn-primary" id="ops-atk-open-modal">+ Tambah Transaksi</button>
           </div>
         </div>
-        <div class="table-wrap" style="margin-top:12px">
-          <table>
+        <div class="table-wrap atk-grid-wrap" style="margin-top:12px">
+          <table class="atk-grid-table">
             <thead>
               <tr>
                 <th>Nomor Order Barang</th>
                 <th>Tanggal</th>
                 <th>Departemen</th>
                 <th class="num">Jumlah Item</th>
-                <th>Status</th>
+                <th class="c">Status</th>
                 <th>Aksi</th>
               </tr>
             </thead>
             <tbody id="ops-atk-mv-tbody">
               ${renderOrderRowsHtml(filteredOrders)}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card ops-card">
+        <div class="ops-head">
+          <div>
+            <h3>Rincian Barang (<span id="ops-atk-lines-count">${filteredLines.length}</span>)</h3>
+          </div>
+          <div class="ops-actions">
+            <input id="ops-atk-lines-search" type="search" class="input" value="${esc(linesSearchQuery)}" placeholder="Cari tanggal, type, departemen, item, status..." aria-label="Cari rincian barang">
+          </div>
+        </div>
+        <div class="table-wrap atk-grid-wrap" style="margin-top:12px">
+          <table class="atk-grid-table">
+            <thead>
+              <tr>
+                <th>Tanggal</th>
+                <th>Type</th>
+                <th>Departemen</th>
+                <th>Item</th>
+                <th class="num">Qty</th>
+                <th class="c">Satuan</th>
+                <th>Keterangan</th>
+                <th class="c">Status</th>
+              </tr>
+            </thead>
+            <tbody id="ops-atk-lines-tbody">
+              ${renderLineRowsHtml(filteredLines)}
             </tbody>
           </table>
         </div>
@@ -3090,6 +3150,16 @@ export async function renderStationeryInputView(host, ctx) {
     const nextFiltered = filterStationeryOrders(allOrders, mvSearchQuery);
     if (mvTbody) mvTbody.innerHTML = renderOrderRowsHtml(nextFiltered);
     if (mvCountEl) mvCountEl.textContent = String(nextFiltered.length);
+  });
+
+  const linesTbody = host.querySelector('#ops-atk-lines-tbody');
+  const linesCountEl = host.querySelector('#ops-atk-lines-count');
+  host.querySelector('#ops-atk-lines-search')?.addEventListener('input', e => {
+    linesSearchQuery = e.target.value || '';
+    host.dataset.atkLinesSearch = linesSearchQuery;
+    const nextLines = filterStationeryOrderLines(allOrderLines, linesSearchQuery);
+    if (linesTbody) linesTbody.innerHTML = renderLineRowsHtml(nextLines);
+    if (linesCountEl) linesCountEl.textContent = String(nextLines.length);
   });
 
   const openOrderDetailModal = ord => {
@@ -3804,6 +3874,13 @@ export async function renderStationeryInputView(host, ctx) {
     }
   });
 
+  linesTbody?.addEventListener('click', e => {
+    if (e.target.closest('button, a')) return;
+    const tr = e.target.closest('tr[data-order-key]');
+    const ord = tr ? orderByKey.get(tr.dataset.orderKey) : null;
+    if (ord) openOrderDetailModal(ord);
+  });
+
   host.querySelector('#ops-atk-open-modal')?.addEventListener('click', () => openTransactionModal(null));
 }
 
@@ -3938,7 +4015,7 @@ export async function renderStationeryStockView(host, ctx) {
             <button type="button" class="btn btn-primary" id="ops-atk-rep-xlsx">Download Excel</button>
           </div>
         </div>
-        <div class="table-wrap" style="margin-top:12px">
+        <div class="table-wrap atk-compact-wrap" style="margin-top:12px">
           <table class="atk-compact-table">
             <thead>
               <tr>
@@ -4601,7 +4678,7 @@ export async function renderStationeryReportsView(host, ctx) {
         ${draftsListHtml}
 
         <div class="card ops-card">
-          <div class="table-wrap">
+          <div class="table-wrap atk-compact-wrap">
             <table class="atk-pr-table atk-compact-table">
               <thead>
                 <tr>
@@ -4691,7 +4768,7 @@ export async function renderStationeryReportsView(host, ctx) {
         ${draftsListHtml}
 
         <div class="card ops-card">
-          <div class="table-wrap">
+          <div class="table-wrap atk-compact-wrap">
             <table class="atk-compact-table">
               <thead>
                 <tr>

@@ -2091,3 +2091,22 @@ test('Lead Register columns, WhatsApp auto Final Interview (Sent to OS), Contrac
   assert.ok(swJs.includes("type: 'SW_UPDATED'"));
 });
 
+test('Lead Register Q&A cells render answers outside 2-line clamp so long questions never hide candidate answers', () => {
+  const adminJs = fs.readFileSync('assets/js/admin.js', 'utf8');
+  const stage1Section = adminJs.slice(
+    adminJs.indexOf('function renderStage1RecordCard('),
+    adminJs.indexOf('async function openStage1LeadDetailById(')
+  );
+  assert.ok(stage1Section.includes('col-qa-cell'));
+  assert.ok(stage1Section.includes('class="table-subline qa-question-line"'));
+  assert.ok(stage1Section.includes('class="qa-answer-line"'));
+  assert.ok(
+    !stage1Section.includes('class="cell-clamp-2" title="${esc(`${qa.question}: ${qa.answer}`)}"><small class="table-subline">${esc(qa.question)}</small>${esc(qa.answer)}'),
+    'Lead Register Q&A cells must not wrap question + answer in shared 2-line clamp'
+  );
+
+  const appCss = fs.readFileSync('assets/css/app.css', 'utf8');
+  assert.ok(appCss.includes('.qa-question-line'));
+  assert.ok(appCss.includes('.qa-answer-line'));
+});
+

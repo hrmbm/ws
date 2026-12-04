@@ -96,7 +96,11 @@ import {
   filterStationeryOrders,
   flattenStationeryOrderLines,
   filterStationeryOrderLines,
-  reversePostedOrderStockEffect
+  reversePostedOrderStockEffect,
+  normalizeStationeryPrRecords,
+  buildPostedPrRecord,
+  unpostPrRecord,
+  filterStationeryPrRecords
 } from '../assets/js/stationery-logic.js';
 
 // Helper removed (deleted obsolete Project Tambahan fixtures)
@@ -2589,10 +2593,117 @@ test('Report ATK compact Nama Item width, uniform Report 2 & 3 dept column width
   assert.equal(filterStationeryOrderLines(flatLines, 'audit').length, 1);
 });
 
+test('Purchase Plan Suggestion 2-card switcher, Purchase Requisition Posting PR, snapshot trail, and Root Admin Unpost workflow', () => {
+  const opsViewsText = fs.readFileSync('assets/js/ops-views.js', 'utf8');
+  const planSlice = opsViewsText.slice(
+    opsViewsText.indexOf('export async function renderStationeryReportsView'),
+    opsViewsText.indexOf('export async function renderStationeryMaterialsView')
+  );
 
+  // 1. 2-card switcher mirroring Order Barang / Rincian Barang
+  assert.ok(planSlice.includes('data-atk-plan-card="suggestion"'));
+  assert.ok(planSlice.includes('data-atk-plan-card="history"'));
+  assert.ok(planSlice.includes('1. Purchase Plan Suggestion'));
+  assert.ok(planSlice.includes('2. Purchase Requisition'));
+  assert.ok(planSlice.includes('id="ops-pr-history-tbody"'));
+  assert.ok(planSlice.includes('id="ops-pr-history-search"'));
+  assert.ok(!planSlice.includes('Draft Purchase Requisition Tersimpan'));
 
+  // 2. Editor buttons: Kembali ke Suggestion, Simpan Draft, Posting PR, Print Purchase Requisition
+  assert.ok(planSlice.includes('id="ops-pr-back"'));
+  assert.ok(planSlice.includes('id="ops-pr-save-draft"'));
+  assert.ok(planSlice.includes('id="ops-pr-post"'));
+  assert.ok(planSlice.includes('Posting PR'));
+  assert.ok(planSlice.includes('id="ops-pr-print"'));
+  assert.ok(planSlice.includes('id="ops-pr-unpost"'));
+  assert.ok(planSlice.includes('class="btn btn-sm btn-secondary atk-pr-unpost"'));
 
+  // 3. Posted PR snapshot creation, normalization, filtering, and Root Admin Unpost
+  const draftBase = {
+    id: 'pr-1',
+    draftCode: 'PR-202612-001',
+    title: 'Purchase Requisition ATK (Weekly)',
+    purchasePeriod: '1w',
+    docDate: '2026-12-04',
+    manualItemIds: ['item-manual-1'],
+    rowOverrides: { 'item-1': { decisionQty: '12' } }
+  };
+  const reqRows = [
+    {
+      id: 'item-1',
+      priority: 1,
+      favRank: 1,
+      item_code: '10001',
+      item_name: 'KERTAS HVS A4',
+      currentStock: 4,
+      periodRequirement: 10,
+      minStock: 20,
+      warehouseCapacity: 50,
+      unit: 'RIM',
+      conversionQty: 1,
+      suggestedPurchaseQty: 16,
+      purchaseUnit: 'RIM',
+      frequency: 'Very Fast Moving',
+      frequencyMultiplier: 1.5,
+      decisionQty: '12',
+      convertedDecisionQty: 12,
+      isDecisionAdjusted: true,
+      isManualAdded: false
+    },
+    {
+      id: 'item-manual-1',
+      priority: 2,
+      favRank: 8,
+      item_code: '10002',
+      item_name: 'STAPLES NO 10',
+      currentStock: 5,
+      periodRequirement: 0,
+      minStock: 0,
+      warehouseCapacity: 0,
+      unit: 'BOX',
+      conversionQty: 1,
+      suggestedPurchaseQty: 0,
+      purchaseUnit: 'BOX',
+      frequency: 'Very Fast Moving',
+      frequencyMultiplier: 1.5,
+      decisionQty: '0',
+      convertedDecisionQty: 0,
+      isDecisionAdjusted: false,
+      isManualAdded: true
+    }
+  ];
+  const posted = buildPostedPrRecord({
+    draft: draftBase,
+    reqRows,
+    periodWindow: {
+      periodLabel: 'Weekly',
+      dateRangeLabel: '2026-12-06 to 2026-12-12 (Sun - Sat)',
+      requirementColumnLabel: 'Kebutuhan 1 Minggu'
+    },
+    postedBy: 'Samsul Hariyadi',
+    nowIso: '2026-12-04T08:00:00.000Z'
+  });
+  assert.equal(posted.status, 'posted');
+  assert.equal(posted.buyItemCount, 1);
+  assert.equal(posted.attachedItemCount, 2);
+  assert.equal(posted.snapshotRows.length, 2);
+  assert.equal(posted.snapshotRows[0].decisionQty, '12');
+  assert.equal(posted.postedBy, 'Samsul Hariyadi');
 
+  const normalized = normalizeStationeryPrRecords([
+    posted,
+    { id: 'pr-legacy', draftCode: 'PR-202611-001', title: 'Legacy Draft', docDate: '2026-11-25', buyItemCount: 3, attachedItemCount: 5 }
+  ]);
+  assert.equal(normalized[0].status, 'posted');
+  assert.equal(normalized[1].status, 'draft');
+  assert.equal(filterStationeryPrRecords(normalized, 'posted').length, 1);
+  assert.equal(filterStationeryPrRecords(normalized, 'KERTAS HVS').length, 1);
+  assert.equal(filterStationeryPrRecords(normalized, 'PR-202611-001').length, 1);
 
-
-
+  const unlocked = unpostPrRecord(posted, { nowIso: '2026-12-04T09:00:00.000Z' });
+  assert.equal(unlocked.status, 'draft');
+  assert.equal(unlocked.postedAt, '');
+  assert.equal(unlocked.snapshotRows.length, 0);
+  assert.equal(unlocked.rowOverrides['item-1'].decisionQty, '12');
+  assert.ok(unlocked.manualItemIds.includes('item-manual-1'));
+});

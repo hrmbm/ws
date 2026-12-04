@@ -1800,4 +1800,185 @@ export function reversePostedOrderStockEffect({
   };
 }
 
+export function normalizeStationeryPrRecords(records = []) {
+  const list = Array.isArray(records) ? records : [];
+  return list
+    .filter(r => r && typeof r === 'object')
+    .map(r => {
+      const status = String(r.status || '').trim().toLowerCase() === 'posted' ? 'posted' : 'draft';
+      const snapshotRows = Array.isArray(r.snapshotRows)
+        ? r.snapshotRows.map((row, idx) => ({
+            id: String(row?.id || ''),
+            priority: Number(row?.priority ?? row?.rank) || (idx + 1),
+            favRank: Number(row?.favRank ?? row?.rank) || (idx + 1),
+            item_code: normalizeMaterialCode(row?.item_code || ''),
+            item_name: String(row?.item_name || '').trim(),
+            currentStock: Number(row?.currentStock ?? 0),
+            periodRequirement: Number(row?.periodRequirement ?? 0),
+            minStock: Number(row?.minStock ?? 0),
+            warehouseCapacity: Number(row?.warehouseCapacity ?? 0),
+            unit: String(row?.unit || '').trim(),
+            conversionQty: Math.max(1, Number(row?.conversionQty) || 1),
+            suggestedPurchaseQty: Number(row?.suggestedPurchaseQty ?? 0),
+            purchaseUnit: String(row?.purchaseUnit || row?.unit || '').trim(),
+            frequency: String(row?.frequency || '').trim(),
+            frequencyMultiplier: Number(row?.frequencyMultiplier || 1),
+            decisionQty: row?.decisionQty !== undefined && row?.decisionQty !== null ? String(row.decisionQty) : '0',
+            convertedDecisionQty: row?.convertedDecisionQty !== undefined && row?.convertedDecisionQty !== null ? row.convertedDecisionQty : '',
+            isDecisionAdjusted: Boolean(row?.isDecisionAdjusted),
+            isManualAdded: Boolean(row?.isManualAdded),
+            note: String(row?.note || '')
+          }))
+        : [];
+      const buyItemCount = snapshotRows.length
+        ? snapshotRows.filter(row => row.decisionQty !== '' && Number(row.decisionQty) > 0).length
+        : Number(r.buyItemCount || 0);
+      const attachedItemCount = snapshotRows.length
+        ? snapshotRows.length
+        : Number(r.attachedItemCount || 0);
+      return {
+        ...r,
+        id: String(r.id || '').trim() || `pr-draft-${Date.now()}`,
+        draftCode: String(r.draftCode || '').trim() || 'PR-DRAFT',
+        title: String(r.title || 'Purchase Requisition ATK').trim(),
+        purchasePeriod: ['1w', '2w', '1m'].includes(r.purchasePeriod) ? r.purchasePeriod : '1w',
+        periodLabel: String(r.periodLabel || '').trim(),
+        dateRangeLabel: String(r.dateRangeLabel || '').trim(),
+        requirementColumnLabel: String(r.requirementColumnLabel || '').trim(),
+        docDate: String(r.docDate || '').slice(0, 10),
+        manualItemIds: Array.isArray(r.manualItemIds) ? r.manualItemIds.map(id => String(id)) : [],
+        rowOverrides: r.rowOverrides && typeof r.rowOverrides === 'object' ? structuredClone(r.rowOverrides) : {},
+        snapshotRows,
+        buyItemCount,
+        attachedItemCount,
+        status,
+        postedAt: String(r.postedAt || '').trim(),
+        postedBy: String(r.postedBy || '').trim(),
+        createdAt: String(r.createdAt || '').trim(),
+        updatedAt: String(r.updatedAt || r.postedAt || r.docDate || '').trim()
+      };
+    })
+    .sort((a, b) => {
+      const timeA = String(a.updatedAt || a.postedAt || a.docDate || '');
+      const timeB = String(b.updatedAt || b.postedAt || b.docDate || '');
+      const tCmp = timeB.localeCompare(timeA);
+      if (tCmp !== 0) return tCmp;
+      if (a.status !== b.status) return a.status === 'draft' ? -1 : 1;
+      return String(b.draftCode || '').localeCompare(String(a.draftCode || ''));
+    });
+}
+
+export function buildPostedPrRecord({
+  draft = {},
+  reqRows = [],
+  periodWindow = {},
+  postedBy = '',
+  nowIso = new Date().toISOString()
+} = {}) {
+  const snapshotRows = (Array.isArray(reqRows) ? reqRows : []).map((r, idx) => ({
+    id: String(r.id || ''),
+    priority: Number(r.priority ?? r.rank) || (idx + 1),
+    favRank: Number(r.favRank ?? r.rank) || (idx + 1),
+    item_code: normalizeMaterialCode(r.item_code || ''),
+    item_name: String(r.item_name || '').trim(),
+    currentStock: Number(r.currentStock ?? 0),
+    periodRequirement: Number(r.periodRequirement ?? 0),
+    minStock: Number(r.minStock ?? 0),
+    warehouseCapacity: Number(r.warehouseCapacity ?? 0),
+    unit: String(r.unit || '').trim(),
+    conversionQty: Math.max(1, Number(r.conversionQty) || 1),
+    suggestedPurchaseQty: Number(r.suggestedPurchaseQty ?? 0),
+    purchaseUnit: String(r.purchaseUnit || r.unit || '').trim(),
+    frequency: String(r.frequency || '').trim(),
+    frequencyMultiplier: Number(r.frequencyMultiplier || 1),
+    decisionQty: r.decisionQty !== undefined && r.decisionQty !== null ? String(r.decisionQty) : '0',
+    convertedDecisionQty: r.convertedDecisionQty !== undefined && r.convertedDecisionQty !== null ? r.convertedDecisionQty : '',
+    isDecisionAdjusted: Boolean(r.isDecisionAdjusted),
+    isManualAdded: Boolean(r.isManualAdded),
+    note: String(r.note || '')
+  }));
+  const buyItemCount = snapshotRows.filter(r => r.decisionQty !== '' && Number(r.decisionQty) > 0).length;
+  return {
+    ...draft,
+    id: String(draft.id || '').trim() || `pr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    draftCode: String(draft.draftCode || '').trim() || 'PR-DRAFT',
+    title: String(draft.title || 'Purchase Requisition ATK').trim(),
+    purchasePeriod: draft.purchasePeriod || '1w',
+    periodLabel: String(periodWindow.periodLabel || draft.periodLabel || '').trim(),
+    dateRangeLabel: String(periodWindow.dateRangeLabel || draft.dateRangeLabel || '').trim(),
+    requirementColumnLabel: String(periodWindow.requirementColumnLabel || draft.requirementColumnLabel || '').trim(),
+    docDate: String(draft.docDate || nowIso.slice(0, 10)).slice(0, 10),
+    manualItemIds: [...(Array.isArray(draft.manualItemIds) ? draft.manualItemIds : [])],
+    rowOverrides: structuredClone(draft.rowOverrides || {}),
+    snapshotRows,
+    buyItemCount,
+    attachedItemCount: snapshotRows.length,
+    status: 'posted',
+    postedAt: nowIso,
+    postedBy: String(postedBy || '').trim() || 'HR Admin',
+    createdAt: draft.createdAt || nowIso,
+    updatedAt: nowIso
+  };
+}
+
+export function unpostPrRecord(record = {}, { nowIso = new Date().toISOString() } = {}) {
+  if (!record || typeof record !== 'object') {
+    throw new Error('Data Purchase Requisition tidak ditemukan.');
+  }
+  const nextOverrides = record.rowOverrides && typeof record.rowOverrides === 'object'
+    ? structuredClone(record.rowOverrides)
+    : {};
+  const nextManualIds = new Set(Array.isArray(record.manualItemIds) ? record.manualItemIds.map(id => String(id)) : []);
+
+  if (Array.isArray(record.snapshotRows)) {
+    for (const row of record.snapshotRows) {
+      const id = String(row?.id || '').trim();
+      if (!id) continue;
+      if (row.isManualAdded) nextManualIds.add(id);
+      if (row.isDecisionAdjusted || (nextOverrides[id] && nextOverrides[id].decisionQty !== undefined)) {
+        nextOverrides[id] = {
+          ...(nextOverrides[id] || {}),
+          decisionQty: row.decisionQty !== undefined && row.decisionQty !== null ? String(row.decisionQty) : ''
+        };
+      }
+    }
+  }
+
+  return {
+    ...record,
+    status: 'draft',
+    manualItemIds: [...nextManualIds],
+    rowOverrides: nextOverrides,
+    snapshotRows: [],
+    postedAt: '',
+    postedBy: '',
+    updatedAt: nowIso
+  };
+}
+
+export function filterStationeryPrRecords(records = [], query = '') {
+  const cleanQ = String(query || '').trim().toLowerCase();
+  if (!cleanQ) return [...(records || [])];
+  const tokens = cleanQ.split(/\s+/).filter(Boolean);
+  return (records || []).filter(rec => {
+    const itemText = (rec.snapshotRows || [])
+      .map(r => `${r.item_code || ''} ${r.item_name || ''}`)
+      .join(' ');
+    const hay = [
+      rec.draftCode,
+      rec.title,
+      rec.docDate,
+      rec.periodLabel,
+      rec.dateRangeLabel,
+      rec.status,
+      rec.postedBy,
+      rec.preparedBy?.name,
+      rec.buyItemCount,
+      rec.attachedItemCount,
+      itemText
+    ].map(v => String(v ?? '').toLowerCase()).join(' ');
+    return tokens.every(tok => hay.includes(tok));
+  });
+}
+
 

@@ -868,6 +868,32 @@ textarea:focus-visible {
   line-height: 1.4;
 }
 
+.recruitment-wide-table td.col-qa-cell {
+  vertical-align: top;
+}
+
+.qa-question-line {
+  margin-top: 0;
+  margin-bottom: 4px;
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: break-word;
+}
+
+.qa-answer-line {
+  font-size: 13px;
+  line-height: 1.4;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: normal;
+  overflow-wrap: break-word;
+}
+
 .recruitment-wide-table td:first-child {
   min-width: 176px;
 }

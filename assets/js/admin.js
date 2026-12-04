@@ -1932,7 +1932,7 @@ function renderStage1RecordCard(host, entries, activeVacancies) {
       const qCells = Array.from({ length: maxQCount }, (_, idx) => {
         const qa = qaAnswers?.[idx];
         if (!qa) return '<td>—</td>';
-        return `<td class="col-wide-cell"><div class="cell-clamp-2" title="${esc(`${qa.question}: ${qa.answer}`)}"><small class="table-subline">${esc(qa.question)}</small>${esc(qa.answer)}</div></td>`;
+        return `<td class="col-wide-cell col-qa-cell" title="${esc(`${qa.question}: ${qa.answer}`)}"><small class="table-subline qa-question-line">${esc(qa.question)}</small><div class="qa-answer-line">${esc(qa.answer)}</div></td>`;
       }).join('');
       return `<tr data-stage1-row="${esc(row.id)}" class="emp-row-clickable">
         <td><b>${esc(row.full_name)}</b>${row.whatsapp ? `<small class="table-subline">${esc(row.whatsapp)}</small>` : ''}</td>

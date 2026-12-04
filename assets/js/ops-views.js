@@ -101,7 +101,11 @@ import {
   filterStationeryOrders,
   flattenStationeryOrderLines,
   filterStationeryOrderLines,
-  reversePostedOrderStockEffect
+  reversePostedOrderStockEffect,
+  normalizeStationeryPrRecords,
+  buildPostedPrRecord,
+  unpostPrRecord,
+  filterStationeryPrRecords
 } from './stationery-logic.js?v=20261124-hrga-workspace-22';
 import {
   parseEmployeeWorksheetAoa,
@@ -4431,12 +4435,13 @@ function buildPurchaseRequisitionPrintPagesHtml({ draft, reqRows, periodWindow, 
     </div>
   `;
 
+  const prNoLabel = draft?.status === 'posted' ? 'NO. PR' : 'NO. DRAFT';
   const page1Html = `
     <div class="drv-pdf-sheet atk-pr-sheet pkwt-print-sheet">
       <div class="drv-pdf-header atk-pr-header">
         <div>PT. MITRA BINAMANDIRI MAKMUR</div>
         <div class="atk-pr-doc-title">${esc(meta.prTitle)}</div>
-        <div class="drv-pdf-header-line"><span class="drv-pdf-header-lbl">NO. DRAFT</span>: ${esc(meta.draftCode)}</div>
+        <div class="drv-pdf-header-line"><span class="drv-pdf-header-lbl">${prNoLabel}</span>: ${esc(meta.draftCode)}</div>
         <div class="drv-pdf-header-line"><span class="drv-pdf-header-lbl">JUDUL</span>: ${esc(meta.title)}</div>
         <div class="drv-pdf-header-line"><span class="drv-pdf-header-lbl">PERIODE KEBUTUHAN</span>: ${esc(periodWindow.periodLabel)} (${esc(periodWindow.dateRangeLabel)})</div>
       </div>
@@ -4482,7 +4487,7 @@ function buildPurchaseRequisitionPrintPagesHtml({ draft, reqRows, periodWindow, 
       <div class="drv-pdf-header atk-pr-header">
         <div>PT. MITRA BINAMANDIRI MAKMUR</div>
         <div class="atk-pr-doc-title">${esc(meta.attachmentTitle)}</div>
-        <div class="drv-pdf-header-line"><span class="drv-pdf-header-lbl">NO. DRAFT</span>: ${esc(meta.draftCode)} — ${esc(meta.title)}</div>
+        <div class="drv-pdf-header-line"><span class="drv-pdf-header-lbl">${prNoLabel}</span>: ${esc(meta.draftCode)} — ${esc(meta.title)}</div>
         <div class="drv-pdf-header-line"><span class="drv-pdf-header-lbl">PERIODE KEBUTUHAN</span>: ${esc(periodWindow.periodLabel)} (${esc(periodWindow.dateRangeLabel)})</div>
       </div>
       <table class="drv-pdf-table">
@@ -4519,11 +4524,15 @@ export async function renderStationeryReportsView(host, ctx) {
   const allEmployees = getAllKnownEmployees(ctx);
   const stkCfg = state.settings.stationery;
   const prCfg = stkCfg.prConfig || DEFAULT_OPS_SETTINGS.stationery.prConfig;
+  const isRootAdmin = Boolean(ctx?.profile?.isRootAdmin || isRootAdminAccount(ctx?.profile || {}));
   const purchasePeriod = host.dataset.atkPlanPeriod || stkCfg.purchaseHorizon || '1w';
   const topNVal = host.dataset.atkPlanTopN || 'all';
   const searchQ = (host.dataset.atkPlanSearch || '').trim().toLowerCase();
-  const mode = host.dataset.atkPlanMode === 'requisition' ? 'requisition' : 'suggestion';
-  const drafts = Array.isArray(state.stationeryPrDrafts) ? state.stationeryPrDrafts : [];
+  let prSearchQuery = host.dataset.atkPrSearch || '';
+  const mode = host.dataset.atkPlanMode === 'requisition' ? 'requisition' : 'list';
+  const activeCard = host.dataset.atkPlanCard === 'history' ? 'history' : 'suggestion';
+  const prRecords = normalizeStationeryPrRecords(state.stationeryPrDrafts);
+  const prById = new Map(prRecords.map(d => [String(d.id), d]));
 
   const resolveEmpDefault = (nikCandidate, nameCandidate, fallbackTitle) => {
     const found = allEmployees.find(e =>
@@ -4543,17 +4552,20 @@ export async function renderStationeryReportsView(host, ctx) {
     const todayIso = getLocalTodayIso();
     host._prWorkingDraft = {
       id: '',
-      draftCode: buildNextPrDraftCode(drafts, prCfg.draftPrefix || 'PR', todayIso),
+      status: 'draft',
+      draftCode: buildNextPrDraftCode(prRecords, prCfg.draftPrefix || 'PR', todayIso),
       title: prCfg.defaultDraftTitle || 'Purchase Requisition ATK',
       docDate: todayIso,
       locationLabel: prCfg.locationLabel || 'Pasuruan',
       preparedBy: prepDef,
       approvedBy: appDef,
       manualItemIds: [],
-      rowOverrides: structuredClone(state.stationeryPlanManual || {})
+      rowOverrides: structuredClone(state.stationeryPlanManual || {}),
+      snapshotRows: []
     };
   }
   const editingDecisionIds = host._prEditingDecisionIds || (host._prEditingDecisionIds = new Set());
+  const isWorkingPosted = host._prWorkingDraft?.status === 'posted';
 
   const plan = buildPurchasePlanSuggestions({
     items: state.stationeryItems,
@@ -4587,60 +4599,71 @@ export async function renderStationeryReportsView(host, ctx) {
     defaultDecisionToSuggestion: true,
     stockPeriodikById
   });
-  const visibleReqRows = reqData.rows;
+  const hasSnapshotRows = isWorkingPosted && Array.isArray(host._prWorkingDraft.snapshotRows) && host._prWorkingDraft.snapshotRows.length > 0;
+  const visibleReqRows = hasSnapshotRows ? host._prWorkingDraft.snapshotRows : reqData.rows;
+  const displayWindowDateRange = isWorkingPosted && host._prWorkingDraft.dateRangeLabel
+    ? host._prWorkingDraft.dateRangeLabel
+    : plan.window.dateRangeLabel;
 
-  const persistPrDrafts = async nextDrafts => {
-    state.stationeryPrDrafts = nextDrafts;
-    saveStoredPrDrafts(nextDrafts);
+  const persistPrDrafts = async nextRecords => {
+    const normalized = normalizeStationeryPrRecords(nextRecords);
+    state.stationeryPrDrafts = normalized;
+    saveStoredPrDrafts(normalized);
     if (ctx.isDemoMode) {
       saveDemoOpsState(state);
     } else if (ctx.supabase) {
-      const { error } = await savePortalSettingsBatch(ctx.supabase, [{ key: STATIONERY_PR_DRAFTS_KEY, value: nextDrafts }]);
+      const { error } = await savePortalSettingsBatch(ctx.supabase, [{ key: STATIONERY_PR_DRAFTS_KEY, value: normalized }]);
       if (error) throw error;
       invalidateOpsStateCache();
     }
+    return normalized;
   };
 
-  const draftsListHtml = drafts.length ? `
-    <div class="card ops-card atk-pr-drafts-card">
-      <div class="ops-head" style="margin-bottom:10px">
-        <div>
-          <h3 style="margin:0">Draft Purchase Requisition Tersimpan</h3>
-        </div>
-      </div>
-      <div class="atk-pr-draft-list">
-        ${drafts.map(d => {
-          const isCurrent = host._prWorkingDraft?.id === d.id && mode === 'requisition';
-          return `
-            <div class="atk-pr-draft-item ${isCurrent ? 'is-active' : ''}" data-draft-id="${esc(d.id)}">
-              <div class="atk-pr-draft-main">
-                <div class="atk-pr-draft-header-line">
-                  <code class="atk-pr-draft-code">${esc(d.draftCode)}</code>
-                  <b class="atk-pr-draft-title">${esc(d.title)}</b>
-                </div>
-                <div class="atk-pr-draft-meta">
-                  <span>Periode: <b>${esc(d.periodLabel || d.purchasePeriod || '-')}</b></span>
-                  <span>·</span>
-                  <span>Tanggal: <b>${esc(d.docDate || '-')}</b></span>
-                  <span>·</span>
-                  <span>Item dibeli: <b>${Number(d.buyItemCount || 0)}</b></span>
-                  <span>·</span>
-                  <span>Lampiran: <b>${Number(d.attachedItemCount || 0)} item</b></span>
-                </div>
-              </div>
-              <div class="ops-actions">
-                <button type="button" class="btn btn-sm btn-secondary atk-draft-open" data-id="${esc(d.id)}">Buka Draft</button>
-                <button type="button" class="btn btn-sm btn-secondary atk-draft-print" data-id="${esc(d.id)}">Print PR</button>
-                <button type="button" class="btn btn-sm btn-secondary atk-draft-delete" data-id="${esc(d.id)}">Hapus</button>
-              </div>
-            </div>
+  const renderPrHistoryRowsHtml = list => {
+    if (!list.length) {
+      return `<tr><td colspan="6" class="empty">${prSearchQuery.trim() ? 'Tidak ada Purchase Requisition yang cocok dengan pencarian.' : 'Belum ada Purchase Requisition.'}</td></tr>`;
+    }
+    return list.map(d => {
+      const isPosted = d.status === 'posted';
+      const statusBadge = isPosted
+        ? '<span class="status-pill green">posted</span>'
+        : '<span class="status-pill gold">draft</span>';
+      const periodText = [d.periodLabel || d.purchasePeriod || '-', d.dateRangeLabel].filter(Boolean).join(' · ');
+      const actionBtns = isPosted
+        ? `
+            <button type="button" class="btn btn-sm btn-secondary atk-draft-open" data-id="${esc(d.id)}">Detail</button>
+            <button type="button" class="btn btn-sm btn-secondary atk-draft-print" data-id="${esc(d.id)}">Print PR</button>
+            ${isRootAdmin ? `<button type="button" class="btn btn-sm btn-secondary atk-pr-unpost" data-id="${esc(d.id)}">Unpost</button>` : ''}
+          `
+        : `
+            <button type="button" class="btn btn-sm btn-secondary atk-draft-open" data-id="${esc(d.id)}">Edit</button>
+            <button type="button" class="btn btn-sm btn-secondary atk-draft-print" data-id="${esc(d.id)}">Print PR</button>
+            <button type="button" class="btn btn-sm btn-secondary atk-draft-delete" data-id="${esc(d.id)}">Hapus</button>
           `;
-        }).join('')}
-      </div>
-    </div>
-  ` : '';
+      return `
+        <tr data-pr-id="${esc(d.id)}" class="emp-row-clickable">
+          <td class="nowrap"><code>${esc(d.draftCode)}</code></td>
+          <td class="nowrap">${esc(d.docDate || '-')}</td>
+          <td>
+            <b>${esc(d.title)}</b>
+            <small class="table-subline">${esc(periodText)}</small>
+          </td>
+          <td class="num nowrap"><b>${Number(d.buyItemCount || 0)}</b> / ${Number(d.attachedItemCount || 0)} item</td>
+          <td class="c nowrap">${statusBadge}</td>
+          <td class="nowrap"><div class="row-actions">${actionBtns}</div></td>
+        </tr>
+      `;
+    }).join('');
+  };
 
   const renderPrDecisionCellHtml = r => {
+    if (isWorkingPosted) {
+      return `
+        <div class="atk-pr-decision-wrap">
+          <span class="atk-pr-decision-val${r.isDecisionAdjusted ? ' is-adjusted' : ''}"><b>${esc(r.decisionQty)}</b></span>
+        </div>
+      `;
+    }
     const isEditing = editingDecisionIds.has(String(r.id));
     if (isEditing) {
       return `
@@ -4666,24 +4689,43 @@ export async function renderStationeryReportsView(host, ctx) {
   };
 
   if (mode === 'requisition') {
+    const workingStatusPill = isWorkingPosted
+      ? '<span class="status-pill green">posted</span>'
+      : '<span class="status-pill gold">draft</span>';
+    const editorButtonsHtml = isWorkingPosted
+      ? `
+          <button type="button" class="btn btn-secondary" id="ops-pr-back">&larr; Kembali ke Suggestion</button>
+          ${isRootAdmin ? '<button type="button" class="btn btn-secondary" id="ops-pr-unpost">Unpost</button>' : ''}
+          <button type="button" class="btn btn-primary" id="ops-pr-print">Print Purchase Requisition</button>
+        `
+      : `
+          <button type="button" class="btn btn-secondary" id="ops-pr-back">&larr; Kembali ke Suggestion</button>
+          <button type="button" class="btn btn-secondary" id="ops-pr-save-draft">Simpan Draft</button>
+          <button type="button" class="btn btn-primary" id="ops-pr-post">Posting PR</button>
+          <button type="button" class="btn btn-secondary" id="ops-pr-print">Print Purchase Requisition</button>
+        `;
+    const disableManualAdd = isWorkingPosted || !reqData.availableToAdd.length;
+
     host.innerHTML = `
       <div class="ops-stack">
         <div class="card ops-card">
           <div class="ops-head">
             <div>
               <h2>Plan Purchase Requisition</h2>
+              <div style="margin-top:4px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <code class="atk-pr-draft-code">${esc(host._prWorkingDraft.draftCode)}</code>
+                ${workingStatusPill}
+              </div>
             </div>
             <div class="ops-actions">
-              <button type="button" class="btn btn-secondary" id="ops-pr-back">&larr; Kembali ke Suggestion</button>
-              <button type="button" class="btn btn-secondary" id="ops-pr-save-draft">Simpan Draft</button>
-              <button type="button" class="btn btn-primary" id="ops-pr-print">Print Purchase Requisition</button>
+              ${editorButtonsHtml}
             </div>
           </div>
 
           <div class="ops-form-grid atk-pr-controls-grid" style="margin-top:12px">
             <label class="ops-field">
               <span>Purchase Period</span>
-              <select id="ops-plan-period" class="input">
+              <select id="ops-plan-period" class="input" ${isWorkingPosted ? 'disabled' : ''}>
                 <option value="1w" ${purchasePeriod === '1w' ? 'selected' : ''}>Weekly</option>
                 <option value="2w" ${purchasePeriod === '2w' ? 'selected' : ''}>Bi-Weekly (2 Weeks)</option>
                 <option value="1m" ${purchasePeriod === '1m' ? 'selected' : ''}>Monthly</option>
@@ -4691,23 +4733,23 @@ export async function renderStationeryReportsView(host, ctx) {
             </label>
             <label class="ops-field atk-plan-window-field">
               <span>Planning Window</span>
-              <input type="text" class="input atk-plan-window-input" value="${esc(plan.window.dateRangeLabel)}" readonly>
+              <input type="text" class="input atk-plan-window-input" value="${esc(displayWindowDateRange)}" readonly>
             </label>
             <div class="ops-field">
               <span>Tambah Item Manual</span>
               <div class="atk-pr-add-manual">
-                <select id="pr-manual-item-sel" class="input" ${reqData.availableToAdd.length ? '' : 'disabled'}>
-                  ${reqData.availableToAdd.length
-                    ? '<option value="">-- Pilih item untuk ditambah --</option>' + reqData.availableToAdd.map(r => `<option value="${esc(r.id)}">Rank #${r.favRank ?? r.rank} · ${esc(r.item_name)} (Stok: ${r.currentStock} ${esc(r.unit)})</option>`).join('')
-                    : '<option value="">Semua item sudah masuk daftar</option>'}
+                <select id="pr-manual-item-sel" class="input" ${disableManualAdd ? 'disabled' : ''}>
+                  ${isWorkingPosted
+                    ? '<option value="">PR sudah di-post</option>'
+                    : (reqData.availableToAdd.length
+                        ? '<option value="">-- Pilih item untuk ditambah --</option>' + reqData.availableToAdd.map(r => `<option value="${esc(r.id)}">Rank #${r.favRank ?? r.rank} · ${esc(r.item_name)} (Stok: ${r.currentStock} ${esc(r.unit)})</option>`).join('')
+                        : '<option value="">Semua item sudah masuk daftar</option>')}
                 </select>
-                <button type="button" class="btn btn-secondary" id="pr-manual-item-add" ${reqData.availableToAdd.length ? '' : 'disabled'}>+ Tambah</button>
+                <button type="button" class="btn btn-secondary" id="pr-manual-item-add" ${disableManualAdd ? 'disabled' : ''}>+ Tambah</button>
               </div>
             </div>
           </div>
         </div>
-
-        ${draftsListHtml}
 
         <div class="card ops-card">
           <div class="table-wrap atk-compact-wrap">
@@ -4733,7 +4775,7 @@ export async function renderStationeryReportsView(host, ctx) {
                   <tr data-plan-id="${esc(r.id)}">
                     <td class="col-tight c nowrap">
                       <b>#${r.priority ?? r.rank}</b>
-                      ${r.isManualAdded ? `<button type="button" class="btn btn-xs btn-secondary pr-manual-remove" data-item-id="${esc(r.id)}" title="Keluarkan item manual" style="margin-left:4px;padding:1px 6px">×</button>` : ''}
+                      ${(!isWorkingPosted && r.isManualAdded) ? `<button type="button" class="btn btn-xs btn-secondary pr-manual-remove" data-item-id="${esc(r.id)}" title="Keluarkan item manual" style="margin-left:4px;padding:1px 6px">×</button>` : ''}
                     </td>
                     <td class="col-item"><b>${esc(r.item_name)}</b>${r.frequencyMultiplier === 1.5 ? ' <span class="pill teal">×1.5</span>' : ''}</td>
                     <td class="num col-tight col-num-fit">${r.currentStock}</td>
@@ -4747,7 +4789,7 @@ export async function renderStationeryReportsView(host, ctx) {
                     <td class="num col-tight atk-pr-decision-cell" data-dec-cell="${esc(r.id)}">${renderPrDecisionCellHtml(r)}</td>
                     <td class="col-tight col-unit-fit">${esc(r.purchaseUnit)}</td>
                   </tr>
-                `).join('') : '<tr><td colspan="12" class="empty">Belum ada barang dengan suggestion tidak nol. Catat barang keluar atau tambahkan item manual di atas.</td></tr>'}
+                `).join('') : '<tr><td colspan="12" class="empty">Belum ada item pada Purchase Requisition.</td></tr>'}
               </tbody>
             </table>
           </div>
@@ -4755,17 +4797,46 @@ export async function renderStationeryReportsView(host, ctx) {
       </div>
     `;
   } else {
-    host.innerHTML = `
-      <div class="ops-stack">
+    const filteredPrRecords = filterStationeryPrRecords(prRecords, prSearchQuery);
+    const activeBodyCardHtml = activeCard === 'history'
+      ? `
         <div class="card ops-card">
           <div class="ops-head">
             <div>
-              <h2>Purchase Plan Suggestion</h2>
+              <h3>Purchase Requisition (<span id="ops-pr-history-count">${filteredPrRecords.length}</span>)</h3>
+            </div>
+            <div class="ops-actions">
+              <input id="ops-pr-history-search" type="search" class="input" value="${esc(prSearchQuery)}" placeholder="Cari nomor PR, tanggal, judul, periode, status, item..." aria-label="Cari Purchase Requisition">
+            </div>
+          </div>
+          <div class="table-wrap atk-grid-wrap" style="margin-top:12px">
+            <table class="atk-grid-table">
+              <thead>
+                <tr>
+                  <th>Nomor PR</th>
+                  <th>Tanggal</th>
+                  <th>Judul &amp; Periode</th>
+                  <th class="num">Item Dibeli</th>
+                  <th class="c">Status</th>
+                  <th>Aksi</th>
+                </tr>
+              </thead>
+              <tbody id="ops-pr-history-tbody">
+                ${renderPrHistoryRowsHtml(filteredPrRecords)}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `
+      : `
+        <div class="card ops-card">
+          <div class="ops-head">
+            <div>
+              <h3>Purchase Plan Suggestion</h3>
             </div>
             <div class="ops-actions">
               <button type="button" class="btn btn-secondary" id="ops-srep-atk-print">Print Plan</button>
               <button type="button" class="btn btn-secondary" id="ops-srep-atk-xlsx">Export Excel</button>
-              <button type="button" class="btn btn-primary" id="ops-pr-create-btn">+ Buat Plan Purchase Requisition</button>
             </div>
           </div>
           <div class="ops-form-grid" style="margin-top:10px">
@@ -4795,12 +4866,7 @@ export async function renderStationeryReportsView(host, ctx) {
               <input type="search" id="ops-plan-search" class="input" value="${esc(host.dataset.atkPlanSearch || '')}" placeholder="Filter item name...">
             </label>
           </div>
-        </div>
-
-        ${draftsListHtml}
-
-        <div class="card ops-card">
-          <div class="table-wrap atk-compact-wrap">
+          <div class="table-wrap atk-compact-wrap" style="margin-top:12px">
             <table class="atk-compact-table">
               <thead>
                 <tr>
@@ -4835,11 +4901,42 @@ export async function renderStationeryReportsView(host, ctx) {
             </table>
           </div>
         </div>
+      `;
+
+    host.innerHTML = `
+      <div class="ops-stack">
+        <div class="card ops-card">
+          <div class="ops-head">
+            <div>
+              <h2>Purchase Plan Suggestion</h2>
+            </div>
+            <div class="ops-actions">
+              <button type="button" class="btn btn-primary" id="ops-pr-create-btn">+ Buat Plan Purchase Requisition</button>
+            </div>
+          </div>
+          <div class="drv-report-cards" role="tablist" aria-label="Pilih tampilan Purchase Plan">
+            <button type="button" class="drv-report-card ${activeCard === 'suggestion' ? 'is-active' : ''}" data-atk-plan-card="suggestion" role="tab" aria-selected="${activeCard === 'suggestion'}">
+              <div class="drv-report-card-title">1. Purchase Plan Suggestion (${plan.rows.length})</div>
+            </button>
+            <button type="button" class="drv-report-card ${activeCard === 'history' ? 'is-active' : ''}" data-atk-plan-card="history" role="tab" aria-selected="${activeCard === 'history'}">
+              <div class="drv-report-card-title">2. Purchase Requisition (${prRecords.length})</div>
+            </button>
+          </div>
+        </div>
+
+        ${activeBodyCardHtml}
       </div>
     `;
   }
 
-  if (mode === 'requisition') {
+  host.querySelectorAll('[data-atk-plan-card]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      host.dataset.atkPlanCard = btn.dataset.atkPlanCard === 'history' ? 'history' : 'suggestion';
+      renderStationeryReportsView(host, ctx);
+    });
+  });
+
+  if (mode === 'requisition' && !isWorkingPosted) {
     const manualSel = host.querySelector('#pr-manual-item-sel');
     if (manualSel) {
       enhanceSearchableSelect(manualSel, { placeholder: 'Ketik nama atau rank item ATK…' });
@@ -4847,6 +4944,7 @@ export async function renderStationeryReportsView(host, ctx) {
   }
 
   host.querySelector('#ops-plan-period')?.addEventListener('change', e => {
+    if (mode === 'requisition' && isWorkingPosted) return;
     host.dataset.atkPlanPeriod = e.target.value || '1w';
     renderStationeryReportsView(host, ctx);
   });
@@ -4886,20 +4984,32 @@ export async function renderStationeryReportsView(host, ctx) {
     planSearchTimer = setTimeout(() => paintPlanSearchBody(), 120);
   });
 
+  const prHistoryTbody = host.querySelector('#ops-pr-history-tbody');
+  const prHistoryCountEl = host.querySelector('#ops-pr-history-count');
+  host.querySelector('#ops-pr-history-search')?.addEventListener('input', e => {
+    prSearchQuery = e.target.value || '';
+    host.dataset.atkPrSearch = prSearchQuery;
+    const nextFiltered = filterStationeryPrRecords(prRecords, prSearchQuery);
+    if (prHistoryTbody) prHistoryTbody.innerHTML = renderPrHistoryRowsHtml(nextFiltered);
+    if (prHistoryCountEl) prHistoryCountEl.textContent = String(nextFiltered.length);
+  });
+
   host.querySelector('#ops-pr-create-btn')?.addEventListener('click', () => {
     const prepDef = resolveEmpDefault(prCfg.defaultPreparedNik, prCfg.defaultPreparedName, prCfg.defaultPreparedTitle);
     const appDef = resolveEmpDefault(prCfg.defaultApprovedNik, prCfg.defaultApprovedName, prCfg.defaultApprovedTitle);
     const todayIso = getLocalTodayIso();
     host._prWorkingDraft = {
       id: '',
-      draftCode: buildNextPrDraftCode(drafts, prCfg.draftPrefix || 'PR', todayIso),
+      status: 'draft',
+      draftCode: buildNextPrDraftCode(prRecords, prCfg.draftPrefix || 'PR', todayIso),
       title: `${prCfg.defaultDraftTitle || 'Purchase Requisition ATK'} (${plan.window.periodLabel})`,
       docDate: todayIso,
       locationLabel: prCfg.locationLabel || 'Pasuruan',
       preparedBy: prepDef,
       approvedBy: appDef,
       manualItemIds: [],
-      rowOverrides: {}
+      rowOverrides: {},
+      snapshotRows: []
     };
     host._prEditingDecisionIds = new Set();
     host.dataset.atkPlanMode = 'requisition';
@@ -4907,7 +5017,8 @@ export async function renderStationeryReportsView(host, ctx) {
   });
 
   host.querySelector('#ops-pr-back')?.addEventListener('click', () => {
-    host.dataset.atkPlanMode = 'suggestion';
+    host.dataset.atkPlanMode = 'list';
+    host.dataset.atkPlanCard = 'suggestion';
     renderStationeryReportsView(host, ctx);
   });
 
@@ -4917,7 +5028,7 @@ export async function renderStationeryReportsView(host, ctx) {
     const appDef = resolveEmpDefault(prCfg.defaultApprovedNik, prCfg.defaultApprovedName, prCfg.defaultApprovedTitle);
     return {
       ...target,
-      draftCode: String(target.draftCode || '').trim() || buildNextPrDraftCode(drafts, prCfg.draftPrefix || 'PR', target.docDate),
+      draftCode: String(target.draftCode || '').trim() || buildNextPrDraftCode(prRecords, prCfg.draftPrefix || 'PR', target.docDate),
       title: String(target.title || '').trim() || `${prCfg.defaultDraftTitle || 'Purchase Requisition ATK'} (${plan.window.periodLabel})`,
       docDate: target.docDate || getLocalTodayIso(),
       locationLabel: prCfg.locationLabel || target.locationLabel || 'Pasuruan',
@@ -4927,6 +5038,7 @@ export async function renderStationeryReportsView(host, ctx) {
   };
 
   host.querySelector('#pr-manual-item-add')?.addEventListener('click', () => {
+    if (isWorkingPosted) return;
     const itemId = host.querySelector('#pr-manual-item-sel')?.value;
     if (!itemId) return;
     if (!Array.isArray(wdRef.manualItemIds)) wdRef.manualItemIds = [];
@@ -4936,14 +5048,16 @@ export async function renderStationeryReportsView(host, ctx) {
 
   host.querySelectorAll('.pr-manual-remove').forEach(btn => {
     btn.addEventListener('click', () => {
+      if (isWorkingPosted) return;
       const id = btn.dataset.itemId;
       wdRef.manualItemIds = (wdRef.manualItemIds || []).filter(x => x !== id);
       renderStationeryReportsView(host, ctx);
     });
   });
 
-  // Row input bindings in Requisition mode
+  // Row input bindings in Requisition mode (disabled once posted)
   const updateWorkingRow = (itemId, field, value) => {
+    if (isWorkingPosted) return;
     if (!wdRef.rowOverrides) wdRef.rowOverrides = {};
     const prevRow = { ...(wdRef.rowOverrides[itemId] || {}) };
     if (field === 'minPurchase') {
@@ -4959,6 +5073,7 @@ export async function renderStationeryReportsView(host, ctx) {
   const reqRowById = new Map(visibleReqRows.map(r => [String(r.id), r]));
   const prTable = host.querySelector('.atk-pr-table');
   prTable?.addEventListener('click', e => {
+    if (isWorkingPosted) return;
     const adjBtn = e.target.closest('.ops-pr-adjust-btn');
     if (adjBtn) {
       const itemId = String(adjBtn.dataset.adjustItem || '');
@@ -4988,60 +5103,67 @@ export async function renderStationeryReportsView(host, ctx) {
   });
 
   prTable?.addEventListener('input', e => {
+    if (isWorkingPosted) return;
     const inp = e.target.closest('.ops-plan-dec-inp');
     if (!inp) return;
     updateWorkingRow(inp.dataset.itemId, 'decisionQty', inp.value);
   });
 
   prTable?.addEventListener('keydown', e => {
+    if (isWorkingPosted) return;
     const inp = e.target.closest('.ops-plan-dec-inp');
     if (!inp || e.key !== 'Enter') return;
     e.preventDefault();
     inp.closest('.atk-pr-decision-cell')?.querySelector('.ops-pr-adjust-done')?.click();
   });
 
+  const buildLiveReqRowsForWorking = () => buildPurchaseRequisitionWorkspaceRows({
+    planRows: plan.rows,
+    manualItemIds: wdRef.manualItemIds || [],
+    rowOverrides: wdRef.rowOverrides || {},
+    stationerySettings: stkCfg,
+    defaultDecisionToSuggestion: true,
+    stockPeriodikById
+  });
+
   // Save Draft
   host.querySelector('#ops-pr-save-draft')?.addEventListener('click', async () => {
+    if (isWorkingPosted) return;
     const synced = syncDraftWithPrConfig(wdRef);
     const code = synced.draftCode;
     const title = synced.title;
-    const liveReqData = buildPurchaseRequisitionWorkspaceRows({
-      planRows: plan.rows,
-      manualItemIds: wdRef.manualItemIds || [],
-      rowOverrides: wdRef.rowOverrides || {},
-      stationerySettings: stkCfg,
-      defaultDecisionToSuggestion: true,
-      stockPeriodikById
-    });
+    const liveReqData = buildLiveReqRowsForWorking();
     const buyItemCount = liveReqData.rows.filter(r => r.decisionQty !== '' && Number(r.decisionQty) > 0).length;
     const nowIso = new Date().toISOString();
     const draftId = wdRef.id || `pr-draft-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    const existing = drafts.find(d => d.id === draftId);
+    const existing = prById.get(String(draftId));
 
     const record = {
       id: draftId,
+      status: 'draft',
       draftCode: code,
       title,
       purchasePeriod,
       periodLabel: plan.window.periodLabel,
+      dateRangeLabel: plan.window.dateRangeLabel,
+      requirementColumnLabel: plan.window.requirementColumnLabel,
       docDate: synced.docDate || getLocalTodayIso(),
       locationLabel: synced.locationLabel,
       preparedBy: synced.preparedBy,
       approvedBy: synced.approvedBy,
       manualItemIds: [...(wdRef.manualItemIds || [])],
       rowOverrides: structuredClone(wdRef.rowOverrides || {}),
+      snapshotRows: [],
       buyItemCount,
       attachedItemCount: liveReqData.rows.length,
+      postedAt: '',
+      postedBy: '',
       createdAt: existing?.createdAt || nowIso,
       updatedAt: nowIso
     };
-    wdRef.id = draftId;
-    wdRef.draftCode = code;
-    wdRef.title = title;
-    wdRef.preparedBy = synced.preparedBy;
-    wdRef.approvedBy = synced.approvedBy;
+    host._prWorkingDraft = structuredClone(record);
 
-    const nextDrafts = [record, ...drafts.filter(d => d.id !== draftId)];
+    const nextDrafts = [record, ...prRecords.filter(d => d.id !== draftId)];
     try {
       await persistPrDrafts(nextDrafts);
       await renderStationeryReportsView(host, ctx);
@@ -5051,21 +5173,95 @@ export async function renderStationeryReportsView(host, ctx) {
     }
   });
 
+  // Posting PR
+  host.querySelector('#ops-pr-post')?.addEventListener('click', async () => {
+    if (isWorkingPosted) return;
+    const postBtn = host.querySelector('#ops-pr-post');
+    if (postBtn) {
+      postBtn.disabled = true;
+      postBtn.textContent = 'Memposting…';
+    }
+    const synced = syncDraftWithPrConfig(wdRef);
+    const liveReqData = buildLiveReqRowsForWorking();
+    const nowIso = new Date().toISOString();
+    const prId = wdRef.id || `pr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const existing = prById.get(String(prId));
+    const postedRecord = buildPostedPrRecord({
+      draft: {
+        ...synced,
+        id: prId,
+        purchasePeriod,
+        createdAt: existing?.createdAt || nowIso
+      },
+      reqRows: liveReqData.rows,
+      periodWindow: plan.window,
+      postedBy: ctx.profile?.full_name || ctx.profile?.username || 'HR Admin',
+      nowIso
+    });
+    const nextRecords = [postedRecord, ...prRecords.filter(d => d.id !== prId)];
+    try {
+      await persistPrDrafts(nextRecords);
+      host._prWorkingDraft = structuredClone(postedRecord);
+      host._prEditingDecisionIds = new Set();
+      await renderStationeryReportsView(host, ctx);
+      showInlineBanner(host, `Purchase Requisition "${postedRecord.draftCode}" berhasil di-Post.`, 'ok');
+    } catch (err) {
+      if (postBtn) {
+        postBtn.disabled = false;
+        postBtn.textContent = 'Posting PR';
+      }
+      showInlineBanner(host, `Gagal memposting PR: ${formatAppError(err)}`, 'error');
+    }
+  });
+
+  const triggerPrUnpost = async target => {
+    if (!isRootAdmin || !target || target.status !== 'posted') return;
+    const { openConfirmDialog } = await import('./admin-modals.js?v=20261124-hrga-workspace-22');
+    const confirmed = await openConfirmDialog({
+      title: `Unpost ${target.draftCode}`,
+      message: `Unpost ${target.draftCode} (${target.title}) agar status kembali menjadi Draft dan dapat diedit?`,
+      confirmLabel: 'Unpost',
+      danger: false
+    });
+    if (!confirmed) return;
+
+    try {
+      const unlocked = unpostPrRecord(target);
+      const nextRecords = [unlocked, ...prRecords.filter(d => d.id !== unlocked.id)];
+      await persistPrDrafts(nextRecords);
+      if (host._prWorkingDraft?.id === unlocked.id) {
+        host._prWorkingDraft = structuredClone(unlocked);
+        host._prEditingDecisionIds = new Set();
+      }
+      await renderStationeryReportsView(host, ctx);
+      showInlineBanner(host, `Purchase Requisition "${unlocked.draftCode}" di-unpost menjadi Draft.`, 'ok');
+    } catch (err) {
+      showInlineBanner(host, `Gagal unpost PR: ${formatAppError(err)}`, 'error');
+    }
+  };
+
+  host.querySelector('#ops-pr-unpost')?.addEventListener('click', () => {
+    if (!isRootAdmin || !isWorkingPosted) return;
+    const target = prById.get(String(wdRef.id)) || wdRef;
+    void triggerPrUnpost(target);
+  });
+
   // Print 2-part Purchase Requisition + Lampiran
   host.querySelector('#ops-pr-print')?.addEventListener('click', () => {
     const synced = syncDraftWithPrConfig(wdRef);
-    const liveReqData = buildPurchaseRequisitionWorkspaceRows({
-      planRows: plan.rows,
-      manualItemIds: wdRef.manualItemIds || [],
-      rowOverrides: wdRef.rowOverrides || {},
-      stationerySettings: stkCfg,
-      defaultDecisionToSuggestion: true,
-      stockPeriodikById
-    });
+    const liveReqData = hasSnapshotRows ? { rows: wdRef.snapshotRows } : buildLiveReqRowsForWorking();
+    const printWindow = hasSnapshotRows
+      ? {
+          ...plan.window,
+          periodLabel: wdRef.periodLabel || plan.window.periodLabel,
+          dateRangeLabel: wdRef.dateRangeLabel || plan.window.dateRangeLabel,
+          requirementColumnLabel: wdRef.requirementColumnLabel || plan.window.requirementColumnLabel
+        }
+      : plan.window;
     const { title, pagesHtml } = buildPurchaseRequisitionPrintPagesHtml({
       draft: synced,
       reqRows: liveReqData.rows,
-      periodWindow: plan.window,
+      periodWindow: printWindow,
       stationerySettings: stkCfg
     });
     openDomPrintPreview({
@@ -5076,53 +5272,79 @@ export async function renderStationeryReportsView(host, ctx) {
     });
   });
 
-  // Draft Library item actions
-  host.querySelectorAll('.atk-draft-open').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const target = drafts.find(d => d.id === btn.dataset.id);
-      if (!target) return;
-      host._prWorkingDraft = structuredClone(target);
-      host._prEditingDecisionIds = new Set();
-      host.dataset.atkPlanPeriod = target.purchasePeriod || '1w';
-      host.dataset.atkPlanMode = 'requisition';
-      renderStationeryReportsView(host, ctx);
-    });
-  });
+  const openPrRecord = target => {
+    if (!target) return;
+    host._prWorkingDraft = structuredClone(target);
+    host._prEditingDecisionIds = new Set();
+    host.dataset.atkPlanPeriod = target.purchasePeriod || '1w';
+    host.dataset.atkPlanMode = 'requisition';
+    renderStationeryReportsView(host, ctx);
+  };
 
-  host.querySelectorAll('.atk-draft-print').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const target = drafts.find(d => d.id === btn.dataset.id);
-      if (!target) return;
-      const dPlan = buildPurchasePlanSuggestions({
-        items: state.stationeryItems,
-        ledger: state.stationeryMovements,
-        purchasePeriod: target.purchasePeriod || '1w',
-        referenceDate: new Date(),
-        manualOverrides: target.rowOverrides || {},
-        settings: state.settings
-      });
-      const dReq = buildPurchaseRequisitionWorkspaceRows({
-        planRows: dPlan.rows,
-        manualItemIds: target.manualItemIds || [],
-        rowOverrides: target.rowOverrides || {},
-        stationerySettings: stkCfg,
-        defaultDecisionToSuggestion: true,
-        stockPeriodikById
-      });
-      const { title, pagesHtml } = buildPurchaseRequisitionPrintPagesHtml({
-        draft: syncDraftWithPrConfig(target),
-        reqRows: dReq.rows,
-        periodWindow: dPlan.window,
-        stationerySettings: stkCfg
-      });
-      openDomPrintPreview({ title, pagesHtml, landscape: true, mixed: true });
+  const printPrRecord = target => {
+    if (!target) return;
+    const dPlan = buildPurchasePlanSuggestions({
+      items: state.stationeryItems,
+      ledger: state.stationeryMovements,
+      purchasePeriod: target.purchasePeriod || '1w',
+      referenceDate: new Date(),
+      manualOverrides: target.rowOverrides || {},
+      settings: state.settings
     });
-  });
+    const useSnapshot = target.status === 'posted' && Array.isArray(target.snapshotRows) && target.snapshotRows.length > 0;
+    const dReq = useSnapshot
+      ? { rows: target.snapshotRows }
+      : buildPurchaseRequisitionWorkspaceRows({
+          planRows: dPlan.rows,
+          manualItemIds: target.manualItemIds || [],
+          rowOverrides: target.rowOverrides || {},
+          stationerySettings: stkCfg,
+          defaultDecisionToSuggestion: true,
+          stockPeriodikById
+        });
+    const dWindow = useSnapshot
+      ? {
+          ...dPlan.window,
+          periodLabel: target.periodLabel || dPlan.window.periodLabel,
+          dateRangeLabel: target.dateRangeLabel || dPlan.window.dateRangeLabel,
+          requirementColumnLabel: target.requirementColumnLabel || dPlan.window.requirementColumnLabel
+        }
+      : dPlan.window;
+    const { title, pagesHtml } = buildPurchaseRequisitionPrintPagesHtml({
+      draft: syncDraftWithPrConfig(target),
+      reqRows: dReq.rows,
+      periodWindow: dWindow,
+      stationerySettings: stkCfg
+    });
+    openDomPrintPreview({ title, pagesHtml, landscape: true, mixed: true });
+  };
 
-  host.querySelectorAll('.atk-draft-delete').forEach(btn => {
-    btn.addEventListener('click', async () => {
-      const id = btn.dataset.id;
-      const nextDrafts = drafts.filter(d => d.id !== id);
+  // Purchase Requisition history table delegated actions (survives search re-renders)
+  prHistoryTbody?.addEventListener('click', async e => {
+    const openBtn = e.target.closest('.atk-draft-open');
+    if (openBtn) {
+      openPrRecord(prById.get(String(openBtn.dataset.id)));
+      return;
+    }
+    const printBtn = e.target.closest('.atk-draft-print');
+    if (printBtn) {
+      printPrRecord(prById.get(String(printBtn.dataset.id)));
+      return;
+    }
+    const unpostBtn = e.target.closest('.atk-pr-unpost');
+    if (unpostBtn) {
+      const target = prById.get(String(unpostBtn.dataset.id));
+      if (target && target.status === 'posted' && isRootAdmin) {
+        await triggerPrUnpost(target);
+      }
+      return;
+    }
+    const delBtn = e.target.closest('.atk-draft-delete');
+    if (delBtn) {
+      const id = String(delBtn.dataset.id || '');
+      const target = prById.get(id);
+      if (!target || target.status === 'posted') return;
+      const nextDrafts = prRecords.filter(d => d.id !== id);
       if (host._prWorkingDraft?.id === id) host._prWorkingDraft.id = '';
       try {
         await persistPrDrafts(nextDrafts);
@@ -5131,7 +5353,13 @@ export async function renderStationeryReportsView(host, ctx) {
       } catch (err) {
         showInlineBanner(host, `Gagal menghapus draft PR: ${formatAppError(err)}`, 'error');
       }
-    });
+      return;
+    }
+    if (e.target.closest('button, a, input, select, .row-actions')) return;
+    const tr = e.target.closest('tr[data-pr-id]');
+    if (tr) {
+      openPrRecord(prById.get(String(tr.dataset.prId)));
+    }
   });
 
   // Export & Print Plan in Suggestion mode

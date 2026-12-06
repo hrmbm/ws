@@ -114,5 +114,7 @@
   - `Normalized_DISC_Assessment_Import.xlsx` (`DISC Assessment`: 60 valid rows mapped to Q1..Q24 `A|B|C|D` + `Completed Date` verified 68/68 against source `Hasil`; `Perlu_Review_NIK`: 8 excluded rows lacking valid Applicant Form NIK match).
 - [x] Added date range filtering (`Dari` – `Sampai` + Reset) for CV Screening (`#scr-date-from`, `#scr-date-to`, `DATE` column, `openCvScreeningModal` date field, migration `database/migrations/20261206_hrga_v13_cv_screening_date.sql`) and Tracking & Report (`#trk-date-from`, `#trk-date-to`, filtered Summary + Detail tables, XLSX export, and Print Report period header).
 - [x] Updated unit & integration tests (`tests/logic.test.mjs`) verifying workbook round-trip parsing and date-range aggregation/report logic.
+- [x] Updated all paginated tables (`admin.js`, `ops-views.js`, `workspace-logic.js`) and row-capped tables (Delta Check, Stock Movement Order/Rincian Barang) to default to **All Rows** (`'all'`).
+
 
 

@@ -847,7 +847,7 @@ function renderPaginationFooter(slotEl, paged, onPageChange) {
           <option value="25" ${sizeVal === '25' ? 'selected' : ''}>25</option>
           <option value="50" ${sizeVal === '50' ? 'selected' : ''}>50</option>
           <option value="100" ${sizeVal === '100' ? 'selected' : ''}>100</option>
-          <option value="all" ${sizeVal === 'all' ? 'selected' : ''}>All</option>
+          <option value="all" ${sizeVal === 'all' ? 'selected' : ''}>All Rows</option>
         </select>
       </label>
       <button type="button" class="btn btn-sm btn-secondary" data-pg-prev ${paged.page <= 1 ? 'disabled' : ''}>Prev</button>
@@ -1975,7 +1975,7 @@ function renderStage1RecordCard(host, entries, activeVacancies) {
 
   let currentQuery = '';
   let currentPage = 1;
-  let currentPageSize = 50;
+  let currentPageSize = 'all';
 
   const qHeadersHtml = Array.from({ length: maxQCount }, (_, i) => `<th>Q${i + 1}</th>`).join('');
   host.innerHTML = `<section class="panel table-panel">${tableToolbar('Search name / position / source / tempat tinggal / status…', 'Lead Register')}
@@ -3173,7 +3173,7 @@ function renderStage2() {
 
   let currentQuery = '';
   let currentPage = 1;
-  let currentPageSize = 50;
+  let currentPageSize = 'all';
 
   const paint = () => {
     const filtered = currentQuery
@@ -3211,7 +3211,7 @@ function renderStage3() {
 
   let currentQuery = '';
   let currentPage = 1;
-  let currentPageSize = 50;
+  let currentPageSize = 'all';
 
   const paint = () => {
     const filtered = currentQuery
@@ -3609,7 +3609,7 @@ function renderInvitedView() {
 
   let invQuery = '';
   let invPage = 1;
-  let invPageSize = 50;
+  let invPageSize = 'all';
 
   const paintInvited = () => {
     const filtered = invQuery
@@ -3985,7 +3985,7 @@ function renderTrackingView() {
   let activeFilteredRows = filterTrackingRowsByDateRange(allRows, trackingDateRange);
   let trkQuery = '';
   let trkPage = 1;
-  let trkPageSize = 50;
+  let trkPageSize = 'all';
 
   const renderRows = rows => rows.length
     ? rows.map(r => `<tr>
@@ -4296,7 +4296,7 @@ function renderEmployees() {
 
   let empQuery = '';
   let empPage = 1;
-  let empPageSize = 50;
+  let empPageSize = 'all';
   let empSortCol = null;
   let empSortDir = 'asc';
 
@@ -9820,7 +9820,7 @@ function renderPrint() {
 
   let printQuery = '';
   let printPage = 1;
-  let printPageSize = 50;
+  let printPageSize = 'all';
 
   const paintPrint = () => {
     const filtered = printQuery

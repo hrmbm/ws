@@ -1215,7 +1215,7 @@ export async function renderEmployeeExtensionsView(host, tab, ctx) {
             <table>
               <thead><tr><th>Status Delta</th><th>NIK</th><th>Nama</th><th>Detail Perubahan</th></tr></thead>
               <tbody>
-                ${storedDelta.items.filter(it => it.kind !== 'unchanged').slice(0, 60).map(it => `
+                ${storedDelta.items.filter(it => it.kind !== 'unchanged').map(it => `
                   <tr>
                     <td><span class="pill ${it.kind === 'new' ? 'green' : (it.kind === 'changed' ? 'gold' : 'danger')}">${esc(it.kind.toUpperCase())}</span></td>
                     <td><code>${esc(it.employee_no)}</code></td>
@@ -1270,8 +1270,8 @@ export async function renderEmployeeExtensionsView(host, tab, ctx) {
   // Cuti Tab
   const refDate = '2026-11-23';
   const cutiPage = Number(host.dataset.cutiPage || 1) || 1;
-  const cutiSizeRaw = host.dataset.cutiPageSize || '50';
-  const cutiSize = cutiSizeRaw === 'all' ? 'all' : (Number(cutiSizeRaw) || 50);
+  const cutiSizeRaw = host.dataset.cutiPageSize || 'all';
+  const cutiSize = cutiSizeRaw === 'all' ? 'all' : (Number(cutiSizeRaw) || 'all');
   const cutiPaged = paginateRows(state.cutiBalances, cutiPage, cutiSize);
 
   host.innerHTML = `
@@ -1592,8 +1592,8 @@ export async function renderStaffManagementView(host, ctx) {
     }
 
     const staffPage = Number(host.dataset.staffPage || 1) || 1;
-    const staffSizeRaw = host.dataset.staffPageSize || '50';
-    const staffSize = staffSizeRaw === 'all' ? 'all' : (Number(staffSizeRaw) || 50);
+    const staffSizeRaw = host.dataset.staffPageSize || 'all';
+    const staffSize = staffSizeRaw === 'all' ? 'all' : (Number(staffSizeRaw) || 'all');
     const staffPaged = paginateRows(filteredSummaries, staffPage, staffSize);
     const tbody = host.querySelector('#ops-staff-tbody');
     if (tbody) {
@@ -3026,7 +3026,7 @@ export async function renderStationeryInputView(host, ctx) {
     if (!list.length) {
       return `<tr><td colspan="${colSpan}" class="empty">${mvSearchQuery.trim() ? 'Tidak ada order yang cocok dengan pencarian.' : 'Belum ada Order Barang.'}</td></tr>`;
     }
-    return list.slice(0, 200).map(ord => {
+    return list.map(ord => {
       const isDraft = ord.status === 'draft';
       const statusBadge = isDraft
         ? '<span class="pill gold">draft</span>'
@@ -3061,7 +3061,7 @@ export async function renderStationeryInputView(host, ctx) {
     if (!list.length) {
       return `<tr><td colspan="${colSpan}" class="empty">${linesSearchQuery.trim() ? 'Tidak ada rincian barang yang cocok dengan pencarian.' : 'Belum ada rincian barang.'}</td></tr>`;
     }
-    return list.slice(0, 300).map(ln => {
+    return list.map(ln => {
       const typePillCls = ln.tx_type === 'IN' ? 'teal' : (ln.tx_type === 'ADJUSTMENT' ? 'muted' : 'gold');
       const statusBadge = ln.status === 'draft'
         ? '<span class="pill gold">draft</span>'
@@ -5451,7 +5451,7 @@ export async function renderStationeryMaterialsView(host, ctx) {
   const lastSavedMatId = host.dataset.matSavedId || '';
   const lastSavedDeptId = host.dataset.deptSavedId || '';
   const matPage = Number(host.dataset.matPage || 1) || 1;
-  const matPageSize = host.dataset.matPageSize === 'all' ? 'all' : (Number(host.dataset.matPageSize) || 25);
+  const matPageSize = !host.dataset.matPageSize || host.dataset.matPageSize === 'all' ? 'all' : (Number(host.dataset.matPageSize) || 'all');
 
   document.getElementById('ops-mat-edit-modal')?.remove();
   document.getElementById('ops-mat-del-modal')?.remove();
@@ -5665,8 +5665,8 @@ export async function renderStationeryMaterialsView(host, ctx) {
   const paintMaterialRowsOnly = () => {
     const q = (host.dataset.matSearch || '').trim().toLowerCase();
     const curPage = Number(host.dataset.matPage || 1) || 1;
-    const curSizeRaw = host.dataset.matPageSize || '50';
-    const curSize = curSizeRaw === 'all' ? 'all' : (Number(curSizeRaw) || 50);
+    const curSizeRaw = host.dataset.matPageSize || 'all';
+    const curSize = curSizeRaw === 'all' ? 'all' : (Number(curSizeRaw) || 'all');
     const nextFiltered = q
       ? items.filter(it => it.item_name.toLowerCase().includes(q) || it.item_code.includes(q))
       : items;

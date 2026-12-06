@@ -2452,7 +2452,7 @@ export function buildConclusionExportRows(summary = {}) {
   }));
 }
 
-export function paginateRows(rows = [], page = 1, pageSize = 50) {
+export function paginateRows(rows = [], page = 1, pageSize = 'all') {
   const list = Array.isArray(rows) ? rows : [];
   const totalItems = list.length;
   if (pageSize === 'all' || String(pageSize).toLowerCase() === 'all' || Number(pageSize) <= 0) {

@@ -2501,5 +2501,31 @@ test('CV Screening and Tracking & Report enforce date range filtering across agg
   assert.ok(fs.existsSync('database/migrations/20261206_hrga_v13_cv_screening_date.sql'));
 });
 
+test('All tables default to All Rows across workspace-logic, admin.js, and ops-views.js', async () => {
+  const { paginateRows } = await import('../assets/js/workspace-logic.js');
+  const sample = Array.from({ length: 120 }, (_, i) => i + 1);
+  const defaultPaged = paginateRows(sample);
+  assert.equal(defaultPaged.pageSize, 'all');
+  assert.equal(defaultPaged.items.length, 120);
+
+  const adminJs = fs.readFileSync('assets/js/admin.js', 'utf8');
+  assert.ok(adminJs.includes('>All Rows</option>'), 'admin.js pagination must display All Rows option');
+  assert.equal((adminJs.match(/let\s+(?:currentPageSize|invPageSize|trkPageSize|empPageSize|printPageSize)\s*=\s*'all'/g) || []).length, 7);
+  assert.ok(!/let\s+(?:currentPageSize|invPageSize|trkPageSize|empPageSize|printPageSize)\s*=\s*\d+/.test(adminJs));
+
+  const opsJs = fs.readFileSync('assets/js/ops-views.js', 'utf8');
+  assert.ok(opsJs.includes("host.dataset.cutiPageSize || 'all'"));
+  assert.ok(opsJs.includes("host.dataset.staffPageSize || 'all'"));
+  assert.ok(opsJs.includes("host.dataset.atkPageSize || 'all'"));
+  assert.ok(opsJs.includes("host.dataset.atkFavTopN || 'all'"));
+  assert.ok(opsJs.includes("host.dataset.atkPlanTopN || 'all'"));
+  assert.ok(opsJs.includes("host.dataset.matPageSize || 'all'"));
+  assert.ok(!opsJs.includes('host.dataset.cutiPageSize || \'50\''));
+  assert.ok(!opsJs.includes('host.dataset.staffPageSize || \'50\''));
+  assert.ok(!opsJs.includes('host.dataset.matPageSize || \'50\''));
+  assert.ok(!opsJs.includes('Number(host.dataset.matPageSize) || 25'));
+});
+
+
 
 

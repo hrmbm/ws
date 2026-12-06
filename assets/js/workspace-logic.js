@@ -2619,16 +2619,26 @@ export function getCurrentDriverHalfPeriod(now = new Date()) {
   return dt.getDate() <= 15 ? 'P1' : 'P2';
 }
 
-export function buildLeadRegisterQaItems(lead = {}, { vacancies = [], applySchema = null, scoringConfig = null } = {}) {
-  const safeLead = lead && typeof lead === 'object' ? lead : {};
-  const exp = safeLead.experience_details && typeof safeLead.experience_details === 'object'
-    ? safeLead.experience_details
-    : {};
+const _qaLabelMapCache = new WeakMap();
+const _QA_NULL_KEY = {};
+const _QA_EMPTY_ARR = [];
 
-  const liveScoring = Array.isArray(vacancies) && vacancies.length
-    ? recalculateLeadScore(safeLead, vacancies, scoringConfig)
-    : null;
-  const activeScoring = liveScoring || (exp._scoring && typeof exp._scoring === 'object' ? exp._scoring : null);
+function getMemoizedQaLabelMap(applySchema, vacancies, posLc) {
+  const schemaKey = applySchema && typeof applySchema === 'object' ? applySchema : _QA_NULL_KEY;
+  const vacKey = Array.isArray(vacancies) ? vacancies : _QA_EMPTY_ARR;
+  let byVac = _qaLabelMapCache.get(schemaKey);
+  if (!byVac) {
+    byVac = new WeakMap();
+    _qaLabelMapCache.set(schemaKey, byVac);
+  }
+  const vacSig = `${vacKey.length}:${Array.isArray(applySchema?.fields) ? applySchema.fields.length : 0}`;
+  let entry = byVac.get(vacKey);
+  if (!entry || entry.sig !== vacSig) {
+    entry = { sig: vacSig, byPos: new Map() };
+    byVac.set(vacKey, entry);
+  }
+  let cached = entry.byPos.get(posLc);
+  if (cached) return cached;
 
   const questionLabelMap = new Map();
   if (Array.isArray(applySchema?.fields)) {
@@ -2636,22 +2646,38 @@ export function buildLeadRegisterQaItems(lead = {}, { vacancies = [], applySchem
       if (f?.id && f?.label) questionLabelMap.set(String(f.id), String(f.label));
     }
   }
-  const posLc = String(safeLead.position || '').trim().toLowerCase();
-  const matchedVac = (Array.isArray(vacancies) ? vacancies : []).find(v =>
-    String(v?.name || '').trim().toLowerCase() === posLc
-  );
+  const matchedVac = vacKey.find(v => String(v?.name || '').trim().toLowerCase() === posLc);
   if (Array.isArray(matchedVac?.questions)) {
     for (const q of matchedVac.questions) {
       if (q?.id && q?.label) questionLabelMap.set(String(q.id), String(q.label));
     }
   }
-  for (const vac of (Array.isArray(vacancies) ? vacancies : [])) {
+  for (const vac of vacKey) {
     for (const q of (Array.isArray(vac?.questions) ? vac.questions : [])) {
       if (q?.id && q?.label && !questionLabelMap.has(String(q.id))) {
         questionLabelMap.set(String(q.id), String(q.label));
       }
     }
   }
+  entry.byPos.set(posLc, questionLabelMap);
+  return questionLabelMap;
+}
+
+export function buildLeadRegisterQaItems(lead = {}, { vacancies = [], applySchema = null, scoringConfig = null, scoring = null } = {}) {
+  const safeLead = lead && typeof lead === 'object' ? lead : {};
+  const exp = safeLead.experience_details && typeof safeLead.experience_details === 'object'
+    ? safeLead.experience_details
+    : {};
+
+  const liveScoring = scoring && typeof scoring === 'object'
+    ? scoring
+    : (Array.isArray(vacancies) && vacancies.length
+      ? recalculateLeadScore(safeLead, vacancies, scoringConfig)
+      : null);
+  const activeScoring = liveScoring || (exp._scoring && typeof exp._scoring === 'object' ? exp._scoring : null);
+
+  const posLc = String(safeLead.position || '').trim().toLowerCase();
+  const questionLabelMap = getMemoizedQaLabelMap(applySchema, vacancies, posLc);
 
   const formatAnswer = val => {
     if (Array.isArray(val)) return val.map(x => String(x ?? '').trim()).filter(Boolean).join(', ');

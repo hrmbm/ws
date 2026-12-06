@@ -174,6 +174,7 @@ if (typeof document !== 'undefined' && !window.__portalTableSortingInstalled) {
     if (!table || table.dataset.customSort === 'true') return;
     const body = table.tBodies?.[0];
     if (!body) return;
+    if (typeof body._flushChunks === 'function') body._flushChunks();
 
     const dataRows = [...body.rows].filter(row => !row.querySelector('.table-empty') && !row.querySelector('.empty'));
     const emptyRows = [...body.rows].filter(row => row.querySelector('.table-empty') || row.querySelector('.empty'));
@@ -493,4 +494,105 @@ export function enhanceSearchableSelect(selectEl, {
   syncDisplay();
   return api;
 }
+
+/**
+ * Progressively renders large table row sets without blocking initial paint.
+ * Frame 1 renders `initialCount` rows synchronously; remaining slices append via rAF.
+ * Exposes `tbody._flushChunks()` so table sorting/export can synchronously materialize all rows on demand.
+ */
+export function renderChunkedRows(tbody, items, renderItemHtml, opts = {}) {
+  if (!tbody) return;
+  const {
+    initialCount = 24,
+    chunkSize = 36,
+    emptyHtml = '',
+    onComplete = null
+  } = opts || {};
+
+  const cancelScheduled = () => {
+    if (tbody._chunkRaf) {
+      if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(tbody._chunkRaf);
+      else clearTimeout(tbody._chunkRaf);
+      tbody._chunkRaf = 0;
+    }
+  };
+  const scheduleFrame = fn => (typeof requestAnimationFrame === 'function'
+    ? requestAnimationFrame(fn)
+    : setTimeout(fn, 0));
+
+  cancelScheduled();
+  const token = (tbody._chunkToken = (tbody._chunkToken || 0) + 1);
+  tbody._flushChunks = null;
+
+  const list = Array.isArray(items) ? items : [];
+  if (!list.length) {
+    tbody.innerHTML = emptyHtml || '';
+    if (typeof onComplete === 'function') onComplete();
+    return;
+  }
+
+  const firstEnd = Math.min(list.length, Math.max(1, Number(initialCount) || 24));
+  let initialHtml = '';
+  for (let i = 0; i < firstEnd; i++) {
+    initialHtml += renderItemHtml(list[i], i);
+  }
+  tbody.innerHTML = initialHtml;
+
+  if (firstEnd >= list.length) {
+    if (typeof onComplete === 'function') onComplete();
+    return;
+  }
+
+  let cursor = firstEnd;
+  const stepSize = Math.max(1, Number(chunkSize) || 36);
+
+  const flushAll = () => {
+    if (tbody._chunkToken !== token) return;
+    cancelScheduled();
+    if (cursor < list.length) {
+      let restHtml = '';
+      for (let i = cursor; i < list.length; i++) {
+        restHtml += renderItemHtml(list[i], i);
+      }
+      if (restHtml && typeof tbody.insertAdjacentHTML === 'function') {
+        tbody.insertAdjacentHTML('beforeend', restHtml);
+      } else if (restHtml) {
+        tbody.innerHTML += restHtml;
+      }
+      cursor = list.length;
+    }
+    tbody._flushChunks = null;
+    if (typeof onComplete === 'function') onComplete();
+  };
+  tbody._flushChunks = flushAll;
+
+  const step = () => {
+    tbody._chunkRaf = 0;
+    if (tbody._chunkToken !== token) return;
+    if (tbody.isConnected === false) {
+      tbody._flushChunks = null;
+      return;
+    }
+    const end = Math.min(list.length, cursor + stepSize);
+    let chunkHtml = '';
+    for (let i = cursor; i < end; i++) {
+      chunkHtml += renderItemHtml(list[i], i);
+    }
+    if (chunkHtml && typeof tbody.insertAdjacentHTML === 'function') {
+      tbody.insertAdjacentHTML('beforeend', chunkHtml);
+    } else if (chunkHtml) {
+      tbody.innerHTML += chunkHtml;
+    }
+    cursor = end;
+    if (cursor < list.length) {
+      tbody._chunkRaf = scheduleFrame(step);
+    } else {
+      tbody._flushChunks = null;
+      if (typeof onComplete === 'function') onComplete();
+    }
+  };
+
+  tbody._chunkRaf = scheduleFrame(step);
+}
+
 

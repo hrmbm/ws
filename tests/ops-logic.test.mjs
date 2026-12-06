@@ -2707,3 +2707,149 @@ test('Purchase Plan Suggestion 2-card switcher, Purchase Requisition Posting PR,
   assert.equal(unlocked.rowOverrides['item-1'].decisionQty, '12');
   assert.ok(unlocked.manualItemIds.includes('item-manual-1'));
 });
+
+test('renderChunkedRows renders Frame 1 slice immediately, flushes synchronously for sort, cancels stale runs, and handles empty state', async () => {
+  const { renderChunkedRows } = await import('../assets/js/common.js');
+
+  const createMockTbody = () => ({
+    innerHTML: '',
+    isConnected: true,
+    insertAdjacentHTML(_pos, html) {
+      this.innerHTML += html;
+    }
+  });
+
+  // 1. Empty array renders emptyHtml and triggers onComplete immediately
+  const emptyBody = createMockTbody();
+  let emptyCompleted = 0;
+  renderChunkedRows(emptyBody, [], row => `<tr><td>${row}</td></tr>`, {
+    emptyHtml: '<tr><td colspan="1">Kosong</td></tr>',
+    onComplete: () => { emptyCompleted++; }
+  });
+  assert.equal(emptyBody.innerHTML, '<tr><td colspan="1">Kosong</td></tr>');
+  assert.equal(emptyCompleted, 1);
+  assert.equal(emptyBody._flushChunks, null);
+
+  // 2. Synchronous Frame 1 slice + _flushChunks synchronous completion
+  const rows = Array.from({ length: 12 }, (_, idx) => ({ id: idx + 1 }));
+  const flushBody = createMockTbody();
+  let flushCompleted = 0;
+  renderChunkedRows(flushBody, rows, r => `<tr data-id="${r.id}"><td>${r.id}</td></tr>`, {
+    initialCount: 4,
+    chunkSize: 3,
+    onComplete: () => { flushCompleted++; }
+  });
+  const firstMatches = flushBody.innerHTML.match(/<tr /g) || [];
+  assert.equal(firstMatches.length, 4, 'Frame 1 slice must render synchronously');
+  assert.equal(typeof flushBody._flushChunks, 'function');
+  assert.equal(flushCompleted, 0);
+
+  flushBody._flushChunks();
+  const flushedMatches = flushBody.innerHTML.match(/<tr /g) || [];
+  assert.equal(flushedMatches.length, 12, '_flushChunks must synchronously append remaining rows');
+  assert.equal(flushCompleted, 1);
+  assert.equal(flushBody._flushChunks, null);
+
+  // 3. Async progressive chunk completion + newer call cancels stale token
+  const asyncBody = createMockTbody();
+  const renderedRuns = [];
+  renderChunkedRows(asyncBody, ['old1', 'old2', 'old3', 'old4'], v => `<tr><td>${v}</td></tr>`, {
+    initialCount: 1,
+    chunkSize: 1,
+    onComplete: () => renderedRuns.push('old')
+  });
+  renderChunkedRows(asyncBody, ['new1', 'new2', 'new3'], v => `<tr><td>${v}</td></tr>`, {
+    initialCount: 1,
+    chunkSize: 1,
+    onComplete: () => renderedRuns.push('new')
+  });
+
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.ok(!asyncBody.innerHTML.includes('old'), 'Superseded render chunks must never overwrite newer render');
+  assert.ok(asyncBody.innerHTML.includes('new1') && asyncBody.innerHTML.includes('new2') && asyncBody.innerHTML.includes('new3'));
+  assert.deepEqual(renderedRuns, ['new']);
+});
+
+test('buildLeadRegisterQaItems produces identical output with precomputed scoring and reuses memoized question labels', async () => {
+  const { buildLeadRegisterQaItems } = await import('../assets/js/workspace-logic.js');
+  const { recalculateLeadScore } = await import('../assets/js/vacancy-logic.js');
+
+  const vacancies = [
+    {
+      name: 'Staff Administrasi',
+      questions: [
+        { id: 'q_excel', label: 'Pengalaman Microsoft Excel', type: 'select' },
+        { id: 'q_shift', label: 'Bersedia Shift', type: 'radio' }
+      ]
+    }
+  ];
+  const applySchema = {
+    fields: [
+      { id: 'f_domisili', label: 'Domisili KTP' }
+    ]
+  };
+  const lead = {
+    position: 'Staff Administrasi',
+    source: 'Jobstreet',
+    city: 'Pasuruan',
+    district: 'Bangil',
+    experience_details: {
+      q_excel: 'Mahir',
+      q_shift: 'Ya',
+      f_domisili: 'Pasuruan'
+    }
+  };
+
+  const precomputedScoring = recalculateLeadScore(lead, vacancies, DEFAULT_RECRUITMENT_SCORING_CONFIG);
+  const itemsWithoutScoring = buildLeadRegisterQaItems(lead, {
+    vacancies,
+    applySchema,
+    scoringConfig: DEFAULT_RECRUITMENT_SCORING_CONFIG
+  });
+  const itemsWithScoring = buildLeadRegisterQaItems(lead, {
+    vacancies,
+    applySchema,
+    scoringConfig: DEFAULT_RECRUITMENT_SCORING_CONFIG,
+    scoring: precomputedScoring
+  });
+  const itemsRepeat = buildLeadRegisterQaItems(lead, {
+    vacancies,
+    applySchema,
+    scoringConfig: DEFAULT_RECRUITMENT_SCORING_CONFIG,
+    scoring: precomputedScoring
+  });
+
+  assert.deepEqual(itemsWithScoring, itemsWithoutScoring);
+  assert.deepEqual(itemsRepeat, itemsWithScoring);
+  assert.ok(itemsWithScoring.pairs.some(p => p.question === 'Pengalaman Microsoft Excel' && p.answer === 'Mahir'));
+  assert.ok(itemsWithScoring.pairs.some(p => p.question === 'Domisili KTP' && p.answer === 'Pasuruan'));
+});
+
+test('Report ATK and Purchase Plan Suggestion gate heavy plan computations on inactive tabs', () => {
+  const opsViewsText = fs.readFileSync('assets/js/ops-views.js', 'utf8');
+
+  const stockViewSlice = opsViewsText.slice(
+    opsViewsText.indexOf('export async function renderStationeryStockView'),
+    opsViewsText.indexOf('function formatIndoLongDate')
+  );
+  assert.ok(
+    stockViewSlice.includes("if (activeTab === 'periodik') {\n    const planForStock = buildPurchasePlanSuggestions("),
+    'renderStationeryStockView must only run buildPurchasePlanSuggestions on the periodik tab'
+  );
+
+  const planSlice = opsViewsText.slice(
+    opsViewsText.indexOf('export async function renderStationeryReportsView'),
+    opsViewsText.indexOf('export async function renderStationeryMaterialsView')
+  );
+  assert.ok(
+    planSlice.includes('const getPlanLazy = () => {') &&
+    planSlice.includes('_lazyPlan = buildPurchasePlanSuggestions(') &&
+    planSlice.includes("const plan = (mode === 'requisition' || activeCard === 'suggestion') ? getPlanLazy() : null;"),
+    'renderStationeryReportsView must compute Purchase Plan Suggestions lazily only for suggestion or requisition mode'
+  );
+  assert.ok(
+    planSlice.includes("filteredPrRecords = activeCard === 'history' ? filterStationeryPrRecords(prRecords, prSearchQuery) : [];"),
+    'renderStationeryReportsView must serve PR history card directly without running suggestion plan math'
+  );
+});
+

@@ -33,6 +33,7 @@ import {
   parseRadinAttendanceRows,
   buildAttendanceBatchResult,
   processStaffAttendancePeriod,
+  getStaffPayrollPeriodWindow,
   processStaffMealAllowanceReport,
   getWeeklyMealPeriodWindow,
   shiftIsoDate,
@@ -120,7 +121,8 @@ import {
 import {
   formatAppError,
   savePortalSettingsBatch,
-  enhanceSearchableSelect
+  enhanceSearchableSelect,
+  renderChunkedRows
 } from './common.js?v=20261124-hrga-workspace-22';
 import {
   cacheGet,
@@ -154,6 +156,15 @@ export function invalidateOpsStateCache() {
   opsStatePromise = null;
   opsStateRevalidatePromise = null;
   cacheDelete(OPS_STATE_IDB_KEY).catch(() => {});
+}
+
+function syncOpsStateCache(state, ctx) {
+  opsStateCache = state;
+  opsStateCacheAt = Date.now();
+  opsStateCacheMode = ctx?.isDemoMode ? 'demo' : (ctx?.supabase ? 'live' : 'fallback');
+  opsStatePromise = null;
+  opsStateRevalidatePromise = null;
+  cacheSet(OPS_STATE_IDB_KEY, state).catch(() => {});
 }
 
 function buildOpsPaginationHtml(paged) {
@@ -790,20 +801,7 @@ export async function renderAttendanceUploadView(host, ctx) {
                 <th class="num">Pengecualian</th>
               </tr>
             </thead>
-            <tbody>
-              ${state.uploadBatches.length ? state.uploadBatches.map(b => `
-                <tr>
-                  <td data-sort-value="${esc((b.created_at || '').slice(0, 19))}">${esc((b.created_at || '').slice(0, 16).replace('T', ' '))}</td>
-                  <td><b>${esc(b.filename)}</b></td>
-                  <td><span class="pill">${esc(b.source_type)}</span></td>
-                  <td data-sort-value="${esc(b.period_start || '')}">${esc(b.period_start || '-')} s/d ${esc(b.period_end || '-')}</td>
-                  <td class="num">${b.row_count}</td>
-                  <td class="num"><b>${b.inserted_count}</b></td>
-                  <td class="num">${b.duplicate_count}</td>
-                  <td class="num">${b.exception_count ? `<span class="pill danger">${b.exception_count}</span>` : '<span class="pill green">0</span>'}</td>
-                </tr>
-              `).join('') : '<tr><td colspan="8" class="empty">Belum ada batch upload.</td></tr>'}
-            </tbody>
+            <tbody id="ops-att-batch-tbody"></tbody>
           </table>
         </div>
       </div>
@@ -822,30 +820,64 @@ export async function renderAttendanceUploadView(host, ctx) {
                 <th>Aksi</th>
               </tr>
             </thead>
-            <tbody>
-              ${exceptions.length ? exceptions.map(ev => `
-                <tr>
-                  <td data-sort-value="${esc(ev.work_date || '')}">${esc(ev.work_date)}</td>
-                  <td><code>${esc(ev.employee_no)}</code></td>
-                  <td>${esc(ev.employee_name)} <small>(${esc(ev.source_type)})</small></td>
-                  <td><span class="pill gold">${esc(ev.exception_reason || 'Perlu pemetaan')}</span></td>
-                  <td>
-                    <select class="input ops-map-emp" data-ev-id="${esc(ev.id)}" aria-label="Pilih karyawan untuk ${esc(ev.employee_no)}">
-                      <option value="">-- Pilih Karyawan --</option>
-                      ${employees.map(emp => `<option value="${esc(emp.employee_no)}">${esc(emp.employee_no)} — ${esc(emp.full_name)}</option>`).join('')}
-                    </select>
-                  </td>
-                  <td>
-                    <button type="button" class="btn btn-sm btn-primary ops-resolve-exc" data-ev-id="${esc(ev.id)}">Petakan</button>
-                  </td>
-                </tr>
-              `).join('') : '<tr><td colspan="6" class="empty">Tidak ada anomali. Semua data terpetakan bersih.</td></tr>'}
-            </tbody>
+            <tbody id="ops-att-exc-tbody"></tbody>
           </table>
         </div>
       </div>
     </div>
   `;
+
+  const empMapOptionsHtml = exceptions.length
+    ? '<option value="">-- Pilih Karyawan --</option>' + employees.map(emp => `<option value="${esc(emp.employee_no)}">${esc(emp.employee_no)} — ${esc(emp.full_name)}</option>`).join('')
+    : '';
+
+  renderChunkedRows(
+    host.querySelector('#ops-att-batch-tbody'),
+    state.uploadBatches,
+    b => `
+      <tr>
+        <td data-sort-value="${esc((b.created_at || '').slice(0, 19))}">${esc((b.created_at || '').slice(0, 16).replace('T', ' '))}</td>
+        <td><b>${esc(b.filename)}</b></td>
+        <td><span class="pill">${esc(b.source_type)}</span></td>
+        <td data-sort-value="${esc(b.period_start || '')}">${esc(b.period_start || '-')} s/d ${esc(b.period_end || '-')}</td>
+        <td class="num">${b.row_count}</td>
+        <td class="num"><b>${b.inserted_count}</b></td>
+        <td class="num">${b.duplicate_count}</td>
+        <td class="num">${b.exception_count ? `<span class="pill danger">${b.exception_count}</span>` : '<span class="pill green">0</span>'}</td>
+      </tr>
+    `,
+    {
+      initialCount: 20,
+      chunkSize: 30,
+      emptyHtml: '<tr><td colspan="8" class="empty">Belum ada batch upload.</td></tr>'
+    }
+  );
+
+  renderChunkedRows(
+    host.querySelector('#ops-att-exc-tbody'),
+    exceptions,
+    ev => `
+      <tr>
+        <td data-sort-value="${esc(ev.work_date || '')}">${esc(ev.work_date)}</td>
+        <td><code>${esc(ev.employee_no)}</code></td>
+        <td>${esc(ev.employee_name)} <small>(${esc(ev.source_type)})</small></td>
+        <td><span class="pill gold">${esc(ev.exception_reason || 'Perlu pemetaan')}</span></td>
+        <td>
+          <select class="input ops-map-emp" data-ev-id="${esc(ev.id)}" aria-label="Pilih karyawan untuk ${esc(ev.employee_no)}">
+            ${empMapOptionsHtml}
+          </select>
+        </td>
+        <td>
+          <button type="button" class="btn btn-sm btn-primary ops-resolve-exc" data-ev-id="${esc(ev.id)}">Petakan</button>
+        </td>
+      </tr>
+    `,
+    {
+      initialCount: 20,
+      chunkSize: 25,
+      emptyHtml: '<tr><td colspan="6" class="empty">Tidak ada anomali. Semua data terpetakan bersih.</td></tr>'
+    }
+  );
 
   const handleBatchSave = async (filename, sourceType, rawPunches) => {
     const result = buildAttendanceBatchResult({
@@ -917,44 +949,48 @@ export async function renderAttendanceUploadView(host, ctx) {
     ]);
   });
 
-  host.querySelectorAll('.ops-resolve-exc').forEach(btn => {
-    btn.addEventListener('click', async () => {
-      const id = btn.dataset.evId;
-      const sel = host.querySelector(`.ops-map-emp[data-ev-id="${id}"]`);
-      const targetNik = sel?.value || '';
-      if (!targetNik) {
-        showInlineBanner(host, 'Pilih karyawan tujuan terlebih dahulu.', 'error');
-        return;
-      }
-      const emp = employees.find(e => e.employee_no === targetNik);
-      if (ctx.isDemoMode) {
-        const idx = state.rawEvents.findIndex(e => e.id === id);
-        if (idx >= 0) {
-          state.rawEvents[idx] = {
-            ...state.rawEvents[idx],
-            employee_no: targetNik,
-            employee_name: emp?.full_name || targetNik,
-            is_exception: false,
-            exception_reason: ''
-          };
-          saveDemoOpsState(state);
-        }
-      } else {
-        const { error } = await ctx.supabase.from('attendance_raw_events').update({
+  host.querySelector('#ops-att-exc-tbody')?.addEventListener('click', async event => {
+    const btn = event.target.closest('.ops-resolve-exc');
+    if (!btn) return;
+    const id = btn.dataset.evId;
+    const sel = host.querySelector(`.ops-map-emp[data-ev-id="${id}"]`);
+    const targetNik = sel?.value || '';
+    if (!targetNik) {
+      showInlineBanner(host, 'Pilih karyawan tujuan terlebih dahulu.', 'error');
+      return;
+    }
+    const emp = employees.find(e => e.employee_no === targetNik);
+    const applyResolved = () => {
+      const idx = state.rawEvents.findIndex(e => e.id === id);
+      if (idx >= 0) {
+        state.rawEvents[idx] = {
+          ...state.rawEvents[idx],
           employee_no: targetNik,
           employee_name: emp?.full_name || targetNik,
           is_exception: false,
-          exception_reason: null
-        }).eq('id', id);
-        if (error) {
-          showInlineBanner(host, `Gagal memetakan pengecualian: ${formatAppError(error)}`, 'error');
-          return;
-        }
-        invalidateOpsStateCache();
+          exception_reason: ''
+        };
       }
-      await renderAttendanceUploadView(host, ctx);
-      showInlineBanner(host, `Pengecualian berhasil dipetakan ke ${targetNik}.`, 'ok');
-    });
+    };
+    if (ctx.isDemoMode) {
+      applyResolved();
+      saveDemoOpsState(state);
+    } else {
+      const { error } = await ctx.supabase.from('attendance_raw_events').update({
+        employee_no: targetNik,
+        employee_name: emp?.full_name || targetNik,
+        is_exception: false,
+        exception_reason: null
+      }).eq('id', id);
+      if (error) {
+        showInlineBanner(host, `Gagal memetakan pengecualian: ${formatAppError(error)}`, 'error');
+        return;
+      }
+      applyResolved();
+      syncOpsStateCache(state, ctx);
+    }
+    await renderAttendanceUploadView(host, ctx);
+    showInlineBanner(host, `Pengecualian berhasil dipetakan ke ${targetNik}.`, 'ok');
   });
 }
 
@@ -1120,21 +1156,30 @@ export async function renderStaffHolidayView(host, ctx) {
       <div class="table-wrap" style="margin-top:14px">
         <table>
           <thead><tr><th>Tanggal</th><th>NIK</th><th>Nama</th><th>Catatan</th><th>Aksi</th></tr></thead>
-          <tbody>
-            ${state.conditionalHolidays.length ? state.conditionalHolidays.map(h => `
-              <tr>
-                <td data-sort-value="${esc(h.work_date || '')}">${esc(h.work_date)}</td>
-                <td><code>${esc(h.employee_no)}</code></td>
-                <td>${esc(h.employee_name || h.employee_no)}</td>
-                <td>${esc(h.notes || '-')}</td>
-                <td><button type="button" class="btn btn-sm btn-secondary ops-ch-del" data-id="${esc(h.id)}">Hapus</button></td>
-              </tr>
-            `).join('') : '<tr><td colspan="5" class="empty">Belum ada penugasan hari libur kondisional.</td></tr>'}
-          </tbody>
+          <tbody id="ops-ch-tbody"></tbody>
         </table>
       </div>
     </div>
   `;
+
+  renderChunkedRows(
+    host.querySelector('#ops-ch-tbody'),
+    state.conditionalHolidays,
+    h => `
+      <tr>
+        <td data-sort-value="${esc(h.work_date || '')}">${esc(h.work_date)}</td>
+        <td><code>${esc(h.employee_no)}</code></td>
+        <td>${esc(h.employee_name || h.employee_no)}</td>
+        <td>${esc(h.notes || '-')}</td>
+        <td><button type="button" class="btn btn-sm btn-secondary ops-ch-del" data-id="${esc(h.id)}">Hapus</button></td>
+      </tr>
+    `,
+    {
+      initialCount: 25,
+      chunkSize: 35,
+      emptyHtml: '<tr><td colspan="5" class="empty">Belum ada penugasan hari libur kondisional.</td></tr>'
+    }
+  );
 
   host.querySelector('#ops-ch-add')?.addEventListener('click', async () => {
     const workDate = host.querySelector('#ops-ch-date')?.value;
@@ -1151,7 +1196,7 @@ export async function renderStaffHolidayView(host, ctx) {
       notes
     };
     if (ctx.isDemoMode) {
-      state.conditionalHolidays = [row, ...state.conditionalHolidays];
+      state.conditionalHolidays = [row, ...state.conditionalHolidays.filter(h => !(h.work_date === workDate && h.employee_no === nik))];
       saveDemoOpsState(state);
     } else {
       const { error } = await ctx.supabase.from('staff_conditional_holidays').upsert(row, { onConflict: 'work_date,employee_no' });
@@ -1159,27 +1204,29 @@ export async function renderStaffHolidayView(host, ctx) {
         showInlineBanner(host, `Gagal menambah jadwal libur kondisional: ${formatAppError(error)}`, 'error');
         return;
       }
-      invalidateOpsStateCache();
+      state.conditionalHolidays = [row, ...state.conditionalHolidays.filter(h => !(h.work_date === workDate && h.employee_no === nik))];
+      syncOpsStateCache(state, ctx);
     }
     renderStaffHolidayView(host, ctx);
   });
 
-  host.querySelectorAll('.ops-ch-del').forEach(btn => {
-    btn.addEventListener('click', async () => {
-      const id = btn.dataset.id;
-      if (ctx.isDemoMode) {
-        state.conditionalHolidays = state.conditionalHolidays.filter(h => h.id !== id);
-        saveDemoOpsState(state);
-      } else {
-        const { error } = await ctx.supabase.from('staff_conditional_holidays').delete().eq('id', id);
-        if (error) {
-          showInlineBanner(host, `Gagal menghapus jadwal libur kondisional: ${formatAppError(error)}`, 'error');
-          return;
-        }
-        invalidateOpsStateCache();
+  host.querySelector('#ops-ch-tbody')?.addEventListener('click', async event => {
+    const btn = event.target.closest('.ops-ch-del');
+    if (!btn) return;
+    const id = btn.dataset.id;
+    if (ctx.isDemoMode) {
+      state.conditionalHolidays = state.conditionalHolidays.filter(h => h.id !== id);
+      saveDemoOpsState(state);
+    } else {
+      const { error } = await ctx.supabase.from('staff_conditional_holidays').delete().eq('id', id);
+      if (error) {
+        showInlineBanner(host, `Gagal menghapus jadwal libur kondisional: ${formatAppError(error)}`, 'error');
+        return;
       }
-      renderStaffHolidayView(host, ctx);
-    });
+      state.conditionalHolidays = state.conditionalHolidays.filter(h => h.id !== id);
+      syncOpsStateCache(state, ctx);
+    }
+    renderStaffHolidayView(host, ctx);
   });
 }
 
@@ -1214,21 +1261,33 @@ export async function renderEmployeeExtensionsView(host, tab, ctx) {
           <div class="table-wrap">
             <table>
               <thead><tr><th>Status Delta</th><th>NIK</th><th>Nama</th><th>Detail Perubahan</th></tr></thead>
-              <tbody>
-                ${storedDelta.items.filter(it => it.kind !== 'unchanged').map(it => `
-                  <tr>
-                    <td><span class="pill ${it.kind === 'new' ? 'green' : (it.kind === 'changed' ? 'gold' : 'danger')}">${esc(it.kind.toUpperCase())}</span></td>
-                    <td><code>${esc(it.employee_no)}</code></td>
-                    <td>${esc(it.full_name)}</td>
-                    <td>${it.diffs.length ? it.diffs.map(d => `<div><code>${esc(d.field)}</code>: "${esc(d.from)}" → <b>"${esc(d.to)}"</b></div>`).join('') : esc(it.reason)}</td>
-                  </tr>
-                `).join('') || '<tr><td colspan="4" class="empty">Semua data direktori identik dengan snapshot.</td></tr>'}
-              </tbody>
+              <tbody id="ops-delta-tbody"></tbody>
             </table>
           </div>
         ` : '<p class="ops-empty-hint">Unggah file snapshot Excel atau klik Simulasi Snapshot Baru untuk melihat hasil rekonsiliasi delta.</p>'}
       </div>
     `;
+
+    if (storedDelta) {
+      const deltaChanges = storedDelta.items.filter(it => it.kind !== 'unchanged');
+      renderChunkedRows(
+        host.querySelector('#ops-delta-tbody'),
+        deltaChanges,
+        it => `
+          <tr>
+            <td><span class="pill ${it.kind === 'new' ? 'green' : (it.kind === 'changed' ? 'gold' : 'danger')}">${esc(it.kind.toUpperCase())}</span></td>
+            <td><code>${esc(it.employee_no)}</code></td>
+            <td>${esc(it.full_name)}</td>
+            <td>${it.diffs.length ? it.diffs.map(d => `<div><code>${esc(d.field)}</code>: "${esc(d.from)}" → <b>"${esc(d.to)}"</b></div>`).join('') : esc(it.reason)}</td>
+          </tr>
+        `,
+        {
+          initialCount: 25,
+          chunkSize: 35,
+          emptyHtml: '<tr><td colspan="4" class="empty">Semua data direktori identik dengan snapshot.</td></tr>'
+        }
+      );
+    }
 
     host.querySelector('#ops-delta-demo')?.addEventListener('click', () => {
       const sample = employees.slice(0, 5).map((e, i) => (
@@ -1303,32 +1362,41 @@ export async function renderEmployeeExtensionsView(host, tab, ctx) {
               <th>Aksi</th>
             </tr>
           </thead>
-          <tbody>
-            ${cutiPaged.items.map(c => {
-              const gate = evaluateCutiConfirmationGate(c, refDate, state.settings);
-              return `
-                <tr>
-                  <td><code>${esc(c.employee_no || '-')}</code></td>
-                  <td><b>${esc(c.employee_name)}</b></td>
-                  <td>${esc(c.pt_entity)}</td>
-                  <td><small>${esc(c.period_label || '-')}</small></td>
-                  <td class="num">${c.annual_quota}</td>
-                  <td class="num">${c.cuti_bersama_used}</td>
-                  <td class="num">${(c.diambil_dates || []).length}</td>
-                  <td class="num">${(c.pending_dates || []).length}</td>
-                  <td class="num"><b>${c.remaining_leave}</b></td>
-                  <td data-sort-value="${esc(c.renewal_date || '')}">${esc(c.renewal_date || '-')}</td>
-                  <td>${gate.requiresConfirmation ? `<span class="pill gold">Perlu Konfirmasi (${gate.daysUntilRenewal}h)</span>` : '<span class="pill green">Aktif</span>'}</td>
-                  <td><button type="button" class="btn btn-sm btn-secondary ops-cuti-add-ct" data-id="${esc(c.id)}">+ Catat CT</button></td>
-                </tr>
-              `;
-            }).join('')}
-          </tbody>
+          <tbody id="ops-cuti-tbody"></tbody>
         </table>
       </div>
       <div id="ops-cuti-pager">${buildOpsPaginationHtml(cutiPaged)}</div>
     </div>
   `;
+
+  renderChunkedRows(
+    host.querySelector('#ops-cuti-tbody'),
+    cutiPaged.items,
+    c => {
+      const gate = evaluateCutiConfirmationGate(c, refDate, state.settings);
+      return `
+        <tr>
+          <td><code>${esc(c.employee_no || '-')}</code></td>
+          <td><b>${esc(c.employee_name)}</b></td>
+          <td>${esc(c.pt_entity)}</td>
+          <td><small>${esc(c.period_label || '-')}</small></td>
+          <td class="num">${c.annual_quota}</td>
+          <td class="num">${c.cuti_bersama_used}</td>
+          <td class="num">${(c.diambil_dates || []).length}</td>
+          <td class="num">${(c.pending_dates || []).length}</td>
+          <td class="num"><b>${c.remaining_leave}</b></td>
+          <td data-sort-value="${esc(c.renewal_date || '')}">${esc(c.renewal_date || '-')}</td>
+          <td>${gate.requiresConfirmation ? `<span class="pill gold">Perlu Konfirmasi (${gate.daysUntilRenewal}h)</span>` : '<span class="pill green">Aktif</span>'}</td>
+          <td><button type="button" class="btn btn-sm btn-secondary ops-cuti-add-ct" data-id="${esc(c.id)}">+ Catat CT</button></td>
+        </tr>
+      `;
+    },
+    {
+      initialCount: 25,
+      chunkSize: 35,
+      emptyHtml: '<tr><td colspan="12" class="empty">Belum ada data cuti.</td></tr>'
+    }
+  );
 
   bindOpsPagination(host.querySelector('#ops-cuti-pager'), cutiPaged, (nextPage, nextSize) => {
     host.dataset.cutiPage = String(nextPage);
@@ -1362,30 +1430,30 @@ export async function renderEmployeeExtensionsView(host, tab, ctx) {
     showInlineBanner(host, `Import ${parsed.rows.length} baris Cuti selesai (${parsed.errors.length} baris error Excel dibersihkan).`, 'ok');
   });
 
-  host.querySelectorAll('.ops-cuti-add-ct').forEach(btn => {
-    btn.addEventListener('click', async () => {
-      const idx = state.cutiBalances.findIndex(x => x.id === btn.dataset.id);
-      if (idx < 0) return;
-      const row = { ...state.cutiBalances[idx] };
-      if (Number(row.remaining_leave || 0) <= 0) {
-        showInlineBanner(host, `Sisa cuti ${row.employee_name} sudah 0.`, 'warn');
+  host.querySelector('#ops-cuti-tbody')?.addEventListener('click', async event => {
+    const btn = event.target.closest('.ops-cuti-add-ct');
+    if (!btn) return;
+    const idx = state.cutiBalances.findIndex(x => x.id === btn.dataset.id);
+    if (idx < 0) return;
+    const row = { ...state.cutiBalances[idx] };
+    if (Number(row.remaining_leave || 0) <= 0) {
+      showInlineBanner(host, `Sisa cuti ${row.employee_name} sudah 0.`, 'warn');
+      return;
+    }
+    const nextDate = new Date().toISOString().slice(0, 10);
+    row.diambil_dates = [...(row.diambil_dates || []), nextDate];
+    row.remaining_leave = Math.max(0, Number(row.annual_quota || 12) - Number(row.cuti_bersama_used || 6) - row.diambil_dates.length);
+    state.cutiBalances[idx] = row;
+    if (ctx.isDemoMode) saveDemoOpsState(state);
+    else {
+      const { error } = await ctx.supabase.from('employee_leave_balances').upsert(row);
+      if (error) {
+        showInlineBanner(host, `Gagal menyimpan pemakaian cuti: ${formatAppError(error)}`, 'error');
         return;
       }
-      const nextDate = new Date().toISOString().slice(0, 10);
-      row.diambil_dates = [...(row.diambil_dates || []), nextDate];
-      row.remaining_leave = Math.max(0, Number(row.annual_quota || 12) - Number(row.cuti_bersama_used || 6) - row.diambil_dates.length);
-      state.cutiBalances[idx] = row;
-      if (ctx.isDemoMode) saveDemoOpsState(state);
-      else {
-        const { error } = await ctx.supabase.from('employee_leave_balances').upsert(row);
-        if (error) {
-          showInlineBanner(host, `Gagal menyimpan pemakaian cuti: ${formatAppError(error)}`, 'error');
-          return;
-        }
-        invalidateOpsStateCache();
-      }
-      await renderEmployeeExtensionsView(host, 'cuti', ctx);
-    });
+      syncOpsStateCache(state, ctx);
+    }
+    await renderEmployeeExtensionsView(host, 'cuti', ctx);
   });
 }
 
@@ -1468,12 +1536,16 @@ export async function renderStaffManagementView(host, ctx) {
     }
   }
 
+  const codeSelectOptsCache = new Map();
   const codeSelectOptionsHtml = selectedCode => {
     const cleanSel = STAFF_ATTENDANCE_CODE_ORDER.includes(selectedCode) ? selectedCode : '';
+    if (codeSelectOptsCache.has(cleanSel)) return codeSelectOptsCache.get(cleanSel);
     const promptOpt = !cleanSel ? '<option value="" selected disabled>-- Pilih Kode --</option>' : '';
-    return promptOpt + STAFF_ATTENDANCE_CODE_ORDER.map(c =>
+    const html = promptOpt + STAFF_ATTENDANCE_CODE_ORDER.map(c =>
       `<option value="${c}" ${cleanSel === c ? 'selected' : ''}>${c} — ${esc(codebook[c] || c)}</option>`
     ).join('');
+    codeSelectOptsCache.set(cleanSel, html);
+    return html;
   };
 
   host.innerHTML = `
@@ -1596,65 +1668,71 @@ export async function renderStaffManagementView(host, ctx) {
     const staffSize = staffSizeRaw === 'all' ? 'all' : (Number(staffSizeRaw) || 'all');
     const staffPaged = paginateRows(filteredSummaries, staffPage, staffSize);
     const tbody = host.querySelector('#ops-staff-tbody');
-    if (tbody) {
-      tbody.innerHTML = staffPaged.items.length ? staffPaged.items.map(row => {
-        const empObj = empByNik.get(compactNik(row.employee_no)) || row;
-        const sch = resolveStaffWorkSchedule(empObj, getLocalTodayIso(), state.settings);
-        const validDays = row.days.filter(d => d.code !== '-');
-        const defaultDay = (focusDate !== 'ALL' ? validDays.find(d => d.work_date === focusDate) : null)
-          || validDays.find(d => d.code === 'PERLU_PEMERIKSAAN_HR' || d.code === 'T' || d.code === 'PA')
-          || validDays[0];
-        const selDate = defaultDay?.work_date || computed.window.dates[0];
-        const selDay = row.days.find(d => d.work_date === selDate) || {};
-        const selOv = mealOvMap.get(`${compactNik(row.employee_no)}|${selDate}`);
-        const mealMode = selOv ? (selOv.eligible ? 'allow' : 'deny') : 'auto';
-        const noteVal = selOv?.reason || selDay.review_reason || '';
-        const jamLabel = (selDay.check_in || selDay.check_out)
-          ? `${selDay.check_in || '--:--'} – ${selDay.check_out || '--:--'}`
-          : 'Belum ada tap';
+    const todayIso = getLocalTodayIso();
+    const buildStaffRowHtml = row => {
+      const empObj = empByNik.get(compactNik(row.employee_no)) || row;
+      const sch = resolveStaffWorkSchedule(empObj, todayIso, state.settings);
+      const validDays = row.days.filter(d => d.code !== '-');
+      const defaultDay = (focusDate !== 'ALL' ? validDays.find(d => d.work_date === focusDate) : null)
+        || validDays.find(d => d.code === 'PERLU_PEMERIKSAAN_HR' || d.code === 'T' || d.code === 'PA')
+        || validDays[0];
+      const selDate = defaultDay?.work_date || computed.window.dates[0];
+      const selDay = row.days.find(d => d.work_date === selDate) || {};
+      const selOv = mealOvMap.get(`${compactNik(row.employee_no)}|${selDate}`);
+      const mealMode = selOv ? (selOv.eligible ? 'allow' : 'deny') : 'auto';
+      const noteVal = selOv?.reason || selDay.review_reason || '';
+      const jamLabel = (selDay.check_in || selDay.check_out)
+        ? `${selDay.check_in || '--:--'} – ${selDay.check_out || '--:--'}`
+        : 'Belum ada tap';
 
-        return `
-          <tr data-staff-nik="${esc(row.employee_no)}">
-            <td class="nowrap"><code>${esc(row.employee_no)}</code></td>
-            <td style="min-width:210px">
-              <b>${esc(row.employee_name)}</b>
-              <div class="ops-meta-line">${esc(normalizeCompanyEntity(empObj.company_entity || ''))} · ${esc(sch.homeBase)} · ${esc(sch.startTime)}–${esc(sch.endTime)}</div>
-            </td>
-            <td class="nowrap stf-summary-cell" style="font-variant-numeric:tabular-nums">
-              H:${row.counts.H} · T:${row.counts.T} · PA:${row.counts.PA} · S:${row.counts.S} · I:${row.counts.I} · A:${row.counts.A} · CT:${row.counts.CT} · DS:${row.counts.DS}
-            </td>
-            <td>
-              <select class="input ops-rev-date" style="min-width:170px" data-nik="${esc(row.employee_no)}" aria-label="Pilih tanggal untuk ${esc(row.employee_name)}">
-                ${validDays.map(d => {
-                  const tag = d.code === 'PERLU_PEMERIKSAAN_HR' ? 'Belum' : d.code;
-                  return `<option value="${d.work_date}" ${selDate === d.work_date ? 'selected' : ''}>${d.work_date} (${d.dayShort}) · ${tag}${d.is_confirmed ? ' ✓' : ''}</option>`;
-                }).join('')}
-              </select>
-            </td>
-            <td class="nowrap ops-rev-punch" data-nik="${esc(row.employee_no)}" style="font-variant-numeric:tabular-nums">
-              <span>${esc(jamLabel)}</span>${selDay.ruleFlags?.length ? `<div class="ops-meta-line">Aturan: ${esc(selDay.ruleFlags.join(' + '))}</div>` : ''}
-            </td>
-            <td>
-              <select class="input ops-rev-code" style="min-width:185px" data-nik="${esc(row.employee_no)}" aria-label="Pilih kode kehadiran untuk ${esc(row.employee_name)}">
-                ${codeSelectOptionsHtml(selDay.code)}
-              </select>
-            </td>
-            <td>
-              <select class="input ops-rev-meal" style="min-width:165px" data-nik="${esc(row.employee_no)}" aria-label="Status uang makan untuk ${esc(row.employee_name)}">
-                <option value="auto" ${mealMode === 'auto' ? 'selected' : ''}>Auto (Sesuai Jam)</option>
-                <option value="allow" ${mealMode === 'allow' ? 'selected' : ''}>Dapat (Manual)</option>
-                <option value="deny" ${mealMode === 'deny' ? 'selected' : ''}>Tidak Dapat (Manual)</option>
-              </select>
-            </td>
-            <td>
-              <input type="text" class="input ops-rev-note" style="min-width:150px" data-nik="${esc(row.employee_no)}" value="${esc(noteVal)}" placeholder="Catatan / alasan">
-            </td>
-            <td>
-              <button type="button" class="btn btn-sm btn-primary ops-rev-confirm" data-nik="${esc(row.employee_no)}">Simpan</button>
-            </td>
-          </tr>
-        `;
-      }).join('') : '<tr><td colspan="9" class="empty">Tidak ada data karyawan sesuai filter saat ini.</td></tr>';
+      return `
+        <tr data-staff-nik="${esc(row.employee_no)}">
+          <td class="nowrap"><code>${esc(row.employee_no)}</code></td>
+          <td style="min-width:210px">
+            <b>${esc(row.employee_name)}</b>
+            <div class="ops-meta-line">${esc(normalizeCompanyEntity(empObj.company_entity || ''))} · ${esc(sch.homeBase)} · ${esc(sch.startTime)}–${esc(sch.endTime)}</div>
+          </td>
+          <td class="nowrap stf-summary-cell" style="font-variant-numeric:tabular-nums">
+            H:${row.counts.H} · T:${row.counts.T} · PA:${row.counts.PA} · S:${row.counts.S} · I:${row.counts.I} · A:${row.counts.A} · CT:${row.counts.CT} · DS:${row.counts.DS}
+          </td>
+          <td>
+            <select class="input ops-rev-date" style="min-width:170px" data-nik="${esc(row.employee_no)}" aria-label="Pilih tanggal untuk ${esc(row.employee_name)}">
+              ${validDays.map(d => {
+                const tag = d.code === 'PERLU_PEMERIKSAAN_HR' ? 'Belum' : d.code;
+                return `<option value="${d.work_date}" ${selDate === d.work_date ? 'selected' : ''}>${d.work_date} (${d.dayShort}) · ${tag}${d.is_confirmed ? ' ✓' : ''}</option>`;
+              }).join('')}
+            </select>
+          </td>
+          <td class="nowrap ops-rev-punch" data-nik="${esc(row.employee_no)}" style="font-variant-numeric:tabular-nums">
+            <span>${esc(jamLabel)}</span>${selDay.ruleFlags?.length ? `<div class="ops-meta-line">Aturan: ${esc(selDay.ruleFlags.join(' + '))}</div>` : ''}
+          </td>
+          <td>
+            <select class="input ops-rev-code" style="min-width:185px" data-nik="${esc(row.employee_no)}" aria-label="Pilih kode kehadiran untuk ${esc(row.employee_name)}">
+              ${codeSelectOptionsHtml(selDay.code)}
+            </select>
+          </td>
+          <td>
+            <select class="input ops-rev-meal" style="min-width:165px" data-nik="${esc(row.employee_no)}" aria-label="Status uang makan untuk ${esc(row.employee_name)}">
+              <option value="auto" ${mealMode === 'auto' ? 'selected' : ''}>Auto (Sesuai Jam)</option>
+              <option value="allow" ${mealMode === 'allow' ? 'selected' : ''}>Dapat (Manual)</option>
+              <option value="deny" ${mealMode === 'deny' ? 'selected' : ''}>Tidak Dapat (Manual)</option>
+            </select>
+          </td>
+          <td>
+            <input type="text" class="input ops-rev-note" style="min-width:150px" data-nik="${esc(row.employee_no)}" value="${esc(noteVal)}" placeholder="Catatan / alasan">
+          </td>
+          <td>
+            <button type="button" class="btn btn-sm btn-primary ops-rev-confirm" data-nik="${esc(row.employee_no)}">Simpan</button>
+          </td>
+        </tr>
+      `;
+    };
+    if (tbody) {
+      renderChunkedRows(tbody, staffPaged.items, buildStaffRowHtml, {
+        initialCount: 15,
+        chunkSize: 15,
+        emptyHtml: '<tr><td colspan="9" class="empty">Tidak ada data karyawan sesuai filter saat ini.</td></tr>'
+      });
     }
 
     const pagerEl = host.querySelector('#ops-staff-pager');
@@ -1769,7 +1847,7 @@ export async function renderStaffManagementView(host, ctx) {
           updated_at: new Date().toISOString()
         };
 
-    if (ctx.isDemoMode) {
+    const applyReviewInMemory = () => {
       const idx = state.staffReviews.findIndex(r => compactNik(r.employee_no) === compactNik(nik) && r.work_date === workDate);
       if (idx >= 0) state.staffReviews[idx] = rev;
       else state.staffReviews.push(rev);
@@ -1778,6 +1856,10 @@ export async function renderStaffManagementView(host, ctx) {
         m => !(compactNik(m.employee_no) === compactNik(nik) && m.work_date === workDate)
       );
       if (mealRow) state.staffMealOverrides.push(mealRow);
+    };
+
+    if (ctx.isDemoMode) {
+      applyReviewInMemory();
       saveDemoOpsState(state);
     } else {
       const { error } = await ctx.supabase.from('staff_attendance_reviews').upsert(rev, { onConflict: 'employee_no,work_date' });
@@ -1790,7 +1872,8 @@ export async function renderStaffManagementView(host, ctx) {
       } else {
         await ctx.supabase.from('staff_meal_overrides').delete().eq('id', mealOvId);
       }
-      invalidateOpsStateCache();
+      applyReviewInMemory();
+      syncOpsStateCache(state, ctx);
     }
     await renderStaffManagementView(host, ctx);
     showInlineBanner(host, `Penyesuaian ${empObj?.full_name || nik} (${workDate}) disimpan: ${finalCode}${mealRow ? ` · Uang Makan: ${mealRow.eligible ? 'Dapat' : 'Tidak Dapat'}` : ''}.`, 'ok');
@@ -1843,6 +1926,8 @@ export async function renderStaffReportsView(host, ctx) {
   `;
 
   let currentReportCtx = null;
+  const absReportMemo = new Map();
+  const mealReportMemo = new Map();
 
   const paintStaffReportResults = () => {
     const activeCard = host.dataset.staffRepCard || 'absensi';
@@ -1851,85 +1936,116 @@ export async function renderStaffReportsView(host, ctx) {
     const entityFilter = host.dataset.staffRepEntity || 'ALL';
     const query = (host.dataset.staffRepQuery || '').trim().toLowerCase();
 
-    const employeesAll = getStaffEmployeesList(ctx, state.settings, entityFilter, false);
-    const filteredEmployees = query
-      ? employeesAll.filter(e =>
-          String(e.full_name || '').toLowerCase().includes(query) ||
-          String(e.employee_no || '').toLowerCase().includes(query) ||
-          String(e.department || '').toLowerCase().includes(query)
-        )
-      : employeesAll;
+    const getFilteredEmployees = () => {
+      const employeesAll = getStaffEmployeesList(ctx, state.settings, entityFilter, false);
+      return query
+        ? employeesAll.filter(e =>
+            String(e.full_name || '').toLowerCase().includes(query) ||
+            String(e.employee_no || '').toLowerCase().includes(query) ||
+            String(e.department || '').toLowerCase().includes(query)
+          )
+        : employeesAll;
+    };
 
     const totalCols = attCfg.includeHInReportTotals && !attCfg.staffReportTotalColumns.includes('H')
       ? ['H', ...attCfg.staffReportTotalColumns]
       : [...attCfg.staffReportTotalColumns];
 
-    const computed = processStaffAttendancePeriod({
-      periodKey,
-      employees: filteredEmployees,
-      rawEvents: state.rawEvents,
-      calendarDays: state.calendarDays,
-      holidaySchedules: state.conditionalHolidays,
-      leaveBalances: state.cutiBalances,
-      existingReviews: state.staffReviews,
-      mealOverrides: state.staffMealOverrides || [],
-      settings: state.settings
-    });
+    const getComputedAbsensi = () => {
+      const memoKey = `${periodKey}|${entityFilter}|${query}`;
+      if (absReportMemo.has(memoKey)) return absReportMemo.get(memoKey);
+      const computed = processStaffAttendancePeriod({
+        periodKey,
+        employees: getFilteredEmployees(),
+        rawEvents: state.rawEvents,
+        calendarDays: state.calendarDays,
+        holidaySchedules: state.conditionalHolidays,
+        leaveBalances: state.cutiBalances,
+        existingReviews: state.staffReviews,
+        mealOverrides: state.staffMealOverrides || [],
+        settings: state.settings
+      });
+      const absTotals = {};
+      totalCols.forEach(c => {
+        absTotals[c] = computed.summaries.reduce((s, r) => s + Number(r.counts?.[c] || 0), 0);
+      });
+      const val = { computed, absTotals };
+      absReportMemo.set(memoKey, val);
+      return val;
+    };
 
-    const mealRep = processStaffMealAllowanceReport({
-      anchorDateIso: mealAnchor,
-      employees: filteredEmployees,
-      rawEvents: state.rawEvents,
-      calendarDays: state.calendarDays,
-      holidaySchedules: state.conditionalHolidays,
-      existingReviews: state.staffReviews,
-      mealOverrides: state.staffMealOverrides || [],
-      settings: state.settings
-    });
+    const getComputedMeal = () => {
+      const memoKey = `${mealAnchor}|${entityFilter}|${query}`;
+      if (mealReportMemo.has(memoKey)) return mealReportMemo.get(memoKey);
+      const mealRep = processStaffMealAllowanceReport({
+        anchorDateIso: mealAnchor,
+        employees: getFilteredEmployees(),
+        rawEvents: state.rawEvents,
+        calendarDays: state.calendarDays,
+        holidaySchedules: state.conditionalHolidays,
+        existingReviews: state.staffReviews,
+        mealOverrides: state.staffMealOverrides || [],
+        settings: state.settings
+      });
+      const groupedMeal = groupMealReportByDepartment(mealRep);
+      const val = { mealRep, groupedMeal };
+      mealReportMemo.set(memoKey, val);
+      return val;
+    };
 
-    const absTotals = {};
-    totalCols.forEach(c => {
-      absTotals[c] = computed.summaries.reduce((s, r) => s + Number(r.counts?.[c] || 0), 0);
-    });
+    const absWin = getStaffPayrollPeriodWindow(periodKey, state.settings);
+    const mealWin = getWeeklyMealPeriodWindow(mealAnchor, state.settings);
+
+    const absCtx = activeCard === 'absensi' ? getComputedAbsensi() : null;
+    const mealCtx = activeCard === 'uang_makan' ? getComputedMeal() : null;
+    const computed = absCtx?.computed || null;
+    const absTotals = absCtx?.absTotals || {};
+    const mealRep = mealCtx?.mealRep || null;
+    const groupedMeal = mealCtx?.groupedMeal || null;
+
+    const buildAbsRowHtml = (r, forPrint = false) => `
+      <tr>
+        <td class="${forPrint ? 'l' : 'stf-sticky-name l'}"><b>${esc(r.employee_name)}</b></td>
+        <td class="${forPrint ? '' : 'stf-sticky-nik nowrap'}"><code>${esc(r.employee_no)}</code></td>
+        ${r.days.map(d => {
+          const disp = d.code === 'PERLU_PEMERIKSAAN_HR' ? '' : (d.code || '');
+          const bgCls = d.isHoliday
+            ? (forPrint ? 'stf-print-hol' : 'stf-col-hol')
+            : (d.isSunday ? (forPrint ? 'stf-print-sun' : 'stf-col-sun') : '');
+          return `<td class="${bgCls} ${getStaffCodeClass(disp)}" title="${esc(`${d.work_date} · ${disp || 'Belum diisi'}`)}">${esc(disp || '-')}</td>`;
+        }).join('')}
+        ${totalCols.map(c => `<td class="num stf-tot-td">${r.counts[c] || 0}</td>`).join('')}
+      </tr>
+    `;
 
     const buildAbsensiTableHtml = ({ forPrint = false } = {}) => {
+      const absData = computed || getComputedAbsensi().computed;
+      const totalsData = computed ? absTotals : getComputedAbsensi().absTotals;
       const cls = forPrint ? 'stf-print-table' : 'stf-matrix-table';
+      const emptyAbsHtml = `<tr><td colspan="${2 + absData.window.dayMeta.length + totalCols.length}" class="empty">Tidak ada data staff.</td></tr>`;
       return `
         <table class="${cls}">
           <thead>
             <tr>
               <th rowspan="2" class="${forPrint ? 'l' : 'stf-sticky-name l'}">Nama</th>
               <th rowspan="2" class="${forPrint ? '' : 'stf-sticky-nik'}">NIK</th>
-              <th colspan="${computed.window.dayMeta.length}">Tanggal (${esc(computed.window.startDate)} s/d ${esc(computed.window.endDate)})</th>
+              <th colspan="${absData.window.dayMeta.length}">Tanggal (${esc(absData.window.startDate)} s/d ${esc(absData.window.endDate)})</th>
               <th colspan="${totalCols.length}">Total</th>
             </tr>
             <tr>
-              ${computed.window.dayMeta.map(m => `<th title="${m.dateStr} (${m.dayShort})" class="${m.isSunday ? (forPrint ? 'stf-print-sun' : 'stf-col-sun') : ''}">${m.dayNum}</th>`).join('')}
+              ${absData.window.dayMeta.map(m => `<th title="${m.dateStr} (${m.dayShort})" class="${m.isSunday ? (forPrint ? 'stf-print-sun' : 'stf-col-sun') : ''}">${m.dayNum}</th>`).join('')}
               ${totalCols.map(c => `<th class="stf-tot-th">${esc(c)}</th>`).join('')}
             </tr>
           </thead>
-          <tbody>
-            ${computed.summaries.length ? computed.summaries.map(r => `
-              <tr>
-                <td class="${forPrint ? 'l' : 'stf-sticky-name l'}"><b>${esc(r.employee_name)}</b></td>
-                <td class="${forPrint ? '' : 'stf-sticky-nik nowrap'}"><code>${esc(r.employee_no)}</code></td>
-                ${r.days.map(d => {
-                  const disp = d.code === 'PERLU_PEMERIKSAAN_HR' ? '' : (d.code || '');
-                  const bgCls = d.isHoliday
-                    ? (forPrint ? 'stf-print-hol' : 'stf-col-hol')
-                    : (d.isSunday ? (forPrint ? 'stf-print-sun' : 'stf-col-sun') : '');
-                  return `<td class="${bgCls} ${getStaffCodeClass(disp)}" title="${esc(`${d.work_date} · ${disp || 'Belum diisi'}`)}">${esc(disp || '-')}</td>`;
-                }).join('')}
-                ${totalCols.map(c => `<td class="num stf-tot-td">${r.counts[c] || 0}</td>`).join('')}
-              </tr>
-            `).join('') : `<tr><td colspan="${2 + computed.window.dayMeta.length + totalCols.length}" class="empty">Tidak ada data staff.</td></tr>`}
-          </tbody>
-          ${computed.summaries.length ? `
+          ${forPrint
+            ? `<tbody>${absData.summaries.length ? absData.summaries.map(r => buildAbsRowHtml(r, true)).join('') : emptyAbsHtml}</tbody>`
+            : '<tbody id="ops-srep-abs-tbody"></tbody>'}
+          ${absData.summaries.length ? `
             <tfoot>
               <tr>
                 <th colspan="2" class="l">TOTAL</th>
-                <th colspan="${computed.window.dayMeta.length}"></th>
-                ${totalCols.map(c => `<th class="num">${absTotals[c] || 0}</th>`).join('')}
+                <th colspan="${absData.window.dayMeta.length}"></th>
+                ${totalCols.map(c => `<th class="num">${totalsData[c] || 0}</th>`).join('')}
               </tr>
             </tfoot>
           ` : ''}
@@ -1937,25 +2053,63 @@ export async function renderStaffReportsView(host, ctx) {
       `;
     };
 
-    const groupedMeal = groupMealReportByDepartment(mealRep);
     const selectedMealDept = host.dataset.staffMealDept || 'ALL';
-    const visibleMealDepts = selectedMealDept === 'ALL'
-      ? groupedMeal.departments
-      : groupedMeal.departments.filter(d => d.department === selectedMealDept);
+    const visibleMealDepts = groupedMeal
+      ? (selectedMealDept === 'ALL'
+          ? groupedMeal.departments
+          : groupedMeal.departments.filter(d => d.department === selectedMealDept))
+      : [];
+
+    const buildMealRowHtml = (r, idx, includeDepartmentCol = false, forPrint = false) => {
+      const exBadge = r.mealException
+        ? (r.mealException.mode === 'custom_amount'
+            ? `<br><small class="pill blue" title="${esc(r.mealException.reason || 'Tarif Uang Makan Khusus')}">Tarif Khusus (${fmtIdr(r.mealException.weekdayAmount)}/${fmtIdr(r.mealException.saturdayAmount)})</small>`
+            : `<br><small class="pill danger" title="${esc(r.mealException.reason || 'Tidak Dapat Uang Makan')}">Dikecualikan (Rp 0)</small>`)
+        : '';
+      return `
+      <tr>
+        <td>${idx + 1}</td>
+        <td class="l"><b>${esc(r.employee_name)}</b>${exBadge}</td>
+        <td class="nowrap"><code>${esc(r.employee_no)}</code></td>
+        ${includeDepartmentCol ? `<td class="l nowrap">${esc(r.department || '-')}</td>` : ''}
+        ${r.days.map(d => {
+          const bgCls = d.isOffDay ? (forPrint ? 'stf-print-sun' : 'stf-col-sun') : '';
+          const tapHint = d.check_in || d.check_out
+            ? `<br><small>${esc((d.check_in || '--:--').slice(0, 5))}${d.check_out ? `–${esc(d.check_out.slice(0, 5))}` : ''}</small>`
+            : '';
+          const emHint = d.ekstraMealAmount > 0 ? `<br><small>+EM ${d.ekstraMealAmount.toLocaleString('id-ID')}</small>` : '';
+          const mainText = d.eligible
+            ? `${d.amount.toLocaleString('id-ID')}${tapHint}${emHint}`
+            : (d.check_in || d.check_out ? `0${tapHint}${emHint}` : `${esc(d.attCode || '-')}${emHint}`);
+          const titleTip = `${d.reason}${d.ekstraMealAmount > 0 ? ` | Ekstra Meal OT (${d.overtimeHours}j): ${fmtIdr(d.ekstraMealAmount)}` : ''}`;
+          return `<td class="${bgCls} ${d.eligible || d.ekstraMealAmount > 0 ? 'stf-meal-yes' : 'stf-meal-no'}" title="${esc(titleTip)}">${mainText}</td>`;
+        }).join('')}
+        <td class="num"><b>${r.totalEligibleDays}</b></td>
+        <td class="num nowrap">${fmtIdr(r.totalAmount)}</td>
+        <td class="num nowrap">${fmtIdr(r.totalEkstraMealAmount || 0)}</td>
+        <td class="num nowrap"><b>${fmtIdr(r.totalCombinedAmount ?? r.totalAmount)}</b></td>
+      </tr>`;
+    };
 
     const buildMealTableHtml = ({
-      rows = mealRep.rows,
-      dailyTotals = mealRep.dailyTotals,
-      totalEligibleDays = mealRep.grandTotalEligibleDays,
-      totalAmount = mealRep.grandTotalAmount,
-      totalEkstraMealAmount = mealRep.grandTotalEkstraMealAmount,
-      totalCombinedAmount = mealRep.grandTotalCombinedAmount,
+      rows = mealRep?.rows || [],
+      dailyTotals = mealRep?.dailyTotals || [],
+      totalEligibleDays = mealRep?.grandTotalEligibleDays || 0,
+      totalAmount = mealRep?.grandTotalAmount || 0,
+      totalEkstraMealAmount = mealRep?.grandTotalEkstraMealAmount || 0,
+      totalCombinedAmount = mealRep?.grandTotalCombinedAmount || 0,
       totalLabel = 'TOTAL',
       includeDepartmentCol = false,
-      forPrint = false
+      forPrint = false,
+      deptChunkKey = ''
     } = {}) => {
+      const mData = mealRep || getComputedMeal().mealRep;
       const cls = forPrint ? 'stf-print-table' : 'stf-meal-table';
       const fixedCols = includeDepartmentCol ? 4 : 3;
+      const useChunk = !forPrint && deptChunkKey && rows.length > 20;
+      const tbodyHtml = useChunk
+        ? `<tbody data-meal-dept-tbody="${esc(deptChunkKey)}"></tbody>`
+        : `<tbody>${rows.length ? rows.map((r, idx) => buildMealRowHtml(r, idx, includeDepartmentCol, forPrint)).join('') : `<tr><td colspan="${fixedCols + 4 + mData.window.dayMeta.length}" class="empty">Tidak ada data staff.</td></tr>`}</tbody>`;
       return `
         <table class="${cls}">
           <thead>
@@ -1964,7 +2118,7 @@ export async function renderStaffReportsView(host, ctx) {
               <th class="l">Nama</th>
               <th>NIK</th>
               ${includeDepartmentCol ? '<th class="l">Departemen</th>' : ''}
-              ${mealRep.window.dayMeta.map(m => `
+              ${mData.window.dayMeta.map(m => `
                 <th class="${m.isSunday ? (forPrint ? 'stf-print-sun' : 'stf-col-sun') : ''}">
                   ${esc(m.dayShort)}<br><small>${String(m.dayNum).padStart(2, '0')}/${String(m.monthNum).padStart(2, '0')}</small>
                 </th>
@@ -1975,38 +2129,7 @@ export async function renderStaffReportsView(host, ctx) {
               <th class="num">Total Terima</th>
             </tr>
           </thead>
-          <tbody>
-            ${rows.length ? rows.map((r, idx) => {
-              const exBadge = r.mealException
-                ? (r.mealException.mode === 'custom_amount'
-                    ? `<br><small class="pill blue" title="${esc(r.mealException.reason || 'Tarif Uang Makan Khusus')}">Tarif Khusus (${fmtIdr(r.mealException.weekdayAmount)}/${fmtIdr(r.mealException.saturdayAmount)})</small>`
-                    : `<br><small class="pill danger" title="${esc(r.mealException.reason || 'Tidak Dapat Uang Makan')}">Dikecualikan (Rp 0)</small>`)
-                : '';
-              return `
-              <tr>
-                <td>${idx + 1}</td>
-                <td class="l"><b>${esc(r.employee_name)}</b>${exBadge}</td>
-                <td class="nowrap"><code>${esc(r.employee_no)}</code></td>
-                ${includeDepartmentCol ? `<td class="l nowrap">${esc(r.department || '-')}</td>` : ''}
-                ${r.days.map(d => {
-                  const bgCls = d.isOffDay ? (forPrint ? 'stf-print-sun' : 'stf-col-sun') : '';
-                  const tapHint = d.check_in || d.check_out
-                    ? `<br><small>${esc((d.check_in || '--:--').slice(0, 5))}${d.check_out ? `–${esc(d.check_out.slice(0, 5))}` : ''}</small>`
-                    : '';
-                  const emHint = d.ekstraMealAmount > 0 ? `<br><small>+EM ${d.ekstraMealAmount.toLocaleString('id-ID')}</small>` : '';
-                  const mainText = d.eligible
-                    ? `${d.amount.toLocaleString('id-ID')}${tapHint}${emHint}`
-                    : (d.check_in || d.check_out ? `0${tapHint}${emHint}` : `${esc(d.attCode || '-')}${emHint}`);
-                  const titleTip = `${d.reason}${d.ekstraMealAmount > 0 ? ` | Ekstra Meal OT (${d.overtimeHours}j): ${fmtIdr(d.ekstraMealAmount)}` : ''}`;
-                  return `<td class="${bgCls} ${d.eligible || d.ekstraMealAmount > 0 ? 'stf-meal-yes' : 'stf-meal-no'}" title="${esc(titleTip)}">${mainText}</td>`;
-                }).join('')}
-                <td class="num"><b>${r.totalEligibleDays}</b></td>
-                <td class="num nowrap">${fmtIdr(r.totalAmount)}</td>
-                <td class="num nowrap">${fmtIdr(r.totalEkstraMealAmount || 0)}</td>
-                <td class="num nowrap"><b>${fmtIdr(r.totalCombinedAmount ?? r.totalAmount)}</b></td>
-              </tr>`;
-            }).join('') : `<tr><td colspan="${fixedCols + 4 + mealRep.window.dayMeta.length}" class="empty">Tidak ada data staff.</td></tr>`}
-          </tbody>
+          ${tbodyHtml}
           ${rows.length ? `
             <tfoot>
               <tr>
@@ -2024,13 +2147,14 @@ export async function renderStaffReportsView(host, ctx) {
     };
 
     const buildMealPrintSheetHtml = ({ deptObj = null } = {}) => {
+      const mCtx = mealCtx || getComputedMeal();
       const companyLabel = entityFilter === 'REHOLZ'
         ? 'PT. RADIN MITRA LESTARI'
         : 'PT. MITRA BINAMANDIRI MAKMUR';
       if (!deptObj) {
         return buildStaffMealGlobalPrintSheetHtml({
-          mealRep,
-          groupedMeal,
+          mealRep: mCtx.mealRep,
+          groupedMeal: mCtx.groupedMeal,
           settings: state.settings,
           companyLabel
         });
@@ -2042,7 +2166,7 @@ export async function renderStaffReportsView(host, ctx) {
           <div class="drv-pdf-header">
             <div>${esc(companyLabel)}</div>
             <div>REPORT UANG MAKAN &amp; EKSTRA MEAL STAFF — ${esc(deptObj.department)}</div>
-            <div class="drv-pdf-header-line"><span class="drv-pdf-header-lbl">PERIODE</span>: ${esc(mealRep.window.label)}</div>
+            <div class="drv-pdf-header-line"><span class="drv-pdf-header-lbl">PERIODE</span>: ${esc(mCtx.mealRep.window.label)}</div>
             <div class="drv-pdf-header-line"><span class="drv-pdf-header-lbl">DEPARTEMEN</span>: ${esc(deptObj.department)} (${deptObj.rows.length} STAFF)</div>
           </div>
           ${buildMealTableHtml({
@@ -2056,7 +2180,7 @@ export async function renderStaffReportsView(host, ctx) {
             includeDepartmentCol: false,
             forPrint: true
           })}
-          ${renderTwoSignatoriesHtml(stfSig, loc, mealRep.window.endDate)}
+          ${renderTwoSignatoriesHtml(stfSig, loc, mCtx.mealRep.window.endDate)}
         </div>
       `;
     };
@@ -2069,6 +2193,8 @@ export async function renderStaffReportsView(host, ctx) {
       mealRep,
       groupedMeal,
       visibleMealDepts,
+      getComputedAbsensi,
+      getComputedMeal,
       buildAbsensiTableHtml,
       buildMealPrintSheetHtml
     };
@@ -2077,9 +2203,13 @@ export async function renderStaffReportsView(host, ctx) {
       btn.classList.toggle('is-active', btn.dataset.staffCard === activeCard);
     });
     const absMeta = host.querySelector('#ops-srep-meta-abs');
-    if (absMeta) absMeta.textContent = `Periode ${computed.window.startDate} s/d ${computed.window.endDate} · Kode H, S, I, A, T, PA, CT, L, DS`;
+    if (absMeta) absMeta.textContent = `Periode ${absWin.startDate} s/d ${absWin.endDate} · Kode H, S, I, A, T, PA, CT, L, DS`;
     const mealMeta = host.querySelector('#ops-srep-meta-meal');
-    if (mealMeta) mealMeta.textContent = `${mealRep.window.label} · ${groupedMeal.departments.length} Departemen`;
+    if (mealMeta) {
+      mealMeta.textContent = groupedMeal
+        ? `${mealWin.label} · ${groupedMeal.departments.length} Departemen`
+        : mealWin.label;
+    }
 
     const printSlot = host.querySelector('#ops-srep-print-slot');
     if (printSlot) {
@@ -2089,34 +2219,37 @@ export async function renderStaffReportsView(host, ctx) {
            <button type="button" class="btn btn-secondary" id="ops-srep-print-global">Print Global</button>`;
     }
 
-    const deptCardsHtml = visibleMealDepts.length
-      ? visibleMealDepts.map(dept => `
-          <div class="card ops-card stf-meal-dept-card" data-meal-dept="${esc(dept.department)}">
-            <div class="drv-upah-toolbar" style="margin-bottom:10px">
-              <div>
-                <h3>DEPARTEMEN: ${esc(dept.department)}</h3>
-                <p class="ops-sub">${dept.rows.length} karyawan · ${dept.totalEligibleDays} hari layak · Uang Makan: ${fmtIdr(dept.totalAmount)} · Ekstra Meal: ${fmtIdr(dept.totalEkstraMealAmount)} · <b>Total Terima: ${fmtIdr(dept.totalCombinedAmount)}</b></p>
+    const deptCardsHtml = activeCard === 'uang_makan'
+      ? (visibleMealDepts.length
+          ? visibleMealDepts.map(dept => `
+              <div class="card ops-card stf-meal-dept-card" data-meal-dept="${esc(dept.department)}">
+                <div class="drv-upah-toolbar" style="margin-bottom:10px">
+                  <div>
+                    <h3>DEPARTEMEN: ${esc(dept.department)}</h3>
+                    <p class="ops-sub">${dept.rows.length} karyawan · ${dept.totalEligibleDays} hari layak · Uang Makan: ${fmtIdr(dept.totalAmount)} · Ekstra Meal: ${fmtIdr(dept.totalEkstraMealAmount)} · <b>Total Terima: ${fmtIdr(dept.totalCombinedAmount)}</b></p>
+                  </div>
+                  <div class="ops-actions">
+                    <button type="button" class="btn btn-sm btn-secondary ops-meal-print-one-dept" data-dept="${esc(dept.department)}">Print Dept Ini</button>
+                  </div>
+                </div>
+                <div class="table-wrap">
+                  ${buildMealTableHtml({
+                    rows: dept.rows,
+                    dailyTotals: dept.dailyTotals,
+                    totalEligibleDays: dept.totalEligibleDays,
+                    totalAmount: dept.totalAmount,
+                    totalEkstraMealAmount: dept.totalEkstraMealAmount,
+                    totalCombinedAmount: dept.totalCombinedAmount,
+                    totalLabel: `SUBTOTAL ${dept.department}`,
+                    includeDepartmentCol: false,
+                    forPrint: false,
+                    deptChunkKey: dept.department
+                  })}
+                </div>
               </div>
-              <div class="ops-actions">
-                <button type="button" class="btn btn-sm btn-secondary ops-meal-print-one-dept" data-dept="${esc(dept.department)}">Print Dept Ini</button>
-              </div>
-            </div>
-            <div class="table-wrap">
-              ${buildMealTableHtml({
-                rows: dept.rows,
-                dailyTotals: dept.dailyTotals,
-                totalEligibleDays: dept.totalEligibleDays,
-                totalAmount: dept.totalAmount,
-                totalEkstraMealAmount: dept.totalEkstraMealAmount,
-                totalCombinedAmount: dept.totalCombinedAmount,
-                totalLabel: `SUBTOTAL ${dept.department}`,
-                includeDepartmentCol: false,
-                forPrint: false
-              })}
-            </div>
-          </div>
-        `).join('')
-      : `<div class="card ops-card"><p class="ops-empty-hint">Tidak ada data staff pada departemen yang dipilih.</p></div>`;
+            `).join('')
+          : `<div class="card ops-card"><p class="ops-empty-hint">Tidak ada data staff pada departemen yang dipilih.</p></div>`)
+      : '';
 
     const resultsHost = host.querySelector('#ops-srep-results');
     if (resultsHost) {
@@ -2124,7 +2257,7 @@ export async function renderStaffReportsView(host, ctx) {
         <div class="card ops-card">
           <div class="drv-upah-toolbar">
             <div>
-              <h3>1. Report Absensi Staff — ${esc(computed.window.startDate)} s/d ${esc(computed.window.endDate)}</h3>
+              <h3>1. Report Absensi Staff — ${esc(absWin.startDate)} s/d ${esc(absWin.endDate)}</h3>
               <div class="stf-legend-row">${legendHtml}</div>
             </div>
             <div class="ops-actions">
@@ -2161,6 +2294,32 @@ export async function renderStaffReportsView(host, ctx) {
         </div>
         ${deptCardsHtml}
       `;
+
+      if (activeCard === 'absensi') {
+        renderChunkedRows(
+          resultsHost.querySelector('#ops-srep-abs-tbody'),
+          computed.summaries,
+          r => buildAbsRowHtml(r, false),
+          {
+            initialCount: 20,
+            chunkSize: 25,
+            emptyHtml: `<tr><td colspan="${2 + computed.window.dayMeta.length + totalCols.length}" class="empty">Tidak ada data staff.</td></tr>`
+          }
+        );
+      } else {
+        visibleMealDepts.forEach(dept => {
+          if (dept.rows.length > 20) {
+            const deptTbody = resultsHost.querySelector(`tbody[data-meal-dept-tbody="${CSS.escape(dept.department)}"]`)
+              || [...resultsHost.querySelectorAll('tbody[data-meal-dept-tbody]')].find(el => el.dataset.mealDeptTbody === dept.department);
+            renderChunkedRows(
+              deptTbody,
+              dept.rows,
+              (r, idx) => buildMealRowHtml(r, idx, false, false),
+              { initialCount: 20, chunkSize: 25 }
+            );
+          }
+        });
+      }
 
       resultsHost.querySelector('#ops-srep-period')?.addEventListener('change', e => {
         host.dataset.staffRepPeriod = e.target.value || getLocalCurrentMonthKey();
@@ -2379,36 +2538,45 @@ export async function renderDriverScheduleView(host, ctx) {
             <thead>
               <tr><th>Tanggal</th><th>Driver</th><th>Departemen</th><th>Rincian Kegiatan &amp; Estimasi Jam</th><th>Aksi</th></tr>
             </thead>
-            <tbody id="ops-ds-tbody">
-              ${state.driverSchedules.length ? state.driverSchedules.map(s => {
-                const acts = normalizeScheduleActivities(s);
-                const actsHtml = acts.map(a => `
-                  <div class="drv-act-pill-line">
-                    <code>${esc(a.start_time)} – ${a.is_until_home ? 'Pulang' : esc(a.end_time)}</code>
-                    <span>${esc(a.activity || '-')}</span>
-                  </div>
-                `).join('');
-                return `
-                  <tr>
-                    <td data-sort-value="${esc(s.work_date || '')}"><b>${esc(s.work_date)}</b></td>
-                    <td><b>${esc(s.driver_name)}</b><br><small><code>${esc(s.employee_no)}</code></small></td>
-                    <td><span class="pill">${esc(String(s.section || 'Support').toUpperCase())}</span></td>
-                    <td>${actsHtml}</td>
-                    <td>
-                      <div class="ops-actions">
-                        <button type="button" class="btn btn-sm btn-secondary ops-ds-add-dept" data-date="${esc(s.work_date)}" data-nik="${esc(s.employee_no)}">+ Dept Lain</button>
-                        <button type="button" class="btn btn-sm btn-secondary ops-ds-del" data-id="${esc(s.id)}">Hapus</button>
-                      </div>
-                    </td>
-                  </tr>
-                `;
-              }).join('') : '<tr><td colspan="5" class="empty">Belum ada jadwal driver tersimpan.</td></tr>'}
-            </tbody>
+            <tbody id="ops-ds-tbody"></tbody>
           </table>
         </div>
       </div>
     </div>
   `;
+
+  renderChunkedRows(
+    host.querySelector('#ops-ds-tbody'),
+    state.driverSchedules,
+    s => {
+      const acts = normalizeScheduleActivities(s);
+      const actsHtml = acts.map(a => `
+        <div class="drv-act-pill-line">
+          <code>${esc(a.start_time)} – ${a.is_until_home ? 'Pulang' : esc(a.end_time)}</code>
+          <span>${esc(a.activity || '-')}</span>
+        </div>
+      `).join('');
+      return `
+        <tr>
+          <td data-sort-value="${esc(s.work_date || '')}"><b>${esc(s.work_date)}</b></td>
+          <td><b>${esc(s.driver_name)}</b><br><small><code>${esc(s.employee_no)}</code></small></td>
+          <td><span class="pill">${esc(String(s.section || 'Support').toUpperCase())}</span></td>
+          <td>${actsHtml}</td>
+          <td>
+            <div class="ops-actions">
+              <button type="button" class="btn btn-sm btn-secondary ops-ds-add-dept" data-date="${esc(s.work_date)}" data-nik="${esc(s.employee_no)}">+ Dept Lain</button>
+              <button type="button" class="btn btn-sm btn-secondary ops-ds-del" data-id="${esc(s.id)}">Hapus</button>
+            </div>
+          </td>
+        </tr>
+      `;
+    },
+    {
+      initialCount: 25,
+      chunkSize: 35,
+      emptyHtml: '<tr><td colspan="5" class="empty">Belum ada jadwal driver tersimpan.</td></tr>'
+    }
+  );
 
   const buildTime24Html = (prefix, label, val = '') => {
     const parts = String(val || '').match(/^(\d{1,2}):(\d{2})$/);
@@ -2686,7 +2854,8 @@ export async function renderDriverScheduleView(host, ctx) {
           errBox.textContent = `Gagal menyimpan jadwal driver: ${formatAppError(error)}`;
           return;
         }
-        invalidateOpsStateCache();
+        state.driverSchedules = [newRow, ...state.driverSchedules];
+        syncOpsStateCache(state, ctx);
       }
       closeModal();
       await renderDriverScheduleView(host, ctx);
@@ -2720,7 +2889,8 @@ export async function renderDriverScheduleView(host, ctx) {
           showInlineBanner(host, `Gagal menghapus jadwal driver: ${formatAppError(error)}`, 'error');
           return;
         }
-        invalidateOpsStateCache();
+        state.driverSchedules = state.driverSchedules.filter(s => s.id !== id);
+        syncOpsStateCache(state, ctx);
       }
       await renderDriverScheduleView(host, ctx);
       showInlineBanner(host, 'Jadwal driver dihapus.', 'ok');
@@ -2840,37 +3010,46 @@ export async function renderDriverManagementView(host, ctx) {
                 <th>Aksi</th>
               </tr>
             </thead>
-            <tbody>
-              ${rec.rows.length ? rec.rows.map(r => {
-                const deptSummary = r.schedules.map(s => `${s.section} (${s.start_time || '-'}-${s.end_time || 'Pulang'})`).join(' + ') || '-';
-                return `
-                  <tr>
-                    <td data-sort-value="${esc(r.work_date || '')}"><b>${esc(r.work_date)}</b><br><small>${esc(r.metrics.dayRule.dayLabel)}</small></td>
-                    <td><b>${esc(r.driver_name)}</b><br><small><code>${esc(r.employee_no)}</code></small></td>
-                    <td><small>${esc(deptSummary)}</small></td>
-                    <td><code>${esc(r.punchIn || '-')}</code> – <code>${esc(r.punchOut || '-')}</code></td>
-                    <td>
-                      <b>${esc(r.effectiveIn || '-')} – ${esc(r.effectiveOut || '-')}</b>
-                      ${r.isOvernight ? `<span class="pill gold">Lewat Hari (${esc(r.checkoutDate)})</span>` : ''}
-                    </td>
-                    <td class="num">${r.metrics.presentDays} hr<br><small>(${r.metrics.normalHours}j)</small></td>
-                    <td class="num"><b>${r.metrics.overtimeHours} j</b>${r.metrics.breakDeductionHours ? `<br><small>pot. ${r.metrics.breakDeductionHours}j</small>` : ''}</td>
-                    <td class="num"><b>${fmtIdr(r.metrics.normalPay + r.metrics.overtimePay)}</b></td>
-                    <td>
-                      ${r.anomalyType
-                        ? `<span class="pill danger">${esc(r.anomalyType)}</span>`
-                        : (r.isResolved ? '<span class="pill green">Abnormal Resolved</span>' : '<span class="pill green">Cocok</span>')}
-                    </td>
-                    <td><button type="button" class="btn btn-sm btn-secondary ops-drv-open-abnormal" data-key="${esc(r.key)}">${r.anomalyType ? 'Perbaiki' : 'Adjust'}</button></td>
-                  </tr>
-                `;
-              }).join('') : '<tr><td colspan="10" class="empty">Belum ada jadwal maupun data absensi driver pada periode ini.</td></tr>'}
-            </tbody>
+            <tbody id="ops-drv-rec-tbody"></tbody>
           </table>
         </div>
       </div>
     </div>
   `;
+
+  renderChunkedRows(
+    host.querySelector('#ops-drv-rec-tbody'),
+    rec.rows,
+    r => {
+      const deptSummary = r.schedules.map(s => `${s.section} (${s.start_time || '-'}-${s.end_time || 'Pulang'})`).join(' + ') || '-';
+      return `
+        <tr>
+          <td data-sort-value="${esc(r.work_date || '')}"><b>${esc(r.work_date)}</b><br><small>${esc(r.metrics.dayRule.dayLabel)}</small></td>
+          <td><b>${esc(r.driver_name)}</b><br><small><code>${esc(r.employee_no)}</code></small></td>
+          <td><small>${esc(deptSummary)}</small></td>
+          <td><code>${esc(r.punchIn || '-')}</code> – <code>${esc(r.punchOut || '-')}</code></td>
+          <td>
+            <b>${esc(r.effectiveIn || '-')} – ${esc(r.effectiveOut || '-')}</b>
+            ${r.isOvernight ? `<span class="pill gold">Lewat Hari (${esc(r.checkoutDate)})</span>` : ''}
+          </td>
+          <td class="num">${r.metrics.presentDays} hr<br><small>(${r.metrics.normalHours}j)</small></td>
+          <td class="num"><b>${r.metrics.overtimeHours} j</b>${r.metrics.breakDeductionHours ? `<br><small>pot. ${r.metrics.breakDeductionHours}j</small>` : ''}</td>
+          <td class="num"><b>${fmtIdr(r.metrics.normalPay + r.metrics.overtimePay)}</b></td>
+          <td>
+            ${r.anomalyType
+              ? `<span class="pill danger">${esc(r.anomalyType)}</span>`
+              : (r.isResolved ? '<span class="pill green">Abnormal Resolved</span>' : '<span class="pill green">Cocok</span>')}
+          </td>
+          <td><button type="button" class="btn btn-sm btn-secondary ops-drv-open-abnormal" data-key="${esc(r.key)}">${r.anomalyType ? 'Perbaiki' : 'Adjust'}</button></td>
+        </tr>
+      `;
+    },
+    {
+      initialCount: 25,
+      chunkSize: 35,
+      emptyHtml: '<tr><td colspan="10" class="empty">Belum ada jadwal maupun data absensi driver pada periode ini.</td></tr>'
+    }
+  );
 
   host.querySelector('#ops-drv-rec-month')?.addEventListener('change', e => {
     host.dataset.drvRecMonth = e.target.value || getLocalCurrentMonthKey();
@@ -2882,12 +3061,14 @@ export async function renderDriverManagementView(host, ctx) {
     delete host.dataset.drvEditKey;
     renderDriverManagementView(host, ctx);
   });
-  host.querySelectorAll('.ops-drv-open-abnormal').forEach(btn => {
-    btn.addEventListener('click', () => {
-      host.dataset.drvEditKey = btn.dataset.key;
-      renderDriverManagementView(host, ctx);
-    });
-  });
+  const handleAbnormalOpen = event => {
+    const btn = event.target.closest('.ops-drv-open-abnormal');
+    if (!btn) return;
+    host.dataset.drvEditKey = btn.dataset.key;
+    renderDriverManagementView(host, ctx);
+  };
+  host.querySelector('.drv-anomaly-list')?.addEventListener('click', handleAbnormalOpen);
+  host.querySelector('#ops-drv-rec-tbody')?.addEventListener('click', handleAbnormalOpen);
   host.querySelector('#ops-abn-cancel')?.addEventListener('click', () => {
     delete host.dataset.drvEditKey;
     renderDriverManagementView(host, ctx);
@@ -2953,7 +3134,7 @@ export async function renderDriverManagementView(host, ctx) {
         try {
           const { error } = await ctx.supabase.from('driver_attendance_reconciliations').upsert(row, { onConflict: 'employee_no,work_date' });
           if (error) throw error;
-          invalidateOpsStateCache();
+          syncOpsStateCache(state, ctx);
         } catch (err) {
           showInlineBanner(host, `Gagal menyimpan koreksi abnormal: ${formatAppError(err)}`, 'error');
           return;
@@ -2971,6 +3152,7 @@ export async function renderDriverReportsView(host, ctx) {
     loadOpsState,
     saveDemoOpsState,
     invalidateOpsStateCache,
+    syncOpsStateCache,
     getAllKnownEmployees,
     showInlineBanner,
     exportSheetXlsx,
@@ -3010,7 +3192,7 @@ export async function renderStationeryInputView(host, ctx) {
     await savePortalSettingsBatch(ctx.supabase, [
       { key: STATIONERY_STOCK_DRAFTS_KEY, value: cleanList }
     ]);
-    invalidateOpsStateCache();
+    syncOpsStateCache(state, ctx);
   };
 
   const allOrders = normalizeStationeryOrders({
@@ -3019,70 +3201,59 @@ export async function renderStationeryInputView(host, ctx) {
     settings: state.settings
   });
   const orderByKey = new Map(allOrders.map(ord => [ord.key, ord]));
-  const allOrderLines = flattenStationeryOrderLines(allOrders, state.settings);
+  const totalLineCount = allOrders.reduce((s, ord) => s + Number(ord.item_count || ord.lines?.length || 0), 0);
+  const allOrderLines = activeCard === 'lines' ? flattenStationeryOrderLines(allOrders, state.settings) : null;
 
-  const renderOrderRowsHtml = list => {
-    const colSpan = 6;
-    if (!list.length) {
-      return `<tr><td colspan="${colSpan}" class="empty">${mvSearchQuery.trim() ? 'Tidak ada order yang cocok dengan pencarian.' : 'Belum ada Order Barang.'}</td></tr>`;
-    }
-    return list.map(ord => {
-      const isDraft = ord.status === 'draft';
-      const statusBadge = isDraft
-        ? '<span class="pill gold">draft</span>'
-        : '<span class="pill green">posted</span>';
-      const editBtnHtml = isDraft
-        ? `<button type="button" class="btn btn-sm btn-secondary ops-atk-order-edit" data-order-key="${esc(ord.key)}">Edit</button>`
-        : '';
-      const unpostBtnHtml = (!isDraft && isRootAdmin)
-        ? `<button type="button" class="btn btn-sm btn-secondary ops-atk-order-unpost" data-order-key="${esc(ord.key)}">Unpost</button>`
-        : '';
-      return `
-        <tr data-order-key="${esc(ord.key)}" class="emp-row-clickable">
-          <td class="nowrap"><code>${esc(ord.order_no)}</code></td>
-          <td class="nowrap" data-sort-value="${esc(ord.tx_date || '')}">${esc(ord.tx_date)}</td>
-          <td class="nowrap"><b>${esc(ord.department)}</b></td>
-          <td class="num nowrap"><b>${ord.item_count}</b> item</td>
-          <td class="c nowrap">${statusBadge}</td>
-          <td class="nowrap">
-            <div class="row-actions">
-              ${editBtnHtml}
-              ${unpostBtnHtml}
-              <button type="button" class="btn btn-sm btn-secondary ops-atk-order-view" data-order-key="${esc(ord.key)}">Detail</button>
-            </div>
-          </td>
-        </tr>
-      `;
-    }).join('');
+  const renderOrderRowHtml = ord => {
+    const isDraft = ord.status === 'draft';
+    const statusBadge = isDraft
+      ? '<span class="pill gold">draft</span>'
+      : '<span class="pill green">posted</span>';
+    const editBtnHtml = isDraft
+      ? `<button type="button" class="btn btn-sm btn-secondary ops-atk-order-edit" data-order-key="${esc(ord.key)}">Edit</button>`
+      : '';
+    const unpostBtnHtml = (!isDraft && isRootAdmin)
+      ? `<button type="button" class="btn btn-sm btn-secondary ops-atk-order-unpost" data-order-key="${esc(ord.key)}">Unpost</button>`
+      : '';
+    return `
+      <tr data-order-key="${esc(ord.key)}" class="emp-row-clickable">
+        <td class="nowrap"><code>${esc(ord.order_no)}</code></td>
+        <td class="nowrap" data-sort-value="${esc(ord.tx_date || '')}">${esc(ord.tx_date)}</td>
+        <td class="nowrap"><b>${esc(ord.department)}</b></td>
+        <td class="num nowrap"><b>${ord.item_count}</b> item</td>
+        <td class="c nowrap">${statusBadge}</td>
+        <td class="nowrap">
+          <div class="row-actions">
+            ${editBtnHtml}
+            ${unpostBtnHtml}
+            <button type="button" class="btn btn-sm btn-secondary ops-atk-order-view" data-order-key="${esc(ord.key)}">Detail</button>
+          </div>
+        </td>
+      </tr>
+    `;
   };
 
-  const renderLineRowsHtml = list => {
-    const colSpan = 8;
-    if (!list.length) {
-      return `<tr><td colspan="${colSpan}" class="empty">${linesSearchQuery.trim() ? 'Tidak ada rincian barang yang cocok dengan pencarian.' : 'Belum ada rincian barang.'}</td></tr>`;
-    }
-    return list.map(ln => {
-      const typePillCls = ln.tx_type === 'IN' ? 'teal' : (ln.tx_type === 'ADJUSTMENT' ? 'muted' : 'gold');
-      const statusBadge = ln.status === 'draft'
-        ? '<span class="pill gold">draft</span>'
-        : '<span class="pill green">posted</span>';
-      return `
-        <tr data-order-key="${esc(ln.order_key)}" class="emp-row-clickable">
-          <td class="nowrap">${esc(ln.tx_date)}</td>
-          <td class="nowrap"><span class="pill ${typePillCls}">${esc(ln.type_label)}</span></td>
-          <td class="nowrap"><b>${esc(ln.department)}</b></td>
-          <td><b>${esc(ln.item_name)}</b></td>
-          <td class="num nowrap"><b>${ln.qty}</b></td>
-          <td class="c nowrap">${esc(ln.unit || '-')}</td>
-          <td>${esc(ln.notes || '-')}</td>
-          <td class="c nowrap">${statusBadge}</td>
-        </tr>
-      `;
-    }).join('');
+  const renderLineRowHtml = ln => {
+    const typePillCls = ln.tx_type === 'IN' ? 'teal' : (ln.tx_type === 'ADJUSTMENT' ? 'muted' : 'gold');
+    const statusBadge = ln.status === 'draft'
+      ? '<span class="pill gold">draft</span>'
+      : '<span class="pill green">posted</span>';
+    return `
+      <tr data-order-key="${esc(ln.order_key)}" class="emp-row-clickable">
+        <td class="nowrap">${esc(ln.tx_date)}</td>
+        <td class="nowrap"><span class="pill ${typePillCls}">${esc(ln.type_label)}</span></td>
+        <td class="nowrap"><b>${esc(ln.department)}</b></td>
+        <td><b>${esc(ln.item_name)}</b></td>
+        <td class="num nowrap"><b>${ln.qty}</b></td>
+        <td class="c nowrap">${esc(ln.unit || '-')}</td>
+        <td>${esc(ln.notes || '-')}</td>
+        <td class="c nowrap">${statusBadge}</td>
+      </tr>
+    `;
   };
 
-  const filteredOrders = filterStationeryOrders(allOrders, mvSearchQuery);
-  const filteredLines = filterStationeryOrderLines(allOrderLines, linesSearchQuery);
+  const filteredOrders = activeCard === 'orders' ? filterStationeryOrders(allOrders, mvSearchQuery) : [];
+  const filteredLines = activeCard === 'lines' ? filterStationeryOrderLines(allOrderLines, linesSearchQuery) : [];
 
   const activeBodyCardHtml = activeCard === 'orders'
     ? `
@@ -3107,9 +3278,7 @@ export async function renderStationeryInputView(host, ctx) {
                 <th>Aksi</th>
               </tr>
             </thead>
-            <tbody id="ops-atk-mv-tbody">
-              ${renderOrderRowsHtml(filteredOrders)}
-            </tbody>
+            <tbody id="ops-atk-mv-tbody"></tbody>
           </table>
         </div>
       </div>
@@ -3138,9 +3307,7 @@ export async function renderStationeryInputView(host, ctx) {
                 <th class="c">Status</th>
               </tr>
             </thead>
-            <tbody id="ops-atk-lines-tbody">
-              ${renderLineRowsHtml(filteredLines)}
-            </tbody>
+            <tbody id="ops-atk-lines-tbody"></tbody>
           </table>
         </div>
       </div>
@@ -3162,7 +3329,7 @@ export async function renderStationeryInputView(host, ctx) {
             <div class="drv-report-card-title">1. Order Barang (${allOrders.length})</div>
           </button>
           <button type="button" class="drv-report-card ${activeCard === 'lines' ? 'is-active' : ''}" data-atk-input-card="lines" role="tab" aria-selected="${activeCard === 'lines'}">
-            <div class="drv-report-card-title">2. Rincian Barang (${allOrderLines.length})</div>
+            <div class="drv-report-card-title">2. Rincian Barang (${totalLineCount})</div>
           </button>
         </div>
       </div>
@@ -3180,21 +3347,35 @@ export async function renderStationeryInputView(host, ctx) {
 
   const mvTbody = host.querySelector('#ops-atk-mv-tbody');
   const mvCountEl = host.querySelector('#ops-atk-mv-count');
+  const paintOrdersBody = list => renderChunkedRows(mvTbody, list, renderOrderRowHtml, {
+    initialCount: 25,
+    chunkSize: 35,
+    emptyHtml: `<tr><td colspan="6" class="empty">${mvSearchQuery.trim() ? 'Tidak ada order yang cocok dengan pencarian.' : 'Belum ada Order Barang.'}</td></tr>`
+  });
+  if (mvTbody) paintOrdersBody(filteredOrders);
+
   host.querySelector('#ops-atk-mv-search')?.addEventListener('input', e => {
     mvSearchQuery = e.target.value || '';
     host.dataset.atkMvSearch = mvSearchQuery;
     const nextFiltered = filterStationeryOrders(allOrders, mvSearchQuery);
-    if (mvTbody) mvTbody.innerHTML = renderOrderRowsHtml(nextFiltered);
+    paintOrdersBody(nextFiltered);
     if (mvCountEl) mvCountEl.textContent = String(nextFiltered.length);
   });
 
   const linesTbody = host.querySelector('#ops-atk-lines-tbody');
   const linesCountEl = host.querySelector('#ops-atk-lines-count');
+  const paintLinesBody = list => renderChunkedRows(linesTbody, list, renderLineRowHtml, {
+    initialCount: 25,
+    chunkSize: 35,
+    emptyHtml: `<tr><td colspan="8" class="empty">${linesSearchQuery.trim() ? 'Tidak ada rincian barang yang cocok dengan pencarian.' : 'Belum ada rincian barang.'}</td></tr>`
+  });
+  if (linesTbody) paintLinesBody(filteredLines);
+
   host.querySelector('#ops-atk-lines-search')?.addEventListener('input', e => {
     linesSearchQuery = e.target.value || '';
     host.dataset.atkLinesSearch = linesSearchQuery;
-    const nextLines = filterStationeryOrderLines(allOrderLines, linesSearchQuery);
-    if (linesTbody) linesTbody.innerHTML = renderLineRowsHtml(nextLines);
+    const nextLines = filterStationeryOrderLines(allOrderLines || [], linesSearchQuery);
+    paintLinesBody(nextLines);
     if (linesCountEl) linesCountEl.textContent = String(nextLines.length);
   });
 
@@ -3868,6 +4049,8 @@ export async function renderStationeryInputView(host, ctx) {
             });
             if (error) throw error;
           }
+          state.stationeryItems = res.items;
+          state.stationeryMovements = res.ledger;
           await persistStockDrafts(nextDrafts);
         }
         closeModal();
@@ -3990,20 +4173,23 @@ export async function renderStationeryStockView(host, ctx) {
     monthKey: periodMonth === 'ALL' ? '' : periodMonth,
     settings: state.settings
   });
-  const planForStock = buildPurchasePlanSuggestions({
-    items: normalizedItems,
-    ledger: state.stationeryMovements,
-    purchasePeriod: state.settings.stationery?.purchaseHorizon || '1w',
-    referenceDate: new Date(),
-    settings: state.settings
-  });
-  const enrichedPeriodik = sortStockPeriodikByFrequency(
-    enrichStockPeriodikWithPlan({
-      stockPeriodik: report.stockPeriodik,
-      planRows: planForStock.rows
-    }),
-    state.settings?.stationery
-  );
+  let enrichedPeriodik = [];
+  if (activeTab === 'periodik') {
+    const planForStock = buildPurchasePlanSuggestions({
+      items: normalizedItems,
+      ledger: state.stationeryMovements,
+      purchasePeriod: state.settings.stationery?.purchaseHorizon || '1w',
+      referenceDate: new Date(),
+      settings: state.settings
+    });
+    enrichedPeriodik = sortStockPeriodikByFrequency(
+      enrichStockPeriodikWithPlan({
+        stockPeriodik: report.stockPeriodik,
+        planRows: planForStock.rows
+      }),
+      state.settings?.stationery
+    );
+  }
   const depts = report.departments;
 
   const topOptions = [10, 15, 20, 25, 30, 35, 40, 45, 50];
@@ -4030,8 +4216,41 @@ export async function renderStationeryStockView(host, ctx) {
     </select>
   `;
 
+  const renderPeriodikRowHtml = r => `
+    <tr>
+      <td class="col-tight c">${r.no}</td>
+      <td class="col-item"><b>${esc(r.item_name)}</b></td>
+      <td class="num col-tight col-num-fit">${r.openingStock}</td>
+      <td class="num col-tight col-num-fit">${r.inQty}</td>
+      <td class="num col-tight col-num-fit">${r.outQty}</td>
+      <td class="num col-tight col-num-fit"><b>${r.closingStock}</b></td>
+      <td class="col-tight col-freq-fit"><span class="status-pill ${freqClass(r.frequency)}">${esc(r.frequency)}</span></td>
+    </tr>
+  `;
+
+  const renderDeptOutRowHtml = r => `
+    <tr>
+      <td class="col-tight c">${r.no}</td>
+      <td class="atk-sticky-item l"><b>${esc(r.item_name)}</b></td>
+      ${depts.map(d => `<td class="num col-dept-fit">${r.byDept[d] || 0}</td>`).join('')}
+      <td class="num col-tight"><b>${r.total}</b></td>
+    </tr>
+  `;
+
+  const renderFavRowHtml = r => `
+    <tr>
+      <td class="col-tight c"><b>#${r.rank}</b></td>
+      <td class="atk-sticky-item l"><b>${esc(r.item_name)}</b></td>
+      <td class="num col-qty-fit"><b>${r.totalOut}</b></td>
+      <td class="col-tight c">${esc(r.unit)}</td>
+      ${depts.map(d => `<td class="num col-dept-fit">${r.byDept[d] || 0}</td>`).join('')}
+    </tr>
+  `;
+
   let tabBodyHtml = '';
   let periodikPaged = null;
+  let initialFilteredDeptOut = [];
+  let initialFavRows = [];
 
   if (activeTab === 'periodik') {
     const filtered = enrichedPeriodik.filter(r =>
@@ -4064,26 +4283,14 @@ export async function renderStationeryStockView(host, ctx) {
                 <th class="col-tight col-freq-fit">Frekuensi</th>
               </tr>
             </thead>
-            <tbody id="ops-atk-periodik-tbody">
-              ${periodikPaged.items.length ? periodikPaged.items.map(r => `
-                <tr>
-                  <td class="col-tight c">${r.no}</td>
-                  <td class="col-item"><b>${esc(r.item_name)}</b></td>
-                  <td class="num col-tight col-num-fit">${r.openingStock}</td>
-                  <td class="num col-tight col-num-fit">${r.inQty}</td>
-                  <td class="num col-tight col-num-fit">${r.outQty}</td>
-                  <td class="num col-tight col-num-fit"><b>${r.closingStock}</b></td>
-                  <td class="col-tight col-freq-fit"><span class="status-pill ${freqClass(r.frequency)}">${esc(r.frequency)}</span></td>
-                </tr>
-              `).join('') : '<tr><td colspan="7" class="empty">Tidak ada data item ATK.</td></tr>'}
-            </tbody>
+            <tbody id="ops-atk-periodik-tbody"></tbody>
           </table>
         </div>
         <div id="ops-stk-pager">${buildOpsPaginationHtml(periodikPaged)}</div>
       </div>
     `;
   } else if (activeTab === 'dept_out') {
-    const filtered = report.deptOutReport.rows.filter(r =>
+    initialFilteredDeptOut = report.deptOutReport.rows.filter(r =>
       !searchQ || r.item_name.toLowerCase().includes(searchQ) || r.item_code.toLowerCase().includes(searchQ)
     );
     tabBodyHtml = `
@@ -4106,16 +4313,7 @@ export async function renderStationeryStockView(host, ctx) {
                 <th class="num col-tight">Total</th>
               </tr>
             </thead>
-            <tbody id="ops-atk-dept-tbody">
-              ${filtered.length ? filtered.map(r => `
-                <tr>
-                  <td class="col-tight c">${r.no}</td>
-                  <td class="atk-sticky-item l"><b>${esc(r.item_name)}</b></td>
-                  ${depts.map(d => `<td class="num col-dept-fit">${r.byDept[d] || 0}</td>`).join('')}
-                  <td class="num col-tight"><b>${r.total}</b></td>
-                </tr>
-              `).join('') : `<tr><td colspan="${depts.length + 3}" class="empty">Tidak ada data item ATK.</td></tr>`}
-            </tbody>
+            <tbody id="ops-atk-dept-tbody"></tbody>
             <tfoot>
               <tr>
                 <th colspan="2" class="l">TOTAL</th>
@@ -4128,7 +4326,7 @@ export async function renderStationeryStockView(host, ctx) {
       </div>
     `;
   } else if (activeTab === 'favorites') {
-    const favRows = sliceTopFavoriteItems(report.favoriteItems, topNVal);
+    initialFavRows = sliceTopFavoriteItems(report.favoriteItems, topNVal);
     tabBodyHtml = `
       <div class="card ops-card">
         <div class="ops-head">
@@ -4150,17 +4348,7 @@ export async function renderStationeryStockView(host, ctx) {
                 ${depts.map(d => `<th class="col-dept-fit">${esc(d)}</th>`).join('')}
               </tr>
             </thead>
-            <tbody>
-              ${favRows.length ? favRows.map(r => `
-                <tr>
-                  <td class="col-tight c"><b>#${r.rank}</b></td>
-                  <td class="atk-sticky-item l"><b>${esc(r.item_name)}</b></td>
-                  <td class="num col-qty-fit"><b>${r.totalOut}</b></td>
-                  <td class="col-tight c">${esc(r.unit)}</td>
-                  ${depts.map(d => `<td class="num col-dept-fit">${r.byDept[d] || 0}</td>`).join('')}
-                </tr>
-              `).join('') : `<tr><td colspan="${depts.length + 4}" class="empty">Tidak ada data barang terfavorit.</td></tr>`}
-            </tbody>
+            <tbody id="ops-atk-fav-tbody"></tbody>
           </table>
         </div>
       </div>
@@ -4237,6 +4425,29 @@ export async function renderStationeryStockView(host, ctx) {
     </div>
   `;
 
+  if (activeTab === 'periodik' && periodikPaged) {
+    renderChunkedRows(
+      host.querySelector('#ops-atk-periodik-tbody'),
+      periodikPaged.items,
+      renderPeriodikRowHtml,
+      { initialCount: 25, chunkSize: 30, emptyHtml: '<tr><td colspan="7" class="empty">Tidak ada data item ATK.</td></tr>' }
+    );
+  } else if (activeTab === 'dept_out') {
+    renderChunkedRows(
+      host.querySelector('#ops-atk-dept-tbody'),
+      initialFilteredDeptOut,
+      renderDeptOutRowHtml,
+      { initialCount: 25, chunkSize: 30, emptyHtml: `<tr><td colspan="${depts.length + 3}" class="empty">Tidak ada data item ATK.</td></tr>` }
+    );
+  } else if (activeTab === 'favorites') {
+    renderChunkedRows(
+      host.querySelector('#ops-atk-fav-tbody'),
+      initialFavRows,
+      renderFavRowHtml,
+      { initialCount: 25, chunkSize: 30, emptyHtml: `<tr><td colspan="${depts.length + 4}" class="empty">Tidak ada data barang terfavorit.</td></tr>` }
+    );
+  }
+
   host.querySelectorAll('[data-atk-tab]').forEach(btn => {
     btn.addEventListener('click', () => {
       host.dataset.atkReportTab = btn.dataset.atkTab;
@@ -4287,17 +4498,11 @@ export async function renderStationeryStockView(host, ctx) {
       const nextPaged = paginateRows(filtered, pg, sz);
       const tbody = host.querySelector('#ops-atk-periodik-tbody');
       if (tbody) {
-        tbody.innerHTML = nextPaged.items.length ? nextPaged.items.map(r => `
-          <tr>
-            <td class="col-tight c">${r.no}</td>
-            <td class="col-item"><b>${esc(r.item_name)}</b></td>
-            <td class="num col-tight col-num-fit">${r.openingStock}</td>
-            <td class="num col-tight col-num-fit">${r.inQty}</td>
-            <td class="num col-tight col-num-fit">${r.outQty}</td>
-            <td class="num col-tight col-num-fit"><b>${r.closingStock}</b></td>
-            <td class="col-tight col-freq-fit"><span class="status-pill ${freqClass(r.frequency)}">${esc(r.frequency)}</span></td>
-          </tr>
-        `).join('') : '<tr><td colspan="7" class="empty">Tidak ada data item ATK.</td></tr>';
+        renderChunkedRows(tbody, nextPaged.items, renderPeriodikRowHtml, {
+          initialCount: 25,
+          chunkSize: 30,
+          emptyHtml: '<tr><td colspan="7" class="empty">Tidak ada data item ATK.</td></tr>'
+        });
       }
       const pagerEl = host.querySelector('#ops-stk-pager');
       if (pagerEl) {
@@ -4314,14 +4519,11 @@ export async function renderStationeryStockView(host, ctx) {
       );
       const tbody = host.querySelector('#ops-atk-dept-tbody');
       if (tbody) {
-        tbody.innerHTML = filtered.length ? filtered.map(r => `
-          <tr>
-            <td class="col-tight c">${r.no}</td>
-            <td class="atk-sticky-item l"><b>${esc(r.item_name)}</b></td>
-            ${depts.map(d => `<td class="num col-dept-fit">${r.byDept[d] || 0}</td>`).join('')}
-            <td class="num col-tight"><b>${r.total}</b></td>
-          </tr>
-        `).join('') : `<tr><td colspan="${depts.length + 3}" class="empty">Tidak ada data item ATK.</td></tr>`;
+        renderChunkedRows(tbody, filtered, renderDeptOutRowHtml, {
+          initialCount: 25,
+          chunkSize: 30,
+          emptyHtml: `<tr><td colspan="${depts.length + 3}" class="empty">Tidak ada data item ATK.</td></tr>`
+        });
       }
     }
   };
@@ -4567,43 +4769,65 @@ export async function renderStationeryReportsView(host, ctx) {
   const editingDecisionIds = host._prEditingDecisionIds || (host._prEditingDecisionIds = new Set());
   const isWorkingPosted = host._prWorkingDraft?.status === 'posted';
 
-  const plan = buildPurchasePlanSuggestions({
-    items: state.stationeryItems,
-    ledger: state.stationeryMovements,
-    purchasePeriod,
-    referenceDate: new Date(),
-    manualOverrides: mode === 'requisition'
-      ? (host._prWorkingDraft.rowOverrides || {})
-      : (state.stationeryPlanManual || {}),
-    settings: state.settings
-  });
+  let _lazyPlan = null;
+  const getPlanLazy = () => {
+    if (!_lazyPlan) {
+      _lazyPlan = buildPurchasePlanSuggestions({
+        items: state.stationeryItems,
+        ledger: state.stationeryMovements,
+        purchasePeriod,
+        referenceDate: new Date(),
+        manualOverrides: mode === 'requisition'
+          ? (host._prWorkingDraft.rowOverrides || {})
+          : (state.stationeryPlanManual || {}),
+        settings: state.settings
+      });
+    }
+    return _lazyPlan;
+  };
 
-  const currentStockReport = buildStationeryReports({
-    items: normalizeStationeryItems(state.stationeryItems),
-    ledger: state.stationeryMovements,
-    monthKey: getLocalCurrentMonthKey(),
-    settings: state.settings
-  });
-  const stockPeriodikById = new Map(currentStockReport.stockPeriodik.map(s => [String(s.id), s]));
+  let stockPeriodikByIdCache = null;
+  const getStockPeriodikById = () => {
+    if (!stockPeriodikByIdCache) {
+      const currentStockReport = buildStationeryReports({
+        items: normalizeStationeryItems(state.stationeryItems),
+        ledger: state.stationeryMovements,
+        monthKey: getLocalCurrentMonthKey(),
+        settings: state.settings
+      });
+      stockPeriodikByIdCache = new Map(currentStockReport.stockPeriodik.map(s => [String(s.id), s]));
+    }
+    return stockPeriodikByIdCache;
+  };
 
-  const sliced = sliceTopFavoriteItems(plan.rows, topNVal);
-  const visibleSuggestionRows = searchQ
-    ? sliced.filter(r => r.item_name.toLowerCase().includes(searchQ) || r.item_code.toLowerCase().includes(searchQ))
-    : sliced;
+  const plan = (mode === 'requisition' || activeCard === 'suggestion') ? getPlanLazy() : null;
+  const suggestionCount = plan
+    ? plan.rows.length
+    : normalizeStationeryItems(state.stationeryItems).length;
+  const sliced = plan ? sliceTopFavoriteItems(plan.rows, topNVal) : [];
+  const visibleSuggestionRows = plan
+    ? (searchQ
+        ? sliced.filter(r => r.item_name.toLowerCase().includes(searchQ) || r.item_code.toLowerCase().includes(searchQ))
+        : sliced)
+    : [];
 
-  const reqData = buildPurchaseRequisitionWorkspaceRows({
-    planRows: plan.rows,
-    manualItemIds: host._prWorkingDraft.manualItemIds || [],
-    rowOverrides: host._prWorkingDraft.rowOverrides || {},
-    stationerySettings: stkCfg,
-    defaultDecisionToSuggestion: true,
-    stockPeriodikById
-  });
+  const reqData = mode === 'requisition'
+    ? buildPurchaseRequisitionWorkspaceRows({
+        planRows: plan.rows,
+        manualItemIds: host._prWorkingDraft.manualItemIds || [],
+        rowOverrides: host._prWorkingDraft.rowOverrides || {},
+        stationerySettings: stkCfg,
+        defaultDecisionToSuggestion: true,
+        stockPeriodikById: getStockPeriodikById()
+      })
+    : null;
   const hasSnapshotRows = isWorkingPosted && Array.isArray(host._prWorkingDraft.snapshotRows) && host._prWorkingDraft.snapshotRows.length > 0;
-  const visibleReqRows = hasSnapshotRows ? host._prWorkingDraft.snapshotRows : reqData.rows;
+  const visibleReqRows = mode === 'requisition'
+    ? (hasSnapshotRows ? host._prWorkingDraft.snapshotRows : reqData.rows)
+    : [];
   const displayWindowDateRange = isWorkingPosted && host._prWorkingDraft.dateRangeLabel
     ? host._prWorkingDraft.dateRangeLabel
-    : plan.window.dateRangeLabel;
+    : (plan?.window?.dateRangeLabel || '');
 
   const persistPrDrafts = async nextRecords => {
     const normalized = normalizeStationeryPrRecords(nextRecords);
@@ -4614,46 +4838,41 @@ export async function renderStationeryReportsView(host, ctx) {
     } else if (ctx.supabase) {
       const { error } = await savePortalSettingsBatch(ctx.supabase, [{ key: STATIONERY_PR_DRAFTS_KEY, value: normalized }]);
       if (error) throw error;
-      invalidateOpsStateCache();
+      syncOpsStateCache(state, ctx);
     }
     return normalized;
   };
 
-  const renderPrHistoryRowsHtml = list => {
-    if (!list.length) {
-      return `<tr><td colspan="6" class="empty">${prSearchQuery.trim() ? 'Tidak ada Purchase Requisition yang cocok dengan pencarian.' : 'Belum ada Purchase Requisition.'}</td></tr>`;
-    }
-    return list.map(d => {
-      const isPosted = d.status === 'posted';
-      const statusBadge = isPosted
-        ? '<span class="status-pill green">posted</span>'
-        : '<span class="status-pill gold">draft</span>';
-      const periodText = [d.periodLabel || d.purchasePeriod || '-', d.dateRangeLabel].filter(Boolean).join(' · ');
-      const actionBtns = isPosted
-        ? `
-            <button type="button" class="btn btn-sm btn-secondary atk-draft-open" data-id="${esc(d.id)}">Detail</button>
-            <button type="button" class="btn btn-sm btn-secondary atk-draft-print" data-id="${esc(d.id)}">Print PR</button>
-            ${isRootAdmin ? `<button type="button" class="btn btn-sm btn-secondary atk-pr-unpost" data-id="${esc(d.id)}">Unpost</button>` : ''}
-          `
-        : `
-            <button type="button" class="btn btn-sm btn-secondary atk-draft-open" data-id="${esc(d.id)}">Edit</button>
-            <button type="button" class="btn btn-sm btn-secondary atk-draft-print" data-id="${esc(d.id)}">Print PR</button>
-            <button type="button" class="btn btn-sm btn-secondary atk-draft-delete" data-id="${esc(d.id)}">Hapus</button>
-          `;
-      return `
-        <tr data-pr-id="${esc(d.id)}" class="emp-row-clickable">
-          <td class="nowrap"><code>${esc(d.draftCode)}</code></td>
-          <td class="nowrap">${esc(d.docDate || '-')}</td>
-          <td>
-            <b>${esc(d.title)}</b>
-            <small class="table-subline">${esc(periodText)}</small>
-          </td>
-          <td class="num nowrap"><b>${Number(d.buyItemCount || 0)}</b> / ${Number(d.attachedItemCount || 0)} item</td>
-          <td class="c nowrap">${statusBadge}</td>
-          <td class="nowrap"><div class="row-actions">${actionBtns}</div></td>
-        </tr>
-      `;
-    }).join('');
+  const renderPrHistoryRowHtml = d => {
+    const isPosted = d.status === 'posted';
+    const statusBadge = isPosted
+      ? '<span class="status-pill green">posted</span>'
+      : '<span class="status-pill gold">draft</span>';
+    const periodText = [d.periodLabel || d.purchasePeriod || '-', d.dateRangeLabel].filter(Boolean).join(' · ');
+    const actionBtns = isPosted
+      ? `
+          <button type="button" class="btn btn-sm btn-secondary atk-draft-open" data-id="${esc(d.id)}">Detail</button>
+          <button type="button" class="btn btn-sm btn-secondary atk-draft-print" data-id="${esc(d.id)}">Print PR</button>
+          ${isRootAdmin ? `<button type="button" class="btn btn-sm btn-secondary atk-pr-unpost" data-id="${esc(d.id)}">Unpost</button>` : ''}
+        `
+      : `
+          <button type="button" class="btn btn-sm btn-secondary atk-draft-open" data-id="${esc(d.id)}">Edit</button>
+          <button type="button" class="btn btn-sm btn-secondary atk-draft-print" data-id="${esc(d.id)}">Print PR</button>
+          <button type="button" class="btn btn-sm btn-secondary atk-draft-delete" data-id="${esc(d.id)}">Hapus</button>
+        `;
+    return `
+      <tr data-pr-id="${esc(d.id)}" class="emp-row-clickable">
+        <td class="nowrap"><code>${esc(d.draftCode)}</code></td>
+        <td class="nowrap">${esc(d.docDate || '-')}</td>
+        <td>
+          <b>${esc(d.title)}</b>
+          <small class="table-subline">${esc(periodText)}</small>
+        </td>
+        <td class="num nowrap"><b>${Number(d.buyItemCount || 0)}</b> / ${Number(d.attachedItemCount || 0)} item</td>
+        <td class="c nowrap">${statusBadge}</td>
+        <td class="nowrap"><div class="row-actions">${actionBtns}</div></td>
+      </tr>
+    `;
   };
 
   const renderPrDecisionCellHtml = r => {
@@ -4688,6 +4907,42 @@ export async function renderStationeryReportsView(host, ctx) {
     return 'muted';
   };
 
+  const renderReqRowHtml = r => `
+    <tr data-plan-id="${esc(r.id)}">
+      <td class="col-tight c nowrap">
+        <b>#${r.priority ?? r.rank}</b>
+        ${(!isWorkingPosted && r.isManualAdded) ? `<button type="button" class="btn btn-xs btn-secondary pr-manual-remove" data-item-id="${esc(r.id)}" title="Keluarkan item manual" style="margin-left:4px;padding:1px 6px">×</button>` : ''}
+      </td>
+      <td class="col-item"><b>${esc(r.item_name)}</b>${r.frequencyMultiplier === 1.5 ? ' <span class="pill teal">×1.5</span>' : ''}</td>
+      <td class="num col-tight col-num-fit">${r.currentStock}</td>
+      <td class="num col-tight col-num-fit"><b>${r.periodRequirement}</b></td>
+      <td class="num col-tight col-num-fit">${r.minStock}</td>
+      <td class="num col-tight col-num-fit">${r.warehouseCapacity > 0 ? r.warehouseCapacity : '<span class="ops-muted">Tak Terbatas</span>'}</td>
+      <td class="col-tight col-unit-fit">${esc(r.unit)}</td>
+      <td class="num col-tight col-num-fit"><b>${r.suggestedPurchaseQty}</b></td>
+      <td class="col-tight col-unit-fit">${esc(r.purchaseUnit)}</td>
+      <td class="col-tight col-freq-fit"><span class="status-pill ${freqClass(r.frequency)}">${esc(r.frequency)}</span></td>
+      <td class="num col-tight atk-pr-decision-cell" data-dec-cell="${esc(r.id)}">${renderPrDecisionCellHtml(r)}</td>
+      <td class="col-tight col-unit-fit">${esc(r.purchaseUnit)}</td>
+    </tr>
+  `;
+
+  const renderPlanSuggestionRowHtml = r => `
+    <tr data-plan-id="${esc(r.id)}">
+      <td class="col-tight c"><b>#${r.priority ?? r.rank}</b></td>
+      <td class="col-item"><b>${esc(r.item_name)}</b>${r.frequencyMultiplier === 1.5 ? ' <span class="pill teal">×1.5</span>' : ''}</td>
+      <td class="num col-tight col-num-fit">${r.currentStock}</td>
+      <td class="num col-tight col-num-fit"><b>${r.periodRequirement}</b></td>
+      <td class="num col-tight col-num-fit">${r.minStock}</td>
+      <td class="num col-tight col-num-fit">${r.warehouseCapacity > 0 ? r.warehouseCapacity : '<span class="ops-muted">Tak Terbatas</span>'}</td>
+      <td class="col-tight col-unit-fit">${esc(r.unit)}</td>
+      <td class="num col-tight col-num-fit"><b>${r.suggestedPurchaseQty}</b></td>
+      <td class="col-tight col-unit-fit">${esc(r.purchaseUnit)}</td>
+      <td class="col-tight col-freq-fit"><span class="status-pill ${freqClass(r.frequency)}">${esc(r.frequency)}</span></td>
+    </tr>
+  `;
+
+  let filteredPrRecords = [];
   if (mode === 'requisition') {
     const workingStatusPill = isWorkingPosted
       ? '<span class="status-pill green">posted</span>'
@@ -4770,34 +5025,20 @@ export async function renderStationeryReportsView(host, ctx) {
                   <th class="col-tight col-unit-fit">Satuan</th>
                 </tr>
               </thead>
-              <tbody>
-                ${visibleReqRows.length ? visibleReqRows.map(r => `
-                  <tr data-plan-id="${esc(r.id)}">
-                    <td class="col-tight c nowrap">
-                      <b>#${r.priority ?? r.rank}</b>
-                      ${(!isWorkingPosted && r.isManualAdded) ? `<button type="button" class="btn btn-xs btn-secondary pr-manual-remove" data-item-id="${esc(r.id)}" title="Keluarkan item manual" style="margin-left:4px;padding:1px 6px">×</button>` : ''}
-                    </td>
-                    <td class="col-item"><b>${esc(r.item_name)}</b>${r.frequencyMultiplier === 1.5 ? ' <span class="pill teal">×1.5</span>' : ''}</td>
-                    <td class="num col-tight col-num-fit">${r.currentStock}</td>
-                    <td class="num col-tight col-num-fit"><b>${r.periodRequirement}</b></td>
-                    <td class="num col-tight col-num-fit">${r.minStock}</td>
-                    <td class="num col-tight col-num-fit">${r.warehouseCapacity > 0 ? r.warehouseCapacity : '<span class="ops-muted">Tak Terbatas</span>'}</td>
-                    <td class="col-tight col-unit-fit">${esc(r.unit)}</td>
-                    <td class="num col-tight col-num-fit"><b>${r.suggestedPurchaseQty}</b></td>
-                    <td class="col-tight col-unit-fit">${esc(r.purchaseUnit)}</td>
-                    <td class="col-tight col-freq-fit"><span class="status-pill ${freqClass(r.frequency)}">${esc(r.frequency)}</span></td>
-                    <td class="num col-tight atk-pr-decision-cell" data-dec-cell="${esc(r.id)}">${renderPrDecisionCellHtml(r)}</td>
-                    <td class="col-tight col-unit-fit">${esc(r.purchaseUnit)}</td>
-                  </tr>
-                `).join('') : '<tr><td colspan="12" class="empty">Belum ada item pada Purchase Requisition.</td></tr>'}
-              </tbody>
+              <tbody id="ops-pr-req-tbody"></tbody>
             </table>
           </div>
         </div>
       </div>
     `;
+    renderChunkedRows(
+      host.querySelector('#ops-pr-req-tbody'),
+      visibleReqRows,
+      renderReqRowHtml,
+      { initialCount: 25, chunkSize: 35, emptyHtml: '<tr><td colspan="12" class="empty">Belum ada item pada Purchase Requisition.</td></tr>' }
+    );
   } else {
-    const filteredPrRecords = filterStationeryPrRecords(prRecords, prSearchQuery);
+    filteredPrRecords = activeCard === 'history' ? filterStationeryPrRecords(prRecords, prSearchQuery) : [];
     const activeBodyCardHtml = activeCard === 'history'
       ? `
         <div class="card ops-card">
@@ -4821,9 +5062,7 @@ export async function renderStationeryReportsView(host, ctx) {
                   <th>Aksi</th>
                 </tr>
               </thead>
-              <tbody id="ops-pr-history-tbody">
-                ${renderPrHistoryRowsHtml(filteredPrRecords)}
-              </tbody>
+              <tbody id="ops-pr-history-tbody"></tbody>
             </table>
           </div>
         </div>
@@ -4855,7 +5094,7 @@ export async function renderStationeryReportsView(host, ctx) {
             <label class="ops-field">
               <span>Show Rows</span>
               <select id="ops-plan-topn" class="input">
-                <option value="all" ${topNVal === 'all' ? 'selected' : ''}>All Rows (${plan.rows.length})</option>
+                <option value="all" ${topNVal === 'all' ? 'selected' : ''}>All Rows (${suggestionCount})</option>
                 <option value="15" ${topNVal === '15' ? 'selected' : ''}>Top 15</option>
                 <option value="25" ${topNVal === '25' ? 'selected' : ''}>Top 25</option>
                 <option value="50" ${topNVal === '50' ? 'selected' : ''}>Top 50</option>
@@ -4882,22 +5121,7 @@ export async function renderStationeryReportsView(host, ctx) {
                   <th class="col-tight col-freq-fit">Keterangan</th>
                 </tr>
               </thead>
-              <tbody id="ops-plan-tbody">
-                ${visibleSuggestionRows.length ? visibleSuggestionRows.map(r => `
-                  <tr data-plan-id="${esc(r.id)}">
-                    <td class="col-tight c"><b>#${r.priority ?? r.rank}</b></td>
-                    <td class="col-item"><b>${esc(r.item_name)}</b>${r.frequencyMultiplier === 1.5 ? ' <span class="pill teal">×1.5</span>' : ''}</td>
-                    <td class="num col-tight col-num-fit">${r.currentStock}</td>
-                    <td class="num col-tight col-num-fit"><b>${r.periodRequirement}</b></td>
-                    <td class="num col-tight col-num-fit">${r.minStock}</td>
-                    <td class="num col-tight col-num-fit">${r.warehouseCapacity > 0 ? r.warehouseCapacity : '<span class="ops-muted">Tak Terbatas</span>'}</td>
-                    <td class="col-tight col-unit-fit">${esc(r.unit)}</td>
-                    <td class="num col-tight col-num-fit"><b>${r.suggestedPurchaseQty}</b></td>
-                    <td class="col-tight col-unit-fit">${esc(r.purchaseUnit)}</td>
-                    <td class="col-tight col-freq-fit"><span class="status-pill ${freqClass(r.frequency)}">${esc(r.frequency)}</span></td>
-                  </tr>
-                `).join('') : '<tr><td colspan="10" class="empty">No items match the current filter.</td></tr>'}
-              </tbody>
+              <tbody id="ops-plan-tbody"></tbody>
             </table>
           </div>
         </div>
@@ -4916,7 +5140,7 @@ export async function renderStationeryReportsView(host, ctx) {
           </div>
           <div class="drv-report-cards" role="tablist" aria-label="Pilih tampilan Purchase Plan">
             <button type="button" class="drv-report-card ${activeCard === 'suggestion' ? 'is-active' : ''}" data-atk-plan-card="suggestion" role="tab" aria-selected="${activeCard === 'suggestion'}">
-              <div class="drv-report-card-title">1. Purchase Plan Suggestion (${plan.rows.length})</div>
+              <div class="drv-report-card-title">1. Purchase Plan Suggestion (${suggestionCount})</div>
             </button>
             <button type="button" class="drv-report-card ${activeCard === 'history' ? 'is-active' : ''}" data-atk-plan-card="history" role="tab" aria-selected="${activeCard === 'history'}">
               <div class="drv-report-card-title">2. Purchase Requisition (${prRecords.length})</div>
@@ -4954,28 +5178,20 @@ export async function renderStationeryReportsView(host, ctx) {
     renderStationeryReportsView(host, ctx);
   });
 
+  const planTbody = host.querySelector('#ops-plan-tbody');
   const paintPlanSearchBody = () => {
+    if (!planTbody) return;
     const q = (host.dataset.atkPlanSearch || '').trim().toLowerCase();
     const rows = q
       ? sliced.filter(r => r.item_name.toLowerCase().includes(q) || r.item_code.toLowerCase().includes(q))
       : sliced;
-    const tbody = host.querySelector('#ops-plan-tbody');
-    if (!tbody) return;
-    tbody.innerHTML = rows.length ? rows.map(r => `
-      <tr data-plan-id="${esc(r.id)}">
-        <td class="col-tight c"><b>#${r.priority ?? r.rank}</b></td>
-        <td class="col-item"><b>${esc(r.item_name)}</b>${r.frequencyMultiplier === 1.5 ? ' <span class="pill teal">×1.5</span>' : ''}</td>
-        <td class="num col-tight col-num-fit">${r.currentStock}</td>
-        <td class="num col-tight col-num-fit"><b>${r.periodRequirement}</b></td>
-        <td class="num col-tight col-num-fit">${r.minStock}</td>
-        <td class="num col-tight col-num-fit">${r.warehouseCapacity > 0 ? r.warehouseCapacity : '<span class="ops-muted">Tak Terbatas</span>'}</td>
-        <td class="col-tight col-unit-fit">${esc(r.unit)}</td>
-        <td class="num col-tight col-num-fit"><b>${r.suggestedPurchaseQty}</b></td>
-        <td class="col-tight col-unit-fit">${esc(r.purchaseUnit)}</td>
-        <td class="col-tight col-freq-fit"><span class="status-pill ${freqClass(r.frequency)}">${esc(r.frequency)}</span></td>
-      </tr>
-    `).join('') : '<tr><td colspan="10" class="empty">No items match the current filter.</td></tr>';
+    renderChunkedRows(planTbody, rows, renderPlanSuggestionRowHtml, {
+      initialCount: 25,
+      chunkSize: 35,
+      emptyHtml: '<tr><td colspan="10" class="empty">No items match the current filter.</td></tr>'
+    });
   };
+  if (planTbody) paintPlanSearchBody();
 
   let planSearchTimer = null;
   host.querySelector('#ops-plan-search')?.addEventListener('input', e => {
@@ -4986,11 +5202,18 @@ export async function renderStationeryReportsView(host, ctx) {
 
   const prHistoryTbody = host.querySelector('#ops-pr-history-tbody');
   const prHistoryCountEl = host.querySelector('#ops-pr-history-count');
+  const paintPrHistoryBody = list => renderChunkedRows(prHistoryTbody, list, renderPrHistoryRowHtml, {
+    initialCount: 25,
+    chunkSize: 35,
+    emptyHtml: `<tr><td colspan="6" class="empty">${prSearchQuery.trim() ? 'Tidak ada Purchase Requisition yang cocok dengan pencarian.' : 'Belum ada Purchase Requisition.'}</td></tr>`
+  });
+  if (prHistoryTbody) paintPrHistoryBody(filteredPrRecords);
+
   host.querySelector('#ops-pr-history-search')?.addEventListener('input', e => {
     prSearchQuery = e.target.value || '';
     host.dataset.atkPrSearch = prSearchQuery;
     const nextFiltered = filterStationeryPrRecords(prRecords, prSearchQuery);
-    if (prHistoryTbody) prHistoryTbody.innerHTML = renderPrHistoryRowsHtml(nextFiltered);
+    paintPrHistoryBody(nextFiltered);
     if (prHistoryCountEl) prHistoryCountEl.textContent = String(nextFiltered.length);
   });
 
@@ -4998,11 +5221,12 @@ export async function renderStationeryReportsView(host, ctx) {
     const prepDef = resolveEmpDefault(prCfg.defaultPreparedNik, prCfg.defaultPreparedName, prCfg.defaultPreparedTitle);
     const appDef = resolveEmpDefault(prCfg.defaultApprovedNik, prCfg.defaultApprovedName, prCfg.defaultApprovedTitle);
     const todayIso = getLocalTodayIso();
+    const planWin = getPlanLazy().window;
     host._prWorkingDraft = {
       id: '',
       status: 'draft',
       draftCode: buildNextPrDraftCode(prRecords, prCfg.draftPrefix || 'PR', todayIso),
-      title: `${prCfg.defaultDraftTitle || 'Purchase Requisition ATK'} (${plan.window.periodLabel})`,
+      title: `${prCfg.defaultDraftTitle || 'Purchase Requisition ATK'} (${planWin.periodLabel})`,
       docDate: todayIso,
       locationLabel: prCfg.locationLabel || 'Pasuruan',
       preparedBy: prepDef,
@@ -5029,7 +5253,7 @@ export async function renderStationeryReportsView(host, ctx) {
     return {
       ...target,
       draftCode: String(target.draftCode || '').trim() || buildNextPrDraftCode(prRecords, prCfg.draftPrefix || 'PR', target.docDate),
-      title: String(target.title || '').trim() || `${prCfg.defaultDraftTitle || 'Purchase Requisition ATK'} (${plan.window.periodLabel})`,
+      title: String(target.title || '').trim() || `${prCfg.defaultDraftTitle || 'Purchase Requisition ATK'} (${getPlanLazy().window.periodLabel})`,
       docDate: target.docDate || getLocalTodayIso(),
       locationLabel: prCfg.locationLabel || target.locationLabel || 'Pasuruan',
       preparedBy: prepDef,
@@ -5044,15 +5268,6 @@ export async function renderStationeryReportsView(host, ctx) {
     if (!Array.isArray(wdRef.manualItemIds)) wdRef.manualItemIds = [];
     if (!wdRef.manualItemIds.includes(itemId)) wdRef.manualItemIds.push(itemId);
     renderStationeryReportsView(host, ctx);
-  });
-
-  host.querySelectorAll('.pr-manual-remove').forEach(btn => {
-    btn.addEventListener('click', () => {
-      if (isWorkingPosted) return;
-      const id = btn.dataset.itemId;
-      wdRef.manualItemIds = (wdRef.manualItemIds || []).filter(x => x !== id);
-      renderStationeryReportsView(host, ctx);
-    });
   });
 
   // Row input bindings in Requisition mode (disabled once posted)
@@ -5074,6 +5289,13 @@ export async function renderStationeryReportsView(host, ctx) {
   const prTable = host.querySelector('.atk-pr-table');
   prTable?.addEventListener('click', e => {
     if (isWorkingPosted) return;
+    const remBtn = e.target.closest('.pr-manual-remove');
+    if (remBtn) {
+      const id = remBtn.dataset.itemId;
+      wdRef.manualItemIds = (wdRef.manualItemIds || []).filter(x => x !== id);
+      renderStationeryReportsView(host, ctx);
+      return;
+    }
     const adjBtn = e.target.closest('.ops-pr-adjust-btn');
     if (adjBtn) {
       const itemId = String(adjBtn.dataset.adjustItem || '');
@@ -5118,12 +5340,12 @@ export async function renderStationeryReportsView(host, ctx) {
   });
 
   const buildLiveReqRowsForWorking = () => buildPurchaseRequisitionWorkspaceRows({
-    planRows: plan.rows,
+    planRows: getPlanLazy().rows,
     manualItemIds: wdRef.manualItemIds || [],
     rowOverrides: wdRef.rowOverrides || {},
     stationerySettings: stkCfg,
     defaultDecisionToSuggestion: true,
-    stockPeriodikById
+    stockPeriodikById: getStockPeriodikById()
   });
 
   // Save Draft
@@ -5137,6 +5359,7 @@ export async function renderStationeryReportsView(host, ctx) {
     const nowIso = new Date().toISOString();
     const draftId = wdRef.id || `pr-draft-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const existing = prById.get(String(draftId));
+    const planWin = getPlanLazy().window;
 
     const record = {
       id: draftId,
@@ -5144,9 +5367,9 @@ export async function renderStationeryReportsView(host, ctx) {
       draftCode: code,
       title,
       purchasePeriod,
-      periodLabel: plan.window.periodLabel,
-      dateRangeLabel: plan.window.dateRangeLabel,
-      requirementColumnLabel: plan.window.requirementColumnLabel,
+      periodLabel: planWin.periodLabel,
+      dateRangeLabel: planWin.dateRangeLabel,
+      requirementColumnLabel: planWin.requirementColumnLabel,
       docDate: synced.docDate || getLocalTodayIso(),
       locationLabel: synced.locationLabel,
       preparedBy: synced.preparedBy,
@@ -5194,7 +5417,7 @@ export async function renderStationeryReportsView(host, ctx) {
         createdAt: existing?.createdAt || nowIso
       },
       reqRows: liveReqData.rows,
-      periodWindow: plan.window,
+      periodWindow: getPlanLazy().window,
       postedBy: ctx.profile?.full_name || ctx.profile?.username || 'HR Admin',
       nowIso
     });
@@ -5250,14 +5473,15 @@ export async function renderStationeryReportsView(host, ctx) {
   host.querySelector('#ops-pr-print')?.addEventListener('click', () => {
     const synced = syncDraftWithPrConfig(wdRef);
     const liveReqData = hasSnapshotRows ? { rows: wdRef.snapshotRows } : buildLiveReqRowsForWorking();
+    const planWin = getPlanLazy().window;
     const printWindow = hasSnapshotRows
       ? {
-          ...plan.window,
-          periodLabel: wdRef.periodLabel || plan.window.periodLabel,
-          dateRangeLabel: wdRef.dateRangeLabel || plan.window.dateRangeLabel,
-          requirementColumnLabel: wdRef.requirementColumnLabel || plan.window.requirementColumnLabel
+          ...planWin,
+          periodLabel: wdRef.periodLabel || planWin.periodLabel,
+          dateRangeLabel: wdRef.dateRangeLabel || planWin.dateRangeLabel,
+          requirementColumnLabel: wdRef.requirementColumnLabel || planWin.requirementColumnLabel
         }
-      : plan.window;
+      : planWin;
     const { title, pagesHtml } = buildPurchaseRequisitionPrintPagesHtml({
       draft: synced,
       reqRows: liveReqData.rows,
@@ -5300,7 +5524,7 @@ export async function renderStationeryReportsView(host, ctx) {
           rowOverrides: target.rowOverrides || {},
           stationerySettings: stkCfg,
           defaultDecisionToSuggestion: true,
-          stockPeriodikById
+          stockPeriodikById: getStockPeriodikById()
         });
     const dWindow = useSnapshot
       ? {
@@ -5364,9 +5588,10 @@ export async function renderStationeryReportsView(host, ctx) {
 
   // Export & Print Plan in Suggestion mode
   host.querySelector('#ops-srep-atk-xlsx')?.addEventListener('click', async () => {
+    const activePlan = getPlanLazy();
     const aoa = [
-      ['Purchase Period', plan.window.periodLabel, 'Planning Window', plan.window.dateRangeLabel],
-      ['Priority', 'Nama Item', 'Stok Saat ini', plan.window.requirementColumnLabel, 'Stok Minimal', 'Kapasitas Gudang', 'Satuan', 'Saran Pembelian (Qty)', 'Satuan Pembelian', 'Keterangan'],
+      ['Purchase Period', activePlan.window.periodLabel, 'Planning Window', activePlan.window.dateRangeLabel],
+      ['Priority', 'Nama Item', 'Stok Saat ini', activePlan.window.requirementColumnLabel, 'Stok Minimal', 'Kapasitas Gudang', 'Satuan', 'Saran Pembelian (Qty)', 'Satuan Pembelian', 'Keterangan'],
       ...visibleSuggestionRows.map(r => [
         r.priority ?? r.rank,
         r.item_name,
@@ -5380,10 +5605,11 @@ export async function renderStationeryReportsView(host, ctx) {
         r.frequency
       ])
     ];
-    await exportSheetXlsx(`Purchase_Plan_Suggestion_${plan.window.startDate}.xlsx`, 'Purchase Plan', aoa);
+    await exportSheetXlsx(`Purchase_Plan_Suggestion_${activePlan.window.startDate}.xlsx`, 'Purchase Plan', aoa);
   });
 
   host.querySelector('#ops-srep-atk-print')?.addEventListener('click', () => {
+    const activePlan = getPlanLazy();
     const prepDef = resolveEmpDefault(prCfg.defaultPreparedNik, prCfg.defaultPreparedName, prCfg.defaultPreparedTitle);
     const appDef = resolveEmpDefault(prCfg.defaultApprovedNik, prCfg.defaultApprovedName, prCfg.defaultApprovedTitle);
     const prSig = {
@@ -5409,12 +5635,12 @@ export async function renderStationeryReportsView(host, ctx) {
       </tr>
     `).join('');
     openPrintHtml(
-      `Purchase Plan Suggestion (${plan.window.periodLabel})`,
+      `Purchase Plan Suggestion (${activePlan.window.periodLabel})`,
       `
         <div class="drv-pdf-header atk-pr-header">
           <div>PT. MITRA BINAMANDIRI MAKMUR</div>
           <div class="atk-pr-doc-title">PURCHASE PLAN SUGGESTION</div>
-          <div class="drv-pdf-header-line"><span class="drv-pdf-header-lbl">PERIODE KEBUTUHAN</span>: ${esc(plan.window.periodLabel)} (${esc(plan.window.dateRangeLabel)})</div>
+          <div class="drv-pdf-header-line"><span class="drv-pdf-header-lbl">PERIODE KEBUTUHAN</span>: ${esc(activePlan.window.periodLabel)} (${esc(activePlan.window.dateRangeLabel)})</div>
         </div>
         <table class="drv-pdf-table">
           <thead>
@@ -5422,7 +5648,7 @@ export async function renderStationeryReportsView(host, ctx) {
               <th style="width:44px">Priority</th>
               <th>Nama Item</th>
               <th style="width:52px">Stok Saat ini</th>
-              <th style="width:70px">${esc(plan.window.requirementColumnLabel)}</th>
+              <th style="width:70px">${esc(activePlan.window.requirementColumnLabel)}</th>
               <th style="width:52px">Stok Minimal</th>
               <th style="width:62px">Kapasitas Gudang</th>
               <th style="width:46px">Satuan</th>
@@ -5484,7 +5710,7 @@ export async function renderStationeryMaterialsView(host, ctx) {
         { key: OPS_SETTINGS_KEY, value: state.settings }
       ]);
       if (error) throw error;
-      invalidateOpsStateCache();
+      syncOpsStateCache(state, ctx);
     }
   };
 
@@ -5502,8 +5728,47 @@ export async function renderStationeryMaterialsView(host, ctx) {
       }
       const { error: metaErr } = await savePortalSettingsBatch(ctx.supabase, [{ key: STATIONERY_MATERIAL_META_KEY, value: nextMeta }]);
       if (metaErr) throw metaErr;
-      invalidateOpsStateCache();
+      syncOpsStateCache(state, ctx);
     }
+  };
+
+  const buildMatRowHtml = it => {
+    const isSaved = it.id === lastSavedMatId;
+    const capVal = Math.max(0, Number(it.warehouse_capacity) || 0);
+    return `
+      <tr data-mat-id="${esc(it.id)}" class="${isSaved ? 'is-row-saved' : ''}">
+        <td><code>${esc(it.item_code)}</code></td>
+        <td><b>${esc(it.item_name)}</b></td>
+        <td>${esc(it.unit)}</td>
+        <td>${esc(it.purchase_unit)}</td>
+        <td><b>${Math.max(1, Number(it.conversion_qty) || 1)}</b> ${esc(it.unit)}</td>
+        <td class="num">${capVal > 0 ? `<b>${capVal}</b> ${esc(it.unit)}` : '<span class="ops-muted">Tak Terbatas</span>'}</td>
+        <td>
+          <div class="ops-inline-actions">
+            <button type="button" class="btn btn-sm btn-secondary mat-edit-btn" data-id="${esc(it.id)}" aria-label="Edit ${esc(it.item_name)}">Edit</button>
+            <button type="button" class="btn btn-sm btn-secondary mat-del-btn" data-id="${esc(it.id)}" aria-label="Hapus ${esc(it.item_name)}">Hapus</button>
+            ${isSaved ? '<span class="pill green mat-saved-pill">✓ Tersimpan</span>' : ''}
+          </div>
+        </td>
+      </tr>
+    `;
+  };
+
+  const buildDeptRowHtml = d => {
+    const isSaved = d.id === lastSavedDeptId;
+    return `
+      <tr data-dept-id="${esc(d.id)}" class="${isSaved ? 'is-row-saved' : ''}">
+        <td><code>${esc(d.dept_code)}</code></td>
+        <td><b>${esc(d.name)}</b></td>
+        <td>
+          <div class="ops-inline-actions">
+            <button type="button" class="btn btn-sm btn-secondary dept-edit-btn" data-id="${esc(d.id)}" aria-label="Edit ${esc(d.name)}">Edit</button>
+            <button type="button" class="btn btn-sm btn-secondary dept-row-del" data-id="${esc(d.id)}" aria-label="Hapus ${esc(d.name)}">Hapus</button>
+            ${isSaved ? '<span class="pill green mat-saved-pill">✓ Tersimpan</span>' : ''}
+          </div>
+        </td>
+      </tr>
+    `;
   };
 
   host.innerHTML = `
@@ -5581,29 +5846,7 @@ export async function renderStationeryMaterialsView(host, ctx) {
                   <th style="width:210px">Aksi</th>
                 </tr>
               </thead>
-              <tbody id="mat-tbody">
-                ${pagedItems.items.length ? pagedItems.items.map(it => {
-                  const isSaved = it.id === lastSavedMatId;
-                  const capVal = Math.max(0, Number(it.warehouse_capacity) || 0);
-                  return `
-                    <tr data-mat-id="${esc(it.id)}" class="${isSaved ? 'is-row-saved' : ''}">
-                      <td><code>${esc(it.item_code)}</code></td>
-                      <td><b>${esc(it.item_name)}</b></td>
-                      <td>${esc(it.unit)}</td>
-                      <td>${esc(it.purchase_unit)}</td>
-                      <td><b>${Math.max(1, Number(it.conversion_qty) || 1)}</b> ${esc(it.unit)}</td>
-                      <td class="num">${capVal > 0 ? `<b>${capVal}</b> ${esc(it.unit)}` : '<span class="ops-muted">Tak Terbatas</span>'}</td>
-                      <td>
-                        <div class="ops-inline-actions">
-                          <button type="button" class="btn btn-sm btn-secondary mat-edit-btn" data-id="${esc(it.id)}" aria-label="Edit ${esc(it.item_name)}">Edit</button>
-                          <button type="button" class="btn btn-sm btn-secondary mat-del-btn" data-id="${esc(it.id)}" aria-label="Hapus ${esc(it.item_name)}">Hapus</button>
-                          ${isSaved ? '<span class="pill green mat-saved-pill">✓ Tersimpan</span>' : ''}
-                        </div>
-                      </td>
-                    </tr>
-                  `;
-                }).join('') : '<tr><td colspan="7" class="empty">Tidak ada material yang cocok dengan pencarian.</td></tr>'}
-              </tbody>
+              <tbody id="mat-tbody"></tbody>
             </table>
           </div>
           <div id="mat-pagination-slot">${buildOpsPaginationHtml(pagedItems)}</div>
@@ -5637,30 +5880,29 @@ export async function renderStationeryMaterialsView(host, ctx) {
                   <th style="width:210px">Aksi</th>
                 </tr>
               </thead>
-              <tbody id="dept-tbody">
-                ${departments.map(d => {
-                  const isSaved = d.id === lastSavedDeptId;
-                  return `
-                    <tr data-dept-id="${esc(d.id)}" class="${isSaved ? 'is-row-saved' : ''}">
-                      <td><code>${esc(d.dept_code)}</code></td>
-                      <td><b>${esc(d.name)}</b></td>
-                      <td>
-                        <div class="ops-inline-actions">
-                          <button type="button" class="btn btn-sm btn-secondary dept-edit-btn" data-id="${esc(d.id)}" aria-label="Edit ${esc(d.name)}">Edit</button>
-                          <button type="button" class="btn btn-sm btn-secondary dept-row-del" data-id="${esc(d.id)}" aria-label="Hapus ${esc(d.name)}">Hapus</button>
-                          ${isSaved ? '<span class="pill green mat-saved-pill">✓ Tersimpan</span>' : ''}
-                        </div>
-                      </td>
-                    </tr>
-                  `;
-                }).join('')}
-              </tbody>
+              <tbody id="dept-tbody"></tbody>
             </table>
           </div>
         </div>
       `}
     </div>
   `;
+
+  if (activeTab === 'materials') {
+    renderChunkedRows(
+      host.querySelector('#mat-tbody'),
+      pagedItems.items,
+      buildMatRowHtml,
+      { initialCount: 25, chunkSize: 40, emptyHtml: '<tr><td colspan="7" class="empty">Tidak ada material yang cocok dengan pencarian.</td></tr>' }
+    );
+  } else {
+    renderChunkedRows(
+      host.querySelector('#dept-tbody'),
+      departments,
+      buildDeptRowHtml,
+      { initialCount: 25, chunkSize: 40, emptyHtml: '<tr><td colspan="3" class="empty">Belum ada departemen terdaftar.</td></tr>' }
+    );
+  }
 
   const paintMaterialRowsOnly = () => {
     const q = (host.dataset.matSearch || '').trim().toLowerCase();
@@ -5673,27 +5915,11 @@ export async function renderStationeryMaterialsView(host, ctx) {
     const nextPaged = paginateRows(nextFiltered, curPage, curSize);
     const tbody = host.querySelector('#mat-tbody');
     if (tbody) {
-      tbody.innerHTML = nextPaged.items.length ? nextPaged.items.map(it => {
-        const isSaved = it.id === lastSavedMatId;
-        const capVal = Math.max(0, Number(it.warehouse_capacity) || 0);
-        return `
-          <tr data-mat-id="${esc(it.id)}" class="${isSaved ? 'is-row-saved' : ''}">
-            <td><code>${esc(it.item_code)}</code></td>
-            <td><b>${esc(it.item_name)}</b></td>
-            <td>${esc(it.unit)}</td>
-            <td>${esc(it.purchase_unit)}</td>
-            <td><b>${Math.max(1, Number(it.conversion_qty) || 1)}</b> ${esc(it.unit)}</td>
-            <td class="num">${capVal > 0 ? `<b>${capVal}</b> ${esc(it.unit)}` : '<span class="ops-muted">Tak Terbatas</span>'}</td>
-            <td>
-              <div class="ops-inline-actions">
-                <button type="button" class="btn btn-sm btn-secondary mat-edit-btn" data-id="${esc(it.id)}" aria-label="Edit ${esc(it.item_name)}">Edit</button>
-                <button type="button" class="btn btn-sm btn-secondary mat-del-btn" data-id="${esc(it.id)}" aria-label="Hapus ${esc(it.item_name)}">Hapus</button>
-                ${isSaved ? '<span class="pill green mat-saved-pill">✓ Tersimpan</span>' : ''}
-              </div>
-            </td>
-          </tr>
-        `;
-      }).join('') : '<tr><td colspan="7" class="empty">Tidak ada material yang cocok dengan pencarian.</td></tr>';
+      renderChunkedRows(tbody, nextPaged.items, buildMatRowHtml, {
+        initialCount: 25,
+        chunkSize: 40,
+        emptyHtml: '<tr><td colspan="7" class="empty">Tidak ada material yang cocok dengan pencarian.</td></tr>'
+      });
     }
     const pagerEl = host.querySelector('#mat-pagination-slot');
     if (pagerEl) {
@@ -5801,7 +6027,7 @@ export async function renderStationeryMaterialsView(host, ctx) {
         const nextMeta = extractMaterialMetaMap(state.stationeryItems);
         saveStoredMaterialMeta(nextMeta);
         await savePortalSettingsBatch(ctx.supabase, [{ key: STATIONERY_MATERIAL_META_KEY, value: nextMeta }]);
-        invalidateOpsStateCache();
+        syncOpsStateCache(state, ctx);
       }
       await renderStationeryMaterialsView(host, ctx);
       showInlineBanner(host, `Material "${rawCode} — ${rawName}" berhasil ditambahkan.`, 'ok');
@@ -6101,7 +6327,7 @@ export async function renderStationeryMaterialsView(host, ctx) {
           }
           const { error: metaErr } = await savePortalSettingsBatch(ctx.supabase, settingsBatch);
           if (metaErr) throw metaErr;
-          invalidateOpsStateCache();
+          syncOpsStateCache(state, ctx);
         }
 
         if (host.dataset.matSavedId === item.id) {
@@ -6317,22 +6543,31 @@ export async function renderVehicleReportsView(host, ctx) {
                 <th>Kegiatan</th>
               </tr>
             </thead>
-            <tbody>
-              ${schedules.length ? schedules.map(s => `
-                <tr>
-                  <td class="nowrap" data-sort-value="${esc(s.work_date || '')}"><b>${esc(s.work_date)}</b></td>
-                  <td><span class="pill">${esc(String(s.section || 'Support').toUpperCase())}</span></td>
-                  <td><b>${esc(s.driver_name)}</b> <small><code>${esc(s.employee_no)}</code></small></td>
-                  <td>${esc(s.vehicle_no || s.notes || '-')}</td>
-                  <td>${esc(s.destination || normalizeScheduleActivities(s).map(a => a.activity).filter(Boolean).join(' + ') || '-')}</td>
-                </tr>
-              `).join('') : '<tr><td colspan="5" class="empty">Belum ada data perjalanan kendaraan tercatat.</td></tr>'}
-            </tbody>
+            <tbody id="ops-veh-tbody"></tbody>
           </table>
         </div>
       </div>
     </div>
   `;
+
+  renderChunkedRows(
+    host.querySelector('#ops-veh-tbody'),
+    schedules,
+    s => `
+      <tr>
+        <td class="nowrap" data-sort-value="${esc(s.work_date || '')}"><b>${esc(s.work_date)}</b></td>
+        <td><span class="pill">${esc(String(s.section || 'Support').toUpperCase())}</span></td>
+        <td><b>${esc(s.driver_name)}</b> <small><code>${esc(s.employee_no)}</code></small></td>
+        <td>${esc(s.vehicle_no || s.notes || '-')}</td>
+        <td>${esc(s.destination || normalizeScheduleActivities(s).map(a => a.activity).filter(Boolean).join(' + ') || '-')}</td>
+      </tr>
+    `,
+    {
+      initialCount: 25,
+      chunkSize: 35,
+      emptyHtml: '<tr><td colspan="5" class="empty">Belum ada data perjalanan kendaraan tercatat.</td></tr>'
+    }
+  );
 
   host.querySelector('#ops-veh-xlsx')?.addEventListener('click', async () => {
     const aoa = [

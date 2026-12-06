@@ -2,7 +2,8 @@
 // Time Check Sheet, Audit, and Cetak-Lamaran-style Standalone Print Window
 import {
   formatAppError,
-  savePortalSettingsBatch
+  savePortalSettingsBatch,
+  renderChunkedRows
 } from './common.js?v=20261124-hrga-workspace-22';
 import {
   CHECKSHEET_TIME_SLOTS,
@@ -901,6 +902,7 @@ export async function renderDriverReportsView(host, ctx, helpers) {
     loadOpsState,
     saveDemoOpsState,
     invalidateOpsStateCache,
+    syncOpsStateCache,
     getAllKnownEmployees,
     showInlineBanner,
     exportSheetXlsx,
@@ -971,7 +973,7 @@ export async function renderDriverReportsView(host, ctx, helpers) {
                 <th class="num">BPJS (${isP2 ? 'Aktif' : 'Non BPJS'})</th>
               </tr>
             </thead>
-            <tbody>
+            <tbody id="drv-adj-tbody">
               ${eligibleDrivers.map(d => {
                 const adj = periodAdj[d.employee_no] || {};
                 const bySec = adj.bySection || {};
@@ -1017,29 +1019,29 @@ export async function renderDriverReportsView(host, ctx, helpers) {
               <th>Departemen</th>
             </tr>
           </thead>
-          <tbody>
-            ${payroll.reconciliation.rows.length ? payroll.reconciliation.rows.map(r => {
-              const splitText = Object.values(r.bySection)
-                .filter(s => s.presentDays > 0 || s.overtimeHours > 0)
-                .map(s => `${s.code}: ${s.presentDays.toFixed(1)}h / OT ${s.overtimeHours}j`)
-                .join(' · ');
-              const dayPayTotal = r.metrics.normalPay + r.metrics.overtimePay + (r.metrics.ekstraMealPay || 0);
-              return `
-                <tr>
-                  <td class="nowrap" data-sort-value="${esc(r.work_date)}"><b>${esc(r.work_date)}</b>${r.isOvernight ? ' <span class="pill gold">Lewat Hari</span>' : ''}</td>
-                  <td class="nowrap"><b>${esc(r.driver_name)}</b></td>
-                  <td class="nowrap">${esc(r.effectiveIn || '-')} – ${esc(r.effectiveOut || '-')}</td>
-                  <td class="num">${fmtFixed1(r.metrics.presentDays)}</td>
-                  <td class="num">${fmtFixed1(r.metrics.overtimeHours)}</td>
-                  <td class="num nowrap">Rp ${(r.metrics.ekstraMealPay || 0).toLocaleString('id-ID')}</td>
-                  <td class="num nowrap"><b>Rp ${dayPayTotal.toLocaleString('id-ID')}</b></td>
-                  <td>${esc(splitText || '-')}</td>
-                </tr>
-              `;
-            }).join('') : '<tr><td colspan="8" class="empty">Belum ada aktivitas driver pada periode ini.</td></tr>'}
-          </tbody>
+          <tbody id="drv-audit-tbody"></tbody>
         </table>
       </div>
+    `;
+  };
+
+  const renderAuditRowHtml = r => {
+    const splitText = Object.values(r.bySection)
+      .filter(s => s.presentDays > 0 || s.overtimeHours > 0)
+      .map(s => `${s.code}: ${s.presentDays.toFixed(1)}h / OT ${s.overtimeHours}j`)
+      .join(' · ');
+    const dayPayTotal = r.metrics.normalPay + r.metrics.overtimePay + (r.metrics.ekstraMealPay || 0);
+    return `
+      <tr>
+        <td class="nowrap" data-sort-value="${esc(r.work_date)}"><b>${esc(r.work_date)}</b>${r.isOvernight ? ' <span class="pill gold">Lewat Hari</span>' : ''}</td>
+        <td class="nowrap"><b>${esc(r.driver_name)}</b></td>
+        <td class="nowrap">${esc(r.effectiveIn || '-')} – ${esc(r.effectiveOut || '-')}</td>
+        <td class="num">${fmtFixed1(r.metrics.presentDays)}</td>
+        <td class="num">${fmtFixed1(r.metrics.overtimeHours)}</td>
+        <td class="num nowrap">Rp ${(r.metrics.ekstraMealPay || 0).toLocaleString('id-ID')}</td>
+        <td class="num nowrap"><b>Rp ${dayPayTotal.toLocaleString('id-ID')}</b></td>
+        <td>${esc(splitText || '-')}</td>
+      </tr>
     `;
   };
 
@@ -1117,6 +1119,19 @@ export async function renderDriverReportsView(host, ctx, helpers) {
       `}
     </div>
   `;
+
+  if (activeCard === 'upah' && activeUpahTab === 'audit') {
+    renderChunkedRows(
+      host.querySelector('#drv-audit-tbody'),
+      payroll.reconciliation.rows,
+      renderAuditRowHtml,
+      {
+        initialCount: 25,
+        chunkSize: 35,
+        emptyHtml: '<tr><td colspan="8" class="empty">Belum ada aktivitas driver pada periode ini.</td></tr>'
+      }
+    );
+  }
 
   host.querySelector('#drv-rep-month')?.addEventListener('change', e => {
     host.dataset.drvRepMonth = e.target.value || getLocalCurrentMonthKey();
@@ -1231,7 +1246,8 @@ export async function renderDriverReportsView(host, ctx, helpers) {
         showInlineBanner(host, `Gagal menyimpan penyesuaian kurang gaji: ${formatAppError(error, 'Periksa izin akses Supabase')}`, 'error');
         return;
       }
-      invalidateOpsStateCache();
+      if (typeof syncOpsStateCache === 'function') syncOpsStateCache(state, ctx);
+      else invalidateOpsStateCache();
     }
     await renderDriverReportsView(host, ctx, helpers);
     showInlineBanner(host, `Penyesuaian Kekurangan Gaji Periode Lalu & BPJS periode ${win.periodKey} berhasil disimpan.`, 'ok');

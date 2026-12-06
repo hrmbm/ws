@@ -1,6 +1,6 @@
 import { supabase, isConfigured } from './supabase.js?v=20261124-hrga-workspace-22';
 import { SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, TEMPLATE_URL, DEFAULT_MASTER_REVISION } from './config.js?v=20261124-hrga-workspace-22';
-import { $, $$, esc, idDate, formatAppError, savePortalSettingsBatch, parseSortableDateMs } from './common.js?v=20261124-hrga-workspace-22';
+import { $, $$, esc, idDate, formatAppError, savePortalSettingsBatch, parseSortableDateMs, renderChunkedRows } from './common.js?v=20261124-hrga-workspace-22';
 import { computeDisc } from './disc-engine.js?v=20261124-hrga-workspace-22';
 import {
   cacheGet,
@@ -271,6 +271,7 @@ let cvScreenings = [];
 let portalUsers = [];
 let contractSettings = readSavedContractSettings();
 let contractHistory = [];
+let contractWorkspaceLoaded = false;
 let contractTablesMissing = false;
 let interviewsTableMissing = false;
 let invitedTableMissing = false;
@@ -782,6 +783,7 @@ function say(message) {
 function invalidateDataCache() {
   lastDataFetchedAt = 0;
   workspaceIndexesCache = null;
+  contractWorkspaceLoaded = false;
   cacheDelete('workspace_snapshot').catch(() => {});
 }
 
@@ -962,32 +964,42 @@ function candidateBrandBadgeHtml(record) {
     : '';
 }
 
+function applicantRowHtml(applicant, action = 'print', idx = getWorkspaceIndexes()) {
+  const employee = getEmployeeForApplicant(applicant);
+  const disc = getDiscForApplicant(applicant);
+  const progress = deriveCandidateProgress(applicant, getInterviewsForApplicant(applicant.id, applicant), employee, null, { applicants, indexes: idx, sharedDisc: disc });
+  let graph = '<span class="status-pill gray">No graph yet</span>';
+  let personality = '—';
+  if (disc?.answers) {
+    const result = getMemoizedDiscResult(disc, computeDisc);
+    if (result) {
+      const natural = result.pola[2];
+      graph = discGraphSvg(result);
+      personality = `<b>${esc(natural.title)}</b><small class="table-subline">${esc(natural.nama)} · Dominant ${esc(result.hurufDominan)}</small>`;
+    } else {
+      graph = '<span class="status-pill gray">Check result</span>';
+      personality = 'Needs review';
+    }
+  }
+  const fullName = applicant.full_name || '';
+  const posText = applicant.position || '—';
+  const nameHtml = fullName.length > 34
+    ? `<b class="cell-clamp-2" title="${esc(fullName)}">${esc(fullName)}</b>`
+    : `<b>${esc(fullName)}</b>`;
+  const posHtml = posText !== '—' && posText.length > 34
+    ? `<div class="cell-clamp-2" title="${esc(posText)}">${esc(posText)}</div>`
+    : esc(posText);
+  return `<tr><td>${nameHtml}<small class="table-subline">${esc(applicant.nik)}${candidateBrandBadgeHtml(applicant)}</small></td>
+    <td>${posHtml}</td><td>${fmtAge(applicant)}</td>
+    <td><span class="status-pill ${progress.tone}">${esc(progress.label)}</span></td>
+    ${action === 'both' ? `<td>${graph}</td><td>${personality}</td>` : ''}
+    <td><div class="row-actions"><button class="icon-btn" data-print="${esc(applicant.id)}">Print</button></div></td></tr>`;
+}
+
 function applicantRows(rows, action = 'print') {
   if (!rows.length) return emptyRow(action === 'both' ? 7 : 5);
   const idx = getWorkspaceIndexes();
-  return rows.map(applicant => {
-    const employee = getEmployeeForApplicant(applicant);
-    const disc = getDiscForApplicant(applicant);
-    const progress = deriveCandidateProgress(applicant, getInterviewsForApplicant(applicant.id, applicant), employee, null, { applicants, indexes: idx, sharedDisc: disc });
-    let graph = '<span class="status-pill gray">No graph yet</span>';
-    let personality = '—';
-    if (disc?.answers) {
-      const result = getMemoizedDiscResult(disc, computeDisc);
-      if (result) {
-        const natural = result.pola[2];
-        graph = discGraphSvg(result);
-        personality = `<b>${esc(natural.title)}</b><small class="table-subline">${esc(natural.nama)} · Dominant ${esc(result.hurufDominan)}</small>`;
-      } else {
-        graph = '<span class="status-pill gray">Check result</span>';
-        personality = 'Needs review';
-      }
-    }
-    return `<tr><td><b class="cell-clamp-2" title="${esc(applicant.full_name)}">${esc(applicant.full_name)}</b><small class="table-subline">${esc(applicant.nik)}${candidateBrandBadgeHtml(applicant)}</small></td>
-      <td><div class="cell-clamp-2" title="${esc(applicant.position || '—')}">${esc(applicant.position || '—')}</div></td><td>${fmtAge(applicant)}</td>
-      <td><span class="status-pill ${progress.tone}">${esc(progress.label)}</span></td>
-      ${action === 'both' ? `<td>${graph}</td><td>${personality}</td>` : ''}
-      <td><div class="row-actions"><button class="icon-btn" data-print="${esc(applicant.id)}">Print</button></div></td></tr>`;
-  }).join('');
+  return rows.map(applicant => applicantRowHtml(applicant, action, idx)).join('');
 }
 
 function bindSearch(selector, rerender, delay = 180) {
@@ -1862,9 +1874,9 @@ function renderStage1() {
     const qaAnswers = extractLeadQaAnswers(row, {
       vacancies: activeVacancies,
       applySchema: recruitApplySchema,
-      scoringConfig: recruitScoringConfig
+      scoringConfig: recruitScoringConfig,
+      scoring: scoreDisplay.scoring
     });
-    const qaSearchText = qaAnswers.map(q => `${q.question} ${q.answer}`).join(' ');
     return {
       row,
       unified,
@@ -1872,7 +1884,7 @@ function renderStage1() {
       location: quickLoc,
       tempatTinggal,
       qaAnswers,
-      searchText: `${row.full_name} ${row.position} ${row.source || ''} ${row.whatsapp} ${tempatTinggal} ${scoreDisplay.searchText} ${unified.label} ${resolveCandidateBrandKey(row)} ${qaSearchText}`.toLowerCase()
+      _search: null
     };
   });
 
@@ -1937,47 +1949,63 @@ function renderStage1() {
   renderActiveCard();
 }
 
+function getStage1EntrySearchText(entry) {
+  if (entry._search !== null) return entry._search;
+  const { row, scoreDisplay, tempatTinggal, unified, qaAnswers } = entry;
+  const qaSearchText = (qaAnswers || []).map(q => `${q.question} ${q.answer}`).join(' ');
+  entry._search = `${row.full_name} ${row.position} ${row.source || ''} ${row.whatsapp} ${tempatTinggal} ${scoreDisplay.searchText} ${unified.label} ${resolveCandidateBrandKey(row)} ${qaSearchText}`.toLowerCase();
+  return entry._search;
+}
+
 function renderStage1RecordCard(host, entries, activeVacancies) {
-  const maxQCount = Math.min(
-    15,
-    Math.max(3, ...entries.map(e => (Array.isArray(e.qaAnswers) ? e.qaAnswers.length : 0)))
-  );
+  let maxQaFound = 3;
+  for (let i = 0; i < entries.length; i++) {
+    const len = Array.isArray(entries[i].qaAnswers) ? entries[i].qaAnswers.length : 0;
+    if (len > maxQaFound) maxQaFound = len;
+  }
+  const maxQCount = Math.min(15, maxQaFound);
   const totalCols = 8 + maxQCount;
 
-  const renderLeadRows = list => {
-    if (!list.length) return emptyRow(totalCols, 'No lead records yet');
-    return list.map(({ row, unified, scoreDisplay, tempatTinggal, qaAnswers }) => {
-      const waHref = buildCandidateWhatsAppHref(row.whatsapp);
-      const qCells = Array.from({ length: maxQCount }, (_, idx) => {
-        const qa = qaAnswers?.[idx];
-        if (!qa) return '<td>—</td>';
-        return `<td class="col-wide-cell col-qa-cell" title="${esc(`${qa.question}: ${qa.answer}`)}"><small class="table-subline qa-question-line">${esc(qa.question)}</small><div class="qa-answer-line">${esc(qa.answer)}</div></td>`;
-      }).join('');
-      return `<tr data-stage1-row="${esc(row.id)}" class="emp-row-clickable">
-        <td><b>${esc(row.full_name)}</b>${candidateBrandBadgeHtml(row)}${row.whatsapp ? `<small class="table-subline">${esc(row.whatsapp)}</small>` : ''}</td>
-        <td>${esc(row.position || '-')}</td>
-        <td>${esc(row.source || '-')}</td>
-        <td data-stage1-score="${esc(row.id)}">${scoreDisplay.html}</td>
-        <td><div class="row-actions">
-          ${waHref
-            ? `<a href="${esc(waHref)}" target="_blank" rel="noopener noreferrer" class="icon-btn" data-stage1-wa="${esc(row.id)}">WhatsApp</a>`
-            : `<button type="button" class="icon-btn" data-stage1-wa="${esc(row.id)}" disabled>WhatsApp</button>`}
-          <button type="button" class="icon-btn" data-stage1-edit="${esc(row.id)}">Edit</button>
-          <button type="button" class="icon-btn danger" data-stage1-delete="${esc(row.id)}">Delete</button>
-        </div></td>
-        <td>${row.cv_path ? `<button class="icon-btn" data-stage1-cv="${esc(row.id)}">Open CV</button>` : '-'}</td>
-        <td data-stage1-status="${esc(row.id)}"><span class="status-pill ${unified.tone}">${esc(unified.label)}</span></td>
-        <td><div class="cell-clamp-2" title="${esc(tempatTinggal || '-')}">${esc(tempatTinggal || '-')}</div></td>
-        ${qCells}
-      </tr>`;
-    }).join('');
+  const renderLeadRow = ({ row, unified, scoreDisplay, tempatTinggal, qaAnswers }) => {
+    const waHref = buildCandidateWhatsAppHref(row.whatsapp);
+    let qCells = '';
+    for (let idx = 0; idx < maxQCount; idx++) {
+      const qa = qaAnswers?.[idx];
+      if (!qa) {
+        qCells += '<td>—</td>';
+      } else {
+        qCells += `<td class="col-wide-cell col-qa-cell" title="${esc(`${qa.question}: ${qa.answer}`)}"><small class="table-subline qa-question-line">${esc(qa.question)}</small><div class="qa-answer-line">${esc(qa.answer)}</div></td>`;
+      }
+    }
+    const locVal = tempatTinggal || '-';
+    const locHtml = locVal !== '-' && (locVal.length > 36 || locVal.includes('\n'))
+      ? `<div class="cell-clamp-2" title="${esc(locVal)}">${esc(locVal)}</div>`
+      : esc(locVal);
+    return `<tr data-stage1-row="${esc(row.id)}" class="emp-row-clickable">
+      <td><b>${esc(row.full_name)}</b>${candidateBrandBadgeHtml(row)}${row.whatsapp ? `<small class="table-subline">${esc(row.whatsapp)}</small>` : ''}</td>
+      <td>${esc(row.position || '-')}</td>
+      <td>${esc(row.source || '-')}</td>
+      <td data-stage1-score="${esc(row.id)}">${scoreDisplay.html}</td>
+      <td><div class="row-actions">
+        ${waHref
+          ? `<a href="${esc(waHref)}" target="_blank" rel="noopener noreferrer" class="icon-btn" data-stage1-wa="${esc(row.id)}">WhatsApp</a>`
+          : `<button type="button" class="icon-btn" data-stage1-wa="${esc(row.id)}" disabled>WhatsApp</button>`}
+        <button type="button" class="icon-btn" data-stage1-edit="${esc(row.id)}">Edit</button>
+        <button type="button" class="icon-btn danger" data-stage1-delete="${esc(row.id)}">Delete</button>
+      </div></td>
+      <td>${row.cv_path ? `<button class="icon-btn" data-stage1-cv="${esc(row.id)}">Open CV</button>` : '-'}</td>
+      <td data-stage1-status="${esc(row.id)}"><span class="status-pill ${unified.tone}">${esc(unified.label)}</span></td>
+      <td>${locHtml}</td>
+      ${qCells}
+    </tr>`;
   };
 
   let currentQuery = '';
   let currentPage = 1;
   let currentPageSize = 'all';
 
-  const qHeadersHtml = Array.from({ length: maxQCount }, (_, i) => `<th>Q${i + 1}</th>`).join('');
+  let qHeadersHtml = '';
+  for (let i = 0; i < maxQCount; i++) qHeadersHtml += `<th>Q${i + 1}</th>`;
   host.innerHTML = `<section class="panel table-panel">${tableToolbar('Search name / position / source / tempat tinggal / status…', 'Lead Register')}
     <div class="table-wrap recruitment-data-scroll"><table class="data-table recruitment-wide-table">
       <thead><tr><th>APPLICANT NAME</th><th>POSITION</th><th>SOURCE</th><th>SCORE</th><th>ACTION</th><th>CV</th><th>STATUS</th><th>TEMPAT TINGGAL</th>${qHeadersHtml}</tr></thead>
@@ -1985,10 +2013,14 @@ function renderStage1RecordCard(host, entries, activeVacancies) {
     </table></div><div id="stage1-pager"></div></section>`;
 
   const paint = () => {
-    const filtered = currentQuery ? entries.filter(e => e.searchText.includes(currentQuery)) : entries;
+    const filtered = currentQuery ? entries.filter(e => getStage1EntrySearchText(e).includes(currentQuery)) : entries;
     const paged = paginateRows(filtered, currentPage, currentPageSize);
     currentPage = paged.page;
-    $('#stage1-rows').innerHTML = renderLeadRows(paged.items);
+    renderChunkedRows($('#stage1-rows'), paged.items, renderLeadRow, {
+      initialCount: 22,
+      chunkSize: 28,
+      emptyHtml: emptyRow(totalCols, 'No lead records yet')
+    });
     renderPaginationFooter($('#stage1-pager'), paged, (nextPage, nextSize) => {
       currentPage = nextPage;
       currentPageSize = nextSize;
@@ -2825,20 +2857,35 @@ function stage2CellClass(key) {
   return '';
 }
 
-function stage2RowHtml(row, keys, idx = getWorkspaceIndexes()) {
+function stage2RowHtml(row, keys, idx = getWorkspaceIndexes(), keyClasses = null) {
   const data = row.application_data || {};
   const pos = row.position || data.posisi || '—';
   const progress = deriveCandidateProgress(row, getInterviewsForApplicant(row.id, row), getEmployeeForApplicant(row), null, { applicants, indexes: idx });
-  return `<tr><td><b class="cell-clamp-2" title="${esc(row.full_name)}">${esc(row.full_name)}</b><small class="table-subline">${esc(row.nik)}${candidateBrandBadgeHtml(row)}</small></td>
-    <td><div class="cell-clamp-2" title="${esc(pos)}">${esc(pos)}</div></td>
-    ${keys.map(key => {
-      const rawVal = key === 'alamat_jalan'
-        ? stripAddressTypePrefix(data.alamat_jalan, data.alamat_tipe)
-        : data[key];
-      const val = displayApplicationValue(rawVal);
-      const cls = stage2CellClass(key);
-      return `<td${cls ? ` class="${cls}"` : ''}><div class="cell-clamp-2" title="${esc(val)}">${esc(val)}</div></td>`;
-    }).join('')}
+  const fullName = row.full_name || '';
+  const nameHtml = fullName.length > 34
+    ? `<b class="cell-clamp-2" title="${esc(fullName)}">${esc(fullName)}</b>`
+    : `<b>${esc(fullName)}</b>`;
+  const posHtml = pos !== '—' && (pos.length > 34 || pos.includes('\n'))
+    ? `<div class="cell-clamp-2" title="${esc(pos)}">${esc(pos)}</div>`
+    : esc(pos);
+  let dynCells = '';
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const rawVal = key === 'alamat_jalan'
+      ? stripAddressTypePrefix(data.alamat_jalan, data.alamat_tipe)
+      : data[key];
+    const val = displayApplicationValue(rawVal);
+    const cls = keyClasses ? keyClasses[i] : stage2CellClass(key);
+    const clsAttr = cls ? ` class="${cls}"` : '';
+    if (val === '—' || (val.length <= 34 && !val.includes('\n'))) {
+      dynCells += `<td${clsAttr}>${esc(val)}</td>`;
+    } else {
+      dynCells += `<td${clsAttr}><div class="cell-clamp-2" title="${esc(val)}">${esc(val)}</div></td>`;
+    }
+  }
+  return `<tr><td>${nameHtml}<small class="table-subline">${esc(row.nik)}${candidateBrandBadgeHtml(row)}</small></td>
+    <td>${posHtml}</td>
+    ${dynCells}
     <td>${row.ktp_path ? `<button class="icon-btn" data-stage2-ktp="${esc(row.id)}">Open ID Card</button>` : '—'}</td>
     <td>${row.cv_path ? `<button class="icon-btn" data-stage2-cv="${esc(row.id)}">Open CV</button>` : '—'}</td>
     <td><span class="status-pill ${progress.tone}">${esc(progress.label)}</span></td>
@@ -3148,20 +3195,24 @@ function bindStage2CandidateActions() {
   });
 }
 
+function getStage2SearchText(item) {
+  if (item._search !== null) return item._search;
+  const row = item.row;
+  item._search = `${row.full_name || ''} ${row.nik || ''} ${row.position || ''} ${resolveCandidateBrandKey(row)} ${Object.entries(row.application_data || {}).filter(([k]) => k !== 'alamat_tipe').map(([k, v]) => (k === 'alamat_jalan' ? stripAddressTypePrefix(v, row.application_data?.alamat_tipe) : v)).join(' ')}`.toLowerCase();
+  return item._search;
+}
+
 function renderStage2() {
   const idx = getWorkspaceIndexes();
   const allRows = applicants.filter(row => row.stage !== 'stage1_pending');
   const keys = stage2FieldKeys(allRows);
-  const indexedRows = allRows.map(row => ({
-    row,
-    searchText: `${row.full_name || ''} ${row.nik || ''} ${row.position || ''} ${resolveCandidateBrandKey(row)} ${Object.entries(row.application_data || {}).filter(([k]) => k !== 'alamat_tipe').map(([k, v]) => (k === 'alamat_jalan' ? stripAddressTypePrefix(v, row.application_data?.alamat_tipe) : v)).join(' ')}`.toLowerCase()
-  }));
-  const renderRows = rows => rows.length ? rows.map(row => stage2RowHtml(row, keys, idx)).join('') : emptyRow(6 + keys.length, 'No candidate forms');
+  const keyClasses = keys.map(stage2CellClass);
+  const indexedRows = allRows.map(row => ({ row, _search: null }));
   const headerCells = [
     '<th>APPLICANT</th>',
     '<th>POSITION</th>',
-    ...keys.map(key => {
-      const cls = stage2CellClass(key);
+    ...keys.map((key, i) => {
+      const cls = keyClasses[i];
       return `<th${cls ? ` class="${cls}"` : ''}>${esc(applicationFieldLabel(key).toUpperCase())}</th>`;
     }),
     '<th>ID CARD</th>', '<th>CV</th>', '<th>STATUS</th>', '<th>ACTIONS</th>'
@@ -3177,11 +3228,15 @@ function renderStage2() {
 
   const paint = () => {
     const filtered = currentQuery
-      ? indexedRows.filter(item => item.searchText.includes(currentQuery)).map(item => item.row)
+      ? indexedRows.filter(item => getStage2SearchText(item).includes(currentQuery)).map(item => item.row)
       : allRows;
     const paged = paginateRows(filtered, currentPage, currentPageSize);
     currentPage = paged.page;
-    $('#candidate-rows').innerHTML = renderRows(paged.items);
+    renderChunkedRows($('#candidate-rows'), paged.items, row => stage2RowHtml(row, keys, idx, keyClasses), {
+      initialCount: 16,
+      chunkSize: 16,
+      emptyHtml: emptyRow(6 + keys.length, 'No candidate forms')
+    });
     renderPaginationFooter($('#stage2-pager'), paged, (nextPage, nextSize) => {
       currentPage = nextPage;
       currentPageSize = nextSize;
@@ -3199,11 +3254,16 @@ function renderStage2() {
 }
 
 function renderStage3() {
+  const idx = getWorkspaceIndexes();
   const rows = applicants.filter(row => getDiscForApplicant(row) || row.stage === 'disc_completed' || row.stage === 'hired');
-  const indexedRows = rows.map(row => ({
-    row,
-    searchText: `${row.full_name || ''} ${row.nik || ''} ${row.position || ''} ${resolveCandidateBrandKey(row)}`.toLowerCase()
-  }));
+  const indexedRows = rows.map(row => ({ row, _search: null }));
+  const getStage3Search = item => {
+    if (item._search === null) {
+      const r = item.row;
+      item._search = `${r.full_name || ''} ${r.nik || ''} ${r.position || ''} ${resolveCandidateBrandKey(r)}`.toLowerCase();
+    }
+    return item._search;
+  };
   content.innerHTML = header('DISC Assessment', '') +
     `<section class="panel table-panel">${tableToolbar('Search candidates…', 'DISC Assessment')}<div class="table-wrap recruitment-data-scroll"><table class="data-table recruitment-wide-table disc-assessment-table">
       <thead><tr><th>APPLICANT / NIK</th><th>POSITION</th><th>AGE</th><th>STATUS</th><th>DISC GRAPHS (G1 · G2 · G3)</th><th>PERSONALITY / NATURAL PATTERN</th><th>ACTIONS</th></tr></thead>
@@ -3215,11 +3275,15 @@ function renderStage3() {
 
   const paint = () => {
     const filtered = currentQuery
-      ? indexedRows.filter(item => item.searchText.includes(currentQuery)).map(item => item.row)
+      ? indexedRows.filter(item => getStage3Search(item).includes(currentQuery)).map(item => item.row)
       : rows;
     const paged = paginateRows(filtered, currentPage, currentPageSize);
     currentPage = paged.page;
-    $('#candidate-rows').innerHTML = applicantRows(paged.items, 'both');
+    renderChunkedRows($('#candidate-rows'), paged.items, row => applicantRowHtml(row, 'both', idx), {
+      initialCount: 16,
+      chunkSize: 16,
+      emptyHtml: emptyRow(7)
+    });
     renderPaginationFooter($('#stage3-pager'), paged, (nextPage, nextSize) => {
       currentPage = nextPage;
       currentPageSize = nextSize;
@@ -3261,10 +3325,15 @@ function renderInvitedView() {
     indexes: getWorkspaceIndexes(),
     dismissedKeys: dismissedInvitedKeys
   });
-  const indexedInviteRows = allRows.map(r => ({
-    row: r,
-    searchText: `${r.inviteDate} ${r.candidateName} ${r.appliedPosition} ${r.source} ${r.status} ${r.notes}`.toLowerCase()
-  }));
+  const inviteRowByKey = new Map(allRows.map(r => [r.rowKey, r]));
+  const indexedInviteRows = allRows.map(r => ({ row: r, _search: null }));
+  const getInviteSearch = item => {
+    if (item._search === null) {
+      const r = item.row;
+      item._search = `${r.inviteDate} ${r.candidateName} ${r.appliedPosition} ${r.source} ${r.status} ${r.notes}`.toLowerCase();
+    }
+    return item._search;
+  };
   let screeningSummary = aggregateCvScreeningBySource(cvScreenings, cvScreeningDateRange);
   const linkedApplicantIds = new Set(invitedCandidates.map(i => i.linked_applicant_id).filter(Boolean));
 
@@ -3272,12 +3341,7 @@ function renderInvitedView() {
     ? `<div class="upload-preview-box" style="margin-bottom:14px;border-color:#fca5a5;background:#fef2f2;color:#991b1b">Supabase tables <code>invited_candidates</code> / <code>cv_screenings</code> are not created yet. Run <code>database/migrations/20261121_hrga_workspace_v3.sql</code> and <code>v4</code> in Supabase SQL Editor.</div>`
     : '';
 
-  const renderInviteRows = rows => rows.length
-    ? rows.map(invitedCandidateRowHtml).join('')
-    : emptyRow(6, 'No invited candidates recorded yet');
-
-  const renderScreeningRows = items => items.length
-    ? items.map(item => `<tr>
+  const screeningRowHtml = item => `<tr>
         <td style="white-space:nowrap" data-sort-value="${esc(item.screeningDate || '')}">${item.screeningDate ? `<span class="interview-date-meta">${esc(formatDmyDash(item.screeningDate))}</span>` : '-'}</td>
         <td><b>${esc(item.position || '-')}</b></td>
         <td><b>${esc(item.source)}</b>${item.notes ? `<small class="table-subline">${esc(item.notes)}</small>` : ''}</td>
@@ -3286,10 +3350,11 @@ function renderInvitedView() {
           <button type="button" class="icon-btn" data-scr-edit="${esc(item.rowKey)}">Edit</button>
           ${item.id ? `<button type="button" class="icon-btn danger" data-scr-delete="${esc(item.id)}">Delete</button>` : ''}
         </div></td>
-      </tr>`).join('')
-    : emptyRow(5, (cvScreeningDateRange.startDate || cvScreeningDateRange.endDate)
-      ? 'No CV screening counts in this date range'
-      : 'No CV screening counts added yet');
+      </tr>`;
+
+  const emptyScreeningMsg = () => (cvScreeningDateRange.startDate || cvScreeningDateRange.endDate)
+    ? 'No CV screening counts in this date range'
+    : 'No CV screening counts added yet';
 
   const hasScrRange = Boolean(cvScreeningDateRange.startDate || cvScreeningDateRange.endDate);
 
@@ -3325,7 +3390,7 @@ function renderInvitedView() {
         <div class="table-wrap">
           <table class="data-table">
             <thead><tr><th>DATE</th><th>POSITION</th><th>SOURCE</th><th>SCREENING COUNT</th><th>ACTIONS</th></tr></thead>
-            <tbody id="screening-rows">${renderScreeningRows(screeningSummary.items)}</tbody>
+            <tbody id="screening-rows"></tbody>
           </table>
         </div>
       </section>
@@ -3407,14 +3472,21 @@ function renderInvitedView() {
     });
   };
 
-  const bindInviteRowActions = currentRows => {
-    $$('[data-inv-edit]').forEach(btn => btn.addEventListener('click', () => {
-      const target = currentRows.find(r => r.rowKey === btn.dataset.invEdit);
-      if (target) openInviteEditor(target);
-    }));
-    $$('[data-inv-delete]').forEach(btn => btn.addEventListener('click', async () => {
-      const rowKey = btn.dataset.invDelete;
-      const target = currentRows.find(r => r.rowKey === rowKey);
+  const bindInviteRowActions = () => {
+    const tbody = $('#invited-rows');
+    if (!tbody || tbody.dataset.invBound === '1') return;
+    tbody.dataset.invBound = '1';
+    tbody.addEventListener('click', async event => {
+      const editBtn = event.target.closest('[data-inv-edit]');
+      if (editBtn) {
+        const target = inviteRowByKey.get(editBtn.dataset.invEdit);
+        if (target) openInviteEditor(target);
+        return;
+      }
+      const delBtn = event.target.closest('[data-inv-delete]');
+      if (!delBtn) return;
+      const rowKey = delBtn.dataset.invDelete;
+      const target = inviteRowByKey.get(rowKey);
       if (!target) return;
       const confirmMsg = target.isManual
         ? `Delete invited record for ${target.candidateName}?`
@@ -3460,7 +3532,7 @@ function renderInvitedView() {
       } catch (err) {
         say(formatAppError(err, 'Failed to delete invited candidate.'));
       }
-    }));
+    });
   };
 
   const openScreeningEditor = async (existing = null) => {
@@ -3544,12 +3616,19 @@ function renderInvitedView() {
   };
 
   const bindScreeningActions = () => {
-    $$('[data-scr-edit]').forEach(btn => btn.addEventListener('click', () => {
-      const item = screeningSummary.items.find(s => s.rowKey === btn.dataset.scrEdit);
-      if (item) openScreeningEditor(item);
-    }));
-    $$('[data-scr-delete]').forEach(btn => btn.addEventListener('click', async () => {
-      const id = btn.dataset.scrDelete;
+    const tbody = $('#screening-rows');
+    if (!tbody || tbody.dataset.scrBound === '1') return;
+    tbody.dataset.scrBound = '1';
+    tbody.addEventListener('click', async event => {
+      const editBtn = event.target.closest('[data-scr-edit]');
+      if (editBtn) {
+        const item = screeningSummary.items.find(s => s.rowKey === editBtn.dataset.scrEdit);
+        if (item) openScreeningEditor(item);
+        return;
+      }
+      const delBtn = event.target.closest('[data-scr-delete]');
+      if (!delBtn) return;
+      const id = delBtn.dataset.scrDelete;
       const { openConfirmDialog } = await loadAdminModalsModule();
       const ok = await openConfirmDialog({
         title: 'Delete CV Screening Entry',
@@ -3573,20 +3652,28 @@ function renderInvitedView() {
       } catch (err) {
         say(formatAppError(err, 'Failed to delete CV screening entry.'));
       }
-    }));
+    });
   };
 
   const paintScreenings = () => {
     screeningSummary = aggregateCvScreeningBySource(cvScreenings, cvScreeningDateRange);
     const totalEl = $('#screening-total');
     if (totalEl) totalEl.textContent = String(screeningSummary.totalCount);
-    const rowsEl = $('#screening-rows');
-    if (rowsEl) rowsEl.innerHTML = renderScreeningRows(screeningSummary.items);
+    renderChunkedRows($('#screening-rows'), screeningSummary.items, screeningRowHtml, {
+      initialCount: 25,
+      chunkSize: 40,
+      emptyHtml: emptyRow(5, emptyScreeningMsg())
+    });
     const resetEl = $('#scr-date-reset');
     if (resetEl) resetEl.classList.toggle('hidden', !cvScreeningDateRange.startDate && !cvScreeningDateRange.endDate);
     bindScreeningActions();
   };
 
+  renderChunkedRows($('#screening-rows'), screeningSummary.items, screeningRowHtml, {
+    initialCount: 25,
+    chunkSize: 40,
+    emptyHtml: emptyRow(5, emptyScreeningMsg())
+  });
   bindScreeningActions();
 
   $('#scr-date-from')?.addEventListener('change', e => {
@@ -3613,17 +3700,21 @@ function renderInvitedView() {
 
   const paintInvited = () => {
     const filtered = invQuery
-      ? indexedInviteRows.filter(item => item.searchText.includes(invQuery)).map(item => item.row)
+      ? indexedInviteRows.filter(item => getInviteSearch(item).includes(invQuery)).map(item => item.row)
       : allRows;
     const paged = paginateRows(filtered, invPage, invPageSize);
     invPage = paged.page;
-    $('#invited-rows').innerHTML = renderInviteRows(paged.items);
+    renderChunkedRows($('#invited-rows'), paged.items, invitedCandidateRowHtml, {
+      initialCount: 25,
+      chunkSize: 40,
+      emptyHtml: emptyRow(6, 'No invited candidates recorded yet')
+    });
     renderPaginationFooter($('#invited-pager'), paged, (nextPage, nextSize) => {
       invPage = nextPage;
       invPageSize = nextSize;
       paintInvited();
     });
-    bindInviteRowActions(paged.items);
+    bindInviteRowActions();
   };
   paintInvited();
 
@@ -3968,6 +4059,40 @@ function trackingStageCellHtml(cell) {
   </div>`;
 }
 
+function getTrackingRowSearch(r) {
+  if (r._search !== undefined) return r._search;
+  r._search = `${r.name} ${r.position} ${r.sub} ${r.inviteSource} ${r.inviteStatus} ${r.decision} ${r.rejectionReason}`.toLowerCase();
+  return r._search;
+}
+
+function trackingRowHtml(r) {
+  return `<tr>
+    <td><b>${esc(r.name)}</b><small class="table-subline">${esc(r.sub)}</small></td>
+    <td>${esc(r.inviteSource || '-')}</td>
+    <td data-sort-value="${esc(r.inviteDate || '')}"><div class="tracking-stage-cell">
+      <span class="status-pill ${r.inviteStatus === 'Responded' ? 'green' : r.inviteStatus === 'Lead Register' ? 'blue' : 'gray'}">${esc(r.inviteStatus)}</span>
+      ${r.inviteDate ? `<small class="tracking-date-sub">${esc(formatDmyDash(r.inviteDate))}</small>` : ''}
+    </div></td>
+    <td data-sort-value="${esc(r.formSubmittedDate || '')}">${r.formSubmittedDate
+      ? `<div class="tracking-stage-cell"><span class="status-pill green">Submitted</span><small class="tracking-date-sub">${esc(formatDmyDash(r.formSubmittedDate))}</small></div>`
+      : '<span class="status-pill gray">-</span>'}</td>
+    <td data-sort-value="${esc(r.hrTestDate || '')}">${r.hrTestDone
+      ? `<div class="tracking-stage-cell"><span class="status-pill green">Completed</span>${r.hrTestDate ? `<small class="tracking-date-sub">${esc(formatDmyDash(r.hrTestDate))}</small>` : ''}</div>`
+      : '<span class="status-pill gray">-</span>'}</td>
+    <td data-sort-value="${esc(r.hr1?.date || '')}">${trackingStageCellHtml(r.hr1)}</td>
+    <td data-sort-value="${esc(r.hr2?.date || '')}">${trackingStageCellHtml(r.hr2)}</td>
+    <td data-sort-value="${esc(r.user1?.date || '')}">${trackingStageCellHtml(r.user1)}</td>
+    <td data-sort-value="${esc(r.user2?.date || '')}">${trackingStageCellHtml(r.user2)}</td>
+    <td data-sort-value="${esc(r.finalInt?.date || '')}">${trackingStageCellHtml(r.finalInt)}</td>
+    <td>
+      <span class="status-pill ${r.decisionTone}">${esc(r.decision)}</span>
+      ${r.rejectionReason ? `<small class="tracking-reason-sub">${esc(r.rejectionReason)}</small>` : ''}
+    </td>
+    <td style="white-space:nowrap" data-sort-value="${esc(r.decisionDate || '')}">${r.decisionDate ? `<span class="interview-date-meta">${esc(formatDmyDash(r.decisionDate))}</span>` : '-'}</td>
+    <td style="white-space:nowrap" data-sort-value="${esc(r.joinDate || '')}">${r.joinDate ? `<span class="interview-date-meta">${esc(formatDmyDash(r.joinDate))}</span>` : '-'}</td>
+  </tr>`;
+}
+
 function renderTrackingView() {
   const idx = getWorkspaceIndexes();
   const allRows = buildUnifiedTrackingRows({
@@ -3977,45 +4102,12 @@ function renderTrackingView() {
     employees,
     invitedCandidates,
     indexes: idx
-  }).map(r => ({
-    ...r,
-    searchText: `${r.name} ${r.position} ${r.sub} ${r.inviteSource} ${r.inviteStatus} ${r.decision} ${r.rejectionReason}`.toLowerCase()
-  }));
+  });
 
   let activeFilteredRows = filterTrackingRowsByDateRange(allRows, trackingDateRange);
   let trkQuery = '';
   let trkPage = 1;
   let trkPageSize = 'all';
-
-  const renderRows = rows => rows.length
-    ? rows.map(r => `<tr>
-        <td><b>${esc(r.name)}</b><small class="table-subline">${esc(r.sub)}</small></td>
-        <td>${esc(r.inviteSource || '-')}</td>
-        <td data-sort-value="${esc(r.inviteDate || '')}"><div class="tracking-stage-cell">
-          <span class="status-pill ${r.inviteStatus === 'Responded' ? 'green' : r.inviteStatus === 'Lead Register' ? 'blue' : 'gray'}">${esc(r.inviteStatus)}</span>
-          ${r.inviteDate ? `<small class="tracking-date-sub">${esc(formatDmyDash(r.inviteDate))}</small>` : ''}
-        </div></td>
-        <td data-sort-value="${esc(r.formSubmittedDate || '')}">${r.formSubmittedDate
-          ? `<div class="tracking-stage-cell"><span class="status-pill green">Submitted</span><small class="tracking-date-sub">${esc(formatDmyDash(r.formSubmittedDate))}</small></div>`
-          : '<span class="status-pill gray">-</span>'}</td>
-        <td data-sort-value="${esc(r.hrTestDate || '')}">${r.hrTestDone
-          ? `<div class="tracking-stage-cell"><span class="status-pill green">Completed</span>${r.hrTestDate ? `<small class="tracking-date-sub">${esc(formatDmyDash(r.hrTestDate))}</small>` : ''}</div>`
-          : '<span class="status-pill gray">-</span>'}</td>
-        <td data-sort-value="${esc(r.hr1?.date || '')}">${trackingStageCellHtml(r.hr1)}</td>
-        <td data-sort-value="${esc(r.hr2?.date || '')}">${trackingStageCellHtml(r.hr2)}</td>
-        <td data-sort-value="${esc(r.user1?.date || '')}">${trackingStageCellHtml(r.user1)}</td>
-        <td data-sort-value="${esc(r.user2?.date || '')}">${trackingStageCellHtml(r.user2)}</td>
-        <td data-sort-value="${esc(r.finalInt?.date || '')}">${trackingStageCellHtml(r.finalInt)}</td>
-        <td>
-          <span class="status-pill ${r.decisionTone}">${esc(r.decision)}</span>
-          ${r.rejectionReason ? `<small class="tracking-reason-sub">${esc(r.rejectionReason)}</small>` : ''}
-        </td>
-        <td style="white-space:nowrap" data-sort-value="${esc(r.decisionDate || '')}">${r.decisionDate ? `<span class="interview-date-meta">${esc(formatDmyDash(r.decisionDate))}</span>` : '-'}</td>
-        <td style="white-space:nowrap" data-sort-value="${esc(r.joinDate || '')}">${r.joinDate ? `<span class="interview-date-meta">${esc(formatDmyDash(r.joinDate))}</span>` : '-'}</td>
-      </tr>`).join('')
-    : emptyRow(13, (trackingDateRange.startDate || trackingDateRange.endDate)
-      ? 'No candidate tracking records in this date range'
-      : 'No candidate tracking records yet');
 
   const hasTrkRange = Boolean(trackingDateRange.startDate || trackingDateRange.endDate);
   const trackingDateFilterHtml = `<div class="date-range-filter" aria-label="Rentang tanggal Tracking & Report">
@@ -4045,7 +4137,13 @@ function renderTrackingView() {
   const paintTracking = () => {
     const paged = paginateRows(activeFilteredRows, trkPage, trkPageSize);
     trkPage = paged.page;
-    $('#tracking-rows').innerHTML = renderRows(paged.items);
+    renderChunkedRows($('#tracking-rows'), paged.items, trackingRowHtml, {
+      initialCount: 20,
+      chunkSize: 30,
+      emptyHtml: emptyRow(13, (trackingDateRange.startDate || trackingDateRange.endDate)
+        ? 'No candidate tracking records in this date range'
+        : 'No candidate tracking records yet')
+    });
     renderPaginationFooter($('#tracking-pager'), paged, (nextPage, nextSize) => {
       trkPage = nextPage;
       trkPageSize = nextSize;
@@ -4054,7 +4152,7 @@ function renderTrackingView() {
   };
   const applyTrackingFilters = () => {
     const dateFiltered = filterTrackingRowsByDateRange(allRows, trackingDateRange);
-    activeFilteredRows = trkQuery ? dateFiltered.filter(r => r.searchText.includes(trkQuery)) : dateFiltered;
+    activeFilteredRows = trkQuery ? dateFiltered.filter(r => getTrackingRowSearch(r).includes(trkQuery)) : dateFiltered;
     const resetEl = $('#trk-date-reset');
     if (resetEl) resetEl.classList.toggle('hidden', !trackingDateRange.startDate && !trackingDateRange.endDate);
     trkPage = 1;
@@ -4168,40 +4266,49 @@ function renderTrackingView() {
 const empSortCollator = new Intl.Collator('id', { numeric: true, sensitivity: 'base' });
 const EMP_DATE_COLS = new Set([3, 5, 6, 10]);
 
+function employeeRowHtml(entry, idx = getWorkspaceIndexes()) {
+  const employee = entry && entry.employee ? entry.employee : entry;
+  const applicant = entry && entry.employee
+    ? entry.applicant
+    : (idx.applicantById.get(employee.applicant_id) || null);
+  const formatted = (entry && entry.formatted) ? entry.formatted : formatEmployeeExportRow(employee, applicant);
+  const statusUpper = String(formatted.Status || '').toUpperCase();
+  const statusTone = statusUpper === 'TETAP' ? 'green' : statusUpper === 'KONTRAK' ? 'blue' : statusUpper === 'NONAKTIF' ? 'gray' : 'gold';
+  const entityCode = normalizeCompanyEntity(formatted.Perusahaan);
+  const addr = formatted.Alamat || '—';
+  const addrHtml = addr !== '—' && (addr.length > 36 || addr.includes('\n'))
+    ? `<div class="cell-clamp-2" title="${esc(addr)}">${esc(addr)}</div>`
+    : esc(addr);
+  return `<tr class="emp-row-clickable" data-employee-id="${esc(employee.id)}">
+    <td><b>${esc(formatted.Nama || '—')}</b></td>
+    <td style="font-family:var(--font-mono)">${esc(formatted.Nik || '—')}</td>
+    <td>${esc(formatted.Departement || '—')}</td>
+    <td style="white-space:nowrap" data-sort-value="${esc(employee.join_date || '')}">${esc(formatted['Tgl Masuk'])}</td>
+    <td>${esc(formatted.Jabatan || '—')}</td>
+    <td style="white-space:nowrap" data-sort-value="${esc(employee.contract_start_date || '')}">${esc(formatted['Mulai Kontrak'])}</td>
+    <td style="white-space:nowrap" data-sort-value="${esc(employee.contract_end_date || '')}">${esc(formatted['Kontrak Berakhir'])}</td>
+    <td style="max-width:240px;white-space:normal">${addrHtml}</td>
+    <td style="font-family:var(--font-mono)">${esc(formatted.Nik2 || '—')}</td>
+    <td>${esc(formatted['Tempat Lahir'] || '—')}</td>
+    <td style="white-space:nowrap" data-sort-value="${esc(employee.birth_date || applicant?.application_data?.tanggal_lahir || '')}">${esc(formatted['Tanggal Lahir'])}</td>
+    <td>${esc(formatted['No. Telp'] || '—')}</td>
+    <td><span class="status-pill ${statusTone}">${esc(formatted.Status || '—')}</span></td>
+    <td>${esc(formatted.Pendidikan || '—')}</td>
+    <td>${esc(formatted['Jenis Kelamin'] || '—')}</td>
+    <td>${esc(formatted.Agama || '—')}</td>
+    <td>${esc(formatted['Home Base'] || 'PASURUAN')}</td>
+    <td><span class="status-pill ${entityCode === 'REHOLZ' ? 'gold' : 'blue'}" title="${esc(formatCompanyEntityName(entityCode))}">${esc(entityCode)}</span></td>
+    <td><div class="row-actions">
+      <button type="button" class="icon-btn" data-edit-employee="${esc(employee.id)}">Edit</button>
+      <button type="button" class="icon-btn danger" data-delete-employee="${esc(employee.id)}">Delete</button>
+    </div></td>
+  </tr>`;
+}
+
 function employeeRows(rows) {
   if (!rows.length) return emptyRow(19, 'No employee records found');
   const idx = getWorkspaceIndexes();
-  return rows.map(employee => {
-    const applicant = idx.applicantById.get(employee.applicant_id) || null;
-    const formatted = formatEmployeeExportRow(employee, applicant);
-    const statusUpper = String(formatted.Status || '').toUpperCase();
-    const statusTone = statusUpper === 'TETAP' ? 'green' : statusUpper === 'KONTRAK' ? 'blue' : statusUpper === 'NONAKTIF' ? 'gray' : 'gold';
-    const entityCode = normalizeCompanyEntity(formatted.Perusahaan);
-    return `<tr class="emp-row-clickable" data-employee-id="${esc(employee.id)}">
-      <td><b>${esc(formatted.Nama || '—')}</b></td>
-      <td style="font-family:var(--font-mono)">${esc(formatted.Nik || '—')}</td>
-      <td>${esc(formatted.Departement || '—')}</td>
-      <td style="white-space:nowrap" data-sort-value="${esc(employee.join_date || '')}">${esc(formatted['Tgl Masuk'])}</td>
-      <td>${esc(formatted.Jabatan || '—')}</td>
-      <td style="white-space:nowrap" data-sort-value="${esc(employee.contract_start_date || '')}">${esc(formatted['Mulai Kontrak'])}</td>
-      <td style="white-space:nowrap" data-sort-value="${esc(employee.contract_end_date || '')}">${esc(formatted['Kontrak Berakhir'])}</td>
-      <td style="max-width:240px;white-space:normal"><div class="cell-clamp-2" title="${esc(formatted.Alamat)}">${esc(formatted.Alamat || '—')}</div></td>
-      <td style="font-family:var(--font-mono)">${esc(formatted.Nik2 || '—')}</td>
-      <td>${esc(formatted['Tempat Lahir'] || '—')}</td>
-      <td style="white-space:nowrap" data-sort-value="${esc(employee.birth_date || applicant?.application_data?.tanggal_lahir || '')}">${esc(formatted['Tanggal Lahir'])}</td>
-      <td>${esc(formatted['No. Telp'] || '—')}</td>
-      <td><span class="status-pill ${statusTone}">${esc(formatted.Status || '—')}</span></td>
-      <td>${esc(formatted.Pendidikan || '—')}</td>
-      <td>${esc(formatted['Jenis Kelamin'] || '—')}</td>
-      <td>${esc(formatted.Agama || '—')}</td>
-      <td>${esc(formatted['Home Base'] || 'PASURUAN')}</td>
-      <td><span class="status-pill ${entityCode === 'REHOLZ' ? 'gold' : 'blue'}" title="${esc(formatCompanyEntityName(entityCode))}">${esc(entityCode)}</span></td>
-      <td><div class="row-actions">
-        <button type="button" class="icon-btn" data-edit-employee="${esc(employee.id)}">Edit</button>
-        <button type="button" class="icon-btn danger" data-delete-employee="${esc(employee.id)}">Delete</button>
-      </div></td>
-    </tr>`;
-  }).join('');
+  return rows.map(entry => employeeRowHtml(entry, idx)).join('');
 }
 
 function getEmployeeSortKey(item, colIdx) {
@@ -4270,9 +4377,15 @@ function renderEmployees() {
       employee: e,
       applicant: a,
       formatted: row,
-      searchText: `${Object.values(row).join(' ')} ${formatCompanyEntityName(row.Perusahaan)}`.toLowerCase()
+      _search: null
     };
   });
+  const getEmpSearch = item => {
+    if (item._search === null) {
+      item._search = `${Object.values(item.formatted).join(' ')} ${formatCompanyEntityName(item.formatted.Perusahaan)}`.toLowerCase();
+    }
+    return item._search;
+  };
 
   content.innerHTML = header('Employee Directory', '',
     '<button id="sync-hrms-employees" class="btn btn-secondary">Sinkronkan dengan HRMS</button>' +
@@ -4302,7 +4415,7 @@ function renderEmployees() {
 
   const paintEmployees = () => {
     let list = empQuery
-      ? indexedEmployees.filter(item => item.searchText.includes(empQuery))
+      ? indexedEmployees.filter(item => getEmpSearch(item).includes(empQuery))
       : indexedEmployees;
 
     if (empSortCol !== null) {
@@ -4328,10 +4441,13 @@ function renderEmployees() {
       });
     }
 
-    const sortedEmployees = list.map(item => item.employee);
-    const paged = paginateRows(sortedEmployees, empPage, empPageSize);
+    const paged = paginateRows(list, empPage, empPageSize);
     empPage = paged.page;
-    $('#employee-rows').innerHTML = employeeRows(paged.items);
+    renderChunkedRows($('#employee-rows'), paged.items, entry => employeeRowHtml(entry, idx), {
+      initialCount: 24,
+      chunkSize: 32,
+      emptyHtml: emptyRow(19, 'No employee records found')
+    });
     renderPaginationFooter($('#employee-pager'), paged, (nextPage, nextSize) => {
       empPage = nextPage;
       empPageSize = nextSize;
@@ -4758,7 +4874,7 @@ async function loadContractWorkspaceState(force = false) {
     if (Array.isArray(storedHist)) contractHistory = storedHist;
     return;
   }
-  if (!force && contractSettings?.templateOverrides && contractHistory.length) return;
+  if (!force && contractWorkspaceLoaded) return;
   try {
     const [settingsRes, tplOverrideRes, histSettingRes, histTableRes] = await Promise.all([
       supabase.from('portal_settings').select('value').eq('key', 'contract_settings').maybeSingle(),
@@ -4788,6 +4904,7 @@ async function loadContractWorkspaceState(force = false) {
       contractTablesMissing = false;
       contractHistory = (histTableRes.data || []).map(mapDbHistoryToLocal);
     }
+    contractWorkspaceLoaded = true;
   } catch {
     contractSettings = { ...readSavedContractSettings(), templateOverrides: localOverrides };
   }
@@ -5127,56 +5244,60 @@ function formatIdrShort(amount) {
 async function renderContractsView() {
   await loadContractWorkspaceState(false);
   const queue = buildContractWorkspaceQueue({ employees, interviews, applicants });
+  const queueByKey = new Map(queue.rows.map(r => [r.queueKey, r]));
   const activeUmk = getActiveUmkThreshold();
   let currentFilter = 'all';
   let currentQuery = '';
 
-  const rowsHtml = list => {
-    if (!list.length) return emptyRow(6, 'No expiring contracts (2-month window) or Final Interview passed candidates');
-    return list.map(row => {
-      const pkg = getContractPackageInfo(row.salaryTier || '', row.salary, activeUmk);
-      const periodText = row.contractStartDate && row.contractEndDate
-        ? `${formatDmyDash(row.contractStartDate)} → ${formatDmyDash(row.contractEndDate)}`
-        : (row.contractEndDate ? `Ends ${formatDmyDash(row.contractEndDate)}` : 'Pending start date');
-      const urgencySub = typeof row.daysRemaining === 'number'
-        ? (row.daysRemaining < 0 ? `${Math.abs(row.daysRemaining)}d overdue` : `${row.daysRemaining}d remaining`)
-        : 'New hire PKWT';
-      const packageBadge = `<span class="status-pill ${pkg.meetsUmk ? 'green' : 'gold'}">${esc(pkg.packageLabel)} (${pkg.documentCount} Doc${pkg.documentCount === 1 ? '' : 's'})</span>`;
-      const printedEntry = printedContractsMap.get(row.queueKey);
-      const syncInlineHtml = printedEntry
-        ? (printedEntry.syncedAt
-            ? '<span class="status-pill green contracts-synced-pill">Synced</span>'
-            : `<button type="button" class="btn btn-primary btn-xs contracts-sync-btn" data-sync-employee="${esc(row.queueKey)}">Sync to Employee Directory</button>`)
-        : '';
+  const getContractSearch = row => {
+    if (row._search !== undefined) return row._search;
+    row._search = `${row.fullName} ${row.employeeNik} ${row.position} ${row.department} ${row.sourceBadge} ${row.contractNumber}`.toLowerCase();
+    return row._search;
+  };
 
-      return `<tr class="${row.priorityGroup === 1 ? 'contract-priority-row ' : ''}contract-row-clickable" data-contract-row="${esc(row.queueKey)}">
-        <td>
-          <div class="contracts-name-row">
-            <b>${esc(row.fullName)}</b>
-            ${syncInlineHtml}
-          </div>
-          <small class="table-subline">${esc(row.employeeNik || 'No NIK assigned')}</small>
-        </td>
-        <td>
-          <span class="status-pill ${esc(row.sourceTone)}">${esc(row.sourceBadge)}</span>
-          <small class="table-subline">${esc(urgencySub)}</small>
-        </td>
-        <td>
-          <b>${esc(row.position || '—')}</b>
-          <small class="table-subline">${esc(row.department || 'No department')}</small>
-        </td>
-        <td data-sort-value="${esc(row.contractEndDate || row.contractStartDate || '')}">
-          <span>${esc(periodText)}</span>
-          ${row.contractNumber ? `<small class="table-subline">${esc(row.contractNumber)}</small>` : ''}
-        </td>
-        <td>
-          ${packageBadge}
-        </td>
-        <td>
-          <button type="button" class="btn btn-primary btn-xs" data-configure-pkwt="${esc(row.queueKey)}">Configure PKWT</button>
-        </td>
-      </tr>`;
-    }).join('');
+  const contractRowHtml = row => {
+    const pkg = getContractPackageInfo(row.salaryTier || '', row.salary, activeUmk);
+    const periodText = row.contractStartDate && row.contractEndDate
+      ? `${formatDmyDash(row.contractStartDate)} → ${formatDmyDash(row.contractEndDate)}`
+      : (row.contractEndDate ? `Ends ${formatDmyDash(row.contractEndDate)}` : 'Pending start date');
+    const urgencySub = typeof row.daysRemaining === 'number'
+      ? (row.daysRemaining < 0 ? `${Math.abs(row.daysRemaining)}d overdue` : `${row.daysRemaining}d remaining`)
+      : 'New hire PKWT';
+    const packageBadge = `<span class="status-pill ${pkg.meetsUmk ? 'green' : 'gold'}">${esc(pkg.packageLabel)} (${pkg.documentCount} Doc${pkg.documentCount === 1 ? '' : 's'})</span>`;
+    const printedEntry = printedContractsMap.get(row.queueKey);
+    const syncInlineHtml = printedEntry
+      ? (printedEntry.syncedAt
+          ? '<span class="status-pill green contracts-synced-pill">Synced</span>'
+          : `<button type="button" class="btn btn-primary btn-xs contracts-sync-btn" data-sync-employee="${esc(row.queueKey)}">Sync to Employee Directory</button>`)
+      : '';
+
+    return `<tr class="${row.priorityGroup === 1 ? 'contract-priority-row ' : ''}contract-row-clickable" data-contract-row="${esc(row.queueKey)}">
+      <td>
+        <div class="contracts-name-row">
+          <b>${esc(row.fullName)}</b>
+          ${syncInlineHtml}
+        </div>
+        <small class="table-subline">${esc(row.employeeNik || 'No NIK assigned')}</small>
+      </td>
+      <td>
+        <span class="status-pill ${esc(row.sourceTone)}">${esc(row.sourceBadge)}</span>
+        <small class="table-subline">${esc(urgencySub)}</small>
+      </td>
+      <td>
+        <b>${esc(row.position || '—')}</b>
+        <small class="table-subline">${esc(row.department || 'No department')}</small>
+      </td>
+      <td data-sort-value="${esc(row.contractEndDate || row.contractStartDate || '')}">
+        <span>${esc(periodText)}</span>
+        ${row.contractNumber ? `<small class="table-subline">${esc(row.contractNumber)}</small>` : ''}
+      </td>
+      <td>
+        ${packageBadge}
+      </td>
+      <td>
+        <button type="button" class="btn btn-primary btn-xs" data-configure-pkwt="${esc(row.queueKey)}">Configure PKWT</button>
+      </td>
+    </tr>`;
   };
 
   const applyFilter = () => {
@@ -5184,40 +5305,16 @@ async function renderContractsView() {
       if (currentFilter === 'expiring' && row.sourceType !== 'expiring_contract') return false;
       if (currentFilter === 'final' && row.sourceType !== 'final_interview') return false;
       if (!currentQuery) return true;
-      return `${row.fullName} ${row.employeeNik} ${row.position} ${row.department} ${row.sourceBadge} ${row.contractNumber}`.toLowerCase().includes(currentQuery);
+      return getContractSearch(row).includes(currentQuery);
     });
     const tbody = $('#contract-rows');
-    if (tbody) tbody.innerHTML = rowsHtml(filtered);
-    $$('[data-contract-row]').forEach(tr => {
-      tr.addEventListener('click', () => {
-        const rec = queue.rows.find(r => r.queueKey === tr.dataset.contractRow);
-        if (rec) openPkwtForRecord(rec);
+    if (tbody) {
+      renderChunkedRows(tbody, filtered, contractRowHtml, {
+        initialCount: 25,
+        chunkSize: 35,
+        emptyHtml: emptyRow(6, 'No expiring contracts (2-month window) or Final Interview passed candidates')
       });
-    });
-    $$('[data-configure-pkwt]').forEach(btn => {
-      btn.addEventListener('click', event => {
-        event.stopPropagation();
-        const rec = queue.rows.find(r => r.queueKey === btn.dataset.configurePkwt);
-        if (rec) openPkwtForRecord(rec);
-      });
-    });
-    $$('[data-sync-employee]').forEach(btn => {
-      btn.addEventListener('click', async event => {
-        event.stopPropagation();
-        const qKey = btn.dataset.syncEmployee;
-        btn.disabled = true;
-        btn.textContent = 'Syncing…';
-        try {
-          const entry = await syncPrintedContractToDirectory(qKey);
-          say(`${entry.fullName} synced to Employee Directory.`);
-          await renderContractsView();
-        } catch (err) {
-          btn.disabled = false;
-          btn.textContent = 'Sync to Employee Directory';
-          say(formatAppError(err, 'Failed to sync contract to Employee Directory.'));
-        }
-      });
-    });
+    }
   };
 
   content.innerHTML = header('Contracts', '', '<button class="btn btn-secondary" id="refresh-contracts">Refresh ↻</button>') +
@@ -5248,6 +5345,38 @@ async function renderContractsView() {
         </table>
       </div>
     </section>`;
+
+  $('#contract-rows')?.addEventListener('click', async event => {
+    const syncBtn = event.target.closest('[data-sync-employee]');
+    if (syncBtn) {
+      event.stopPropagation();
+      const qKey = syncBtn.dataset.syncEmployee;
+      syncBtn.disabled = true;
+      syncBtn.textContent = 'Syncing…';
+      try {
+        const entry = await syncPrintedContractToDirectory(qKey);
+        say(`${entry.fullName} synced to Employee Directory.`);
+        await renderContractsView();
+      } catch (err) {
+        syncBtn.disabled = false;
+        syncBtn.textContent = 'Sync to Employee Directory';
+        say(formatAppError(err, 'Failed to sync contract to Employee Directory.'));
+      }
+      return;
+    }
+    const cfgBtn = event.target.closest('[data-configure-pkwt]');
+    if (cfgBtn) {
+      event.stopPropagation();
+      const rec = queueByKey.get(cfgBtn.dataset.configurePkwt);
+      if (rec) openPkwtForRecord(rec);
+      return;
+    }
+    const tr = event.target.closest('tr[data-contract-row]');
+    if (tr) {
+      const rec = queueByKey.get(tr.dataset.contractRow);
+      if (rec) openPkwtForRecord(rec);
+    }
+  });
 
   $('#refresh-contracts')?.addEventListener('click', () => loadView('contracts', true));
   $$('[data-contract-tab]').forEach(tab => {
@@ -9558,8 +9687,7 @@ async function renderUserManagement() {
     return `<span class="status-pill gold">${stored.length}/${ALL_CONFIGURABLE_MENU_VIEWS.length} menu</span>`;
   };
 
-  const renderRowsHtml = list => list.length
-    ? list.map(u => `<tr>
+  const userRowHtml = u => `<tr>
         <td style="font-family:var(--font-mono)"><b>${esc(u.employee_nik || u.username)}</b></td>
         <td>${esc(u.display_name || '—')}</td>
         <td><span class="status-pill blue">${esc(u.role || 'Superadmin')}</span></td>
@@ -9579,8 +9707,7 @@ async function renderUserManagement() {
               ${isRootAdminAccount(u) ? '' : `<button type="button" class="icon-btn danger" data-user-delete="${esc(u.username)}">Delete</button>`}
             </div>`
           : '<span class="subtle">Admin Only</span>'}</td>
-      </tr>`).join('')
-    : emptyRow(7, 'No user accounts found');
+      </tr>`;
 
   const addButtonHtml = canManageUsers
     ? '<button id="add-portal-user" class="btn btn-primary">+ Add User</button>'
@@ -9592,7 +9719,7 @@ async function renderUserManagement() {
     `<section class="panel table-panel">${tableToolbar('Search NIK / employee name…', 'Workspace Users')}
       <div class="table-wrap"><table class="data-table">
         <thead><tr><th>NIK</th><th>EMPLOYEE NAME</th><th>ROLE</th><th>MENU ACCESS</th><th>PIN</th><th>LAST LOGIN</th><th>ACTIONS</th></tr></thead>
-        <tbody id="user-rows">${renderRowsHtml(rows)}</tbody>
+        <tbody id="user-rows"></tbody>
       </table></div></section>`;
 
   const saveUserWithPermissions = async (fields, targetUser = null) => {
@@ -9638,79 +9765,89 @@ async function renderUserManagement() {
 
   const bindUserActions = () => {
     if (!canManageUsers) return;
-    $$('[data-pin-reveal]').forEach(btn => btn.addEventListener('click', async () => {
-      const username = btn.dataset.pinReveal;
-      const maskEl = $(`[data-pin-mask="${CSS.escape(username)}"]`);
-      if (maskEl && maskEl.dataset.revealed === 'true') {
-        maskEl.textContent = maskPin();
-        maskEl.dataset.revealed = 'false';
+    const tbody = $('#user-rows');
+    if (!tbody || tbody.dataset.userBound === '1') return;
+    tbody.dataset.userBound = '1';
+    tbody.addEventListener('click', async event => {
+      const revealBtn = event.target.closest('[data-pin-reveal]');
+      if (revealBtn) {
+        const username = revealBtn.dataset.pinReveal;
+        const maskEl = $(`[data-pin-mask="${CSS.escape(username)}"]`);
+        if (maskEl && maskEl.dataset.revealed === 'true') {
+          maskEl.textContent = maskPin();
+          maskEl.dataset.revealed = 'false';
+          return;
+        }
+        const { openPinRevealPrompt } = await loadAdminModalsModule();
+        openPinRevealPrompt({
+          label: revealBtn.dataset.pinLabel,
+          onUnlocked: async password => {
+            const { data: revealedPin, error } = await supabase.rpc('reveal_portal_user_pin', {
+              p_username: username,
+              p_password: password
+            });
+            if (error) throw error;
+            if (maskEl) {
+              maskEl.textContent = revealedPin || '—';
+              maskEl.dataset.revealed = 'true';
+            }
+            say('PIN revealed.');
+          }
+        });
         return;
       }
-      const { openPinRevealPrompt } = await loadAdminModalsModule();
-      openPinRevealPrompt({
-        label: btn.dataset.pinLabel,
-        onUnlocked: async password => {
-          const { data: revealedPin, error } = await supabase.rpc('reveal_portal_user_pin', {
-            p_username: username,
-            p_password: password
-          });
-          if (error) throw error;
-          if (maskEl) {
-            maskEl.textContent = revealedPin || '—';
-            maskEl.dataset.revealed = 'true';
+
+      const editBtn = event.target.closest('[data-user-edit]');
+      if (editBtn) {
+        const user = portalUsers.find(item => item.username === editBtn.dataset.userEdit);
+        if (!user) return;
+        const { openUserModal } = await loadAdminModalsModule();
+        openUserModal({
+          existing: user,
+          employees,
+          menuPermissionsMap: userMenuPermissions,
+          onSave: async fields => {
+            await saveUserWithPermissions(fields, user);
+            say(`Updated user ${fields.full_name}.`);
+            await loadView('userManagement');
           }
-          say('PIN revealed.');
-        }
-      });
-    }));
-
-    $$('[data-user-edit]').forEach(btn => btn.addEventListener('click', async () => {
-      const user = portalUsers.find(item => item.username === btn.dataset.userEdit);
-      if (!user) return;
-      const { openUserModal } = await loadAdminModalsModule();
-      openUserModal({
-        existing: user,
-        employees,
-        menuPermissionsMap: userMenuPermissions,
-        onSave: async fields => {
-          await saveUserWithPermissions(fields, user);
-          say(`Updated user ${fields.full_name}.`);
-          await loadView('userManagement');
-        }
-      });
-    }));
-
-    $$('[data-user-delete]').forEach(btn => btn.addEventListener('click', async () => {
-      const username = btn.dataset.userDelete;
-      const user = portalUsers.find(item => item.username === username);
-      const { openConfirmDialog } = await loadAdminModalsModule();
-      const ok = await openConfirmDialog({
-        title: 'Remove User Access',
-        message: `Remove user access for ${user?.display_name || username}?`,
-        confirmLabel: 'Remove',
-        danger: true
-      });
-      if (!ok) return;
-      try {
-        if (isDemoMode || !supabase) {
-          const remaining = readLocalDemoUsers().filter(item => item.username !== username);
-          writeLocalDemoUsers(remaining);
-        } else {
-          const { error } = await supabase.rpc('delete_portal_user', { p_username: username });
-          if (error) throw error;
-        }
-        const permKey = getUserMenuPermissionKey(user || { username });
-        if (permKey && Object.prototype.hasOwnProperty.call(userMenuPermissions, permKey)) {
-          const nextPerms = { ...userMenuPermissions };
-          delete nextPerms[permKey];
-          await persistUserMenuPermissions(nextPerms).catch(() => {});
-        }
-        say('User removed.');
-        await loadView('userManagement');
-      } catch (err) {
-        say(formatAppError(err, 'Failed to remove user.'));
+        });
+        return;
       }
-    }));
+
+      const delBtn = event.target.closest('[data-user-delete]');
+      if (delBtn) {
+        const username = delBtn.dataset.userDelete;
+        const user = portalUsers.find(item => item.username === username);
+        const { openConfirmDialog } = await loadAdminModalsModule();
+        const ok = await openConfirmDialog({
+          title: 'Remove User Access',
+          message: `Remove user access for ${user?.display_name || username}?`,
+          confirmLabel: 'Remove',
+          danger: true
+        });
+        if (!ok) return;
+        try {
+          if (isDemoMode || !supabase) {
+            const remaining = readLocalDemoUsers().filter(item => item.username !== username);
+            writeLocalDemoUsers(remaining);
+          } else {
+            const { error } = await supabase.rpc('delete_portal_user', { p_username: username });
+            if (error) throw error;
+          }
+          const permKey = getUserMenuPermissionKey(user || { username });
+          if (permKey && Object.prototype.hasOwnProperty.call(userMenuPermissions, permKey)) {
+            const nextPerms = { ...userMenuPermissions };
+            delete nextPerms[permKey];
+            await persistUserMenuPermissions(nextPerms).catch(() => {});
+          }
+          say('User removed.');
+          await loadView('userManagement');
+        } catch (err) {
+          say(formatAppError(err, 'Failed to remove user.'));
+        }
+      }
+    });
   };
 
   if (canManageUsers) {
@@ -9732,33 +9869,44 @@ async function renderUserManagement() {
     });
   }
 
-  bindSearch('#table-search', query => {
-    const filtered = rows.filter(u => `${u.employee_nik} ${u.username} ${u.display_name} ${u.role}`.toLowerCase().includes(query));
-    $('#user-rows').innerHTML = renderRowsHtml(filtered);
+  const paintUsers = list => {
+    renderChunkedRows($('#user-rows'), list, userRowHtml, {
+      initialCount: 25,
+      chunkSize: 40,
+      emptyHtml: emptyRow(7, 'No user accounts found')
+    });
     bindUserActions();
+  };
+  paintUsers(rows);
+  bindSearch('#table-search', query => {
+    const filtered = query
+      ? rows.filter(u => `${u.employee_nik} ${u.username} ${u.display_name} ${u.role}`.toLowerCase().includes(query))
+      : rows;
+    paintUsers(filtered);
   });
-  bindUserActions();
 }
 
 /* ============================================================================
  * APPLICATION PRINT & TEMPLATES (No DISC column in Application Print)
  * ============================================================================ */
+function printRowHtml(applicant, idx = getWorkspaceIndexes()) {
+  const progress = deriveCandidateProgress(
+    applicant,
+    getInterviewsForApplicant(applicant.id, applicant),
+    getEmployeeForApplicant(applicant),
+    null,
+    { applicants, indexes: idx }
+  );
+  return `<tr><td><b>${esc(applicant.full_name)}</b><small class="table-subline">${esc(applicant.nik)}${candidateBrandBadgeHtml(applicant)}</small></td>
+    <td>${esc(applicant.position || '—')}</td>
+    <td><span class="status-pill ${progress.tone}">${esc(progress.label)}</span></td>
+    <td><button class="icon-btn print-doc-btn-lit ${esc(progress.tone || 'blue')}" data-print="${esc(applicant.id)}">Print Application · CV · DISC</button></td></tr>`;
+}
+
 function renderPrintRows(rows) {
   if (!rows.length) return emptyRow(4);
   const idx = getWorkspaceIndexes();
-  return rows.map(applicant => {
-    const progress = deriveCandidateProgress(
-      applicant,
-      getInterviewsForApplicant(applicant.id, applicant),
-      getEmployeeForApplicant(applicant),
-      null,
-      { applicants, indexes: idx }
-    );
-    return `<tr><td><b>${esc(applicant.full_name)}</b><small class="table-subline">${esc(applicant.nik)}${candidateBrandBadgeHtml(applicant)}</small></td>
-      <td>${esc(applicant.position || '—')}</td>
-      <td><span class="status-pill ${progress.tone}">${esc(progress.label)}</span></td>
-      <td><button class="icon-btn print-doc-btn-lit ${esc(progress.tone || 'blue')}" data-print="${esc(applicant.id)}">Print Application · CV · DISC</button></td></tr>`;
-  }).join('');
+  return rows.map(applicant => printRowHtml(applicant, idx)).join('');
 }
 
 async function loadPrintTemplates() {
@@ -9807,10 +9955,15 @@ function templateManagerHtml(migrationError = null) {
 }
 
 function renderPrint() {
-  const indexedPrint = applicants.map(a => ({
-    applicant: a,
-    searchText: `${a.full_name} ${a.nik} ${a.position} ${resolveCandidateBrandKey(a)}`.toLowerCase()
-  }));
+  const idx = getWorkspaceIndexes();
+  const indexedPrint = applicants.map(a => ({ applicant: a, _search: null }));
+  const getPrintSearch = item => {
+    if (item._search === null) {
+      const a = item.applicant;
+      item._search = `${a.full_name} ${a.nik} ${a.position} ${resolveCandidateBrandKey(a)}`.toLowerCase();
+    }
+    return item._search;
+  };
 
   content.innerHTML = header('Application Print', '') + `
     <section class="panel table-panel">${tableToolbar('Search candidates…', 'Application Print')}<div class="table-wrap"><table class="data-table">
@@ -9824,11 +9977,15 @@ function renderPrint() {
 
   const paintPrint = () => {
     const filtered = printQuery
-      ? indexedPrint.filter(item => item.searchText.includes(printQuery)).map(item => item.applicant)
+      ? indexedPrint.filter(item => getPrintSearch(item).includes(printQuery)).map(item => item.applicant)
       : applicants;
     const paged = paginateRows(filtered, printPage, printPageSize);
     printPage = paged.page;
-    $('#candidate-rows').innerHTML = renderPrintRows(paged.items);
+    renderChunkedRows($('#candidate-rows'), paged.items, applicant => printRowHtml(applicant, idx), {
+      initialCount: 25,
+      chunkSize: 35,
+      emptyHtml: emptyRow(4)
+    });
     bindPrint();
     renderPaginationFooter($('#print-pager'), paged, (nextPage, nextSize) => {
       printPage = nextPage;
@@ -9913,14 +10070,17 @@ function openPrintBrandModal(record, sourceButton = null) {
 }
 
 function bindPrint() {
-  $$('[data-print]').forEach(button => {
-    button.addEventListener('click', () => {
-      const record = applicants.find(a => a.id === button.dataset.print);
-      if (!record) return;
-      const sharedDisc = getDiscForApplicant(record);
-      const printRecord = sharedDisc ? { ...record, disc_submissions: [sharedDisc] } : record;
-      openPrintBrandModal(printRecord, button);
-    });
+  const tbody = $('#candidate-rows');
+  if (!tbody || tbody.dataset.printBound === '1') return;
+  tbody.dataset.printBound = '1';
+  tbody.addEventListener('click', event => {
+    const button = event.target.closest('[data-print]');
+    if (!button) return;
+    const record = applicants.find(a => a.id === button.dataset.print);
+    if (!record) return;
+    const sharedDisc = getDiscForApplicant(record);
+    const printRecord = sharedDisc ? { ...record, disc_submissions: [sharedDisc] } : record;
+    openPrintBrandModal(printRecord, button);
   });
 }
 

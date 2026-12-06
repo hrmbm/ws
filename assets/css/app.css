@@ -453,6 +453,7 @@ textarea:focus-visible {
   overscroll-behavior: auto;
   -webkit-overflow-scrolling: touch;
   touch-action: pan-x pan-y;
+  contain: layout style;
 }
 
 .data-table {

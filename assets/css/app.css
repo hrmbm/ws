@@ -2649,6 +2649,47 @@ body.candidate-page {
 
 .cv-screening-panel .panel-head {
   background: linear-gradient(180deg, #ffffff 0%, #f8fafc 100%);
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.cv-screening-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.date-range-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.date-range-filter input[type="date"] {
+  width: 142px;
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: #ffffff;
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  outline: none;
+}
+
+.date-range-filter input[type="date"]:focus {
+  border-color: var(--teal);
+  box-shadow: 0 0 0 3px rgba(13, 92, 107, 0.1);
+}
+
+.date-range-sep {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
 }
 
 .tracking-stage-cell {

@@ -970,7 +970,7 @@ function reportStageCell(cell) {
   return `<div class="stage-cell">${reportBadge(dec, tone)}${dateText}${noteText}</div>`;
 }
 
-export function buildTrackingReportHtml({ summary = { rows: [], totals: {} }, rows = [], filterQuery = '' } = {}) {
+export function buildTrackingReportHtml({ summary = { rows: [], totals: {} }, rows = [], filterQuery = '', dateRangeLabel = '' } = {}) {
   const generatedAt = new Intl.DateTimeFormat('en-GB', {
     day: '2-digit',
     month: 'long',
@@ -1114,6 +1114,7 @@ export function buildTrackingReportHtml({ summary = { rows: [], totals: {} }, ro
         <div class="hero-meta">
           <b>Conclusion Overview</b>
           <span>Generated: ${esc(generatedAt)}</span>
+          ${dateRangeLabel ? `<span>Period: ${esc(dateRangeLabel)}</span>` : ''}
           ${filterQuery ? `<span>Filter: "${esc(filterQuery)}"</span>` : ''}
         </div>
       </header>
@@ -1180,6 +1181,7 @@ export function buildTrackingReportHtml({ summary = { rows: [], totals: {} }, ro
         <div class="hero-meta">
           <b>Candidate Register</b>
           <span>${rows.length} Candidates · Printed ${esc(generatedAt)}</span>
+          ${dateRangeLabel ? `<span>Period: ${esc(dateRangeLabel)}</span>` : ''}
         </div>
       </header>
 

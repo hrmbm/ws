@@ -31,6 +31,9 @@ import {
   resolveLeadUnifiedStatus,
   buildInvitedCandidatesViewRows,
   aggregateCvScreeningBySource,
+  resolveCvScreeningDate,
+  filterTrackingRowsByDateRange,
+  formatDateRangeLabel,
   buildUnifiedTrackingRows,
   buildRecruitmentConclusionSummary,
   resolveSharedDiscForApplicant,
@@ -286,6 +289,8 @@ let inflightRefreshPromise = null;
 let bgRevalidatePromise = null;
 
 let activeView = 'dashboard';
+let cvScreeningDateRange = { startDate: '', endDate: '' };
+let trackingDateRange = { startDate: '', endDate: '' };
 let adminDisplayName = 'HR Admin';
 let currentUserId = null;
 let currentAdminProfile = {
@@ -3260,7 +3265,7 @@ function renderInvitedView() {
     row: r,
     searchText: `${r.inviteDate} ${r.candidateName} ${r.appliedPosition} ${r.source} ${r.status} ${r.notes}`.toLowerCase()
   }));
-  const screeningSummary = aggregateCvScreeningBySource(cvScreenings);
+  let screeningSummary = aggregateCvScreeningBySource(cvScreenings, cvScreeningDateRange);
   const linkedApplicantIds = new Set(invitedCandidates.map(i => i.linked_applicant_id).filter(Boolean));
 
   const migrationBanner = (!isDemoMode && (invitedTableMissing || cvScreeningsTableMissing))
@@ -3273,6 +3278,7 @@ function renderInvitedView() {
 
   const renderScreeningRows = items => items.length
     ? items.map(item => `<tr>
+        <td style="white-space:nowrap" data-sort-value="${esc(item.screeningDate || '')}">${item.screeningDate ? `<span class="interview-date-meta">${esc(formatDmyDash(item.screeningDate))}</span>` : '-'}</td>
         <td><b>${esc(item.position || '-')}</b></td>
         <td><b>${esc(item.source)}</b>${item.notes ? `<small class="table-subline">${esc(item.notes)}</small>` : ''}</td>
         <td><span class="status-pill blue">${item.screeningCount}</span></td>
@@ -3281,7 +3287,11 @@ function renderInvitedView() {
           ${item.id ? `<button type="button" class="icon-btn danger" data-scr-delete="${esc(item.id)}">Delete</button>` : ''}
         </div></td>
       </tr>`).join('')
-    : emptyRow(4, 'No CV screening counts added yet');
+    : emptyRow(5, (cvScreeningDateRange.startDate || cvScreeningDateRange.endDate)
+      ? 'No CV screening counts in this date range'
+      : 'No CV screening counts added yet');
+
+  const hasScrRange = Boolean(cvScreeningDateRange.startDate || cvScreeningDateRange.endDate);
 
   content.innerHTML = header('Invited', '',
     '<button type="button" class="btn btn-secondary" id="refresh-invited">Refresh ↻</button>' +
@@ -3301,12 +3311,20 @@ function renderInvitedView() {
 
       <section class="panel table-panel cv-screening-panel">
         <div class="panel-head">
-          <div><h3>CV Screening</h3><small class="subtle">Total: <b>${screeningSummary.totalCount}</b></small></div>
-          <button type="button" class="btn btn-secondary btn-xs" id="add-cv-screening">+ Add Screening</button>
+          <div><h3>CV Screening</h3><small class="subtle">Total: <b id="screening-total">${screeningSummary.totalCount}</b></small></div>
+          <div class="cv-screening-actions">
+            <div class="date-range-filter" aria-label="Filter tanggal CV Screening">
+              <input id="scr-date-from" type="date" value="${esc(cvScreeningDateRange.startDate)}" aria-label="Tanggal mulai CV Screening" title="Dari tanggal">
+              <span class="date-range-sep">–</span>
+              <input id="scr-date-to" type="date" value="${esc(cvScreeningDateRange.endDate)}" aria-label="Tanggal akhir CV Screening" title="Sampai tanggal">
+              <button type="button" class="btn btn-secondary btn-xs${hasScrRange ? '' : ' hidden'}" id="scr-date-reset">Reset</button>
+            </div>
+            <button type="button" class="btn btn-secondary btn-xs" id="add-cv-screening">+ Add Screening</button>
+          </div>
         </div>
         <div class="table-wrap">
           <table class="data-table">
-            <thead><tr><th>POSITION</th><th>SOURCE</th><th>SCREENING COUNT</th><th>ACTIONS</th></tr></thead>
+            <thead><tr><th>DATE</th><th>POSITION</th><th>SOURCE</th><th>SCREENING COUNT</th><th>ACTIONS</th></tr></thead>
             <tbody id="screening-rows">${renderScreeningRows(screeningSummary.items)}</tbody>
           </table>
         </div>
@@ -3458,15 +3476,17 @@ function renderInvitedView() {
           ? cvScreenings.find(s => s.id === payload.id)
           : cvScreenings.find(s =>
               String(s.position || '').trim().toLowerCase() === payload.position.toLowerCase() &&
-              String(s.source || '').trim().toLowerCase() === payload.source.toLowerCase()
+              String(s.source || '').trim().toLowerCase() === payload.source.toLowerCase() &&
+              resolveCvScreeningDate(s) === payload.screening_date
             );
         const recordPayload = {
+          screening_date: payload.screening_date,
           position: payload.position,
           source: payload.source,
           screening_count: payload.screening_count,
           notes: payload.notes,
           updated_by: currentUserId,
-          updated_at: new Date().toISOString()
+          updated_at: `${payload.screening_date}T12:00:00.000Z`
         };
         if (isDemoMode || !supabase) {
           if (matchedExisting?.id) {
@@ -3481,23 +3501,37 @@ function renderInvitedView() {
         if (cvScreeningsTableMissing) {
           throw new Error('Run database/migrations/20261121_hrga_workspace_v3.sql & v4 in Supabase SQL Editor first.');
         }
+        const stripMissingCols = (src, err) => {
+          const msg = String(err?.message || '').toLowerCase();
+          const out = { ...src };
+          if (msg.includes('screening_date')) delete out.screening_date;
+          if (msg.includes('position')) delete out.position;
+          return out;
+        };
         if (matchedExisting?.id) {
           let { error } = await supabase.from('cv_screenings').update(recordPayload).eq('id', matchedExisting.id);
-          if (error && isMissingSchemaError(error) && String(error.message || '').toLowerCase().includes('position')) {
-            const { position: _dropPos, ...legacyPayload } = recordPayload;
-            ({ error } = await supabase.from('cv_screenings').update(legacyPayload).eq('id', matchedExisting.id));
+          if (error && isMissingSchemaError(error)) {
+            const compatPayload = stripMissingCols(recordPayload, error);
+            ({ error } = await supabase.from('cv_screenings').update(compatPayload).eq('id', matchedExisting.id));
           }
           if (error) throw error;
         } else {
           let { error } = await supabase.from('cv_screenings').insert(recordPayload);
-          if (error && isMissingSchemaError(error) && String(error.message || '').toLowerCase().includes('position')) {
-            const { position: _dropPos, ...legacyPayload } = recordPayload;
-            ({ error } = await supabase.from('cv_screenings').upsert(legacyPayload, { onConflict: 'source' }));
+          if (error && isMissingSchemaError(error)) {
+            const compatPayload = stripMissingCols(recordPayload, error);
+            if (!('position' in compatPayload)) {
+              ({ error } = await supabase.from('cv_screenings').upsert(compatPayload, { onConflict: 'source' }));
+            } else {
+              ({ error } = await supabase.from('cv_screenings').insert(compatPayload));
+            }
           }
           if (error) {
             const msg = String(error.message || '').toLowerCase();
             if (msg.includes('cv_screenings_source_key')) {
               throw new Error('Run database/migrations/20261121_hrga_workspace_v4.sql in Supabase SQL Editor to store screenings by Position & Source.');
+            }
+            if (msg.includes('cv_screenings_position_source_unique')) {
+              throw new Error('Run database/migrations/20261206_hrga_v13_cv_screening_date.sql in Supabase SQL Editor to store multiple screening dates for the same Position & Source.');
             }
             throw error;
           }
@@ -3509,36 +3543,66 @@ function renderInvitedView() {
     });
   };
 
-  $$('[data-scr-edit]').forEach(btn => btn.addEventListener('click', () => {
-    const item = screeningSummary.items.find(s => s.rowKey === btn.dataset.scrEdit);
-    if (item) openScreeningEditor(item);
-  }));
-  $$('[data-scr-delete]').forEach(btn => btn.addEventListener('click', async () => {
-    const id = btn.dataset.scrDelete;
-    const { openConfirmDialog } = await loadAdminModalsModule();
-    const ok = await openConfirmDialog({
-      title: 'Delete CV Screening Entry',
-      message: 'Remove this CV screening entry?',
-      confirmLabel: 'Delete',
-      danger: true
-    });
-    if (!ok) return;
-    try {
-      if (isDemoMode || !supabase) {
-        cvScreenings = cvScreenings.filter(s => s.id !== id);
+  const bindScreeningActions = () => {
+    $$('[data-scr-edit]').forEach(btn => btn.addEventListener('click', () => {
+      const item = screeningSummary.items.find(s => s.rowKey === btn.dataset.scrEdit);
+      if (item) openScreeningEditor(item);
+    }));
+    $$('[data-scr-delete]').forEach(btn => btn.addEventListener('click', async () => {
+      const id = btn.dataset.scrDelete;
+      const { openConfirmDialog } = await loadAdminModalsModule();
+      const ok = await openConfirmDialog({
+        title: 'Delete CV Screening Entry',
+        message: 'Remove this CV screening entry?',
+        confirmLabel: 'Delete',
+        danger: true
+      });
+      if (!ok) return;
+      try {
+        if (isDemoMode || !supabase) {
+          cvScreenings = cvScreenings.filter(s => s.id !== id);
+          say('CV screening entry removed.');
+          renderInvitedView();
+          return;
+        }
+        const { error } = await supabase.from('cv_screenings').delete().eq('id', id);
+        if (error) throw error;
+        invalidateDataCache();
         say('CV screening entry removed.');
-        renderInvitedView();
-        return;
+        await loadView('invited', true);
+      } catch (err) {
+        say(formatAppError(err, 'Failed to delete CV screening entry.'));
       }
-      const { error } = await supabase.from('cv_screenings').delete().eq('id', id);
-      if (error) throw error;
-      invalidateDataCache();
-      say('CV screening entry removed.');
-      await loadView('invited', true);
-    } catch (err) {
-      say(formatAppError(err, 'Failed to delete CV screening entry.'));
-    }
-  }));
+    }));
+  };
+
+  const paintScreenings = () => {
+    screeningSummary = aggregateCvScreeningBySource(cvScreenings, cvScreeningDateRange);
+    const totalEl = $('#screening-total');
+    if (totalEl) totalEl.textContent = String(screeningSummary.totalCount);
+    const rowsEl = $('#screening-rows');
+    if (rowsEl) rowsEl.innerHTML = renderScreeningRows(screeningSummary.items);
+    const resetEl = $('#scr-date-reset');
+    if (resetEl) resetEl.classList.toggle('hidden', !cvScreeningDateRange.startDate && !cvScreeningDateRange.endDate);
+    bindScreeningActions();
+  };
+
+  bindScreeningActions();
+
+  $('#scr-date-from')?.addEventListener('change', e => {
+    cvScreeningDateRange = { ...cvScreeningDateRange, startDate: e.target.value || '' };
+    paintScreenings();
+  });
+  $('#scr-date-to')?.addEventListener('change', e => {
+    cvScreeningDateRange = { ...cvScreeningDateRange, endDate: e.target.value || '' };
+    paintScreenings();
+  });
+  $('#scr-date-reset')?.addEventListener('click', () => {
+    cvScreeningDateRange = { startDate: '', endDate: '' };
+    if ($('#scr-date-from')) $('#scr-date-from').value = '';
+    if ($('#scr-date-to')) $('#scr-date-to').value = '';
+    paintScreenings();
+  });
 
   $('#add-invited-candidate')?.addEventListener('click', () => openInviteEditor(null));
   $('#add-cv-screening')?.addEventListener('click', () => openScreeningEditor(null));
@@ -3918,7 +3982,8 @@ function renderTrackingView() {
     searchText: `${r.name} ${r.position} ${r.sub} ${r.inviteSource} ${r.inviteStatus} ${r.decision} ${r.rejectionReason}`.toLowerCase()
   }));
 
-  let activeFilteredRows = allRows;
+  let activeFilteredRows = filterTrackingRowsByDateRange(allRows, trackingDateRange);
+  let trkQuery = '';
   let trkPage = 1;
   let trkPageSize = 50;
 
@@ -3948,14 +4013,24 @@ function renderTrackingView() {
         <td style="white-space:nowrap" data-sort-value="${esc(r.decisionDate || '')}">${r.decisionDate ? `<span class="interview-date-meta">${esc(formatDmyDash(r.decisionDate))}</span>` : '-'}</td>
         <td style="white-space:nowrap" data-sort-value="${esc(r.joinDate || '')}">${r.joinDate ? `<span class="interview-date-meta">${esc(formatDmyDash(r.joinDate))}</span>` : '-'}</td>
       </tr>`).join('')
-    : emptyRow(13, 'No candidate tracking records yet');
+    : emptyRow(13, (trackingDateRange.startDate || trackingDateRange.endDate)
+      ? 'No candidate tracking records in this date range'
+      : 'No candidate tracking records yet');
+
+  const hasTrkRange = Boolean(trackingDateRange.startDate || trackingDateRange.endDate);
+  const trackingDateFilterHtml = `<div class="date-range-filter" aria-label="Rentang tanggal Tracking & Report">
+    <input id="trk-date-from" type="date" value="${esc(trackingDateRange.startDate)}" aria-label="Tanggal mulai Tracking" title="Dari tanggal">
+    <span class="date-range-sep">–</span>
+    <input id="trk-date-to" type="date" value="${esc(trackingDateRange.endDate)}" aria-label="Tanggal akhir Tracking" title="Sampai tanggal">
+    <button type="button" class="btn btn-secondary btn-xs${hasTrkRange ? '' : ' hidden'}" id="trk-date-reset">Reset</button>
+  </div>`;
 
   content.innerHTML = header('Tracking & Report', '',
     '<button class="btn btn-secondary" id="refresh-tracking">Refresh ↻</button>' +
     '<button type="button" class="btn btn-secondary" id="export-tracking">Export XLSX ↓</button>' +
     '<button type="button" class="btn btn-primary" id="print-tracking">Print Report ↗</button>'
   ) +
-    `<section class="panel table-panel">${tableToolbar('Search name / position / source / status…', 'Tracking & Report')}
+    `<section class="panel table-panel">${tableToolbar('Search name / position / source / status…', 'Tracking & Report', trackingDateFilterHtml)}
       <div class="table-wrap recruitment-data-scroll">
         <table class="data-table">
           <thead><tr>
@@ -3977,7 +4052,15 @@ function renderTrackingView() {
       paintTracking();
     });
   };
-  paintTracking();
+  const applyTrackingFilters = () => {
+    const dateFiltered = filterTrackingRowsByDateRange(allRows, trackingDateRange);
+    activeFilteredRows = trkQuery ? dateFiltered.filter(r => r.searchText.includes(trkQuery)) : dateFiltered;
+    const resetEl = $('#trk-date-reset');
+    if (resetEl) resetEl.classList.toggle('hidden', !trackingDateRange.startDate && !trackingDateRange.endDate);
+    trkPage = 1;
+    paintTracking();
+  };
+  applyTrackingFilters();
 
   $('#refresh-tracking')?.addEventListener('click', () => loadView('tracking', true));
   $('#export-tracking')?.addEventListener('click', async () => {
@@ -3997,7 +4080,9 @@ function renderTrackingView() {
         applicants,
         interviews,
         employees,
-        indexes: getWorkspaceIndexes()
+        indexes: getWorkspaceIndexes(),
+        startDate: trackingDateRange.startDate,
+        endDate: trackingDateRange.endDate
       });
       const trackingRowsData = buildTrackingExportRows(activeFilteredRows);
       const summaryRowsData = buildConclusionExportRows(summary);
@@ -4042,18 +4127,38 @@ function renderTrackingView() {
         applicants,
         interviews,
         employees,
-        indexes: getWorkspaceIndexes()
+        indexes: getWorkspaceIndexes(),
+        startDate: trackingDateRange.startDate,
+        endDate: trackingDateRange.endDate
       });
       const { printTrackingReport } = await loadPrintModule();
-      printTrackingReport({ summary, rows: activeFilteredRows, filterQuery: query });
+      printTrackingReport({
+        summary,
+        rows: activeFilteredRows,
+        filterQuery: query,
+        dateRangeLabel: formatDateRangeLabel(trackingDateRange)
+      });
     } catch (err) {
       say(formatAppError(err, 'Unable to prepare Tracking & Report print view.'));
     }
   });
+  $('#trk-date-from')?.addEventListener('change', e => {
+    trackingDateRange = { ...trackingDateRange, startDate: e.target.value || '' };
+    applyTrackingFilters();
+  });
+  $('#trk-date-to')?.addEventListener('change', e => {
+    trackingDateRange = { ...trackingDateRange, endDate: e.target.value || '' };
+    applyTrackingFilters();
+  });
+  $('#trk-date-reset')?.addEventListener('click', () => {
+    trackingDateRange = { startDate: '', endDate: '' };
+    if ($('#trk-date-from')) $('#trk-date-from').value = '';
+    if ($('#trk-date-to')) $('#trk-date-to').value = '';
+    applyTrackingFilters();
+  });
   bindSearch('#table-search', query => {
-    activeFilteredRows = query ? allRows.filter(r => r.searchText.includes(query)) : allRows;
-    trkPage = 1;
-    paintTracking();
+    trkQuery = query;
+    applyTrackingFilters();
   });
 }
 
@@ -6037,7 +6142,7 @@ async function renderSystemImport(opsCtx = null) {
             id: `app-imp-${Date.now()}-${idx}`,
             ...r,
             disc_submissions: [],
-            created_at: nowIso
+            created_at: r.created_at || nowIso
           }));
           applicants = [...newRows, ...applicants];
         } else {
@@ -6215,7 +6320,7 @@ async function renderSystemImport(opsCtx = null) {
               id: `disc-imp-${Date.now()}`,
               applicant_id: a.id,
               answers: imported.answers,
-              completed_at: nowIso
+              completed_at: imported.completed_at || nowIso
             }]
           };
         });
@@ -6223,7 +6328,7 @@ async function renderSystemImport(opsCtx = null) {
         const upsertRows = matchedPairs.map(({ row, app }) => ({
           applicant_id: app.id,
           answers: row.answers,
-          completed_at: nowIso
+          completed_at: row.completed_at || nowIso
         }));
         for (let i = 0; i < upsertRows.length; i += 100) {
           const batch = upsertRows.slice(i, i + 100);
@@ -10340,6 +10445,8 @@ $('#logout-btn').addEventListener('click', () => {
   interviews = [];
   invitedCandidates = [];
   cvScreenings = [];
+  cvScreeningDateRange = { startDate: '', endDate: '' };
+  trackingDateRange = { startDate: '', endDate: '' };
   portalUsers = [];
   contractHistory = [];
   activeView = 'dashboard';

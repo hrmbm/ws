@@ -984,18 +984,70 @@ export function buildInvitedCandidatesViewRows({ manualInvites = [], applicants 
   });
 }
 
-export function aggregateCvScreeningBySource(screenings = []) {
+export function normalizeIsoDateOnly(raw = '') {
+  if (!raw) return '';
+  if (raw instanceof Date && !Number.isNaN(raw.getTime())) {
+    return `${raw.getUTCFullYear()}-${String(raw.getUTCMonth() + 1).padStart(2, '0')}-${String(raw.getUTCDate()).padStart(2, '0')}`;
+  }
+  const str = String(raw).trim();
+  if (!str || str === '-' || str === '—') return '';
+  const isoMatch = str.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+  if (isoMatch) {
+    return `${isoMatch[1]}-${isoMatch[2].padStart(2, '0')}-${isoMatch[3].padStart(2, '0')}`;
+  }
+  const dmyMatch = str.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
+  if (dmyMatch) {
+    return `${dmyMatch[3]}-${dmyMatch[2].padStart(2, '0')}-${dmyMatch[1].padStart(2, '0')}`;
+  }
+  return '';
+}
+
+export function isIsoDateInRange(isoDate = '', { startDate = '', endDate = '' } = {}) {
+  const from = normalizeIsoDateOnly(startDate);
+  const to = normalizeIsoDateOnly(endDate);
+  if (!from && !to) return true;
+  const target = normalizeIsoDateOnly(isoDate);
+  if (!target) return false;
+  if (from && target < from) return false;
+  if (to && target > to) return false;
+  return true;
+}
+
+export function formatDateRangeLabel({ startDate = '', endDate = '' } = {}) {
+  const from = normalizeIsoDateOnly(startDate);
+  const to = normalizeIsoDateOnly(endDate);
+  if (!from && !to) return '';
+  if (from && to) return `${formatDmyDash(from)} s.d. ${formatDmyDash(to)}`;
+  if (from) return `Mulai ${formatDmyDash(from)}`;
+  return `Sampai ${formatDmyDash(to)}`;
+}
+
+export function resolveCvScreeningDate(row = {}) {
+  return normalizeIsoDateOnly(row?.screening_date || row?.updated_at || row?.created_at || '');
+}
+
+export function aggregateCvScreeningBySource(screenings = [], options = {}) {
+  const { startDate = '', endDate = '' } = options || {};
+  const hasDateFilter = Boolean(normalizeIsoDateOnly(startDate) || normalizeIsoDateOnly(endDate));
   const byKey = new Map();
   for (const row of (screenings || [])) {
     const position = String(row.position || '').trim();
     const source = String(row.source || '').trim();
     if (!source) continue;
-    const key = `${position.toLowerCase()}||${source.toLowerCase()}`;
+    const explicitDate = normalizeIsoDateOnly(row.screening_date || '');
+    const effectiveDate = resolveCvScreeningDate(row);
+    if (hasDateFilter && !isIsoDateInRange(effectiveDate, { startDate, endDate })) continue;
+    const key = explicitDate
+      ? `${position.toLowerCase()}||${source.toLowerCase()}||${explicitDate}`
+      : `${position.toLowerCase()}||${source.toLowerCase()}`;
     const count = Math.max(0, Number.parseInt(row.screening_count, 10) || 0);
     const prev = byKey.get(key);
     if (prev) {
       prev.screeningCount += count;
       if (row.notes && !prev.notes) prev.notes = row.notes;
+      if (effectiveDate && (!prev.screeningDate || effectiveDate > prev.screeningDate)) {
+        prev.screeningDate = effectiveDate;
+      }
     } else {
       byKey.set(key, {
         id: row.id || null,
@@ -1003,12 +1055,16 @@ export function aggregateCvScreeningBySource(screenings = []) {
         position,
         source,
         screeningCount: count,
+        screeningDate: explicitDate || effectiveDate,
+        screening_date: explicitDate || effectiveDate,
         notes: row.notes || '',
         updatedAt: row.updated_at || row.created_at || ''
       });
     }
   }
   const items = [...byKey.values()].sort((a, b) => {
+    const dateCmp = String(b.screeningDate || '').localeCompare(String(a.screeningDate || ''));
+    if (dateCmp !== 0) return dateCmp;
     const posCmp = (a.position || '\uffff').localeCompare(b.position || '\uffff', 'en');
     if (posCmp !== 0) return posCmp;
     const idxA = INVITE_SOURCES.indexOf(a.source);
@@ -1248,6 +1304,27 @@ export function buildUnifiedTrackingRows({
   return rows;
 }
 
+export function filterTrackingRowsByDateRange(rows = [], { startDate = '', endDate = '' } = {}) {
+  const from = normalizeIsoDateOnly(startDate);
+  const to = normalizeIsoDateOnly(endDate);
+  if (!from && !to) return Array.isArray(rows) ? rows : [];
+  return (rows || []).filter(row => {
+    const candidateDates = [
+      row?.inviteDate,
+      row?.formSubmittedDate,
+      row?.hrTestDate,
+      row?.hr1?.date,
+      row?.hr2?.date,
+      row?.user1?.date,
+      row?.user2?.date,
+      row?.finalInt?.date,
+      row?.decisionDate,
+      row?.joinDate
+    ].map(normalizeIsoDateOnly).filter(Boolean);
+    return candidateDates.some(d => isIsoDateInRange(d, { startDate: from, endDate: to }));
+  });
+}
+
 export function buildRecruitmentConclusionSummary({
   positions = [],
   cvScreenings = [],
@@ -1256,9 +1333,16 @@ export function buildRecruitmentConclusionSummary({
   applicants = [],
   interviews = [],
   employees = [],
-  indexes = null
+  indexes = null,
+  startDate = '',
+  endDate = ''
 } = {}) {
   const idx = indexes || buildWorkspaceIndexes({ applicants, employees, interviews, invitedCandidates, stage1Leads });
+  const range = {
+    startDate: normalizeIsoDateOnly(startDate),
+    endDate: normalizeIsoDateOnly(endDate)
+  };
+  const hasDateFilter = Boolean(range.startDate || range.endDate);
   const buckets = new Map();
   const ensureBucket = (rawPos = '') => {
     const clean = String(rawPos || '').trim();
@@ -1293,6 +1377,7 @@ export function buildRecruitmentConclusionSummary({
 
   // 1. CV Screening tally per Position
   for (const scr of (cvScreenings || [])) {
+    if (hasDateFilter && !isIsoDateInRange(resolveCvScreeningDate(scr), range)) continue;
     const b = ensureBucket(scr.position);
     b.cvScreeningCount += Math.max(0, Number.parseInt(scr.screening_count, 10) || 0);
   }
@@ -1300,13 +1385,14 @@ export function buildRecruitmentConclusionSummary({
   // 2. Invited count per Position (deduplicated view rows)
   const invitedRows = buildInvitedCandidatesViewRows({ manualInvites: invitedCandidates, applicants, stage1Leads, indexes: idx });
   for (const row of invitedRows) {
+    if (hasDateFilter && !isIsoDateInRange(row.inviteDate, range)) continue;
     const pos = String(row.appliedPosition || '').trim();
     if (!pos || pos === '—') continue;
     ensureBucket(pos).invitedCount += 1;
   }
 
   // 3. HR Test (DISC completed) & Interview / Accepted from applicants (including shared same-NIK continuity)
-  const hiredApplicantIds = new Set((employees || []).map(e => e.applicant_id).filter(Boolean));
+  const hiredEmpByApplicantId = new Map((employees || []).filter(e => e.applicant_id).map(e => [e.applicant_id, e]));
   const coveredDirectInterviewIds = new Set();
 
   for (const app of (applicants || [])) {
@@ -1316,15 +1402,18 @@ export function buildRecruitmentConclusionSummary({
     const bucket = ensureBucket(pos);
     const resolvedDisc = resolveSharedDiscForApplicant(app, applicants, idx);
     const hasDisc = Boolean(resolvedDisc || app.stage === 'disc_completed');
-    if (hasDisc) bucket.hrTestCount += 1;
-    if (app.stage === 'hired' || hiredApplicantIds.has(app.id)) {
-      bucket.acceptedCandidates.add(`app:${app.id}`);
+    const discDate = normalizeIsoDateOnly(resolvedDisc?.completed_at || app.created_at || '');
+    if (hasDisc && (!hasDateFilter || isIsoDateInRange(discDate, range))) {
+      bucket.hrTestCount += 1;
     }
 
     const sharedInts = resolveSharedInterviewsForApplicant(app, applicants, interviews, idx);
     const candKey = `app:${app.id}`;
+    let hasAcceptedIntInRange = false;
     for (const row of sharedInts) {
       if (row.applicant_id === app.id && row.id) coveredDirectInterviewIds.add(row.id);
+      const intDate = normalizeIsoDateOnly(row.interview_date || row.created_at || '');
+      if (hasDateFilter && !isIsoDateInRange(intDate, range)) continue;
       if (row.interview_stage === 'HR 1' || row.interview_stage === 'HR 2') {
         bucket.hrCandidates.add(candKey);
       } else if (row.interview_stage === 'User 1' || row.interview_stage === 'User 2') {
@@ -1333,7 +1422,16 @@ export function buildRecruitmentConclusionSummary({
         bucket.finalCandidates.add(candKey);
         if (normalizeInterviewDecision(row.decision) === 'Accepted') {
           bucket.acceptedCandidates.add(candKey);
+          hasAcceptedIntInRange = true;
         }
+      }
+    }
+
+    const empRec = hiredEmpByApplicantId.get(app.id);
+    if ((app.stage === 'hired' || Boolean(empRec)) && !hasAcceptedIntInRange) {
+      const hiredDate = normalizeIsoDateOnly(empRec?.join_date || app.created_at || '');
+      if (!hasDateFilter || isIsoDateInRange(hiredDate, range)) {
+        bucket.acceptedCandidates.add(candKey);
       }
     }
   }
@@ -1344,6 +1442,8 @@ export function buildRecruitmentConclusionSummary({
     if (row.applicant_id && applicantById.has(row.applicant_id)) continue;
     const linkedApp = row.stage1_id ? matchedAppByStage1Id.get(row.stage1_id) : null;
     if (linkedApp) continue;
+    const intDate = normalizeIsoDateOnly(row.interview_date || row.created_at || '');
+    if (hasDateFilter && !isIsoDateInRange(intDate, range)) continue;
     const linkedLead = row.stage1_id ? leadById.get(row.stage1_id) : null;
     const rawPos = String(linkedLead?.position || row.applied_position || '').trim();
     if (!rawPos) continue;
@@ -1368,9 +1468,11 @@ export function buildRecruitmentConclusionSummary({
   }
 
   const ordered = [...buckets.values()].filter(b => {
-    if (b.position !== 'Unspecified') return true;
-    return b.cvScreeningCount > 0 || b.invitedCount > 0 || b.hrTestCount > 0 ||
+    const hasActivity = b.cvScreeningCount > 0 || b.invitedCount > 0 || b.hrTestCount > 0 ||
       b.hrCandidates.size > 0 || b.userCandidates.size > 0 || b.finalCandidates.size > 0 || b.acceptedCandidates.size > 0;
+    if (hasDateFilter) return hasActivity;
+    if (b.position !== 'Unspecified') return true;
+    return hasActivity;
   });
 
   const rows = ordered.map((b, idx) => ({
@@ -1432,13 +1534,13 @@ export function parseSpreadsheetDateToIso(raw) {
   }
   if (typeof raw === 'number' && Number.isFinite(raw) && raw > 1000 && raw < 100000) {
     // Excel serial date (epoch 1899-12-30)
-    const utcMs = Date.UTC(1899, 11, 30) + Math.round(raw) * 86400000;
+    const utcMs = Date.UTC(1899, 11, 30) + Math.floor(raw) * 86400000;
     const dt = new Date(utcMs);
     return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`;
   }
   const str = String(raw).trim();
   if (!str || str === '-' || str === '—') return null;
-  const isoMatch = str.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/);
+  const isoMatch = str.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:$|T|\s)/);
   if (isoMatch) {
     return `${isoMatch[1]}-${isoMatch[2].padStart(2, '0')}-${isoMatch[3].padStart(2, '0')}`;
   }
@@ -1447,6 +1549,25 @@ export function parseSpreadsheetDateToIso(raw) {
     return `${dmyMatch[3]}-${dmyMatch[2].padStart(2, '0')}-${dmyMatch[1].padStart(2, '0')}`;
   }
   return null;
+}
+
+export function parseSpreadsheetTimestampToIso(raw) {
+  if (raw === null || raw === undefined) return null;
+  if (raw instanceof Date && !Number.isNaN(raw.getTime())) {
+    return raw.toISOString();
+  }
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 1000 && raw < 100000) {
+    const utcMs = Date.UTC(1899, 11, 30) + Math.round(raw * 86400000);
+    return new Date(utcMs).toISOString();
+  }
+  const str = String(raw).trim();
+  if (!str || str === '-' || str === '—') return null;
+  if (/^\d{4}-\d{2}-\d{2}T/.test(str)) {
+    const parsed = new Date(str);
+    if (!Number.isNaN(parsed.getTime())) return parsed.toISOString();
+  }
+  const dateOnly = parseSpreadsheetDateToIso(str);
+  return dateOnly ? `${dateOnly}T00:00:00.000Z` : null;
 }
 
 function normalizeHeaderKey(key = '') {
@@ -1738,10 +1859,12 @@ export function parseLeadImportRows(rawRows = []) {
 const CANDIDATE_STAGE2_COLUMN_DEFS = [
   ['tempat_lahir', 'Birth Place', ['tempatlahir']],
   ['tanggal_lahir', 'Birth Date', ['tanggallahir', 'tgllahir']],
+  ['umur', 'Age', ['usia', 'umur']],
   ['gender', 'Gender', ['jeniskelamin', 'kelamin']],
   ['gol_darah', 'Blood Type', ['goldarah', 'golongandarah']],
   ['agama', 'Religion', ['agama']],
   ['warga_negara', 'Nationality', ['warganegara', 'kewarganegaraan']],
+  ['alamat_asal', 'ID Card Address', ['alamatasal', 'alamatktp', 'alamatsesuaiktp']],
   ['alamat_provinsi', 'ID Card Province', ['alamatprovinsi', 'provinsi']],
   ['alamat_kota_nama', 'ID Card City / Regency', ['alamatkota', 'alamatkotanama', 'kabupaten', 'kota']],
   ['alamat_kecamatan', 'District', ['alamatkecamatan', 'kecamatan']],
@@ -1756,6 +1879,11 @@ const CANDIDATE_STAGE2_COLUMN_DEFS = [
   ['email', 'Email', ['email']],
   ['tinggi', 'Height (cm)', ['tinggi', 'tinggibadan']],
   ['berat', 'Weight (kg)', ['berat', 'beratbadan']],
+  ['kendaraan_jenis', 'Vehicle Type', ['kendaraanjenis', 'jeniskendaraan']],
+  ['kendaraan_merk', 'Vehicle Brand', ['kendaraanmerk', 'merkkendaraan']],
+  ['kendaraan_milik', 'Vehicle Ownership', ['kendaraanmilik', 'pemilikkendaraan']],
+  ['sim', 'Driver License (SIM)', ['sim', 'simyangdimiliki']],
+  ['tempat_tinggal', 'Residence Status', ['tempattinggal', 'statustempattinggal']],
   ['ayah_nama', "Father's Name", ['ayahnama', 'namaayah']],
   ['ayah_umur', "Father's Age", ['ayahumur', 'umurayah']],
   ['ayah_pendidikan', "Father's Education", ['ayahpendidikan', 'pendidikanayah']],
@@ -1879,10 +2007,17 @@ const CANDIDATE_STAGE2_COLUMN_DEFS = [
   ['referensi1_telepon', 'Emergency Contact Phone', ['referensi1telepon']],
   ['referensi1_pekerjaan', 'Emergency Contact Occupation', ['referensi1pekerjaan']],
   ['referensi1_hubungan', 'Emergency Contact Relationship', ['referensi1hubungan']],
+  ['referensi2_nama', 'Emergency Contact 2 · Name', ['referensi2nama']],
+  ['referensi2_alamat', 'Emergency Contact 2 · Address', ['referensi2alamat']],
+  ['referensi2_telepon', 'Emergency Contact 2 · Phone', ['referensi2telepon']],
+  ['referensi2_pekerjaan', 'Emergency Contact 2 · Occupation', ['referensi2pekerjaan']],
+  ['referensi2_hubungan', 'Emergency Contact 2 · Relationship', ['referensi2hubungan']],
   ['jawaban1', 'Company Knowledge', ['jawaban1']],
   ['jawaban2', 'Self Description', ['jawaban2']],
   ['jawaban3', 'Planned Contribution', ['jawaban3']],
-  ['setuju', 'Declaration Agreement', ['setuju']]
+  ['setuju', 'Declaration Agreement', ['setuju']],
+  ['nama_terang', 'Signature Name', ['namaterang', 'tandatangandigital']],
+  ['tanggal_persetujuan', 'Declaration Date', ['tanggalpersetujuan']]
 ];
 
 export const CANDIDATE_IMPORT_HEADERS = [
@@ -1891,6 +2026,7 @@ export const CANDIDATE_IMPORT_HEADERS = [
   'Position',
   'Stage',
   'Source',
+  'Submitted Date',
   ...CANDIDATE_STAGE2_COLUMN_DEFS.map(([, label]) => label)
 ];
 
@@ -1900,7 +2036,8 @@ export const CANDIDATE_IMPORT_SAMPLE_ROW = (() => {
     'NIK (16 Digits)': '3514122006840004',
     Position: 'Spray',
     Stage: 'application_submitted',
-    Source: 'Jobstreet'
+    Source: 'Jobstreet',
+    'Submitted Date': ''
   };
   for (const [, label] of CANDIDATE_STAGE2_COLUMN_DEFS) {
     sample[label] = '';
@@ -1952,7 +2089,12 @@ const CANDIDATE_IMPORT_HEADER_MAP = (() => {
     source: 'source',
     sumber: 'source',
     sumberinfo: 'source',
-    sumberinformasi: 'source'
+    sumberinformasi: 'source',
+    submitteddate: 'created_at',
+    timestamp: 'created_at',
+    createdat: 'created_at',
+    tanggalmelamar: 'created_at',
+    tglmelamar: 'created_at'
   };
   for (const [key, label, aliases] of CANDIDATE_STAGE2_COLUMN_DEFS) {
     map[normalizeHeaderKey(key)] = key;
@@ -2001,12 +2143,12 @@ function normalizeCandidateBoolImport(raw, defaultValue = false) {
   return defaultValue;
 }
 
-const CANDIDATE_DATE_FIELDS = new Set(['tanggal_lahir', 'mulai_kerja']);
+const CANDIDATE_DATE_FIELDS = new Set(['tanggal_lahir', 'mulai_kerja', 'tanggal_persetujuan']);
 const CANDIDATE_GENDER_FIELDS = new Set([
   'gender', 'pasangan_lp', 'saudara2_lp', 'saudara3_lp', 'saudara4_lp', 'anak1_lp', 'anak2_lp', 'anak3_lp'
 ]);
 const CANDIDATE_NUMERIC_FIELDS = new Set([
-  'tinggi', 'berat', 'ayah_umur', 'ibu_umur',
+  'umur', 'tinggi', 'berat', 'ayah_umur', 'ibu_umur',
   'saudara_count', 'saudara2_umur', 'saudara3_umur', 'saudara4_umur',
   'pasangan_umur', 'anak_count', 'anak1_umur', 'anak2_umur', 'anak3_umur',
   'bahasa_count', 'kerja_count', 'kerja1_jumlah', 'kerja2_jumlah', 'kerja3_jumlah'
@@ -2043,11 +2185,16 @@ export function parseCandidateImportRows(rawRows = []) {
       return;
     }
 
-    const rawPhone = String(mapped.telepon ?? '').trim();
-    const phoneDigits = rawPhone.replace(/\D/g, '');
-    const phone = phoneDigits.startsWith('62')
-      ? `0${phoneDigits.slice(2)}`
-      : (phoneDigits.startsWith('8') ? `0${phoneDigits}` : (phoneDigits || rawPhone));
+    const normalizeIdPhone = rawVal => {
+      const rawPhone = String(rawVal ?? '').trim();
+      const phoneDigits = rawPhone.replace(/\D/g, '');
+      if (!phoneDigits) return rawPhone;
+      return phoneDigits.startsWith('62')
+        ? `0${phoneDigits.slice(2)}`
+        : (phoneDigits.startsWith('8') ? `0${phoneDigits}` : phoneDigits);
+    };
+    const phone = normalizeIdPhone(mapped.telepon);
+    const createdAtIso = parseSpreadsheetTimestampToIso(mapped.created_at);
 
     const stage = normalizeCandidateStageImport(mapped.stage);
     const sourceVal = String(mapped.source ?? '').trim() || 'Jobstreet';
@@ -2064,6 +2211,10 @@ export function parseCandidateImportRows(rawRows = []) {
       const rawVal = mapped[fieldKey];
       if (fieldKey === 'telepon') {
         appData.telepon = phone;
+        continue;
+      }
+      if (fieldKey === 'referensi1_telepon' || fieldKey === 'referensi2_telepon') {
+        appData[fieldKey] = normalizeIdPhone(rawVal);
         continue;
       }
       if (fieldKey === 'domisili_berbeda') {
@@ -2105,18 +2256,23 @@ export function parseCandidateImportRows(rawRows = []) {
       appData.alamat_kodepos
     ].filter(Boolean).join(', ');
 
-    appData.alamat_asal = assembledAddress || appData.domisili || '';
+    appData.alamat_asal = appData.alamat_asal || assembledAddress || appData.domisili || '';
     if (!appData.domisili && appData.alamat_asal) {
       appData.domisili = appData.alamat_asal;
     }
+    if (!appData.tanggal_persetujuan && createdAtIso) {
+      appData.tanggal_persetujuan = createdAtIso.slice(0, 10);
+    }
 
-    rows.push({
+    const rowOut = {
       full_name: fullName,
       nik: nikDigits,
       position,
       stage,
       application_data: appData
-    });
+    };
+    if (createdAtIso) rowOut.created_at = createdAtIso;
+    rows.push(rowOut);
   });
 
   return { rows, errors };
@@ -2199,14 +2355,20 @@ export function parseDiscImportRows(rawRows = []) {
       }
     }
 
+    const completedAtIso = parseSpreadsheetTimestampToIso(
+      normalized.completeddate ?? normalized.completedat ?? normalized.timestamp ?? normalized.tanggal ?? normalized.tanggaltes
+    );
+
     try {
       const result = computeDisc(answers);
-      rows.push({
+      const rowOut = {
         nik: nikDigits,
         full_name: fullName,
         answers,
         result
-      });
+      };
+      if (completedAtIso) rowOut.completed_at = completedAtIso;
+      rows.push(rowOut);
     } catch (err) {
       errors.push(`Row ${idx + 2} (${nikDigits}): ${err.message || 'Invalid DISC answers.'}`);
     }

@@ -1002,6 +1002,9 @@ export function openCvScreeningModal({ existing = null, positions = [], onSave }
       </div>
       <form id="cv-scr-form">
         <div class="employee-form-grid">
+          <label class="employee-notes">Date
+            <input class="input" type="date" name="screening_date" required>
+          </label>
           <label class="employee-notes">Position
             <select class="select" name="position" required></select>
           </label>
@@ -1034,6 +1037,18 @@ export function openCvScreeningModal({ existing = null, positions = [], onSave }
   form.reset();
   errorBox.textContent = '';
 
+  const fallbackDate = String(
+    existing?.screeningDate ||
+    existing?.screening_date ||
+    existing?.updatedAt ||
+    existing?.updated_at ||
+    existing?.created_at ||
+    new Date().toISOString()
+  ).slice(0, 10);
+  form.elements.screening_date.value = /^\d{4}-\d{2}-\d{2}$/.test(fallbackDate)
+    ? fallbackDate
+    : new Date().toISOString().slice(0, 10);
+
   const positionSelect = form.elements.position;
   const existingPos = String(existing?.position || '').trim();
   const posList = [...new Set([...(positions || []), ...(existingPos ? [existingPos] : [])].filter(Boolean))];
@@ -1059,9 +1074,11 @@ export function openCvScreeningModal({ existing = null, positions = [], onSave }
     event.preventDefault();
     errorBox.textContent = '';
     const saveBtn = $('#cv-scr-save', modal);
+    const screeningDate = form.elements.screening_date.value.trim();
     const position = positionSelect.disabled ? existingPos : positionSelect.value.trim();
     const source = sourceSelect.disabled ? (existing?.source || '') : sourceSelect.value;
     const count = Number.parseInt(form.elements.screening_count.value, 10);
+    if (!screeningDate) { errorBox.textContent = 'Please select a date.'; form.elements.screening_date.focus(); return; }
     if (!position) { errorBox.textContent = 'Please select a position.'; positionSelect.focus(); return; }
     if (!source) { errorBox.textContent = 'Please select a source.'; sourceSelect.focus(); return; }
     if (!Number.isInteger(count) || count < 0) {
@@ -1074,6 +1091,7 @@ export function openCvScreeningModal({ existing = null, positions = [], onSave }
     try {
       await onSave({
         id: existing?.id || null,
+        screening_date: screeningDate,
         position,
         source,
         screening_count: count,

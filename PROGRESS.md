@@ -108,3 +108,11 @@
 - [x] Audited live HRMS endpoint: verified unmodified HRMS `doPost` currently replies `{"success":true,"received":true,"message":"Tidak ada entry."}` and `doGet` serves HTML only (requiring `HrgaSync.gs` installation in Apps Script before live API sync works); updated `server.js` and `admin-modals.js` with clear unmodified-Apps-Script error detection + automatic direct CORS `text/plain` POST fallback when `/api/hrms/*` returns 404/405 on static hosts.
 - [x] Applied UI Clean pass to `reholz/apply/index.html`, `admin.js`, and `admin-modals.js`, verified `90/90` tests + `compile_applet` + `lint_applet`.
 
+## Phase 9: Rekap Workbook Normalization & Date Range Filters
+- [x] Created `scripts/normalize-rekap.mjs` and generated manual Data Import workbooks:
+  - `Normalized_Candidate_List_Import.xlsx` (`Candidate List`: 69 valid 16-digit NIK rows with `created_at` timestamps, KTP/domicile addresses, age, phone/education/work normalization; `Perlu_Review_KTP`: 4 excluded rows missing/invalid 16-digit NIK + 1 flagged birth-year anomaly).
+  - `Normalized_DISC_Assessment_Import.xlsx` (`DISC Assessment`: 60 valid rows mapped to Q1..Q24 `A|B|C|D` + `Completed Date` verified 68/68 against source `Hasil`; `Perlu_Review_NIK`: 8 excluded rows lacking valid Applicant Form NIK match).
+- [x] Added date range filtering (`Dari` – `Sampai` + Reset) for CV Screening (`#scr-date-from`, `#scr-date-to`, `DATE` column, `openCvScreeningModal` date field, migration `database/migrations/20261206_hrga_v13_cv_screening_date.sql`) and Tracking & Report (`#trk-date-from`, `#trk-date-to`, filtered Summary + Detail tables, XLSX export, and Print Report period header).
+- [x] Updated unit & integration tests (`tests/logic.test.mjs`) verifying workbook round-trip parsing and date-range aggregation/report logic.
+
+

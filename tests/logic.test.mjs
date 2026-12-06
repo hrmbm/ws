@@ -2395,4 +2395,111 @@ test('HRMS Apps Script deliverables and guide exist cleanly without embedded sec
   }
 });
 
+test('Normalized Rekap Applicant Form and Rekap DISC workbooks parse cleanly for Data Import', async () => {
+  const {
+    DISC_IMPORT_HEADERS,
+    parseDiscImportRows
+  } = await import('../assets/js/workspace-logic.js');
+
+  assert.equal(DISC_IMPORT_HEADERS.length, 50);
+
+  const candWb = read(fs.readFileSync('Normalized_Candidate_List_Import.xlsx'), { type: 'buffer', cellDates: false });
+  assert.ok(candWb.SheetNames.includes('Candidate List'));
+  assert.ok(candWb.SheetNames.includes('Perlu_Review_KTP'));
+  const rawCand = utils.sheet_to_json(candWb.Sheets['Candidate List'], { defval: '' });
+  const parsedCand = parseCandidateImportRows(rawCand);
+  assert.deepEqual(parsedCand.errors, []);
+  assert.equal(parsedCand.rows.length, 69);
+  assert.ok(parsedCand.rows.every(r => /^\d{16}$/.test(r.nik)));
+  assert.ok(parsedCand.rows.every(r => Boolean(r.created_at)));
+  const firstCand = parsedCand.rows[0];
+  assert.ok(firstCand.application_data.alamat_asal);
+
+  const reviewKtp = utils.sheet_to_json(candWb.Sheets['Perlu_Review_KTP'], { defval: '' });
+  assert.equal(reviewKtp.length, 5);
+
+  const discWb = read(fs.readFileSync('Normalized_DISC_Assessment_Import.xlsx'), { type: 'buffer', cellDates: false });
+  assert.ok(discWb.SheetNames.includes('DISC Assessment'));
+  assert.ok(discWb.SheetNames.includes('Perlu_Review_NIK'));
+  const rawDisc = utils.sheet_to_json(discWb.Sheets['DISC Assessment'], { defval: '' });
+  const parsedDisc = parseDiscImportRows(rawDisc);
+  assert.deepEqual(parsedDisc.errors, []);
+  assert.equal(parsedDisc.rows.length, 60);
+  assert.ok(parsedDisc.rows.every(r => /^\d{16}$/.test(r.nik)));
+  assert.ok(parsedDisc.rows.every(r => Boolean(r.completed_at)));
+  assert.ok(parsedDisc.rows.every(r => Array.isArray(r.answers) && r.answers.length === 24));
+
+  const reviewNik = utils.sheet_to_json(discWb.Sheets['Perlu_Review_NIK'], { defval: '' });
+  assert.equal(reviewNik.length, 8);
+});
+
+test('CV Screening and Tracking & Report enforce date range filtering across aggregations, table rows, conclusion summary, and print report', async () => {
+  const {
+    filterTrackingRowsByDateRange,
+    formatDateRangeLabel,
+    resolveCvScreeningDate
+  } = await import('../assets/js/workspace-logic.js');
+
+  const screenings = [
+    { id: 's1', position: 'CNC', source: 'Jobstreet', screening_count: 10, screening_date: '2026-10-05' },
+    { id: 's2', position: 'CNC', source: 'Jobstreet', screening_count: 6, screening_date: '2026-11-12' },
+    { id: 's3', position: 'QA', source: 'Glints', screening_count: 4, screening_date: '2026-11-15' }
+  ];
+  assert.equal(resolveCvScreeningDate(screenings[0]), '2026-10-05');
+
+  const allAgg = aggregateCvScreeningBySource(screenings);
+  assert.equal(allAgg.totalCount, 20);
+  assert.equal(allAgg.items.length, 3);
+
+  const novAgg = aggregateCvScreeningBySource(screenings, { startDate: '2026-11-01', endDate: '2026-11-30' });
+  assert.equal(novAgg.totalCount, 10);
+  assert.equal(novAgg.items.length, 2);
+
+  const trackingRows = [
+    { id: 'app:1', name: 'A', inviteDate: '2026-10-02', formSubmittedDate: '2026-10-03', hrTestDate: '2026-10-04', decisionDate: '' },
+    { id: 'app:2', name: 'B', inviteDate: '2026-10-20', formSubmittedDate: '2026-11-10', hrTestDate: '2026-11-11', decisionDate: '2026-11-18' }
+  ];
+  const novTracking = filterTrackingRowsByDateRange(trackingRows, { startDate: '2026-11-01', endDate: '2026-11-30' });
+  assert.deepEqual(novTracking.map(r => r.id), ['app:2']);
+
+  const summaryNov = buildRecruitmentConclusionSummary({
+    positions: ['CNC', 'QA'],
+    cvScreenings: screenings,
+    invitedCandidates: [],
+    stage1Leads: [],
+    applicants: [
+      { id: 'a1', full_name: 'Kandidat Oct', position: 'CNC', stage: 'disc_completed', created_at: '2026-10-03T00:00:00Z', disc_submissions: [{ completed_at: '2026-10-04T00:00:00Z' }] },
+      { id: 'a2', full_name: 'Kandidat Nov', position: 'QA', stage: 'hired', created_at: '2026-11-08T00:00:00Z', disc_submissions: [{ completed_at: '2026-11-09T00:00:00Z' }] }
+    ],
+    interviews: [
+      { id: 'i1', applicant_id: 'a1', applied_position: 'CNC', interview_stage: 'HR 1', interview_date: '2026-10-06', decision: 'Recommended' },
+      { id: 'i2', applicant_id: 'a2', applied_position: 'QA', interview_stage: 'Final Interview', interview_date: '2026-11-14', decision: 'Accepted' }
+    ],
+    employees: [],
+    startDate: '2026-11-01',
+    endDate: '2026-11-30'
+  });
+  assert.equal(summaryNov.totals.cvScreeningCount, 10);
+  assert.equal(summaryNov.totals.invitedCount, 1);
+  assert.equal(summaryNov.totals.hrTestCount, 1);
+  assert.equal(summaryNov.totals.hrInterviewCount, 0);
+  assert.equal(summaryNov.totals.finalInterviewCount, 1);
+  assert.equal(summaryNov.totals.acceptedCount, 1);
+
+  const label = formatDateRangeLabel({ startDate: '2026-11-01', endDate: '2026-11-30' });
+  assert.equal(label, '01-11-2026 s.d. 30-11-2026');
+
+  const printJs = fs.readFileSync('assets/js/print.js', 'utf8');
+  assert.ok(printJs.includes('dateRangeLabel'));
+  assert.ok(printJs.includes('Period: ${esc(dateRangeLabel)}'));
+
+  const adminJs = fs.readFileSync('assets/js/admin.js', 'utf8');
+  const modalsJs = fs.readFileSync('assets/js/admin-modals.js', 'utf8');
+  assert.ok(adminJs.includes('scr-date-from') && adminJs.includes('scr-date-to'));
+  assert.ok(adminJs.includes('trk-date-from') && adminJs.includes('trk-date-to'));
+  assert.ok(modalsJs.includes('name="screening_date"'));
+  assert.ok(fs.existsSync('database/migrations/20261206_hrga_v13_cv_screening_date.sql'));
+});
+
+
 

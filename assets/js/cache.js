@@ -81,6 +81,77 @@ export async function cacheDelete(key) {
   });
 }
 
+export async function cacheGetMany(keys = [], { maxAgeMs = 30 * 60 * 1000 } = {}) {
+  const keyList = Array.isArray(keys) ? keys.filter(Boolean) : [];
+  const out = {};
+  if (!keyList.length) return out;
+  const db = await openDb();
+  if (!db) return out;
+  return new Promise(resolve => {
+    try {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const store = tx.objectStore(STORE_NAME);
+      const now = Date.now();
+      for (const key of keyList) {
+        const req = store.get(key);
+        req.onsuccess = () => {
+          const entry = req.result;
+          if (!entry || entry.build !== APP_BUILD) {
+            out[key] = null;
+            return;
+          }
+          const stale = Boolean(maxAgeMs && (now - entry.savedAt) > maxAgeMs);
+          out[key] = { value: entry.value, stale, savedAt: entry.savedAt };
+        };
+        req.onerror = () => { out[key] = null; };
+      }
+      tx.oncomplete = () => resolve(out);
+      tx.onerror = () => resolve(out);
+    } catch {
+      resolve(out);
+    }
+  });
+}
+
+export async function cacheSetMany(entries = []) {
+  const list = Array.isArray(entries) ? entries.filter(e => e && e.key) : [];
+  if (!list.length) return true;
+  const db = await openDb();
+  if (!db) return false;
+  return new Promise(resolve => {
+    try {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      const savedAt = Date.now();
+      for (const { key, value } of list) {
+        store.put({ build: APP_BUILD, savedAt, value }, key);
+      }
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+export async function cacheDeleteMany(keys = []) {
+  const keyList = Array.isArray(keys) ? keys.filter(Boolean) : [];
+  if (!keyList.length) return;
+  const db = await openDb();
+  if (!db) return;
+  return new Promise(resolve => {
+    try {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      for (const key of keyList) store.delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
 export async function clearAllWorkspaceCache() {
   const db = await openDb();
   if (db) {

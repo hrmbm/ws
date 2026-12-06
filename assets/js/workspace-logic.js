@@ -2614,6 +2614,93 @@ export function getLocalCurrentMonthKey(now = new Date()) {
   return getLocalTodayIso(now).slice(0, 7);
 }
 
+const MONTH_NAMES_ID_FULL = [
+  'Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni',
+  'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'
+];
+
+export function getMonthDateBounds(monthKey = '', now = new Date()) {
+  const raw = String(monthKey || '').trim().toLowerCase();
+  if (raw === 'all' || raw === '') {
+    return { monthKey: 'all', startDate: '', endDate: '', lastDay: 0 };
+  }
+  const match = raw.match(/^(\d{4})-(\d{2})$/);
+  const effective = match ? raw : getLocalCurrentMonthKey(now);
+  const [, yStr, mStr] = effective.match(/^(\d{4})-(\d{2})$/);
+  const year = Number(yStr);
+  const month = Number(mStr);
+  if (!year || month < 1 || month > 12) {
+    return { monthKey: 'all', startDate: '', endDate: '', lastDay: 0 };
+  }
+  const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  const ym = `${yStr}-${mStr}`;
+  return {
+    monthKey: ym,
+    startDate: `${ym}-01`,
+    endDate: `${ym}-${String(lastDay).padStart(2, '0')}`,
+    lastDay
+  };
+}
+
+export function formatMonthPeriodOptionLabel(monthKey = '') {
+  const raw = String(monthKey || '').trim().toLowerCase();
+  if (!raw || raw === 'all') return 'All Periode';
+  const match = raw.match(/^(\d{4})-(\d{2})$/);
+  if (!match) return raw;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  if (month < 1 || month > 12) return raw;
+  const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  const monthName = MONTH_NAMES_ID_FULL[month - 1] || match[2];
+  return `${monthName} ${year} (1–${lastDay})`;
+}
+
+export function collectAvailableMonthKeys(dateValues = [], currentMonth = getLocalCurrentMonthKey()) {
+  const set = new Set();
+  if (/^\d{4}-\d{2}$/.test(String(currentMonth || ''))) {
+    set.add(String(currentMonth));
+  }
+  for (const val of (dateValues || [])) {
+    const iso = normalizeIsoDateOnly(val);
+    if (iso && iso.length >= 7) {
+      const ym = iso.slice(0, 7);
+      const m = Number(ym.slice(5, 7));
+      if (m >= 1 && m <= 12) set.add(ym);
+    }
+  }
+  return [...set].sort((a, b) => b.localeCompare(a));
+}
+
+export function detectMonthKeyFromDateRange({ startDate = '', endDate = '' } = {}) {
+  const from = normalizeIsoDateOnly(startDate);
+  const to = normalizeIsoDateOnly(endDate);
+  if (!from && !to) return 'all';
+  if (from && to && from.slice(0, 7) === to.slice(0, 7)) {
+    const bounds = getMonthDateBounds(from.slice(0, 7));
+    if (from === bounds.startDate && to === bounds.endDate) {
+      return bounds.monthKey;
+    }
+  }
+  return 'custom';
+}
+
+export function filterRecordsByMonthPeriod(rows = [], monthKey = 'all', getDateFn = r => r?.created_at) {
+  const list = Array.isArray(rows) ? rows : [];
+  const raw = String(monthKey || '').trim().toLowerCase();
+  if (!raw || raw === 'all') return list;
+  if (!/^\d{4}-\d{2}$/.test(raw)) return list;
+  return list.filter(row => {
+    const val = getDateFn(row);
+    if (!val) return false;
+    const str = typeof val === 'string' ? val.trim() : '';
+    if (str.length >= 7 && str[4] === '-' && /^\d{4}-\d{2}/.test(str)) {
+      return str.slice(0, 7) === raw;
+    }
+    const iso = normalizeIsoDateOnly(val);
+    return iso.slice(0, 7) === raw;
+  });
+}
+
 export function getCurrentDriverHalfPeriod(now = new Date()) {
   const dt = now instanceof Date && !Number.isNaN(now.getTime()) ? now : new Date();
   return dt.getDate() <= 15 ? 'P1' : 'P2';

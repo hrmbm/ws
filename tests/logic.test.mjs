@@ -2526,6 +2526,90 @@ test('All tables default to All Rows across workspace-logic, admin.js, and ops-v
   assert.ok(!opsJs.includes('Number(host.dataset.matPageSize) || 25'));
 });
 
+test('Month-period helpers handle 1-31 bounds (including leap years), All Periode, labels, and filtering', async () => {
+  const {
+    getMonthDateBounds,
+    formatMonthPeriodOptionLabel,
+    collectAvailableMonthKeys,
+    detectMonthKeyFromDateRange,
+    filterRecordsByMonthPeriod
+  } = await import('../assets/js/workspace-logic.js');
+
+  assert.deepEqual(getMonthDateBounds('2026-12'), { monthKey: '2026-12', startDate: '2026-12-01', endDate: '2026-12-31', lastDay: 31 });
+  assert.deepEqual(getMonthDateBounds('2026-11'), { monthKey: '2026-11', startDate: '2026-11-01', endDate: '2026-11-30', lastDay: 30 });
+  assert.deepEqual(getMonthDateBounds('2024-02'), { monthKey: '2024-02', startDate: '2024-02-01', endDate: '2024-02-29', lastDay: 29 });
+  assert.deepEqual(getMonthDateBounds('2026-02'), { monthKey: '2026-02', startDate: '2026-02-01', endDate: '2026-02-28', lastDay: 28 });
+  assert.deepEqual(getMonthDateBounds('all'), { monthKey: 'all', startDate: '', endDate: '', lastDay: 0 });
+  assert.deepEqual(getMonthDateBounds(''), { monthKey: 'all', startDate: '', endDate: '', lastDay: 0 });
+
+  assert.equal(formatMonthPeriodOptionLabel('all'), 'All Periode');
+  assert.equal(formatMonthPeriodOptionLabel('2026-12'), 'Desember 2026 (1–31)');
+  assert.equal(formatMonthPeriodOptionLabel('2026-02'), 'Februari 2026 (1–28)');
+
+  assert.equal(detectMonthKeyFromDateRange({ startDate: '', endDate: '' }), 'all');
+  assert.equal(detectMonthKeyFromDateRange({ startDate: '2026-12-01', endDate: '2026-12-31' }), '2026-12');
+  assert.equal(detectMonthKeyFromDateRange({ startDate: '2026-12-05', endDate: '2026-12-20' }), 'custom');
+
+  const sampleRows = [
+    { id: '1', created_at: '2026-12-01T02:00:00Z' },
+    { id: '2', created_at: '2026-11-28T10:00:00Z' },
+    { id: '3', created_at: '2026-12-19T12:00:00Z' }
+  ];
+  const monthKeys = collectAvailableMonthKeys(sampleRows.map(r => r.created_at), '2026-12');
+  assert.equal(monthKeys[0], '2026-12');
+  assert.ok(monthKeys.includes('2026-11'));
+
+  const decOnly = filterRecordsByMonthPeriod(sampleRows, '2026-12', r => r.created_at);
+  assert.deepEqual(decOnly.map(r => r.id), ['1', '3']);
+
+  const allRows = filterRecordsByMonthPeriod(sampleRows, 'all', r => r.created_at);
+  assert.equal(allRows.length, 3);
+});
+
+test('Recruitment views enforce current-month default + All Periode, card switchers, and partitioned slice caching', async () => {
+  const cacheJs = fs.readFileSync('assets/js/cache.js', 'utf8');
+  assert.ok(cacheJs.includes('export async function cacheGetMany'));
+  assert.ok(cacheJs.includes('export async function cacheSetMany'));
+  assert.ok(cacheJs.includes('export async function cacheDeleteMany'));
+
+  const adminJs = fs.readFileSync('assets/js/admin.js', 'utf8');
+  assert.ok(adminJs.includes("const INITIAL_PERIOD_MONTH = getLocalCurrentMonthKey();"));
+  for (const id of [
+    'stage1-month-filter',
+    'stage2-month-filter',
+    'stage3-month-filter',
+    'invited-month-filter',
+    'interview-month-filter',
+    'trk-month-filter',
+    'print-month-filter'
+  ]) {
+    assert.ok(adminJs.includes(id), `Expected Recruitment period filter #${id} in admin.js`);
+  }
+  assert.ok(adminJs.includes('<option value="all"'));
+
+  // Partitioned caching & selective refresh
+  assert.ok(adminJs.includes("ws_v2_applicants"));
+  assert.ok(adminJs.includes("async function syncWorkspaceSliceCache"));
+  assert.ok(adminJs.includes("async function refreshWorkspaceSlices"));
+
+  // Invited + CV Screening 2-card switcher
+  assert.ok(adminJs.includes('data-invited-card="invited"'));
+  assert.ok(adminJs.includes('data-invited-card="screening"'));
+  assert.ok(adminJs.includes('id="invited-card-host"'));
+
+  // Interview 5-card switcher with full selected-month rows (no .slice(0, 5))
+  assert.ok(adminJs.includes('interview-card-switch'));
+  assert.ok(adminJs.includes('data-interview-stage-card'));
+  assert.ok(adminJs.includes('id="interview-card-host"'));
+  assert.ok(!/interviewStageCardRows[\s\S]*?\.slice\(0,\s*5\)/.test(adminJs));
+  assert.ok(!/stageRows\.slice\(0,\s*5\)/.test(adminJs));
+
+  const workspaceCss = fs.readFileSync('assets/css/workspace.css', 'utf8');
+  assert.ok(workspaceCss.includes('.period-month-select'));
+  assert.ok(workspaceCss.includes('.stage1-card-switch.interview-card-switch'));
+});
+
+
 
 
 

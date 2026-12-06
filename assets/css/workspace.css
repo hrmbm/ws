@@ -5356,6 +5356,93 @@ tr.is-row-saved td {
   color: var(--muted);
 }
 
+/* Recruitment Month Period Dropdown & CV Screening Search */
+.period-month-select {
+  width: auto;
+  min-width: 185px;
+  max-width: 235px;
+  min-height: 36px;
+  height: 36px;
+  padding: 6px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: #ffffff;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 600;
+  outline: none;
+  flex: 0 0 auto;
+  cursor: pointer;
+}
+
+.period-month-select:focus {
+  border-color: var(--teal);
+  box-shadow: 0 0 0 3px rgba(13, 92, 107, 0.1);
+}
+
+.cv-screening-actions .scr-search-input {
+  width: min(220px, 42vw);
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: #ffffff;
+  color: var(--ink);
+  font-size: 13px;
+  outline: none;
+}
+
+.cv-screening-actions .scr-search-input:focus {
+  border-color: var(--teal);
+  box-shadow: 0 0 0 3px rgba(13, 92, 107, 0.1);
+}
+
+/* 5-Card Interview Stage Switcher */
+.stage1-card-switch.interview-card-switch {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.interview-stage-switch-card {
+  padding: 12px 13px;
+  gap: 10px;
+  align-items: center;
+}
+
+.interview-stage-switch-card .stage1-switch-icon {
+  flex: 0 0 36px;
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
+}
+
+.interview-stage-switch-card .stage1-switch-head {
+  gap: 8px;
+}
+
+.interview-stage-switch-card .stage1-switch-head strong {
+  font-size: 13.5px;
+  line-height: 1.25;
+}
+
+.interview-stage-switch-card.is-final-stage.is-active {
+  border-color: var(--amber);
+  background: linear-gradient(135deg, #fff9ee 0%, #ffffff 74%);
+  box-shadow: 0 0 0 2px rgba(201, 134, 42, 0.16), 0 8px 20px rgba(201, 134, 42, 0.1);
+}
+
+.interview-stage-switch-card.is-final-stage.is-active .stage1-switch-icon {
+  background: var(--amber);
+  color: #ffffff;
+}
+
+.interview-stage-switch-card.is-final-stage.is-active .stage1-switch-badge {
+  background: #fef3c7;
+  border-color: rgba(201, 134, 42, 0.35);
+  color: #92400e;
+}
+
 /* Leads Map Workspace */
 .leads-map-panel {
   padding: 16px;
@@ -5906,12 +5993,36 @@ tr.is-row-saved td {
   }
 }
 
+@media (max-width: 1280px) {
+  .stage1-card-switch.interview-card-switch {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 760px) {
+  .stage1-card-switch.interview-card-switch {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 @media (max-width: 720px) {
   .stage1-card-switch {
     grid-template-columns: 1fr;
   }
+  .period-month-select {
+    max-width: 100%;
+  }
+  .cv-screening-actions .scr-search-input {
+    width: 100%;
+  }
   .leads-legend-tip {
     margin-left: 0;
+  }
+}
+
+@media (max-width: 480px) {
+  .stage1-card-switch.interview-card-switch {
+    grid-template-columns: 1fr;
   }
 }
 

@@ -116,5 +116,44 @@
 - [x] Updated unit & integration tests (`tests/logic.test.mjs`) verifying workbook round-trip parsing and date-range aggregation/report logic.
 - [x] Updated all paginated tables (`admin.js`, `ops-views.js`, `workspace-logic.js`) and row-capped tables (Delta Check, Stock Movement Order/Rincian Barang) to default to **All Rows** (`'all'`).
 
+## Phase 10: Recruitment Month-Period Filtering, Card Switchers & Lightweight Caching
+### Step 1: Reading & Deep Analysis
+- [x] **Audited All Recruitment Views & Tables (`index.html`, `assets/js/admin.js`, `assets/js/workspace-logic.js`, `assets/css/app.css`, `assets/css/workspace.css`)**:
+  - Identified all 7 Recruitment views under `Recruitment` sidebar group: `invited` (Invited & CV Screening), `stage1` (Lead Register), `stage2` (Candidate List), `stage3` (DISC Assessment), `interview` (Interview Pipeline), `tracking` (Tracking & Report), `print` (Application Print).
+  - **`invited` (`renderInvitedView`, `admin.js:3320`)**: Currently renders 2 stacked tables on 1 page (`Invited Candidates` + `CV Screening`). `CV Screening` has `#scr-date-from` / `#scr-date-to` defaulting to `''` (all records), while `Invited Candidates` has no period filter. Target: convert to `.stage1-card-switch` 2-card switcher (**Invited Candidates** & **CV Screening**) so only 1 active table renders per view, defaulting to current month (`1–31`) with month picker + `All Periode`.
+  - **`interview` (`renderInterviewView`, `admin.js:3823`, `renderInterviewStageCard`, `admin.js:3757`)**: Currently renders all 5 stage cards (`HR 1`, `HR 2`, `User 1`, `User 2`, `Final Interview`) simultaneously in `.interview-grid`, each truncated via `.slice(0, 5)`. Target: convert to stage switcher cards (`.stage1-card-switch` / `.stage1-switch-card`) so only 1 stage table renders at a time, defaulting to current month (`1–31`) + `All Periode`, and displaying **all rows** in the selected month (`renderChunkedRows`, search + `All Rows` pagination) without `.slice(0, 5)`.
+  - **`stage1` (`renderStage1`), `stage2` (`renderStage2`), `stage3` (`renderStage3`), `tracking` (`renderTrackingView`), `print` (`renderPrint`)**: Currently process and render all historical records across all months on initial open (`trackingDateRange` defaults to `{ startDate: '', endDate: '' }`, others have no period filter). Target: add shared Month Period selector (defaulting to current month `YYYY-MM`, range `01` to last day of month `28/29/30/31`) + `All Periode` option across every Recruitment view (`invited`, `stage1`, `stage2`, `stage3`, `interview`, `tracking`, `print`), syncing `#scr-date-from`/`#scr-date-to` and `#trk-date-from`/`#trk-date-to` cleanly.
+- [x] **Audited Caching & Derivation Hotspots (`assets/js/cache.js`, `assets/js/admin.js:1150-1328`, `database/migrations/20261120_hrga_workspace_v2.sql:344-392`)**:
+  - `fetchAndCacheFreshSnapshot()` always fetches all 7 Supabase tables (`applicants`, `employees`, `stage1Leads`, `interviews`, `invitedCandidates`, `cvScreenings`, `portal_settings`) and unconditionally runs `cacheSet('workspace_snapshot', ...)` (serializing a monolithic multi-MB JSON object in IndexedDB even when `changed === false`).
+  - `DATA_CACHE_TTL_MS` is only 2 minutes (`120000` ms) and single-entity mutations (`saveStage1`, `saveInvited`, `saveScreening`, `saveInterview`, `saveStage2`) call `invalidateDataCache()` which deletes the entire `workspace_snapshot` and forces a full 7-table reload.
+  - `renderStage1`, `renderStage2`, `renderInvitedView`, `renderTrackingView` recompute full scoring/QA (`recalculateLeadScore`, `extractLeadQaAnswers`), `buildInvitedCandidatesViewRows`, `buildUnifiedTrackingRows`, and `stage2FieldKeys` on every re-render/tab switch without data-revision memoization.
+  - Designed multi-layer lightweight caching plan:
+    1. Partition IndexedDB cache per slice (`ws_meta_v2`, `ws_applicants_v2`, `ws_employees_v2`, `ws_stage1_v2`, `ws_interviews_v2`, `ws_invited_v2`, `ws_screenings_v2`) with conditional dirty-slice writes (`cacheSet` ONLY on changed slices + slimmed payloads) and clean migration/cleanup of legacy `workspace_snapshot`.
+    2. Selective single-table refresh helpers (`refreshSlice('stage1Leads' | 'invited' | 'cvScreenings' | 'interviews' | 'applicants' | 'employees')`) so edits/deletes only re-fetch the mutated table and keep all other slices warm in memory & IndexedDB.
+    3. Longer smart cache TTL (`DATA_CACHE_TTL_MS = 5 * 60 * 1000`, `SNAPSHOT_MAX_AGE_MS = 30 * 60 * 1000`) + stronger slice signatures (count + max `updated_at`/`created_at` + id sample).
+    4. Revision-based memoization (`dataRevision`) for `buildInvitedCandidatesViewRows`, `buildUnifiedTrackingRows`, `getStage1PreparedEntries` (with `WeakMap` lead score cache), and `stage2FieldKeys`.
+- [x] **Checked Existing Test Contracts (`tests/logic.test.mjs`)**:
+  - `tests/logic.test.mjs:2498-2499` requires `#scr-date-from`, `#scr-date-to`, `#trk-date-from`, `#trk-date-to` in `admin.js`.
+  - `tests/logic.test.mjs:2098` & `tests/ops-logic.test.mjs:2201` locate `function renderStage1RecordCard(` and `function renderStage1MapCard(`.
+  - `tests/logic.test.mjs:2513-2514` verifies `7` occurrences of `let ...PageSize = 'all'` and no numeric pageSize defaults.
+  - Plan to preserve all existing test contracts while keeping custom date range inputs synchronized with Month Period selector.
+### Step 2: Month-Period Helpers (`assets/js/workspace-logic.js`)
+- [x] Added `getMonthDateBounds`, `formatMonthPeriodOptionLabel`, `collectAvailableMonthKeys`, `detectMonthKeyFromDateRange`, and `filterRecordsByMonthPeriod` for current-month (`1–31`) default and `All Periode` fast filtering.
+
+### Step 3: Lightweight Partitioned Caching & Revision Memoization (`assets/js/cache.js`, `assets/js/admin.js`)
+- [x] Added single-transaction batch IDB helpers (`cacheGetMany`, `cacheSetMany`, `cacheDeleteMany`) in `assets/js/cache.js`.
+- [x] Partitioned snapshot caching in `assets/js/admin.js` into per-slice keys (`ws_v2_meta`, `ws_v2_applicants`, `ws_v2_employees`, `ws_v2_stage1`, `ws_v2_interviews`, `ws_v2_invited`, `ws_v2_screenings`) with dirty-slice-only writes (`syncWorkspaceSliceCache`), legacy `workspace_snapshot` migration/cleanup, and longer TTLs (`DATA_CACHE_TTL_MS = 5m`, `SNAPSHOT_MAX_AGE_MS = 30m`).
+- [x] Replaced full 7-table `invalidateDataCache() + loadView(..., true)` reloads on Recruitment mutations with selective single-slice refreshes (`refreshWorkspaceSlices`) and in-memory revision bumps (`dataRevision`, `recruitConfigRevision`).
+- [x] Added revision-keyed memoization for `getLeadScoreDisplay` (`WeakMap`), `getMemoizedInvitedRows`, `getMemoizedTrackingRows`, and `getMemoizedStage2FieldKeys`.
+
+### Step 4: Month-Period Filters (Current Month `1–31` + `All Periode`) & Card Switchers (`assets/js/admin.js`)
+- [x] Added current-month default filter + `All Periode` selector across all 7 Recruitment views (`stage1`, `stage2`, `stage3`, `invited`, `interview`, `tracking`, `print`), syncing two-way with `#scr-date-from`/`#scr-date-to` and `#trk-date-from`/`#trk-date-to`.
+- [x] Converted `renderInvitedView` to a 2-card `.stage1-card-switch` (`Invited Candidates` vs `CV Screening`) rendering only 1 active table at a time inside `#invited-card-host`.
+- [x] Converted `renderInterviewView` to a 5-card switcher strip (`HR 1`, `HR 2`, `User 1`, `User 2`, `Final Interview`) inside `.interview-card-switch`, rendering all rows for the selected month inside `#interview-card-host` (removed `.slice(0, 5)` cap, added search & `All Rows` pagination).
+
+### Step 5: Styling, Unit Tests & Final Verification
+- [x] **Styles (`assets/css/workspace.css`)**: Added `.period-month-select`, `.cv-screening-actions .scr-search-input`, `.stage1-card-switch.interview-card-switch` (5-column grid collapsing cleanly to 3/2/1 columns at `<= 1280px` / `<= 760px` / `<= 480px`), and `.interview-stage-switch-card` active styling.
+- [x] **Unit & Integration Tests (`tests/logic.test.mjs`)**: Added tests for `getMonthDateBounds` (including leap-year Feb & `all`), `formatMonthPeriodOptionLabel`, `collectAvailableMonthKeys`, `detectMonthKeyFromDateRange`, `filterRecordsByMonthPeriod`, batch IDB helpers (`cacheGetMany`, `cacheSetMany`, `cacheDeleteMany`), partitioned `ws_v2_*` slice caching + selective refresh, all 7 Recruitment month-period filters, 2-card `Invited` / `CV Screening` switcher, and 5-card `Interview Pipeline` switcher without `.slice(0, 5)` truncation.
+- [x] **Verification**: `node --check` passed; `node --test tests/*.mjs` passed `98/98` tests; `compile_applet` and `lint_applet` both succeeded.
 
 

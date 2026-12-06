@@ -32,6 +32,11 @@ import {
   resolveSalaryByTier,
   parseNumericCurrency
 } from './contract-logic.js?v=20261124-hrga-workspace-22';
+import {
+  HRMS_DEFAULT_WEB_APP_URL,
+  computeHrmsSyncComparison,
+  buildHrmsSyncExecutionPlan
+} from './hrms-sync-logic.js?v=20261124-hrga-workspace-22';
 
 /**
  * Prevents accidental modal dismissal when a user highlights/drags text inside
@@ -1722,6 +1727,456 @@ export function openConfirmDialog({
     modal.classList.remove('hidden');
     cancelBtn.focus();
   });
+}
+
+export function openHrmsSyncModal({
+  employees = [],
+  applicants = [],
+  currentProfile = null,
+  onApplyLocal,
+  onCompleted
+} = {}) {
+  let modal = $('#hrms-sync-modal');
+  if (!modal) {
+    modal = document.createElement('div');
+    modal.id = 'hrms-sync-modal';
+    modal.className = 'modal-backdrop hidden';
+    modal.innerHTML = `<section class="employee-modal-card hrms-sync-modal-card" role="dialog" aria-modal="true" aria-labelledby="hrms-sync-title">
+      <div class="employee-modal-head">
+        <div><h2 id="hrms-sync-title">Sinkronkan dengan HRMS</h2></div>
+        <button type="button" class="modal-close" id="hrms-sync-close" aria-label="Close">&times;</button>
+      </div>
+      <form id="hrms-conn-form" class="hrms-conn-grid" autocomplete="off">
+        <div class="hrms-conn-field">
+          <label for="hrms-url">Web App URL HRMS (/exec)</label>
+          <input id="hrms-url" class="input" type="url" required placeholder="https://script.google.com/macros/s/.../exec">
+        </div>
+        <div class="hrms-conn-field">
+          <label for="hrms-email">Email Admin / HR HRMS</label>
+          <input id="hrms-email" class="input" type="email" required placeholder="Email akun HRMS">
+        </div>
+        <div class="hrms-conn-field">
+          <label for="hrms-password">Password HRMS</label>
+          <input id="hrms-password" class="input" type="password" required placeholder="Password HRMS">
+        </div>
+        <button type="submit" class="btn btn-primary" id="hrms-pull-btn">Ambil Data HRMS</button>
+      </form>
+      <div id="hrms-sync-error" class="form-error" style="margin-top:8px"></div>
+      <div id="hrms-sync-status" class="upload-preview-box hidden" style="margin-top:8px"></div>
+      <div id="hrms-sync-toolbar" class="hrms-sync-toolbar hidden">
+        <div class="hrms-filter-tabs" id="hrms-filter-tabs" role="tablist"></div>
+        <div class="hrms-sync-actions-bar">
+          <input id="hrms-sync-search" class="input" type="search" placeholder="Cari nama / NIK / departemen…" style="width:220px;height:32px">
+          <button type="button" class="btn btn-secondary btn-xs" id="hrms-bulk-ws">Pilih Semua Workspace</button>
+          <button type="button" class="btn btn-secondary btn-xs" id="hrms-bulk-hr">Pilih Semua HRMS</button>
+          <button type="button" class="btn btn-secondary btn-xs" id="hrms-bulk-reset">Reset</button>
+        </div>
+      </div>
+      <div id="hrms-sync-results" class="hrms-sync-body"></div>
+      <div id="hrms-sync-footer" class="hrms-sync-footer hidden">
+        <div id="hrms-sync-summary-line" class="hrms-sync-summary-line"></div>
+        <div class="employee-modal-actions" style="margin:0">
+          <button type="button" class="btn btn-secondary" id="hrms-cancel-btn">Tutup</button>
+          <button type="button" class="btn btn-primary" id="hrms-post-btn" disabled>Post Perubahan</button>
+        </div>
+      </div>
+    </section>`;
+    document.body.append(modal);
+  }
+
+  const URL_STORE_KEY = 'hrga_hrms_webapp_url_v1';
+  const EMAIL_STORE_KEY = 'hrga_hrms_email_v1';
+  const closeModal = () => modal.classList.add('hidden');
+  $('#hrms-sync-close', modal).onclick = closeModal;
+  $('#hrms-cancel-btn', modal).onclick = closeModal;
+  bindSafeModalClose(modal, closeModal);
+
+  const urlInput = $('#hrms-url', modal);
+  const emailInput = $('#hrms-email', modal);
+  const passInput = $('#hrms-password', modal);
+  const pullBtn = $('#hrms-pull-btn', modal);
+  const errBox = $('#hrms-sync-error', modal);
+  const statusBox = $('#hrms-sync-status', modal);
+  const toolbar = $('#hrms-sync-toolbar', modal);
+  const tabsHost = $('#hrms-filter-tabs', modal);
+  const searchInput = $('#hrms-sync-search', modal);
+  const resultsHost = $('#hrms-sync-results', modal);
+  const footer = $('#hrms-sync-footer', modal);
+  const summaryLine = $('#hrms-sync-summary-line', modal);
+  const postBtn = $('#hrms-post-btn', modal);
+
+  try {
+    urlInput.value = localStorage.getItem(URL_STORE_KEY) || HRMS_DEFAULT_WEB_APP_URL;
+    emailInput.value = sessionStorage.getItem(EMAIL_STORE_KEY) || '';
+  } catch {
+    urlInput.value = HRMS_DEFAULT_WEB_APP_URL;
+  }
+  passInput.value = '';
+  errBox.textContent = '';
+  statusBox.classList.add('hidden');
+  toolbar.classList.add('hidden');
+  footer.classList.add('hidden');
+  resultsHost.innerHTML = '';
+
+  let comparison = null;
+  let activeFilter = 'actionable';
+  let searchQuery = '';
+  let fieldDecisions = {};
+  let rowActions = {};
+
+  const getFilteredItems = () => {
+    if (!comparison) return [];
+    let list = comparison.items;
+    if (activeFilter === 'actionable') {
+      list = list.filter(it => it.kind !== 'identical');
+    } else if (activeFilter !== 'all') {
+      list = list.filter(it => it.kind === activeFilter);
+    }
+    if (searchQuery) {
+      list = list.filter(it => {
+        const hay = `${it.full_name} ${it.employee_no} ${it.workspaceEmployee?.department || ''} ${it.hrmsEmployee?.department || ''} ${it.workspaceEmployee?.company_entity || ''} ${it.hrmsEmployee?.company_entity || ''}`.toLowerCase();
+        return hay.includes(searchQuery);
+      });
+    }
+    return list;
+  };
+
+  const renderFilterTabs = () => {
+    if (!comparison) return;
+    const s = comparison.summary;
+    const actionableCount = s.diffCount + s.workspaceOnlyCount + s.hrmsOnlyCount;
+    const tabs = [
+      { id: 'actionable', label: `Perlu Review (${actionableCount})` },
+      { id: 'diff', label: `Berbeda (${s.diffCount})` },
+      { id: 'workspace_only', label: `Hanya Workspace (${s.workspaceOnlyCount})` },
+      { id: 'hrms_only', label: `Hanya HRMS (${s.hrmsOnlyCount})` },
+      { id: 'identical', label: `Identik (${s.identicalCount})` }
+    ];
+    tabsHost.innerHTML = tabs
+      .map(t => `<button type="button" class="hrms-filter-tab ${activeFilter === t.id ? 'active' : ''}" data-hrms-filter="${t.id}">${esc(t.label)}</button>`)
+      .join('');
+    tabsHost.querySelectorAll('[data-hrms-filter]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        activeFilter = btn.dataset.hrmsFilter;
+        renderFilterTabs();
+        renderResults();
+      });
+    });
+  };
+
+  const refreshFooter = () => {
+    if (!comparison) return;
+    const plan = buildHrmsSyncExecutionPlan(comparison, { fieldDecisions, rowActions });
+    const c = plan.counts;
+    summaryLine.textContent = `Directory: ${c.totalLocalChanges} · Antrean HRMS: ${c.totalHrmsProposals}`;
+    postBtn.disabled = c.totalActions === 0;
+  };
+
+  const renderResults = () => {
+    const items = getFilteredItems();
+    if (!items.length) {
+      resultsHost.innerHTML = `<div class="upload-preview-box">Tidak ada data pada filter ini.</div>`;
+      refreshFooter();
+      return;
+    }
+
+    resultsHost.innerHTML = items.map(item => {
+      if (item.kind === 'identical') {
+        return `<div class="hrms-diff-card">
+          <div class="hrms-diff-head">
+            <div class="hrms-diff-ident">
+              <b>${esc(item.full_name || '-')}</b>
+              <span>NIK ${esc(item.employee_no || '-')} · ${esc(item.workspaceEmployee?.department || '-')}</span>
+            </div>
+            <span class="status-pill gray">Identik · 18 Kolom Cocok</span>
+          </div>
+        </div>`;
+      }
+
+      if (item.kind === 'workspace_only') {
+        const act = rowActions[item.id] || 'skip';
+        return `<div class="hrms-diff-card" data-item-id="${esc(item.id)}">
+          <div class="hrms-diff-head">
+            <div class="hrms-diff-ident">
+              <b>${esc(item.full_name || '-')}</b>
+              <span>NIK ${esc(item.employee_no || '-')} · ${esc(item.workspaceEmployee?.department || '-')} · ${esc(item.workspaceEmployee?.company_entity || '-')}</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px">
+              <span class="status-pill blue">Hanya di Employee Directory</span>
+              <div class="hrms-choice-group">
+                <button type="button" class="hrms-choice-btn ${act === 'push_to_hrms' ? 'is-active' : ''}" data-row-id="${esc(item.id)}" data-row-choice="push_to_hrms">Antrekan ke HRMS</button>
+                <button type="button" class="hrms-choice-btn ${act === 'skip' ? 'is-active' : ''}" data-row-id="${esc(item.id)}" data-row-choice="skip">Lewati</button>
+              </div>
+            </div>
+          </div>
+        </div>`;
+      }
+
+      if (item.kind === 'hrms_only') {
+        const act = rowActions[item.id] || 'skip';
+        return `<div class="hrms-diff-card" data-item-id="${esc(item.id)}">
+          <div class="hrms-diff-head">
+            <div class="hrms-diff-ident">
+              <b>${esc(item.full_name || '-')}</b>
+              <span>NIK ${esc(item.employee_no || '-')} · ${esc(item.hrmsEmployee?.department || '-')} · ${esc(item.hrmsEmployee?.company_entity || '-')}</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px">
+              <span class="status-pill amber">Hanya di HRMS</span>
+              <div class="hrms-choice-group">
+                <button type="button" class="hrms-choice-btn ${act === 'pull_to_workspace' ? 'is-active' : ''}" data-row-id="${esc(item.id)}" data-row-choice="pull_to_workspace">Tarik ke Directory</button>
+                <button type="button" class="hrms-choice-btn ${act === 'skip' ? 'is-active' : ''}" data-row-id="${esc(item.id)}" data-row-choice="skip">Lewati</button>
+              </div>
+            </div>
+          </div>
+        </div>`;
+      }
+
+      const itemDecs = fieldDecisions[item.id] || {};
+      const rowsHtml = item.diffs.map(diff => {
+        const chosen = itemDecs[diff.key] || 'skip';
+        return `<tr>
+          <td><b>${esc(diff.label)}</b></td>
+          <td class="hrms-val-ws">${esc(diff.workspaceDisplay)}</td>
+          <td class="hrms-val-hr">${esc(diff.hrmsDisplay)}</td>
+          <td>
+            <div class="hrms-choice-group">
+              <button type="button" class="hrms-choice-btn ${chosen === 'workspace' ? 'is-active' : ''}" data-item-id="${esc(item.id)}" data-field-key="${esc(diff.key)}" data-choice="workspace">Workspace</button>
+              <button type="button" class="hrms-choice-btn ${chosen === 'hrms' ? 'is-active' : ''}" data-item-id="${esc(item.id)}" data-field-key="${esc(diff.key)}" data-choice="hrms">HRMS</button>
+              <button type="button" class="hrms-choice-btn ${chosen === 'skip' ? 'is-active' : ''}" data-item-id="${esc(item.id)}" data-field-key="${esc(diff.key)}" data-choice="skip">Lewati</button>
+            </div>
+          </td>
+        </tr>`;
+      }).join('');
+
+      return `<div class="hrms-diff-card" data-item-id="${esc(item.id)}">
+        <div class="hrms-diff-head">
+          <div class="hrms-diff-ident">
+            <b>${esc(item.full_name || '-')}</b>
+            <span>NIK ${esc(item.employee_no || '-')} · ${esc(item.workspaceEmployee?.department || item.hrmsEmployee?.department || '-')}</span>
+          </div>
+          <span class="status-pill amber">${item.diffs.length} Perbedaan</span>
+        </div>
+        <table class="hrms-diff-table">
+          <thead><tr><th>KOLOM</th><th>EMPLOYEE DIRECTORY</th><th>HRMS</th><th>PAKAI NILAI</th></tr></thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      </div>`;
+    }).join('');
+
+    refreshFooter();
+  };
+
+  resultsHost.onclick = event => {
+    const fieldBtn = event.target.closest('[data-field-key]');
+    if (fieldBtn) {
+      const id = fieldBtn.dataset.itemId;
+      const key = fieldBtn.dataset.fieldKey;
+      const choice = fieldBtn.dataset.choice;
+      if (!fieldDecisions[id]) fieldDecisions[id] = {};
+      fieldDecisions[id][key] = choice;
+      const group = fieldBtn.closest('.hrms-choice-group');
+      group?.querySelectorAll('[data-choice]').forEach(b => b.classList.toggle('is-active', b.dataset.choice === choice));
+      refreshFooter();
+      return;
+    }
+    const rowBtn = event.target.closest('[data-row-choice]');
+    if (rowBtn) {
+      const id = rowBtn.dataset.rowId;
+      const choice = rowBtn.dataset.rowChoice;
+      rowActions[id] = choice;
+      const group = rowBtn.closest('.hrms-choice-group');
+      group?.querySelectorAll('[data-row-choice]').forEach(b => b.classList.toggle('is-active', b.dataset.rowChoice === choice));
+      refreshFooter();
+    }
+  };
+
+  searchInput.oninput = () => {
+    searchQuery = searchInput.value.trim().toLowerCase();
+    renderResults();
+  };
+
+  $('#hrms-bulk-ws', modal).onclick = () => {
+    for (const item of getFilteredItems()) {
+      if (item.kind === 'diff') {
+        if (!fieldDecisions[item.id]) fieldDecisions[item.id] = {};
+        for (const d of item.diffs) fieldDecisions[item.id][d.key] = 'workspace';
+      } else if (item.kind === 'workspace_only') {
+        rowActions[item.id] = 'push_to_hrms';
+      }
+    }
+    renderResults();
+  };
+
+  $('#hrms-bulk-hr', modal).onclick = () => {
+    for (const item of getFilteredItems()) {
+      if (item.kind === 'diff') {
+        if (!fieldDecisions[item.id]) fieldDecisions[item.id] = {};
+        for (const d of item.diffs) fieldDecisions[item.id][d.key] = 'hrms';
+      } else if (item.kind === 'hrms_only') {
+        rowActions[item.id] = 'pull_to_workspace';
+      }
+    }
+    renderResults();
+  };
+
+  $('#hrms-bulk-reset', modal).onclick = () => {
+    fieldDecisions = {};
+    rowActions = {};
+    renderResults();
+  };
+
+  const callHrmsSyncEndpoint = async (proxyPath, webAppUrl, payload) => {
+    const proxyUrl = new URL(proxyPath, new URL('../../', import.meta.url)).href;
+    let useDirectFallback = false;
+    try {
+      const resp = await fetch(proxyUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ webAppUrl, ...payload })
+      });
+      if (resp.status === 404 || resp.status === 405) {
+        useDirectFallback = true;
+      } else {
+        const json = await resp.json().catch(() => ({}));
+        if (!resp.ok || !json.ok) {
+          throw new Error(json.error || 'Permintaan ke HRMS gagal diproses.');
+        }
+        return json;
+      }
+    } catch (err) {
+      if (!useDirectFallback) throw err;
+    }
+
+    const directRes = await fetch(webAppUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify(payload),
+      redirect: 'follow'
+    });
+    const text = await directRes.text();
+    let parsed = null;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      throw new Error('Endpoint sync belum aktif di HRMS. Pasang HrgaSync.gs & sambungkan doPost(e) di Google Apps Script HRMS, lalu Deploy New version.');
+    }
+    if (!parsed || parsed.ok !== true) {
+      if (parsed && parsed.received === true && !Object.prototype.hasOwnProperty.call(parsed, 'ok')) {
+        throw new Error('Endpoint sync belum aktif di HRMS. Pasang HrgaSync.gs & sambungkan doPost(e) di Google Apps Script HRMS, lalu Deploy New version.');
+      }
+      throw new Error(parsed?.error || 'Permintaan ke HRMS gagal diproses.');
+    }
+    return parsed;
+  };
+
+  const connForm = $('#hrms-conn-form', modal);
+  connForm.onsubmit = async event => {
+    event.preventDefault();
+    const webAppUrl = urlInput.value.trim();
+    const email = emailInput.value.trim();
+    const password = passInput.value;
+    errBox.textContent = '';
+    statusBox.classList.add('hidden');
+    if (!webAppUrl || !email || !password) {
+      errBox.textContent = 'Lengkapi URL Web App, email, dan password HRMS.';
+      return;
+    }
+
+    try {
+      localStorage.setItem(URL_STORE_KEY, webAppUrl);
+      sessionStorage.setItem(EMAIL_STORE_KEY, email);
+    } catch {}
+
+    pullBtn.disabled = true;
+    pullBtn.textContent = 'Mengambil Data…';
+    try {
+      const json = await callHrmsSyncEndpoint('api/hrms/pull', webAppUrl, {
+        action: 'hrms_sync_pull',
+        email,
+        password
+      });
+      const hrmsRows = Array.isArray(json.employees) ? json.employees : [];
+      comparison = computeHrmsSyncComparison(hrmsRows, employees, applicants);
+      fieldDecisions = {};
+      rowActions = {};
+      const s = comparison.summary;
+      statusBox.textContent = `HRMS: ${s.totalHrms} · Directory: ${s.totalWorkspace} · Berbeda: ${s.diffCount} (${s.totalFieldDiffs} kolom) · Hanya Workspace: ${s.workspaceOnlyCount} · Hanya HRMS: ${s.hrmsOnlyCount} · Identik: ${s.identicalCount}`;
+      statusBox.classList.remove('hidden');
+      toolbar.classList.remove('hidden');
+      footer.classList.remove('hidden');
+      activeFilter = (s.diffCount + s.workspaceOnlyCount + s.hrmsOnlyCount) > 0 ? 'actionable' : 'identical';
+      renderFilterTabs();
+      renderResults();
+    } catch (err) {
+      errBox.textContent = formatAppError(err, 'Gagal mengambil data HRMS.');
+    } finally {
+      pullBtn.disabled = false;
+      pullBtn.textContent = 'Ambil Data HRMS';
+    }
+  };
+
+  postBtn.onclick = async () => {
+    if (!comparison) return;
+    const plan = buildHrmsSyncExecutionPlan(comparison, { fieldDecisions, rowActions });
+    if (!plan.counts.totalActions) return;
+
+    const webAppUrl = urlInput.value.trim();
+    const email = emailInput.value.trim();
+    const password = passInput.value;
+    errBox.textContent = '';
+
+    if (plan.hrmsProposals.length && (!webAppUrl || !email || !password)) {
+      errBox.textContent = 'Email dan password HRMS diperlukan untuk mengirim notifikasi perubahan ke HRMS.';
+      return;
+    }
+
+    postBtn.disabled = true;
+    postBtn.textContent = 'Memposting…';
+    try {
+      if (plan.counts.totalLocalChanges > 0 && typeof onApplyLocal === 'function') {
+        await onApplyLocal(plan.localUpdates, plan.localInserts);
+      }
+
+      let remoteMsg = '';
+      if (plan.hrmsProposals.length > 0) {
+        const json = await callHrmsSyncEndpoint('api/hrms/post', webAppUrl, {
+          action: 'hrms_sync_post',
+          email,
+          password,
+          submittedBy: currentProfile?.full_name || currentProfile?.username || email,
+          submittedAt: new Date().toISOString(),
+          items: plan.hrmsProposals
+        });
+        remoteMsg = `Antrean HRMS: ${plan.hrmsProposals.length} (Batch ${json.batchId || 'OK'}).`;
+      }
+
+      const localMsg = plan.counts.totalLocalChanges > 0
+        ? `Directory diperbarui: ${plan.counts.totalLocalChanges}.`
+        : '';
+      statusBox.textContent = [localMsg, remoteMsg].filter(Boolean).join(' ');
+      statusBox.classList.remove('hidden');
+
+      if (typeof onCompleted === 'function') {
+        await onCompleted({
+          localChanges: plan.counts.totalLocalChanges,
+          remoteProposals: plan.hrmsProposals.length,
+          summaryText: statusBox.textContent
+        });
+      }
+      fieldDecisions = {};
+      rowActions = {};
+      refreshFooter();
+    } catch (err) {
+      errBox.textContent = formatAppError(err, 'Gagal memposting hasil sinkronisasi.');
+    } finally {
+      postBtn.disabled = false;
+      postBtn.textContent = 'Post Perubahan';
+      refreshFooter();
+    }
+  };
+
+  modal.classList.remove('hidden');
+  emailInput.focus();
 }
 
 export { maskPin };

@@ -11,7 +11,7 @@ export const ageFrom = value => {
 };
 
 const siteRoot = new URL('../../', import.meta.url);
-const candidateRoutes = {1:'apply/',2:'form/',3:'disc/',4:'spm/'};
+const candidateRoutes = {1:'apply/',2:'form/',3:'disc/'};
 const CANDIDATE_NIK_CACHE = 'portal_candidate_nik_cache_v1';
 
 export function cacheCandidateNik(nik) {

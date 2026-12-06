@@ -120,8 +120,8 @@ function resolveCacheControl(req) {
     reqPath.startsWith('/form/') ||
     reqPath === '/disc' ||
     reqPath.startsWith('/disc/') ||
-    reqPath === '/spm' ||
-    reqPath.startsWith('/spm/')
+    reqPath === '/reholz' ||
+    reqPath.startsWith('/reholz/')
   ) {
     return 'no-store, no-cache, must-revalidate, max-age=0';
   }
@@ -150,7 +150,9 @@ function collectVersionedFilePaths() {
     path.join(__dirname, 'apply', 'index.html'),
     path.join(__dirname, 'form', 'index.html'),
     path.join(__dirname, 'disc', 'index.html'),
-    path.join(__dirname, 'spm', 'index.html')
+    path.join(__dirname, 'reholz', 'apply', 'index.html'),
+    path.join(__dirname, 'reholz', 'form', 'index.html'),
+    path.join(__dirname, 'reholz', 'disc', 'index.html')
   ];
   const scanDir = (dirPath, exts) => {
     if (!fs.existsSync(dirPath)) return;
@@ -261,7 +263,9 @@ export function createAssetCache() {
       path.join(__dirname, 'apply', 'index.html'),
       path.join(__dirname, 'form', 'index.html'),
       path.join(__dirname, 'disc', 'index.html'),
-      path.join(__dirname, 'spm', 'index.html'),
+      path.join(__dirname, 'reholz', 'apply', 'index.html'),
+      path.join(__dirname, 'reholz', 'form', 'index.html'),
+      path.join(__dirname, 'reholz', 'disc', 'index.html'),
       path.join(__dirname, 'node_modules', 'xlsx', 'xlsx.mjs')
     ];
     for (const f of coreFiles) {
@@ -319,6 +323,154 @@ export function createApp({ warmOnStart = true } = {}) {
   };
   app.get('/api/version', handleVersion);
   app.get('/version.json', handleVersion);
+
+  // ReHolz candidate portal route aliases & trailing-slash normalization
+  const redirectWithQuery = (req, res, targetPath) => {
+    const qIndex = req.originalUrl.indexOf('?');
+    const qs = qIndex >= 0 ? req.originalUrl.slice(qIndex) : '';
+    return res.redirect(302, `${targetPath}${qs}`);
+  };
+  app.get(['/apply/reholz', '/apply/reholz/'], (req, res) => redirectWithQuery(req, res, '/reholz/apply/'));
+  app.get(['/form/reholz', '/form/reholz/'], (req, res) => redirectWithQuery(req, res, '/reholz/form/'));
+  app.get(['/disc/reholz', '/disc/reholz/'], (req, res) => redirectWithQuery(req, res, '/reholz/disc/'));
+  app.get(['/reholz/apply', '/reholz/form', '/reholz/disc'], (req, res, next) => {
+    if (!req.path.endsWith('/')) return redirectWithQuery(req, res, `${req.path}/`);
+    return next();
+  });
+
+  // HRMS Apps Script two-way sync proxy endpoints (avoids browser CORS/302 issues and keeps credentials off disk)
+  app.use('/api/hrms', express.json({ limit: '6mb' }));
+
+  const validateHrmsUrl = raw => {
+    const candidate = String(raw || process.env.HRMS_WEB_APP_URL || '').trim();
+    if (!candidate) return null;
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol !== 'https:') return null;
+      if (parsed.hostname !== 'script.google.com') return null;
+      if (!/^\/macros\/s\/[A-Za-z0-9_-]+\/(?:exec|dev)$/.test(parsed.pathname)) return null;
+      return parsed.toString();
+    } catch {
+      return null;
+    }
+  };
+
+  const forwardToHrms = async (webAppUrl, payload) => {
+    const upstreamRes = await fetch(webAppUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      redirect: 'follow',
+      signal: AbortSignal.timeout(25000)
+    });
+    const text = await upstreamRes.text();
+    let parsed = null;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      const trimmed = text.trim();
+      const isHtml = /^</.test(trimmed) || /<html/i.test(trimmed);
+      return {
+        ok: false,
+        status: 502,
+        code: isHtml ? 'HRMS_ENDPOINT_NOT_READY' : 'HRMS_INVALID_JSON',
+        error: isHtml
+          ? 'Web App HRMS belum membalas JSON sync (kemungkinan doPost sync belum dipasang/di-deploy). Ikuti panduan pada docs/HRMS_SYNC_GUIDE.md.'
+          : 'Respon HRMS bukan JSON yang valid.'
+      };
+    }
+    if (!parsed || parsed.ok !== true) {
+      const isWebhookOnly = parsed && parsed.received === true && !Object.prototype.hasOwnProperty.call(parsed, 'ok');
+      return {
+        ok: false,
+        status: isWebhookOnly ? 502 : (parsed?.status === 401 ? 401 : 400),
+        code: isWebhookOnly ? 'HRMS_SYNC_NOT_INSTALLED' : (parsed?.code || 'HRMS_ERROR'),
+        error: isWebhookOnly
+          ? 'Endpoint sync belum aktif di HRMS. Pasang HrgaSync.gs & sambungkan doPost(e) di Google Apps Script HRMS, lalu Deploy New version.'
+          : (parsed?.error || 'Permintaan ke HRMS gagal diproses.')
+      };
+    }
+    return { ok: true, status: 200, data: parsed };
+  };
+
+  app.post('/api/hrms/pull', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const webAppUrl = validateHrmsUrl(body.webAppUrl);
+    const email = String(body.email || process.env.HRMS_EMAIL || '').trim();
+    const password = String(body.password || process.env.HRMS_PASSWORD || '');
+
+    if (!webAppUrl) {
+      return res.status(400).json({ ok: false, error: 'URL Web App Google Apps Script HRMS tidak valid.' });
+    }
+    if (!email || !password) {
+      return res.status(400).json({ ok: false, error: 'Email dan password HRMS wajib diisi.' });
+    }
+
+    try {
+      const result = await forwardToHrms(webAppUrl, {
+        action: 'hrms_sync_pull',
+        email,
+        password
+      });
+      if (!result.ok) {
+        return res.status(result.status).json({ ok: false, code: result.code, error: result.error });
+      }
+      return res.json(result.data);
+    } catch (err) {
+      return res.status(502).json({
+        ok: false,
+        code: 'HRMS_NETWORK_ERROR',
+        error: err?.name === 'TimeoutError'
+          ? 'Koneksi ke Google Apps Script HRMS timeout. Coba lagi.'
+          : (err?.message || 'Gagal menghubungi server HRMS.')
+      });
+    }
+  });
+
+  app.post('/api/hrms/post', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const webAppUrl = validateHrmsUrl(body.webAppUrl);
+    const email = String(body.email || process.env.HRMS_EMAIL || '').trim();
+    const password = String(body.password || process.env.HRMS_PASSWORD || '');
+    const items = Array.isArray(body.items) ? body.items : [];
+    const submittedBy = String(body.submittedBy || email || 'HR&GA Workspace').trim();
+
+    if (!webAppUrl) {
+      return res.status(400).json({ ok: false, error: 'URL Web App Google Apps Script HRMS tidak valid.' });
+    }
+    if (!email || !password) {
+      return res.status(400).json({ ok: false, error: 'Email dan password HRMS wajib diisi.' });
+    }
+    if (!items.length) {
+      return res.status(400).json({ ok: false, error: 'Tidak ada item perubahan untuk dikirim ke antrean persetujuan HRMS.' });
+    }
+
+    try {
+      const result = await forwardToHrms(webAppUrl, {
+        action: 'hrms_sync_post',
+        email,
+        password,
+        submittedBy,
+        sourceApp: 'HR&GA Workspace',
+        submittedAt: new Date().toISOString(),
+        items
+      });
+      if (!result.ok) {
+        return res.status(result.status).json({ ok: false, code: result.code, error: result.error });
+      }
+      return res.json(result.data);
+    } catch (err) {
+      return res.status(502).json({
+        ok: false,
+        code: 'HRMS_NETWORK_ERROR',
+        error: err?.name === 'TimeoutError'
+          ? 'Koneksi ke Google Apps Script HRMS timeout. Coba lagi.'
+          : (err?.message || 'Gagal mengirim notifikasi perubahan ke HRMS.')
+      });
+    }
+  });
 
   app.use((req, res, next) => {
     if (req.method !== 'GET' && req.method !== 'HEAD') {

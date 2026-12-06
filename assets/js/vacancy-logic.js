@@ -842,7 +842,7 @@ export function recalculateLeadScore(lead = {}, vacancies = [], globalScoringCon
   return null;
 }
 
-export function buildShareUrl(baseHref, positionName = '', sourceName = '') {
+export function buildShareUrl(baseHref, positionName = '', sourceName = '', extraParams = {}) {
   const url = new URL(baseHref);
   url.search = '';
   if (String(positionName || '').trim()) {
@@ -850,6 +850,13 @@ export function buildShareUrl(baseHref, positionName = '', sourceName = '') {
   }
   if (String(sourceName || '').trim()) {
     url.searchParams.set('sumber', String(sourceName).trim());
+  }
+  if (extraParams && typeof extraParams === 'object') {
+    for (const [key, val] of Object.entries(extraParams)) {
+      if (String(val ?? '').trim()) {
+        url.searchParams.set(key, String(val).trim());
+      }
+    }
   }
   return url.toString();
 }
@@ -868,6 +875,10 @@ export function buildStage1WhatsAppMessage(payload = {}, vacancy = null, applySc
   const exp = (payload.experience && typeof payload.experience === 'object') ? payload.experience : {};
   const custom = (payload.customFields && typeof payload.customFields === 'object') ? payload.customFields : {};
   const normalizedVacancy = vacancy ? normalizeVacancy(vacancy) : null;
+  const brandKey = String(payload.brand || exp._brand || '').trim().toLowerCase();
+  const companyHeading = brandKey === 'reholz'
+    ? 'PT. RADIN MITRA LESTARI (REHOLZ)'
+    : 'PT. MITRA BINAMANDIRI MAKMUR';
 
   const experienceLines = [];
   const coveredKeys = new Set();
@@ -885,7 +896,7 @@ export function buildStage1WhatsAppMessage(payload = {}, vacancy = null, applySc
   }
 
   for (const [key, val] of Object.entries(exp)) {
-    if (coveredKeys.has(key)) continue;
+    if (coveredKeys.has(key) || String(key).startsWith('_')) continue;
     const ans = formatWaAnswerValue(val);
     if (ans) {
       experienceLines.push(`* ${key}: ${ans}`);
@@ -903,6 +914,7 @@ export function buildStage1WhatsAppMessage(payload = {}, vacancy = null, applySc
     }
   } else {
     for (const [key, val] of Object.entries(custom)) {
+      if (String(key).startsWith('_')) continue;
       const ans = formatWaAnswerValue(val);
       if (ans) experienceLines.push(`* ${key}: ${ans}`);
     }
@@ -913,7 +925,7 @@ export function buildStage1WhatsAppMessage(payload = {}, vacancy = null, applySc
 
   const lines = [
     'Yth. HRD',
-    'PT. MITRA BINAMANDIRI MAKMUR',
+    companyHeading,
     '',
     `Nama kandidat: ${name}`,
     `Posisi dilamar: ${position}`,

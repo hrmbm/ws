@@ -48,6 +48,41 @@ const isDemoQuery = (() => {
   catch { return false; }
 })();
 
+const activeBrand = (() => {
+  const fromBody = String(document.body?.dataset?.brand || '').trim().toLowerCase();
+  if (fromBody === 'reholz') return 'reholz';
+  if (document.body?.classList?.contains('brand-reholz')) return 'reholz';
+  try {
+    const q = new URLSearchParams(location.search).get('brand');
+    if (String(q || '').trim().toLowerCase() === 'reholz') return 'reholz';
+  } catch {}
+  return location.pathname.toLowerCase().includes('/reholz') ? 'reholz' : 'mitra';
+})();
+
+function applyReholzStage2BrandingIfNeeded() {
+  if (activeBrand !== 'reholz') return;
+  document.body.classList.add('brand-reholz');
+  document.body.dataset.brand = 'reholz';
+  const themeMeta = document.querySelector('meta[name="theme-color"]');
+  if (themeMeta) themeMeta.setAttribute('content', '#007850');
+  if (!document.querySelector('link[href*="reholz-theme.css"]')) {
+    const link = document.createElement('link');
+    link.rel = 'stylesheet';
+    link.href = new URL('../css/reholz-theme.css?v=20261124-hrga-workspace-22', import.meta.url).href;
+    document.head.appendChild(link);
+  }
+  const logoImg = document.querySelector('.candidate-topbar-brand img');
+  if (logoImg) {
+    logoImg.classList.remove('brand-logo-dark');
+    logoImg.src = new URL('../img/logo-reholz-green.png', import.meta.url).href;
+    logoImg.alt = 'ReHolz · PT Radin Mitra Lestari';
+  }
+  const brandLabel = document.querySelector('.candidate-topbar-brand span');
+  if (brandLabel) brandLabel.textContent = 'PT Radin Mitra Lestari';
+  document.title = 'Application Form | ReHolz · PT Radin Mitra Lestari';
+}
+applyReholzStage2BrandingIfNeeded();
+
 let stage2Schema = normalizeStage2Schema(DEFAULT_STAGE2_SCHEMA);
 let availablePositions = stage2Schema.positions.slice();
 let availableInfoSources = stage2Schema.infoSources.slice();
@@ -119,7 +154,7 @@ const educationRows = [
 ];
 const workKeys = [['perusahaan','Nama perusahaan'],['periode_mulai','Dari (bulan/tahun)','month'],['periode_selesai','Sampai (bulan/tahun)','month'],['jabatan','Jabatan'],['usaha','Jenis usaha'],['jumlah','Jumlah karyawan','number'],['atasan','Nama atasan langsung'],['gaji','Gaji terakhir (Rp)','currency'],['alasan','Alasan berhenti']];
 
-const LOCAL_DRAFT_KEY = 'portal_candidate_draft_v4';
+const LOCAL_DRAFT_KEY = activeBrand === 'reholz' ? 'portal_candidate_draft_v4_reholz' : 'portal_candidate_draft_v4';
 let initialData = {};
 let cvFilename = '';
 let cvPath = '';
@@ -1505,8 +1540,16 @@ function showForm(){
   writeLocalDraft(form);
 }
 
+function resolveDiscTargetHref(){
+  const rootUrl=new URL('../../',import.meta.url);
+  const targetRel=activeBrand==='reholz'?'reholz/disc/':'disc/';
+  const targetUrl=new URL(targetRel,rootUrl);
+  if(isDemoQuery)targetUrl.searchParams.set('demo','1');
+  return targetUrl.href;
+}
+
 function renderSubmissionComplete(){
-  root.innerHTML=`<section class="candidate-card completion-card"><div class="completion-mark">✓</div><h1>Lamaran terkirim</h1><a class="btn btn-primary full" href="../disc/${isDemoQuery?'?demo=1':''}">Lanjut ke Tes DISC</a></section>`;
+  root.innerHTML=`<section class="candidate-card completion-card"><div class="completion-mark">✓</div><h1>Lamaran terkirim</h1><a class="btn btn-primary full" href="${esc(resolveDiscTargetHref())}">Lanjut ke Tes DISC</a></section>`;
 }
 
 async function submitApplication(form){
@@ -1514,7 +1557,12 @@ async function submitApplication(form){
   error.textContent='';
   if(!ktpPhotoDataUrl){error.textContent='Unggah foto KTP pada bagian FOTO KTP sebelum mengirim lamaran.';$('#ktp-photo-file')?.focus();return;}
   if(!cvPath){error.textContent='CV belum tersimpan. Pilih ulang file CV dalam format PDF.';$('#cv-file')?.focus();return;}
-  const data=sanitizeFinalData({...collect(form),ktp_foto:ktpPhotoDataUrl||''});
+  const data=sanitizeFinalData({
+    ...collect(form),
+    ktp_foto:ktpPhotoDataUrl||'',
+    _brand: activeBrand === 'reholz' ? 'reholz' : 'mitra',
+    _company: activeBrand === 'reholz' ? 'REHOLZ' : 'MITRA'
+  });
   if(!/^\d{16}$/.test(String(data.nik||''))){setWizardStep(0);const field=form.elements.namedItem('nik');if(field){setFieldValidationError(field,'NIK harus tepat 16 digit angka.');focusInvalidField(field);}error.textContent='Periksa kembali NIK yang ditandai.';return;}
   if(!data.nama){setWizardStep(0);error.textContent='Nama lengkap wajib diisi.';return;}
   setBusy(button,true,'Mengirim…');
@@ -1635,7 +1683,7 @@ if(root){
     const form=$('#application-form');if(!form)return;
     if(event.state?.portalForm){
       setWizardStep(Number(event.state.step||0));
-    }else if(location.pathname.replace(/\/+$/,'').endsWith('/form')){
+    }else if(/\/form(?:\/reholz)?$/.test(location.pathname.replace(/\/+$/,''))){
       setWizardStep(activeStep);history.pushState({portalForm:true,step:activeStep,root:false},'',location.href);
     }
   });

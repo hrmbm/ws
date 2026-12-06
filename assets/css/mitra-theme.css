@@ -20,7 +20,7 @@
   filter: brightness(0) saturate(100%) invert(24%) sepia(42%) saturate(1120%) hue-rotate(152deg) brightness(91%) contrast(94%);
 }
 
-/* Candidate full-width topbar (/apply, /form, /disc, /spm) */
+/* Candidate full-width topbar (/apply, /form, /disc) */
 .candidate-topbar {
   position: sticky;
   top: 0;

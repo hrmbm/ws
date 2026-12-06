@@ -13,24 +13,39 @@
     <p><a id="home-link" href="./">Back to HR&GA Workspace</a></p>
   </main>
   <script>
-    // Kompatibilitas tautan lama /tahap-1/ s.d. /tahap-4/ tanpa empat folder redirect.
+    // Kompatibilitas tautan lama /tahap-1/ s.d. /tahap-3/ serta alias /apply|form|disc/reholz di GitHub Pages.
     const routeMap = {
       'tahap-1': 'apply',
       'tahap-2': 'form',
       'tahap-3': 'disc',
-      'tahap-4': 'spm',
       'disc': 'disc'
     };
     const parts = location.pathname.split('/').filter(Boolean);
-    const routeIndex = parts.findIndex(part => Object.hasOwn(routeMap, part));
-    if (routeIndex >= 0) {
-      const prefixParts = parts.slice(0, routeIndex);
+    const tail2 = parts.slice(-2).join('/').toLowerCase();
+    const reholzAliasMap = {
+      'apply/reholz': 'reholz/apply/',
+      'form/reholz': 'reholz/form/',
+      'disc/reholz': 'reholz/disc/'
+    };
+    if (Object.hasOwn(reholzAliasMap, tail2)) {
+      const prefixParts = parts.slice(0, -2);
       const prefix = prefixParts.length ? '/' + prefixParts.join('/') : '';
-      const target = `${prefix}/${routeMap[parts[routeIndex]]}/`;
-      location.replace(target + location.search + location.hash);
+      location.replace(`${prefix}/${reholzAliasMap[tail2]}${location.search}${location.hash}`);
+    } else if (parts.length && parts[parts.length - 1].toLowerCase() === 'reholz') {
+      const prefixParts = parts.slice(0, -1);
+      const prefix = prefixParts.length ? '/' + prefixParts.join('/') : '';
+      location.replace(`${prefix}/reholz/apply/${location.search}${location.hash}`);
     } else {
-      const firstPage = parts.length ? `/${parts[0]}/` : '/';
-      document.getElementById('home-link').href = firstPage;
+      const routeIndex = parts.findIndex(part => Object.hasOwn(routeMap, part));
+      if (routeIndex >= 0) {
+        const prefixParts = parts.slice(0, routeIndex);
+        const prefix = prefixParts.length ? '/' + prefixParts.join('/') : '';
+        const target = `${prefix}/${routeMap[parts[routeIndex]]}/`;
+        location.replace(target + location.search + location.hash);
+      } else {
+        const firstPage = parts.length ? `/${parts[0]}/` : '/';
+        document.getElementById('home-link').href = firstPage;
+      }
     }
   </script>
 </body>

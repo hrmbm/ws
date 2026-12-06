@@ -90,6 +90,36 @@
     try { return new URLSearchParams(location.search).get('demo') === '1'; }
     catch { return false; }
   })();
+  const activeBrand = (() => {
+    try {
+      const b = new URLSearchParams(location.search).get('brand');
+      if (String(b || '').trim().toLowerCase() === 'reholz') return 'reholz';
+    } catch {}
+    return document.body?.dataset?.brand === 'reholz' ? 'reholz' : 'mitra';
+  })();
+  if (activeBrand === 'reholz') {
+    document.body.classList.add('brand-reholz');
+    document.body.dataset.brand = 'reholz';
+    const themeMeta = document.querySelector('meta[name="theme-color"]');
+    if (themeMeta) themeMeta.setAttribute('content', '#007850');
+    if (!document.querySelector('link[href*="reholz-theme.css"]')) {
+      const l = document.createElement('link');
+      l.rel = 'stylesheet';
+      l.href = `../assets/css/reholz-theme.css?v=${BUILD}`;
+      document.head.appendChild(l);
+    }
+    const logoImg = document.querySelector('.candidate-topbar-brand img');
+    if (logoImg) {
+      logoImg.classList.remove('brand-logo-dark');
+      logoImg.src = '../assets/img/logo-reholz-green.png';
+      logoImg.alt = 'ReHolz · PT Radin Mitra Lestari';
+    }
+    const brandSpan = document.querySelector('.candidate-topbar-brand span');
+    if (brandSpan) brandSpan.textContent = 'PT Radin Mitra Lestari';
+    const subEl = document.querySelector('.apply-page-sub');
+    if (subEl) subEl.textContent = 'PT. Radin Mitra Lestari (ReHolz) — Lengkapi data awal kandidat dan unggah CV terbaru Anda.';
+    document.title = 'Application Portal | ReHolz · PT Radin Mitra Lestari';
+  }
 
   const form = document.getElementById('applicationForm');
   const steps = [...document.querySelectorAll('.step')];
@@ -718,6 +748,8 @@
       const experiencePayload = {
         ...vacancyDetails,
         ...customFields,
+        _brand: activeBrand === 'reholz' ? 'reholz' : 'mitra',
+        _company: activeBrand === 'reholz' ? 'REHOLZ' : 'MITRA',
         ...(infoSource ? { sumber_informasi: infoSource } : {}),
         ...(scoring ? { _scoring: scoring } : {})
       };
@@ -809,6 +841,7 @@
         position: positionName,
         city: cityVal,
         district: districtVal,
+        brand: activeBrand,
         experience: vacancyDetails,
         customFields
       }, vacancy, applySchema, id);

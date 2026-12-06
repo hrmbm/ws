@@ -673,11 +673,12 @@ test('Tracking print markup uses Letter Landscape without redundant guide and Re
     'Lead Register',
     'Candidate List',
     'DISC Assessment',
-    'SPM Assessment',
     'Interview',
     'Tracking & Report',
     'Application Print'
   ]);
+  assert.ok(!fs.existsSync('spm/index.html'), 'SPM Assessment portal must be deleted');
+  assert.ok(!indexHtml.includes('href="spm/"'), 'SPM Assessment link must be removed from sidebar');
 });
 
 import {
@@ -2109,4 +2110,289 @@ test('Lead Register Q&A cells render answers outside 2-line clamp so long questi
   assert.ok(appCss.includes('.qa-question-line'));
   assert.ok(appCss.includes('.qa-answer-line'));
 });
+
+test('ReHolz candidate portals preserve original PNG logo, theme tokens, and lightweight styling', () => {
+  const reholzPages = [
+    'reholz/apply/index.html',
+    'reholz/form/index.html',
+    'reholz/disc/index.html'
+  ];
+  for (const page of reholzPages) {
+    assert.ok(fs.existsSync(page), `${page} must exist`);
+    const html = fs.readFileSync(page, 'utf8');
+    assert.ok(html.includes('logo-reholz-green.png'), `${page} must reference original PNG ReHolz logo`);
+    assert.ok(!/<svg[\s\S]*reholz/i.test(html), `${page} must not rewrite logo into SVG`);
+    assert.ok(html.includes('brand-reholz'), `${page} must include brand-reholz class`);
+    assert.ok(html.includes('#007850'), `${page} must use ReHolz #007850 theme color`);
+  }
+  assert.ok(fs.existsSync('assets/js/apply-stage1.js'));
+
+  const reholzCss = fs.readFileSync('assets/css/reholz-theme.css', 'utf8');
+  assert.ok(reholzCss.includes('#007850'));
+  assert.ok(reholzCss.includes('filter: none'));
+  assert.ok(!reholzCss.includes('backdrop-filter: blur'), 'reholz-theme.css must stay lightweight without backdrop-filter blur');
+
+  // Preserve Mitra portals completely intact
+  for (const mitraPage of ['apply/index.html', 'form/index.html', 'disc/index.html']) {
+    assert.ok(fs.existsSync(mitraPage), `${mitraPage} must remain intact for Mitra`);
+    const html = fs.readFileSync(mitraPage, 'utf8');
+    assert.ok(html.includes('logo-mitra.png'), `${mitraPage} must keep Mitra logo`);
+  }
+
+  // Ensure GitHub Pages (/ws/) subpath is never stripped by root-absolute links
+  const applicantJs = fs.readFileSync('assets/js/applicant.js', 'utf8');
+  assert.ok(!applicantJs.includes("baseHref='/reholz/disc/'"), 'applicant.js must resolve disc URL relative to site root for GitHub Pages /ws/');
+  const err404Html = fs.readFileSync('404.html', 'utf8');
+  assert.ok(err404Html.includes('apply/reholz') && !err404Html.includes("'tahap-4': 'spm'"));
+});
+
+test('ReHolz WhatsApp formatter and admin dashboard handle _brand cleanly', async () => {
+  const {
+    buildShareUrl,
+    buildStage1WhatsAppMessage
+  } = await import('../assets/js/vacancy-logic.js');
+
+  const reholzShareUrl = buildShareUrl('https://example.com/reholz/apply/', 'CNC', 'Instagram', { brand: 'reholz' });
+  assert.ok(reholzShareUrl.includes('posisi=CNC'));
+  assert.ok(reholzShareUrl.includes('sumber=Instagram'));
+  assert.ok(reholzShareUrl.includes('brand=reholz'));
+
+  const waReholz = buildStage1WhatsAppMessage({
+    name: 'Budi Santoso',
+    position: 'CNC',
+    city: 'Pasuruan',
+    district: 'Purwosari',
+    brand: 'reholz',
+    experience: {
+      _brand: 'reholz',
+      _company: 'REHOLZ',
+      cncMachine: 'CNC Router'
+    }
+  });
+  assert.ok(waReholz.includes('PT. RADIN MITRA LESTARI (REHOLZ)'));
+  assert.ok(!waReholz.includes('_brand'));
+  assert.ok(!waReholz.includes('_company'));
+  assert.ok(waReholz.includes('CNC Router'));
+
+  const adminJs = fs.readFileSync('assets/js/admin.js', 'utf8');
+  assert.ok(adminJs.includes("key.startsWith('_')"));
+  assert.ok(adminJs.includes('candidateBrandBadgeHtml'));
+  assert.ok(adminJs.includes('dash-brand-filter'));
+  assert.ok(adminJs.includes('Sinkronkan dengan HRMS'));
+});
+
+test('HRMS sync logic handles 18-column round-trip, normalization without false diffs, and approval queue plan', async () => {
+  const {
+    HRMS_SYNC_FIELDS,
+    mapHrmsRowToWorkspaceEmployee,
+    formatWorkspaceEmployeeToHrmsRow,
+    computeHrmsSyncComparison,
+    buildHrmsSyncExecutionPlan
+  } = await import('../assets/js/hrms-sync-logic.js');
+
+  assert.equal(HRMS_SYNC_FIELDS.length, 18);
+
+  const mapped = mapHrmsRowToWorkspaceEmployee({
+    _rowNumber: 12,
+    NAMA: 'andi wijaya',
+    NIK: 'st 240101',
+    DEPARTEMENT: 'produksi',
+    'TGL MASUK': '01/03/2025',
+    JABATAN: 'operator',
+    'MULAI KONTRAK': '01/03/2025',
+    'KONTRAK BERAKHIR': '01/03/2026',
+    ALAMAT: 'Jl. Malang No. 5',
+    NIK2: '3514010101990001',
+    'TEMPAT LAHIR': 'Pasuruan',
+    'TANGGAL LAHIR': '1999-01-01',
+    'NO. TELP': '+628123456789',
+    STATUS: 'KONTRAK',
+    PENDIDIKAN: 'smk',
+    'JENIS KELAMIN': 'Laki-laki',
+    AGAMA: 'Islam',
+    'HOME BASE': 'Pasuruan',
+    PERUSAHAAN: 'Reholz'
+  });
+  assert.equal(mapped.full_name, 'ANDI WIJAYA');
+  assert.equal(mapped.employee_no, 'ST 240101');
+  assert.equal(mapped.join_date, '2025-03-01');
+  assert.equal(mapped.company_entity, 'REHOLZ');
+  assert.equal(mapped._hrmsRowNumber, 12);
+
+  const exportedHrms = formatWorkspaceEmployeeToHrmsRow(mapped, null);
+  assert.equal(exportedHrms.NAMA, 'ANDI WIJAYA');
+  assert.equal(exportedHrms.NIK, 'ST 240101');
+  assert.equal(exportedHrms.PERUSAHAAN, 'REHOLZ');
+
+  // Same employee with minor formatting differences must produce zero false diffs
+  const identicalComp = computeHrmsSyncComparison(
+    [{
+      _rowNumber: 5,
+      NAMA: 'BUDI SANTOSO',
+      NIK: 'ST 240202',
+      DEPARTEMENT: 'CNC',
+      'TGL MASUK': '15/02/2025',
+      JABATAN: 'OPERATOR',
+      'NO. TELP': '+6281230004455',
+      STATUS: 'KONTRAK',
+      'HOME BASE': 'PASURUAN',
+      PERUSAHAAN: 'MITRA',
+      ALAMAT: '-'
+    }],
+    [{
+      employee_no: 'ST 240202',
+      full_name: 'BUDI SANTOSO',
+      department: 'CNC',
+      join_date: '2025-02-15',
+      position: 'OPERATOR',
+      phone: '081230004455',
+      employment_status: 'KONTRAK',
+      home_base: 'PASURUAN',
+      company_entity: 'MITRA',
+      address: ''
+    }],
+    []
+  );
+  assert.equal(identicalComp.summary.diffCount, 0);
+  assert.equal(identicalComp.summary.identicalCount, 1);
+
+  // Mixed comparison: diff + workspace_only + hrms_only
+  const mixedComp = computeHrmsSyncComparison(
+    [
+      {
+        _rowNumber: 8,
+        NAMA: 'SITI AMINAH',
+        NIK: 'ST 240303',
+        DEPARTEMENT: 'ADMIN',
+        JABATAN: 'STAFF HR',
+        STATUS: 'KONTRAK',
+        'HOME BASE': 'PASURUAN',
+        PERUSAHAAN: 'MITRA'
+      },
+      {
+        _rowNumber: 9,
+        NAMA: 'JOKO SUSILO',
+        NIK: 'ST 240404',
+        DEPARTEMENT: 'LOGISTIK',
+        JABATAN: 'DRIVER',
+        STATUS: 'KONTRAK',
+        'HOME BASE': 'SURABAYA',
+        PERUSAHAAN: 'MITRA'
+      }
+    ],
+    [
+      {
+        id: 'ws-1',
+        employee_no: 'ST 240303',
+        full_name: 'SITI AMINAH',
+        department: 'HR&GA',
+        position: 'SUPERVISOR HR',
+        employment_status: 'TETAP',
+        home_base: 'PASURUAN',
+        company_entity: 'MITRA'
+      },
+      {
+        id: 'ws-2',
+        employee_no: 'ST 240505',
+        full_name: 'DEWI LESTARI',
+        department: 'FINANCE',
+        position: 'STAFF',
+        employment_status: 'KONTRAK',
+        home_base: 'PASURUAN',
+        company_entity: 'REHOLZ'
+      }
+    ],
+    []
+  );
+  assert.equal(mixedComp.summary.diffCount, 1);
+  assert.equal(mixedComp.summary.hrmsOnlyCount, 1);
+  assert.equal(mixedComp.summary.workspaceOnlyCount, 1);
+
+  const plan = buildHrmsSyncExecutionPlan(mixedComp, {
+    fieldDecisions: {
+      ST240303: {
+        department: 'workspace',
+        position: 'hrms',
+        employment_status: 'workspace'
+      }
+    },
+    rowActions: {
+      ST240404: 'pull_to_workspace',
+      ST240505: 'push_to_hrms'
+    }
+  });
+  assert.equal(plan.localUpdates.length, 1);
+  assert.equal(plan.localUpdates[0].position, 'STAFF HR');
+  assert.equal(plan.localInserts.length, 1);
+  assert.equal(plan.localInserts[0].employee_no, 'ST 240404');
+  assert.equal(plan.hrmsProposals.length, 2);
+  assert.equal(plan.hrmsProposals[0].action, 'update');
+  assert.equal(plan.hrmsProposals[0].rowNumber, 8);
+  assert.equal(plan.hrmsProposals[1].action, 'add');
+});
+
+test('server serves ReHolz portal routes/redirects and validates HRMS proxy requests', async () => {
+  const { createApp } = await import('../server.js');
+  const { app } = createApp({ warmOnStart: false });
+  const server = await new Promise(resolve => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  try {
+    const port = server.address().port;
+    const base = `http://127.0.0.1:${port}`;
+
+    for (const p of ['/reholz/apply/', '/reholz/form/', '/reholz/disc/', '/assets/css/reholz-theme.css']) {
+      const r = await fetch(`${base}${p}`);
+      assert.equal(r.status, 200, `${p} must respond 200`);
+    }
+
+    const rAlias = await fetch(`${base}/apply/reholz?posisi=CNC`, { redirect: 'manual' });
+    assert.equal(rAlias.status, 302);
+    assert.equal(rAlias.headers.get('location'), '/reholz/apply/?posisi=CNC');
+
+    const rSlash = await fetch(`${base}/reholz/form`, { redirect: 'manual' });
+    assert.equal(rSlash.status, 302);
+    assert.equal(rSlash.headers.get('location'), '/reholz/form/');
+
+    const rBadUrl = await fetch(`${base}/api/hrms/pull`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ webAppUrl: 'https://evil.example.com/exec', email: 'a@b.c', password: 'x' })
+    });
+    assert.equal(rBadUrl.status, 400);
+
+    const rMissingCred = await fetch(`${base}/api/hrms/post`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        webAppUrl: 'https://script.google.com/macros/s/AKfycbzyc9LfxrFkguMja6eUhSh6ZcwsUl9-dLKhZ7BA5eoBMFWG9PDiLCpp3YFN1QgdjAIXHg/exec',
+        items: [{ action: 'update' }]
+      })
+    });
+    assert.equal(rMissingCred.status, 400);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
+test('HRMS Apps Script deliverables and guide exist cleanly without embedded secrets', () => {
+  const gs = fs.readFileSync('docs/hrms-sync-apps-script.gs', 'utf8');
+  const snippet = fs.readFileSync('docs/hrms-sync-ui-snippet.html', 'utf8');
+  const guide = fs.readFileSync('docs/HRMS_SYNC_GUIDE.md', 'utf8');
+  const forbiddenSecret = ['hr', '3456'].join('');
+
+  assert.ok(gs.includes('handleHrgaSyncPost_'));
+  assert.ok(gs.includes('getPendingHrmsSyncQueue'));
+  assert.ok(gs.includes('approveHrmsSyncBatch'));
+  assert.ok(gs.includes('rejectHrmsSyncBatch'));
+  assert.ok(snippet.includes('hrgaSyncNotifBtn'));
+  assert.ok(snippet.includes('hrgaSyncModal'));
+  assert.ok(guide.includes('Manage deployments'));
+
+  for (const text of [gs, snippet, guide, fs.readFileSync('assets/js/hrms-sync-logic.js', 'utf8'), fs.readFileSync('server.js', 'utf8')]) {
+    assert.ok(!text.includes(forbiddenSecret), 'Repository must never hardcode user HRMS password');
+    assert.ok(!text.includes('staffhr3@gmail.com'), 'Repository must never hardcode user HRMS email');
+  }
+});
+
 

@@ -7,7 +7,38 @@ let nik='';
 let applicant=null;
 let answers=[];
 let current=0;
-const ANSWER_CACHE='portal_disc_answers_v2';
+const activeBrand = (() => {
+  const fromBody = String(document.body?.dataset?.brand || '').trim().toLowerCase();
+  if (fromBody === 'reholz') return 'reholz';
+  if (document.body?.classList?.contains('brand-reholz')) return 'reholz';
+  try {
+    const q = new URLSearchParams(location.search).get('brand');
+    if (String(q || '').trim().toLowerCase() === 'reholz') return 'reholz';
+  } catch {}
+  return location.pathname.toLowerCase().includes('/reholz') ? 'reholz' : 'mitra';
+})();
+if (activeBrand === 'reholz') {
+  document.body.classList.add('brand-reholz');
+  document.body.dataset.brand = 'reholz';
+  const themeMeta = document.querySelector('meta[name="theme-color"]');
+  if (themeMeta) themeMeta.setAttribute('content', '#007850');
+  if (!document.querySelector('link[href*="reholz-theme.css"]')) {
+    const link = document.createElement('link');
+    link.rel = 'stylesheet';
+    link.href = new URL('../css/reholz-theme.css?v=20261124-hrga-workspace-22', import.meta.url).href;
+    document.head.appendChild(link);
+  }
+  const logoImg = document.querySelector('.candidate-topbar-brand img');
+  if (logoImg) {
+    logoImg.classList.remove('brand-logo-dark');
+    logoImg.src = new URL('../img/logo-reholz-green.png', import.meta.url).href;
+    logoImg.alt = 'ReHolz · PT Radin Mitra Lestari';
+  }
+  const brandLabel = document.querySelector('.candidate-topbar-brand span');
+  if (brandLabel) brandLabel.textContent = 'PT Radin Mitra Lestari';
+  document.title = 'DISC Assessment | ReHolz · PT Radin Mitra Lestari';
+}
+const ANSWER_CACHE = activeBrand === 'reholz' ? 'portal_disc_answers_v2_reholz' : 'portal_disc_answers_v2';
 
 function saveLocal(){
   try{sessionStorage.setItem(ANSWER_CACHE,JSON.stringify({nik,answers}));}catch{}

@@ -943,6 +943,20 @@ function discGraphSvg(result) {
   return `<div class="disc-mini-graph"><svg viewBox="0 0 252 104" role="img" aria-label="DISC score chart for D, I, S, C"><line x1="15" y1="49" x2="237" y2="49" stroke="#cbd4e1" stroke-dasharray="3 4"/><line x1="15" y1="15" x2="237" y2="15" stroke="#edf0f5"/><line x1="15" y1="83" x2="237" y2="83" stroke="#edf0f5"/>${lines}${['D', 'I', 'S', 'C'].map((letter, index) => `<text x="${xs[index]}" y="99" text-anchor="middle">${letter}</text>`).join('')}</svg><div class="disc-graph-legend"><span><i class="g1"></i>G1</span><span><i class="g2"></i>G2</span><span><i class="g3"></i>G3</span></div></div>`;
 }
 
+function resolveCandidateBrandKey(record = {}) {
+  const expBrand = String(record?.experience_details?._brand || record?.experience_details?._company || '').trim().toLowerCase();
+  if (expBrand === 'reholz') return 'reholz';
+  const appBrand = String(record?.application_data?._brand || record?.application_data?._company || '').trim().toLowerCase();
+  if (appBrand === 'reholz') return 'reholz';
+  return 'mitra';
+}
+
+function candidateBrandBadgeHtml(record) {
+  return resolveCandidateBrandKey(record) === 'reholz'
+    ? ' <span class="brand-tag-reholz">ReHolz</span>'
+    : '';
+}
+
 function applicantRows(rows, action = 'print') {
   if (!rows.length) return emptyRow(action === 'both' ? 7 : 5);
   const idx = getWorkspaceIndexes();
@@ -963,7 +977,7 @@ function applicantRows(rows, action = 'print') {
         personality = 'Needs review';
       }
     }
-    return `<tr><td><b class="cell-clamp-2" title="${esc(applicant.full_name)}">${esc(applicant.full_name)}</b><small class="table-subline">${esc(applicant.nik)}</small></td>
+    return `<tr><td><b class="cell-clamp-2" title="${esc(applicant.full_name)}">${esc(applicant.full_name)}</b><small class="table-subline">${esc(applicant.nik)}${candidateBrandBadgeHtml(applicant)}</small></td>
       <td><div class="cell-clamp-2" title="${esc(applicant.position || '—')}">${esc(applicant.position || '—')}</div></td><td>${fmtAge(applicant)}</td>
       <td><span class="status-pill ${progress.tone}">${esc(progress.label)}</span></td>
       ${action === 'both' ? `<td>${graph}</td><td>${personality}</td>` : ''}
@@ -1853,7 +1867,7 @@ function renderStage1() {
       location: quickLoc,
       tempatTinggal,
       qaAnswers,
-      searchText: `${row.full_name} ${row.position} ${row.source || ''} ${row.whatsapp} ${tempatTinggal} ${scoreDisplay.searchText} ${unified.label} ${qaSearchText}`.toLowerCase()
+      searchText: `${row.full_name} ${row.position} ${row.source || ''} ${row.whatsapp} ${tempatTinggal} ${scoreDisplay.searchText} ${unified.label} ${resolveCandidateBrandKey(row)} ${qaSearchText}`.toLowerCase()
     };
   });
 
@@ -1935,7 +1949,7 @@ function renderStage1RecordCard(host, entries, activeVacancies) {
         return `<td class="col-wide-cell col-qa-cell" title="${esc(`${qa.question}: ${qa.answer}`)}"><small class="table-subline qa-question-line">${esc(qa.question)}</small><div class="qa-answer-line">${esc(qa.answer)}</div></td>`;
       }).join('');
       return `<tr data-stage1-row="${esc(row.id)}" class="emp-row-clickable">
-        <td><b>${esc(row.full_name)}</b>${row.whatsapp ? `<small class="table-subline">${esc(row.whatsapp)}</small>` : ''}</td>
+        <td><b>${esc(row.full_name)}</b>${candidateBrandBadgeHtml(row)}${row.whatsapp ? `<small class="table-subline">${esc(row.whatsapp)}</small>` : ''}</td>
         <td>${esc(row.position || '-')}</td>
         <td>${esc(row.source || '-')}</td>
         <td data-stage1-score="${esc(row.id)}">${scoreDisplay.html}</td>
@@ -2783,7 +2797,7 @@ function stage2FieldKeys(rows) {
   ]);
   const keys = new Set();
   rows.forEach(row => Object.keys(row.application_data || {}).forEach(key => {
-    if (excluded.has(key) || key.startsWith('__') || key.endsWith('_id')) return;
+    if (excluded.has(key) || key.startsWith('_') || key.endsWith('_id')) return;
     keys.add(key);
   }));
   return [...keys].sort((a, b) => {
@@ -2810,7 +2824,7 @@ function stage2RowHtml(row, keys, idx = getWorkspaceIndexes()) {
   const data = row.application_data || {};
   const pos = row.position || data.posisi || '—';
   const progress = deriveCandidateProgress(row, getInterviewsForApplicant(row.id, row), getEmployeeForApplicant(row), null, { applicants, indexes: idx });
-  return `<tr><td><b class="cell-clamp-2" title="${esc(row.full_name)}">${esc(row.full_name)}</b><small class="table-subline">${esc(row.nik)}</small></td>
+  return `<tr><td><b class="cell-clamp-2" title="${esc(row.full_name)}">${esc(row.full_name)}</b><small class="table-subline">${esc(row.nik)}${candidateBrandBadgeHtml(row)}</small></td>
     <td><div class="cell-clamp-2" title="${esc(pos)}">${esc(pos)}</div></td>
     ${keys.map(key => {
       const rawVal = key === 'alamat_jalan'
@@ -3135,7 +3149,7 @@ function renderStage2() {
   const keys = stage2FieldKeys(allRows);
   const indexedRows = allRows.map(row => ({
     row,
-    searchText: `${row.full_name || ''} ${row.nik || ''} ${row.position || ''} ${Object.entries(row.application_data || {}).filter(([k]) => k !== 'alamat_tipe').map(([k, v]) => (k === 'alamat_jalan' ? stripAddressTypePrefix(v, row.application_data?.alamat_tipe) : v)).join(' ')}`.toLowerCase()
+    searchText: `${row.full_name || ''} ${row.nik || ''} ${row.position || ''} ${resolveCandidateBrandKey(row)} ${Object.entries(row.application_data || {}).filter(([k]) => k !== 'alamat_tipe').map(([k, v]) => (k === 'alamat_jalan' ? stripAddressTypePrefix(v, row.application_data?.alamat_tipe) : v)).join(' ')}`.toLowerCase()
   }));
   const renderRows = rows => rows.length ? rows.map(row => stage2RowHtml(row, keys, idx)).join('') : emptyRow(6 + keys.length, 'No candidate forms');
   const headerCells = [
@@ -3183,7 +3197,7 @@ function renderStage3() {
   const rows = applicants.filter(row => getDiscForApplicant(row) || row.stage === 'disc_completed' || row.stage === 'hired');
   const indexedRows = rows.map(row => ({
     row,
-    searchText: `${row.full_name || ''} ${row.nik || ''} ${row.position || ''}`.toLowerCase()
+    searchText: `${row.full_name || ''} ${row.nik || ''} ${row.position || ''} ${resolveCandidateBrandKey(row)}`.toLowerCase()
   }));
   content.innerHTML = header('DISC Assessment', '') +
     `<section class="panel table-panel">${tableToolbar('Search candidates…', 'DISC Assessment')}<div class="table-wrap recruitment-data-scroll"><table class="data-table recruitment-wide-table disc-assessment-table">
@@ -4156,6 +4170,7 @@ function renderEmployees() {
   });
 
   content.innerHTML = header('Employee Directory', '',
+    '<button id="sync-hrms-employees" class="btn btn-secondary">Sinkronkan dengan HRMS</button>' +
     '<button id="add-employee" class="btn btn-secondary">+ Add Employee</button>' +
     '<button id="upload-employees" class="btn btn-secondary">Upload XLSX / CSV ↑</button>' +
     '<button id="export-employees" class="btn btn-primary">Download XLSX ↓</button>'
@@ -4296,6 +4311,85 @@ function renderEmployees() {
     });
   });
   $('#export-employees').addEventListener('click', exportEmployees);
+  $('#sync-hrms-employees').addEventListener('click', async () => {
+    const { openHrmsSyncModal } = await loadAdminModalsModule();
+    openHrmsSyncModal({
+      employees,
+      applicants,
+      currentProfile: currentAdminProfile,
+      onApplyLocal: async (localUpdates = [], localInserts = []) => {
+        const nowIso = new Date().toISOString();
+        const combined = [...localUpdates, ...localInserts].map(r => normalizeEmployeeRecordUppercase(r));
+        if (!combined.length) return;
+        if (isDemoMode || !supabase) {
+          combined.forEach(item => {
+            const key = String(item.employee_no || '').trim().toUpperCase();
+            const existingIdx = employees.findIndex(e => (item.id && e.id === item.id) || String(e.employee_no || '').trim().toUpperCase() === key);
+            if (existingIdx >= 0) {
+              employees[existingIdx] = { ...employees[existingIdx], ...item, updated_at: nowIso };
+            } else {
+              employees.unshift({ id: `emp-hrms-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, ...item, updated_at: nowIso });
+            }
+          });
+          workspaceIndexesCache = null;
+          return;
+        }
+
+        const prepareDbPayload = row => {
+          const item = { ...row, updated_at: nowIso };
+          delete item.id;
+          delete item._hrmsRowNumber;
+          if (employeesV8Missing) {
+            delete item.home_base;
+            delete item.company_entity;
+          }
+          if (employeesSalaryTierMissing) {
+            delete item.salary_tier;
+          }
+          if (employeesExtendedMissing) {
+            return {
+              employee_no: item.employee_no,
+              department: item.department,
+              position: item.position,
+              employment_status: item.employment_status,
+              join_date: item.join_date,
+              notes: item.notes,
+              updated_at: nowIso
+            };
+          }
+          return item;
+        };
+
+        for (const upd of localUpdates) {
+          const norm = normalizeEmployeeRecordUppercase(upd);
+          if (norm.id) {
+            const { error } = await supabase.from('employees').update(prepareDbPayload(norm)).eq('id', norm.id);
+            if (error) throw error;
+          } else {
+            const { error } = await supabase.from('employees').upsert(prepareDbPayload(norm), { onConflict: 'employee_no' });
+            if (error) throw error;
+          }
+        }
+        if (localInserts.length) {
+          const batch = localInserts.map(ins => prepareDbPayload(normalizeEmployeeRecordUppercase(ins)));
+          const { error } = await supabase.from('employees').upsert(batch, { onConflict: 'employee_no' });
+          if (error) throw error;
+        }
+      },
+      onCompleted: async ({ localChanges, summaryText }) => {
+        if (summaryText) say(summaryText);
+        if (localChanges > 0) {
+          invalidateDataCache();
+          workspaceIndexesCache = null;
+          if (isDemoMode || !supabase) {
+            renderEmployees();
+          } else {
+            await loadView('employees', true);
+          }
+        }
+      }
+    });
+  });
 }
 
 async function openEmployeeEditor(employee = null, applicant = null) {
@@ -6554,6 +6648,7 @@ let recruitDraftApply = null;
 let recruitDraftForm = null;
 let recruitActiveFormSecTab = 'personal';
 let recruitSourceFilter = '';
+let recruitBrandFilter = 'mitra';
 let recruitSearchQuery = '';
 let recruitEditingVacancyId = null;
 let recruitDraftVacancy = null;
@@ -6899,8 +6994,10 @@ function renderRecruitOverviewTab(host) {
     formFieldCount += (sec?.fields || []).filter(f => f.enabled !== false).length;
   }
 
-  const applyBaseUrl = new URL('apply/', location.href).href;
-  const formBaseUrl = new URL('form/', location.href).href;
+  const isReholz = recruitBrandFilter === 'reholz';
+  const applyBaseUrl = new URL(isReholz ? 'reholz/apply/' : 'apply/', location.href).href;
+  const formBaseUrl = new URL(isReholz ? 'reholz/form/' : 'form/', location.href).href;
+  const discBaseUrl = new URL(isReholz ? 'reholz/disc/' : 'disc/', location.href).href;
   const sources = getRecruitApplySources();
   const formSources = recruitFormSchema.infoSources.length ? recruitFormSchema.infoSources : [...FORM_INFO_SOURCES];
   const formShareUrl = buildShareUrl(formBaseUrl, '', recruitSourceFilter && formSources.includes(recruitSourceFilter) ? recruitSourceFilter : '');
@@ -6928,7 +7025,7 @@ function renderRecruitOverviewTab(host) {
     <div class="vacancy-toolbar">
       <div class="vacancy-toolbar-meta">
         <h2>Recruitment Portal Overview</h2>
-        <span class="vacancy-count">Synced to /apply and /form candidate portals</span>
+        <span class="vacancy-count">Mitra &amp; ReHolz</span>
       </div>
       <div class="vacancy-toolbar-actions">
         <button type="button" class="btn btn-secondary" id="recruit-goto-mappins">Leads Map Pins</button>
@@ -6962,14 +7059,20 @@ function renderRecruitOverviewTab(host) {
 
     <section class="funnel-dash-section">
       <div class="funnel-dash-head">
-        <h3>Shareable Candidate Portal Links (/apply &amp; /form)</h3>
+        <h3>Portal Links (${isReholz ? 'ReHolz' : 'Mitra'})</h3>
         <div class="funnel-dash-head-actions">
+          <select id="dash-brand-filter" class="select" aria-label="Filter Portal Brand">
+            <option value="mitra" ${!isReholz ? 'selected' : ''}>Brand: PT. Mitra Binamandiri Makmur</option>
+            <option value="reholz" ${isReholz ? 'selected' : ''}>Brand: ReHolz (PT Radin Mitra Lestari)</option>
+          </select>
           <select id="dash-source-filter" class="select" aria-label="Filter Share Link Source">
             <option value="">All Sources (No Tag)</option>
             ${sources.map(src => `<option value="${esc(src)}" ${recruitSourceFilter === src ? 'selected' : ''}>Source: ${esc(src)}</option>`).join('')}
           </select>
-          <button type="button" class="btn btn-secondary btn-xs" id="dash-copy-form-link">Copy /form Link</button>
-          <a class="btn btn-secondary btn-xs" href="${esc(formShareUrl)}" target="_blank" rel="noopener noreferrer">Open /form</a>
+          <button type="button" class="btn btn-secondary btn-xs" id="dash-copy-form-link">Copy ${isReholz ? '/reholz/form' : '/form'}</button>
+          <a class="btn btn-secondary btn-xs" href="${esc(formShareUrl)}" target="_blank" rel="noopener noreferrer">Open Form</a>
+          <button type="button" class="btn btn-secondary btn-xs" id="dash-copy-disc-link">Copy ${isReholz ? '/reholz/disc' : '/disc'}</button>
+          <a class="btn btn-secondary btn-xs" href="${esc(discBaseUrl)}" target="_blank" rel="noopener noreferrer">Open DISC</a>
         </div>
       </div>
       <div class="funnel-share-list">${shareRows}</div>
@@ -6988,6 +7091,10 @@ function renderRecruitOverviewTab(host) {
     recruitActiveTab = 'form-fields';
     renderRecruitmentSettings(false);
   });
+  $('#dash-brand-filter', host)?.addEventListener('change', event => {
+    recruitBrandFilter = event.target.value === 'reholz' ? 'reholz' : 'mitra';
+    renderRecruitOverviewTab(host);
+  });
   $('#dash-source-filter', host)?.addEventListener('change', event => {
     recruitSourceFilter = event.target.value;
     renderRecruitOverviewTab(host);
@@ -6995,7 +7102,15 @@ function renderRecruitOverviewTab(host) {
   $('#dash-copy-form-link', host)?.addEventListener('click', async () => {
     try {
       await copyToClipboard(formShareUrl);
-      say('/form link copied to clipboard.');
+      say(`${isReholz ? '/reholz/form' : '/form'} link copied to clipboard.`);
+    } catch {
+      say('Failed to copy link.');
+    }
+  });
+  $('#dash-copy-disc-link', host)?.addEventListener('click', async () => {
+    try {
+      await copyToClipboard(discBaseUrl);
+      say(`${isReholz ? '/reholz/disc' : '/disc'} link copied to clipboard.`);
     } catch {
       say('Failed to copy link.');
     }
@@ -8404,6 +8519,14 @@ function openRecruitShareModal(id) {
         </div>
 
         <div class="v-field" style="margin-top:14px">
+          <label for="share-brand">Company Portal Brand</label>
+          <select id="share-brand" class="select">
+            <option value="mitra">PT. Mitra Binamandiri Makmur (/apply)</option>
+            <option value="reholz">ReHolz · PT Radin Mitra Lestari (/reholz/apply)</option>
+          </select>
+        </div>
+
+        <div class="v-field" style="margin-top:12px">
           <label for="share-source">Source Tag (Pre-selected for candidates)</label>
           <select id="share-source" class="select"></select>
         </div>
@@ -8425,10 +8548,11 @@ function openRecruitShareModal(id) {
     bindSafeModalClose(backdrop, closeModal);
   }
 
-  const baseApplyUrl = new URL('apply/', location.href).href;
+  const brandSelect = $('#share-brand', backdrop);
   const sourceSelect = $('#share-source', backdrop);
   const sources = getRecruitApplySources();
 
+  if (brandSelect) brandSelect.value = recruitBrandFilter === 'reholz' ? 'reholz' : 'mitra';
   sourceSelect.innerHTML = [
     '<option value="">All Sources (No Tag)</option>',
     ...sources.map(src => `<option value="${esc(src)}">${esc(src)}</option>`)
@@ -8437,10 +8561,13 @@ function openRecruitShareModal(id) {
   $('#share-modal-title', backdrop).textContent = `Share Vacancy: ${vacancy.name}`;
 
   const updateUrl = () => {
+    const isReholz = brandSelect?.value === 'reholz';
+    const baseApplyUrl = new URL(isReholz ? 'reholz/apply/' : 'apply/', location.href).href;
     const url = buildShareUrl(baseApplyUrl, vacancy.name, sourceSelect.value);
     $('#share-url-preview', backdrop).textContent = url;
     $('#share-open-btn', backdrop).href = url;
   };
+  if (brandSelect) brandSelect.onchange = updateUrl;
   sourceSelect.onchange = updateUrl;
   updateUrl();
 
@@ -9522,7 +9649,7 @@ function renderPrintRows(rows) {
       null,
       { applicants, indexes: idx }
     );
-    return `<tr><td><b>${esc(applicant.full_name)}</b><small class="table-subline">${esc(applicant.nik)}</small></td>
+    return `<tr><td><b>${esc(applicant.full_name)}</b><small class="table-subline">${esc(applicant.nik)}${candidateBrandBadgeHtml(applicant)}</small></td>
       <td>${esc(applicant.position || '—')}</td>
       <td><span class="status-pill ${progress.tone}">${esc(progress.label)}</span></td>
       <td><button class="icon-btn print-doc-btn-lit ${esc(progress.tone || 'blue')}" data-print="${esc(applicant.id)}">Print Application · CV · DISC</button></td></tr>`;
@@ -9577,7 +9704,7 @@ function templateManagerHtml(migrationError = null) {
 function renderPrint() {
   const indexedPrint = applicants.map(a => ({
     applicant: a,
-    searchText: `${a.full_name} ${a.nik} ${a.position}`.toLowerCase()
+    searchText: `${a.full_name} ${a.nik} ${a.position} ${resolveCandidateBrandKey(a)}`.toLowerCase()
   }));
 
   content.innerHTML = header('Application Print', '') + `
@@ -9668,12 +9795,16 @@ function openPrintBrandModal(record, sourceButton = null) {
   const modal = printBrandModal();
   pendingPrintRecord = record;
   pendingPrintSourceButton = sourceButton;
+  const detectedBrand = resolveCandidateBrandKey(record);
   const candidateEl = $('#print-brand-candidate', modal);
   if (candidateEl) {
-    candidateEl.innerHTML = `<div><b>${esc(record.full_name || '—')}</b><span>${esc(record.position || 'Position unspecified')}</span></div><span class="print-brand-nik">${esc(record.nik || '—')}</span>`;
+    candidateEl.innerHTML = `<div><b>${esc(record.full_name || '—')}${candidateBrandBadgeHtml(record)}</b><span>${esc(record.position || 'Position unspecified')}</span></div><span class="print-brand-nik">${esc(record.nik || '—')}</span>`;
   }
+  $$('[data-print-brand]', modal).forEach(btn => {
+    btn.classList.toggle('is-active-brand', btn.dataset.printBrand === detectedBrand);
+  });
   modal.classList.remove('hidden');
-  $('[data-print-brand="mitra"]', modal)?.focus();
+  $(`[data-print-brand="${detectedBrand}"]`, modal)?.focus();
 }
 
 function bindPrint() {

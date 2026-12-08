@@ -2859,6 +2859,59 @@ test('HR Pretest (Below Min / Qualified) and DISC Completed connect into Trackin
   const printJs = fs.readFileSync('assets/js/print.js', 'utf8');
   assert.ok(printJs.includes('r.hrTestLabel'));
   assert.ok(printJs.includes("'DISC Completed'"));
+
+  // Print Summary (Page 1) must align HR Test counts with Detail Table (Page 2) across Pretest + DISC Completed
+  const {
+    buildRecruitmentConclusionSummary,
+    buildConclusionSummaryFromTrackingRows
+  } = await import('../assets/js/workspace-logic.js');
+
+  const fullSummary = buildRecruitmentConclusionSummary({
+    positions: ['Spray', 'CNC', 'QA'],
+    cvScreenings: [{ id: 's1', position: 'Spray', source: 'Jobstreet', screening_count: 10, screening_date: '2026-12-05' }],
+    invitedCandidates: [],
+    stage1Leads,
+    applicants: [
+      ...applicants,
+      {
+        id: 'app-manual-nodisc',
+        full_name: 'Kandidat Manual Tanpa Pretest',
+        position: 'CNC',
+        stage: 'application_submitted',
+        created_at: '2026-12-06T14:00:00Z',
+        application_data: { telepon: '0811119999' },
+        disc_submissions: []
+      }
+    ],
+    interviews: [],
+    employees: [],
+    startDate: '2026-12-01',
+    endDate: '2026-12-31'
+  });
+
+  // 1 unmatched Spray Below Min + 1 matched CNC Pretest + 1 matched QA DISC (counted once!) + 0 manual CNC = 3 HR Test
+  assert.equal(fullSummary.rows.find(r => r.position === 'Spray')?.hrTestCount, 1);
+  assert.equal(fullSummary.rows.find(r => r.position === 'CNC')?.hrTestCount, 1);
+  assert.equal(fullSummary.rows.find(r => r.position === 'QA')?.hrTestCount, 1);
+  assert.equal(fullSummary.totals.hrTestCount, 3);
+  assert.equal(fullSummary.totals.invitedCount, 4);
+
+  // Filtered Summary syncs 1:1 with filtered Detail rows (search / Excel column filters)
+  const filteredSummary = buildConclusionSummaryFromTrackingRows({
+    rows: [belowRow, qualAppRow],
+    cvScreenings: [{ id: 's1', position: 'Spray', source: 'Jobstreet', screening_count: 10, screening_date: '2026-12-05' }],
+    startDate: '2026-12-01',
+    endDate: '2026-12-31'
+  });
+  assert.equal(filteredSummary.totals.invitedCount, 2);
+  assert.equal(filteredSummary.totals.hrTestCount, 2);
+  assert.equal(filteredSummary.totals.cvScreeningCount, 10);
+
+  assert.ok(printJs.includes('<small>HR Test</small><b>${totals.hrTestCount}</b>'));
+  assert.ok(printJs.includes('.detail-table .badge'));
+  assert.ok(printJs.includes('width:9.5%'));
+  assert.ok(adminJs.includes('id="tracking-table"'));
+  assert.ok(adminJs.includes('buildConclusionSummaryFromTrackingRows'));
 });
 
 

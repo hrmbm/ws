@@ -1082,6 +1082,7 @@ export function buildTrackingReportHtml({ summary = { rows: [], totals: {} }, ro
   .subnote { font-size: 6px; color: #334155; line-height: 1.2; word-break: break-word; }
   .reason-sub { display: block; margin-top: 1.5px; font-size: 6.4px; font-weight: 600; color: #b45309; }
   .badge { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; padding: 1px 4px; border-radius: 999px; font-size: 6.5px; font-weight: 700; white-space: nowrap; border: 1px solid transparent; }
+  .detail-table .badge { white-space: normal; word-break: break-word; overflow-wrap: anywhere; text-overflow: clip; line-height: 1.15; border-radius: 4px; text-align: left; }
   .b-green { background: #ecfdf5; color: #15803d; border-color: #bbf7d0; }
   .b-blue { background: #eef7f8; color: #0d5c6b; border-color: #bae6fd; }
   .b-gold { background: #fffbeb; color: #b45309; border-color: #fde68a; }
@@ -1129,7 +1130,7 @@ export function buildTrackingReportHtml({ summary = { rows: [], totals: {} }, ro
       <div class="kpis">
         <article class="kpi"><small>CV Screening</small><b>${totals.cvScreeningCount}</b></article>
         <article class="kpi"><small>Invited Candidates</small><b>${totals.invitedCount}</b></article>
-        <article class="kpi"><small>HR Test (DISC)</small><b>${totals.hrTestCount}</b></article>
+        <article class="kpi"><small>HR Test</small><b>${totals.hrTestCount}</b></article>
         <article class="kpi accent"><small>Total Interviews</small><b>${totalInterviews}</b></article>
         <article class="kpi"><small>Accepted</small><b>${totals.acceptedCount}</b></article>
       </div>
@@ -1194,17 +1195,17 @@ export function buildTrackingReportHtml({ summary = { rows: [], totals: {} }, ro
 
       <table class="detail-table">
         <colgroup>
-          <col style="width:14%">
+          <col style="width:13%">
+          <col style="width:6.5%">
+          <col style="width:7.5%">
+          <col style="width:6.5%">
+          <col style="width:9.5%">
+          <col style="width:7%">
+          <col style="width:7%">
+          <col style="width:7%">
           <col style="width:7%">
           <col style="width:7.5%">
-          <col style="width:7%">
-          <col style="width:7%">
-          <col style="width:7.5%">
-          <col style="width:7.5%">
-          <col style="width:7.5%">
-          <col style="width:7.5%">
-          <col style="width:7.5%">
-          <col style="width:8%">
+          <col style="width:9.5%">
           <col style="width:6%">
           <col style="width:6%">
         </colgroup>

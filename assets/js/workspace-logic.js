@@ -1393,6 +1393,8 @@ export function buildRecruitmentConclusionSummary({
   interviews = [],
   employees = [],
   indexes = null,
+  vacancies = [],
+  scoringConfig = null,
   startDate = '',
   endDate = ''
 } = {}) {
@@ -1412,7 +1414,7 @@ export function buildRecruitmentConclusionSummary({
         position: display,
         cvScreeningCount: 0,
         invitedCount: 0,
-        hrTestCount: 0,
+        hrTestCandidates: new Set(),
         hrCandidates: new Set(),
         userCandidates: new Set(),
         finalCandidates: new Set(),
@@ -1429,9 +1431,16 @@ export function buildRecruitmentConclusionSummary({
   const applicantById = idx.applicantById;
   const leadById = idx.stage1ById;
   const matchedAppByStage1Id = new Map();
+  const matchedLeadByApplicantId = new Map();
   for (const lead of (stage1Leads || [])) {
     const matched = findMatchingApplicantForLead(lead, { applicants, interviews, invitedCandidates, indexes: idx });
-    if (matched) matchedAppByStage1Id.set(lead.id, matched);
+    if (matched) {
+      matchedAppByStage1Id.set(lead.id, matched);
+      const prev = matchedLeadByApplicantId.get(matched.id);
+      if (!prev || (!String(prev.source || '').trim() && String(lead.source || '').trim())) {
+        matchedLeadByApplicantId.set(matched.id, lead);
+      }
+    }
   }
 
   // 1. CV Screening tally per Position
@@ -1450,7 +1459,7 @@ export function buildRecruitmentConclusionSummary({
     ensureBucket(pos).invitedCount += 1;
   }
 
-  // 3. HR Test (DISC completed) & Interview / Accepted from applicants (including shared same-NIK continuity)
+  // 3. HR Test (DISC Completed + HR Pretest) & Interview / Accepted from applicants (including shared same-NIK continuity)
   const hiredEmpByApplicantId = new Map((employees || []).filter(e => e.applicant_id).map(e => [e.applicant_id, e]));
   const coveredDirectInterviewIds = new Set();
 
@@ -1459,15 +1468,25 @@ export function buildRecruitmentConclusionSummary({
     const pos = String(app.position || app.application_data?.posisi || '').trim();
     if (!pos) continue;
     const bucket = ensureBucket(pos);
+    const candKey = `app:${app.id}`;
     const resolvedDisc = resolveSharedDiscForApplicant(app, applicants, idx);
     const hasDisc = Boolean(resolvedDisc || app.stage === 'disc_completed');
     const discDate = normalizeIsoDateOnly(resolvedDisc?.completed_at || app.created_at || '');
-    if (hasDisc && (!hasDateFilter || isIsoDateInRange(discDate, range))) {
-      bucket.hrTestCount += 1;
+    const matchedLead = matchedLeadByApplicantId.get(app.id) || null;
+    if (hasDisc) {
+      if (!hasDateFilter || isIsoDateInRange(discDate, range)) {
+        bucket.hrTestCandidates.add(candKey);
+      }
+    } else if (matchedLead) {
+      // Ensure effective recommendation aligns with Lead Register scoring
+      resolveLeadEffectiveRecommendation(matchedLead, { vacancies, scoringConfig });
+      const leadDate = normalizeIsoDateOnly(matchedLead.created_at || '');
+      if (!hasDateFilter || isIsoDateInRange(leadDate, range)) {
+        bucket.hrTestCandidates.add(candKey);
+      }
     }
 
     const sharedInts = resolveSharedInterviewsForApplicant(app, applicants, interviews, idx);
-    const candKey = `app:${app.id}`;
     let hasAcceptedIntInRange = false;
     for (const row of sharedInts) {
       if (row.applicant_id === app.id && row.id) coveredDirectInterviewIds.add(row.id);
@@ -1493,6 +1512,17 @@ export function buildRecruitmentConclusionSummary({
         bucket.acceptedCandidates.add(candKey);
       }
     }
+  }
+
+  // 3b. Unmatched Stage 1 Lead Register entries with HR Pretest (Pretest : Recomended / Not Recomended / Pending)
+  for (const lead of (stage1Leads || [])) {
+    if (matchedAppByStage1Id.has(lead.id)) continue;
+    const pos = String(lead.position || '').trim();
+    if (!pos) continue;
+    resolveLeadEffectiveRecommendation(lead, { vacancies, scoringConfig });
+    const leadDate = normalizeIsoDateOnly(lead.created_at || '');
+    if (hasDateFilter && !isIsoDateInRange(leadDate, range)) continue;
+    ensureBucket(pos).hrTestCandidates.add(`stage1:${lead.id}`);
   }
 
   // 4. Remaining standalone/stage1 interviews not covered by applicant buckets
@@ -1527,7 +1557,7 @@ export function buildRecruitmentConclusionSummary({
   }
 
   const ordered = [...buckets.values()].filter(b => {
-    const hasActivity = b.cvScreeningCount > 0 || b.invitedCount > 0 || b.hrTestCount > 0 ||
+    const hasActivity = b.cvScreeningCount > 0 || b.invitedCount > 0 || b.hrTestCandidates.size > 0 ||
       b.hrCandidates.size > 0 || b.userCandidates.size > 0 || b.finalCandidates.size > 0 || b.acceptedCandidates.size > 0;
     if (hasDateFilter) return hasActivity;
     if (b.position !== 'Unspecified') return true;
@@ -1539,11 +1569,89 @@ export function buildRecruitmentConclusionSummary({
     position: b.position,
     cvScreeningCount: b.cvScreeningCount,
     invitedCount: b.invitedCount,
-    hrTestCount: b.hrTestCount,
+    hrTestCount: b.hrTestCandidates.size,
     hrInterviewCount: b.hrCandidates.size,
     userInterviewCount: b.userCandidates.size,
     finalInterviewCount: b.finalCandidates.size,
     acceptedCount: b.acceptedCandidates.size
+  }));
+
+  const totals = rows.reduce((acc, r) => ({
+    cvScreeningCount: acc.cvScreeningCount + r.cvScreeningCount,
+    invitedCount: acc.invitedCount + r.invitedCount,
+    hrTestCount: acc.hrTestCount + r.hrTestCount,
+    hrInterviewCount: acc.hrInterviewCount + r.hrInterviewCount,
+    userInterviewCount: acc.userInterviewCount + r.userInterviewCount,
+    finalInterviewCount: acc.finalInterviewCount + r.finalInterviewCount,
+    acceptedCount: acc.acceptedCount + r.acceptedCount
+  }), {
+    cvScreeningCount: 0,
+    invitedCount: 0,
+    hrTestCount: 0,
+    hrInterviewCount: 0,
+    userInterviewCount: 0,
+    finalInterviewCount: 0,
+    acceptedCount: 0
+  });
+
+  return { rows, totals };
+}
+
+export function buildConclusionSummaryFromTrackingRows({
+  rows: trackingRows = [],
+  cvScreenings = [],
+  startDate = '',
+  endDate = ''
+} = {}) {
+  const range = {
+    startDate: normalizeIsoDateOnly(startDate),
+    endDate: normalizeIsoDateOnly(endDate)
+  };
+  const hasDateFilter = Boolean(range.startDate || range.endDate);
+  const buckets = new Map();
+  const ensureBucket = (rawPos = '') => {
+    const clean = String(rawPos || '').trim();
+    const display = clean && clean !== '—' ? clean : 'Unspecified';
+    const key = display.toLowerCase();
+    if (!buckets.has(key)) {
+      buckets.set(key, {
+        position: display,
+        cvScreeningCount: 0,
+        invitedCount: 0,
+        hrTestCount: 0,
+        hrInterviewCount: 0,
+        userInterviewCount: 0,
+        finalInterviewCount: 0,
+        acceptedCount: 0
+      });
+    }
+    return buckets.get(key);
+  };
+
+  for (const r of (trackingRows || [])) {
+    const subFirst = String(r?.sub || '').split('·')[0]?.trim() || '';
+    const b = ensureBucket(r?.position || subFirst);
+    b.invitedCount += 1;
+    if (r?.hrTestLabel || r?.hrTestDone) b.hrTestCount += 1;
+    if (r?.hr1 || r?.hr2) b.hrInterviewCount += 1;
+    if (r?.user1 || r?.user2) b.userInterviewCount += 1;
+    if (r?.finalInt) b.finalInterviewCount += 1;
+    if (r?.decision === 'Accepted') b.acceptedCount += 1;
+  }
+
+  for (const scr of (cvScreenings || [])) {
+    if (hasDateFilter && !isIsoDateInRange(resolveCvScreeningDate(scr), range)) continue;
+    const clean = String(scr.position || '').trim();
+    const key = (clean && clean !== '—' ? clean : 'Unspecified').toLowerCase();
+    const bucket = buckets.get(key);
+    if (bucket) {
+      bucket.cvScreeningCount += Math.max(0, Number.parseInt(scr.screening_count, 10) || 0);
+    }
+  }
+
+  const rows = [...buckets.values()].map((b, idx) => ({
+    no: idx + 1,
+    ...b
   }));
 
   const totals = rows.reduce((acc, r) => ({

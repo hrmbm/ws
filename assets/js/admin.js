@@ -39,6 +39,7 @@ import {
   formatDateRangeLabel,
   buildUnifiedTrackingRows,
   buildRecruitmentConclusionSummary,
+  buildConclusionSummaryFromTrackingRows,
   resolveSharedDiscForApplicant,
   resolveSharedInterviewsForApplicant,
   formatEmployeeExportRow,
@@ -4614,7 +4615,7 @@ function getTrackingRowSearch(r) {
 function trackingRowHtml(r) {
   const hrTestLabel = r.hrTestLabel || (r.hrTestDone ? 'DISC Completed' : '');
   const hrTestTone = r.hrTestTone || (r.hrTestDone ? 'green' : 'gray');
-  return `<tr>
+  return `<tr data-tracking-id="${esc(r.id)}">
     <td><b>${esc(r.name)}</b><small class="table-subline">${esc(r.sub)}</small></td>
     <td>${esc(r.inviteSource || '-')}</td>
     <td data-sort-value="${esc(r.inviteDate || '')}"><div class="tracking-stage-cell">
@@ -4671,7 +4672,7 @@ function renderTrackingView() {
   ) +
     `<section class="panel table-panel">${tableToolbar('Search name / position / source / status…', 'Tracking & Report', trackingDateFilterHtml)}
       <div class="table-wrap recruitment-data-scroll">
-        <table class="data-table">
+        <table class="data-table" id="tracking-table">
           <thead><tr>
             <th>NAME</th><th>SOURCE</th><th>INVITE</th><th>FORM SUBMITTED</th><th>HR TEST</th>
             <th>HR INTERVIEW 1</th><th>HR INTERVIEW 2</th><th>USER INTERVIEW 1</th><th>USER INTERVIEW 2</th>
@@ -4723,6 +4724,32 @@ function renderTrackingView() {
   };
   applyTrackingFilters();
 
+  const getTrackingOutputContext = () => {
+    const tbl = $('#tracking-table');
+    const activeFilterHeaders = tbl
+      ? [...tbl.querySelectorAll('thead th.th-has-filter')].map(th => String(th.dataset.colTitle || th.textContent || '').trim()).filter(Boolean)
+      : [];
+    const hasColFilter = activeFilterHeaders.length > 0;
+    let outputRows = activeFilteredRows;
+    if (hasColFilter && tbl?.tBodies?.[0]) {
+      const visibleIds = new Set(
+        [...tbl.tBodies[0].querySelectorAll('tr[data-tracking-id]:not(.th-filter-hidden-row)')]
+          .map(tr => tr.dataset.trackingId)
+          .filter(Boolean)
+      );
+      outputRows = activeFilteredRows.filter(r => visibleIds.has(r.id));
+    }
+    const filterParts = [];
+    const rawSearch = $('#table-search')?.value?.trim() || trkQuery;
+    if (rawSearch) filterParts.push(rawSearch);
+    if (activeFilterHeaders.length) filterParts.push(`Kolom: ${activeFilterHeaders.join(', ')}`);
+    return {
+      outputRows,
+      isSubFiltered: Boolean(rawSearch || hasColFilter),
+      filterLabel: filterParts.join(' · ')
+    };
+  };
+
   $('#refresh-tracking')?.addEventListener('click', () => loadView('tracking', true));
   $('#export-tracking')?.addEventListener('click', async () => {
     const button = $('#export-tracking');
@@ -4733,19 +4760,32 @@ function renderTrackingView() {
     try {
       const XLSX = await loadXlsxLib();
       const positions = await loadPositionList().catch(() => stage2PositionsCache);
-      const summary = buildRecruitmentConclusionSummary({
-        positions,
-        cvScreenings,
-        invitedCandidates,
-        stage1Leads,
-        applicants,
-        interviews,
-        employees,
-        indexes: getWorkspaceIndexes(),
-        startDate: trackingDateRange.startDate,
-        endDate: trackingDateRange.endDate
-      });
-      const trackingRowsData = buildTrackingExportRows(activeFilteredRows);
+      const { outputRows, isSubFiltered } = getTrackingOutputContext();
+      const activeVacancies = Array.isArray(recruitVacancies) && recruitVacancies.length
+        ? recruitVacancies
+        : DEFAULT_VACANCIES;
+      const summary = isSubFiltered
+        ? buildConclusionSummaryFromTrackingRows({
+            rows: outputRows,
+            cvScreenings,
+            startDate: trackingDateRange.startDate,
+            endDate: trackingDateRange.endDate
+          })
+        : buildRecruitmentConclusionSummary({
+            positions,
+            cvScreenings,
+            invitedCandidates,
+            stage1Leads,
+            applicants,
+            interviews,
+            employees,
+            indexes: getWorkspaceIndexes(),
+            vacancies: activeVacancies,
+            scoringConfig: recruitScoringConfig,
+            startDate: trackingDateRange.startDate,
+            endDate: trackingDateRange.endDate
+          });
+      const trackingRowsData = buildTrackingExportRows(outputRows);
       const summaryRowsData = buildConclusionExportRows(summary);
       const workbook = XLSX.utils.book_new();
       const trackingSheet = XLSX.utils.json_to_sheet(
@@ -4778,25 +4818,37 @@ function renderTrackingView() {
   });
   $('#print-tracking')?.addEventListener('click', async () => {
     try {
-      const query = $('#table-search')?.value?.trim() || '';
       const positions = await loadPositionList().catch(() => stage2PositionsCache);
-      const summary = buildRecruitmentConclusionSummary({
-        positions,
-        cvScreenings,
-        invitedCandidates,
-        stage1Leads,
-        applicants,
-        interviews,
-        employees,
-        indexes: getWorkspaceIndexes(),
-        startDate: trackingDateRange.startDate,
-        endDate: trackingDateRange.endDate
-      });
+      const { outputRows, isSubFiltered, filterLabel } = getTrackingOutputContext();
+      const activeVacancies = Array.isArray(recruitVacancies) && recruitVacancies.length
+        ? recruitVacancies
+        : DEFAULT_VACANCIES;
+      const summary = isSubFiltered
+        ? buildConclusionSummaryFromTrackingRows({
+            rows: outputRows,
+            cvScreenings,
+            startDate: trackingDateRange.startDate,
+            endDate: trackingDateRange.endDate
+          })
+        : buildRecruitmentConclusionSummary({
+            positions,
+            cvScreenings,
+            invitedCandidates,
+            stage1Leads,
+            applicants,
+            interviews,
+            employees,
+            indexes: getWorkspaceIndexes(),
+            vacancies: activeVacancies,
+            scoringConfig: recruitScoringConfig,
+            startDate: trackingDateRange.startDate,
+            endDate: trackingDateRange.endDate
+          });
       const { printTrackingReport } = await loadPrintModule();
       printTrackingReport({
         summary,
-        rows: activeFilteredRows,
-        filterQuery: query,
+        rows: outputRows,
+        filterQuery: filterLabel,
         dateRangeLabel: formatDateRangeLabel(trackingDateRange)
       });
     } catch (err) {

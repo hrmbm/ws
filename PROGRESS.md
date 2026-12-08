@@ -245,3 +245,23 @@
 - [x] **Implementation**: Updated `assets/js/workspace-logic.js`, `assets/js/admin.js`, `assets/js/print.js`, `assets/js/lead-map-logic.js`, `tests/logic.test.mjs`, and `tests/ops-logic.test.mjs`.
 - [x] **Verification**: `node --check` passed on all JS modules; `node --test tests/*.mjs` passed `96/102` (remaining 6 are pre-existing `ENOENT` local fixture checks); `compile_applet`, `lint_applet`, and dev server restart succeeded.
 
+## Phase 14: Connect HR Pretest & DISC Completed to Print Tracking & Report Summary + Full Column Audit
+### Step 1: Deep Audit & Plan
+- [x] Audited `assets/js/workspace-logic.js` (`buildRecruitmentConclusionSummary`, `buildUnifiedTrackingRows`), `assets/js/admin.js` (`renderTrackingView`, `#print-tracking`, `#export-tracking`), and `assets/js/print.js` (`buildTrackingReportHtml`).
+- [x] **Findings**:
+  1. `buildRecruitmentConclusionSummary` only counted `applicants` with completed DISC in `hrTestCount` (`KPI HR Test` + `Summary Table HR TEST`), completely ignoring `stage1Leads` (`Pretest : Recomended` / `Pretest : Not Recomended` / `Pretest : Pending`) even though Detail rows (`buildUnifiedTrackingRows`) connect them into the `HR TEST` column, and didn't accept `vacancies`/`scoringConfig`.
+  2. `#print-tracking` and `#export-tracking` in `assets/js/admin.js` didn't pass `vacancies`/`scoringConfig`, ignored active Excel column filters on the Tracking table, and didn't align Page 1 `Summary` with filtered Page 2 `Detail` rows when search or Excel column filters were active.
+  3. In `assets/js/print.js`, KPI #3 still read `HR Test (DISC)`, and `.detail-table .badge` used `white-space: nowrap; text-overflow: ellipsis` inside a `7%` `HR TEST` column, clipping `Pretest : Not Recomended` and `Pretest : Recomended`.
+- [x] **Plan**:
+  - Update `buildRecruitmentConclusionSummary` to count deduplicated `HR Test` candidates (DISC Completed OR Stage 1 Pretest, using `vacancies`/`scoringConfig`) and export `buildConclusionSummaryFromTrackingRows` for search/column-filtered views.
+  - Update `admin.js` (`#print-tracking`, `#export-tracking`, `#tracking-table`) to respect active search & Excel column filters cleanly and pass live `vacancies`/`scoringConfig`.
+  - Update `print.js` KPI label (`HR Test`), `<colgroup>` widths (`HR TEST` 9.5%, `DECISION` 9%), and non-clipping `.detail-table .badge` wrapping.
+
+### Step 2: Implementation & Column Audit
+- [x] Updated `buildRecruitmentConclusionSummary` (`assets/js/workspace-logic.js`) to track deduplicated `hrTestCandidates` per position (counting both `DISC Completed` and Stage 1 HR Pretest leads without double-counting) and added `buildConclusionSummaryFromTrackingRows` for search/column-filtered exports & printouts.
+- [x] Updated `assets/js/admin.js` (`#tracking-table`, `data-tracking-id`, `getTrackingOutputContext`, `#export-tracking`, `#print-tracking`) so search and Excel column filters synchronize Page 1 Summary and Page 2 Detail rows, and passed live `vacancies` + `recruitScoringConfig`.
+- [x] Audited and updated `assets/js/print.js` (`buildTrackingReportHtml`): updated KPI card #3 to `HR Test`, widened `HR TEST` (`9.5%`) and `DECISION` (`9.5%`) within 100% `<colgroup>`, and added wrapping on `.detail-table .badge` so `Pretest : Not Recomended`, `Pretest : Recomended`, and `DISC Completed` never truncate.
+
+### Step 3: Verification
+- [x] Extended `tests/logic.test.mjs` with Summary & Print alignment assertions (`buildRecruitmentConclusionSummary`, `buildConclusionSummaryFromTrackingRows`, `print.js` & `admin.js` wiring).
+- [x] Verified `node --check` on all JS modules, `node --test tests/*.mjs` (`96/102` passed; 6 pre-existing `ENOENT` local fixture checks), `compile_applet`, `lint_applet`, and dev server restart.

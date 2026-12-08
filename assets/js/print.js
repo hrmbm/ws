@@ -10,6 +10,7 @@ import { computeDisc } from './disc-engine.js?v=20261124-hrga-workspace-22';
 import { esc } from './common.js?v=20261124-hrga-workspace-22';
 import { cacheGet, cacheSet, cacheDelete } from './cache.js?v=20261124-hrga-workspace-22';
 import { buildApplicationPdfTitle } from './vacancy-logic.js?v=20261124-hrga-workspace-22';
+import { formatDmyDash } from './workspace-logic.js?v=20261124-hrga-workspace-22';
 
 const MASTER_HTML_MEMORY = new Map();
 let pdfjsLoaderPromise = null;
@@ -62,7 +63,7 @@ export function resolvePrintBrand(brand) {
   return String(brand || '').toLowerCase() === 'reholz' ? 'reholz' : 'mitra';
 }
 
-const printDate = d => new Date(d || Date.now()).toLocaleDateString('id-ID', { day: '2-digit', month: 'long', year: 'numeric' });
+const printDate = d => formatDmyDash(d || new Date());
 const getDiscSubmission = record => Array.isArray(record?.disc_submissions) ? record.disc_submissions[0] : record?.disc_submissions;
 
 async function loadPdfJs() {
@@ -946,10 +947,7 @@ export async function printApplication(record, options = {}) {
 }
 
 function fmtReportDate(value) {
-  if (!value) return '-';
-  const raw = String(value).slice(0, 10);
-  const m = raw.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  return m ? `${m[3]}-${m[2]}-${m[1]}` : raw;
+  return formatDmyDash(value, '-');
 }
 
 function reportBadge(text, tone = 'gray') {
@@ -971,11 +969,7 @@ function reportStageCell(cell) {
 }
 
 export function buildTrackingReportHtml({ summary = { rows: [], totals: {} }, rows = [], filterQuery = '', dateRangeLabel = '' } = {}) {
-  const generatedAt = new Intl.DateTimeFormat('en-GB', {
-    day: '2-digit',
-    month: 'long',
-    year: 'numeric'
-  }).format(new Date());
+  const generatedAt = formatDmyDash(new Date());
   const totals = summary?.totals || {
     cvScreeningCount: 0,
     invitedCount: 0,
@@ -1004,7 +998,8 @@ export function buildTrackingReportHtml({ summary = { rows: [], totals: {} }, ro
 
   const detailBody = rows.length
     ? rows.map(r => `<tr>
-        <td><b>${esc(r.name)}</b><span class="subline">${esc(r.sub || '-')}</span></td>
+        <td><b>${esc(r.name)}</b></td>
+        <td>${esc(r.position || '-')}</td>
         <td>${esc(r.inviteSource || '-')}</td>
         <td><div class="stage-cell">${reportBadge(r.inviteStatus || '-', r.inviteStatus === 'Responded' ? 'green' : r.inviteStatus === 'Lead Register' ? 'blue' : 'gray')}${r.inviteDate ? `<span class="subdate">${esc(fmtReportDate(r.inviteDate))}</span>` : ''}</div></td>
         <td>${r.formSubmittedDate ? `<div class="stage-cell">${reportBadge('Submitted', 'green')}<span class="subdate">${esc(fmtReportDate(r.formSubmittedDate))}</span></div>` : reportBadge('-', 'gray')}</td>
@@ -1024,7 +1019,7 @@ export function buildTrackingReportHtml({ summary = { rows: [], totals: {} }, ro
         <td class="nowrap">${esc(fmtReportDate(r.decisionDate))}</td>
         <td class="nowrap">${esc(fmtReportDate(r.joinDate))}</td>
       </tr>`).join('')
-    : `<tr><td colspan="13" class="empty">No candidate tracking records match this view.</td></tr>`;
+    : `<tr><td colspan="14" class="empty">No candidate tracking records match this view.</td></tr>`;
 
   return `<!doctype html>
 <html lang="en">
@@ -1064,12 +1059,15 @@ export function buildTrackingReportHtml({ summary = { rows: [], totals: {} }, ro
   thead { display: table-header-group; }
   th { background: #f1f5f9; color: #0f1e36; font-size: 8px; font-weight: 800; text-transform: uppercase; letter-spacing: .03em; text-align: left; padding: 6px 6px; border-top: 1px solid #cbd5e1; border-bottom: 1.5px solid #94a3b8; }
   th.num, td.num { text-align: right; }
-  .summary-table th, .summary-table td { padding: 6.5px 8px; font-size: 9.5px; }
-  .summary-table td.pos { font-weight: 700; color: #0f172a; }
+  .summary-table { table-layout: fixed; width: 100%; }
+  .summary-table th, .summary-table td { padding: 6.5px 6px; font-size: 9.2px; }
+  .summary-table th { white-space: normal; line-height: 1.2; vertical-align: middle; }
+  .summary-table th.num, .summary-table td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .summary-table td.pos { font-weight: 700; color: #0f172a; word-wrap: break-word; overflow-wrap: anywhere; }
   .summary-table td.strong-acc { font-weight: 800; color: #15803d; }
   .summary-table tbody td { border-bottom: 1px solid #e2e8f0; }
   .summary-table tbody tr:nth-child(even) td { background: #fafbfd; }
-  .summary-table tfoot td { background: #0f1e36; color: #fff; font-weight: 800; font-size: 9.8px; padding: 7px 8px; border-top: 2px solid #b08d57; }
+  .summary-table tfoot td { background: #0f1e36; color: #fff; font-weight: 800; font-size: 9.8px; padding: 7px 6px; border-top: 2px solid #b08d57; }
   .detail-table { table-layout: fixed; width: 100%; }
   .detail-table th { font-size: 6.7px; padding: 4.5px 3px; white-space: normal; line-height: 1.15; letter-spacing: .02em; }
   .detail-table td { font-size: 7.2px; line-height: 1.25; padding: 4.2px 3px; border-bottom: 1px solid #e2e8f0; vertical-align: top; word-wrap: break-word; overflow-wrap: anywhere; }
@@ -1141,9 +1139,20 @@ export function buildTrackingReportHtml({ summary = { rows: [], totals: {} }, ro
       </div>
 
       <table class="summary-table">
+        <colgroup>
+          <col style="width:4%">
+          <col style="width:26%">
+          <col style="width:10%">
+          <col style="width:10%">
+          <col style="width:10%">
+          <col style="width:10%">
+          <col style="width:10%">
+          <col style="width:10%">
+          <col style="width:10%">
+        </colgroup>
         <thead>
           <tr>
-            <th class="num" style="width:36px">NO.</th>
+            <th class="num">NO.</th>
             <th>POSITION</th>
             <th class="num">CV SCREENING</th>
             <th class="num">INVITED</th>
@@ -1195,23 +1204,25 @@ export function buildTrackingReportHtml({ summary = { rows: [], totals: {} }, ro
 
       <table class="detail-table">
         <colgroup>
-          <col style="width:13%">
+          <col style="width:10.5%">
+          <col style="width:8.5%">
+          <col style="width:5.5%">
+          <col style="width:7%">
+          <col style="width:6%">
+          <col style="width:9.5%">
           <col style="width:6.5%">
-          <col style="width:7.5%">
+          <col style="width:6.5%">
+          <col style="width:6.5%">
+          <col style="width:6.5%">
           <col style="width:6.5%">
           <col style="width:9.5%">
-          <col style="width:7%">
-          <col style="width:7%">
-          <col style="width:7%">
-          <col style="width:7%">
-          <col style="width:7.5%">
-          <col style="width:9.5%">
-          <col style="width:6%">
-          <col style="width:6%">
+          <col style="width:5.5%">
+          <col style="width:5.5%">
         </colgroup>
         <thead>
           <tr>
             <th>NAME</th>
+            <th>POSITION</th>
             <th>SOURCE</th>
             <th>INVITE</th>
             <th>FORM SUB.</th>

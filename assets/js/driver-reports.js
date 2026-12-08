@@ -12,7 +12,8 @@ import {
 } from './driver-logic.js?v=20261124-hrga-workspace-22';
 import {
   getLocalCurrentMonthKey,
-  getCurrentDriverHalfPeriod
+  getCurrentDriverHalfPeriod,
+  formatDmyDash
 } from './workspace-logic.js?v=20261124-hrga-workspace-22';
 
 function esc(v) {
@@ -570,10 +571,11 @@ export function openDomPrintPreview({ title = 'Cetak Laporan', pagesHtml = '', l
 }
 
 export function renderTwoSignatoriesHtml(sig, locationLabel, printDateLabel) {
+  const formattedPrintDate = formatDmyDash(printDateLabel, String(printDateLabel || ''));
   return `
     <div class="drv-pdf-footer">
       <div class="drv-pdf-sig-col">
-        <div class="drv-pdf-loc">${esc(locationLabel)}, ${esc(printDateLabel)}</div>
+        <div class="drv-pdf-loc">${esc(locationLabel)}, ${esc(formattedPrintDate)}</div>
         <div class="drv-pdf-sig-role">${esc(sig.leftLabel)}</div>
         <div class="drv-pdf-sig-space"></div>
         <div class="drv-pdf-sig-name">${esc(sig.leftName)}</div>
@@ -591,10 +593,11 @@ export function renderTwoSignatoriesHtml(sig, locationLabel, printDateLabel) {
 }
 
 export function renderThreeSignatoriesHtml(sig, locationLabel, printDateLabel) {
+  const formattedPrintDate = formatDmyDash(printDateLabel, String(printDateLabel || ''));
   return `
     <div class="drv-pdf-footer drv-pdf-footer-3">
       <div class="drv-pdf-sig-col">
-        <div class="drv-pdf-loc">${esc(locationLabel)}, ${esc(printDateLabel)}</div>
+        <div class="drv-pdf-loc">${esc(locationLabel)}, ${esc(formattedPrintDate)}</div>
         <div class="drv-pdf-sig-role">${esc(sig.leftLabel)}</div>
         <div class="drv-pdf-sig-space"></div>
         <div class="drv-pdf-sig-name">${esc(sig.leftName)}</div>
@@ -1033,7 +1036,7 @@ export async function renderDriverReportsView(host, ctx, helpers) {
     const dayPayTotal = r.metrics.normalPay + r.metrics.overtimePay + (r.metrics.ekstraMealPay || 0);
     return `
       <tr>
-        <td class="nowrap" data-sort-value="${esc(r.work_date)}"><b>${esc(r.work_date)}</b>${r.isOvernight ? ' <span class="pill gold">Lewat Hari</span>' : ''}</td>
+        <td class="nowrap" data-sort-value="${esc(r.work_date)}"><b>${esc(formatDmyDash(r.work_date))}</b>${r.isOvernight ? ' <span class="pill gold">Lewat Hari</span>' : ''}</td>
         <td class="nowrap"><b>${esc(r.driver_name)}</b></td>
         <td class="nowrap">${esc(r.effectiveIn || '-')} – ${esc(r.effectiveOut || '-')}</td>
         <td class="num">${fmtFixed1(r.metrics.presentDays)}</td>

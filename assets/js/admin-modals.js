@@ -1,5 +1,6 @@
 import { $, esc, formatAppError, enhanceSearchableSelect } from './common.js?v=20261124-hrga-workspace-22';
 import {
+  INTERVIEW_STAGES,
   INTERVIEW_STAGE_LABELS,
   INTERVIEW_DECISIONS,
   FINAL_INTERVIEW_DECISIONS,
@@ -10,6 +11,8 @@ import {
   INVITE_STATUSES,
   calculateContractDates,
   findDefaultInterviewer,
+  hasDuplicateInterviewForStage,
+  filterAvailableInterviewCandidates,
   parseEmployeeSpreadsheetRows,
   parseEmployeeWorksheetAoa,
   normalizeCompanyEntity,
@@ -160,6 +163,7 @@ export function openInterviewModal({
   existing = null,
   candidates = [],
   employees = [],
+  interviews = [],
   currUmkAmount = DEFAULT_CONTRACT_SETTINGS.currUmkAmount,
   onSave,
   onPrintPkwt = null
@@ -182,66 +186,15 @@ export function openInterviewModal({
           <label class="employee-notes">Select Candidate (Candidate List &amp; Lead Register)
             <select class="select" name="candidate_key" required></select>
           </label>
-          <label>Interview Date
+          <label class="employee-notes">Interview Date
             <input class="input" type="date" name="interview_date" required>
           </label>
-          <label>PIC Interviewer (Employee Directory)
-            <select class="select" name="pic_value" required></select>
-          </label>
-          <label class="employee-notes" id="int-decision-wrap">Decision
-            <select class="select" name="decision" required></select>
-          </label>
-          <label class="employee-notes" id="int-notes-wrap">Interviewer Notes
-            <textarea class="textarea" name="notes" rows="3" maxlength="2000" placeholder="Interview assessment notes…"></textarea>
-          </label>
-
-          <div id="int-final-reject-group" class="employee-notes hidden">
-            <div class="employee-form-grid" style="padding-top:0">
-              <label class="employee-notes">Rejection Reason
-                <select class="select" name="rejection_reason_category">
-                  <option value="">Select reason…</option>
-                  ${FINAL_REJECTION_REASONS.map(r => `<option value="${esc(r)}">${esc(r)}</option>`).join('')}
-                </select>
-              </label>
-              <label id="int-reject-detail-wrap" class="employee-notes hidden">Reason Details (Optional)
-                <textarea class="textarea" name="rejection_reason_detail" rows="2" maxlength="1000" placeholder="Provide additional rejection context if needed…"></textarea>
-              </label>
+          <div class="employee-notes" id="int-slots-section">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px">
+              <span style="font-size:12px;font-weight:700;letter-spacing:.03em;text-transform:uppercase;color:#334155">Interviewer &amp; Pos Tahap</span>
+              <button type="button" class="btn btn-secondary btn-xs" id="int-add-interviewer-btn">+ Tambah Interviewer</button>
             </div>
-          </div>
-
-          <div id="int-final-accept-group" class="employee-notes hidden">
-            <div class="employee-form-grid" style="padding-top:0">
-              <label>Join / Start Date
-                <input class="input" type="date" name="work_start_date">
-              </label>
-              <label>Salary Rule
-                <select class="select" name="salary_tier">
-                  <option value="umk_or_above">1 rangkap</option>
-                  <option value="below_umk">5 rangkap</option>
-                </select>
-              </label>
-              <label id="int-salary-manual-wrap" class="hidden employee-notes">Manual Salary (IDR)
-                <input class="input" type="text" inputmode="numeric" name="salary" placeholder="Nominal gaji">
-              </label>
-              <label>Contract Duration
-                <select class="select" name="contract_duration_months">
-                  <option value="">Select contract duration…</option>
-                  ${CONTRACT_DURATION_OPTIONS.map(o => `<option value="${o.months}">${esc(o.label)}</option>`).join('')}
-                </select>
-              </label>
-              <label>Contract Period (Auto)
-                <input class="input contract-range-preview" type="text" name="contract_range_display" readonly placeholder="Select join date &amp; duration">
-              </label>
-              <label>Official Position Title
-                <input class="input" type="text" name="official_position" maxlength="120" placeholder="Matches applied position">
-              </label>
-              <label>Official Departemen Title
-                <input class="input" type="text" name="official_department" maxlength="120" placeholder="e.g., PRODUCTION / OFFICE / DRIVER">
-              </label>
-              <label class="employee-notes">Employee NIK
-                <input class="input" type="text" name="assigned_nik" maxlength="40" placeholder="e.g., ST 260706">
-              </label>
-            </div>
+            <div id="int-slots-list" style="display:flex;flex-direction:column;gap:12px"></div>
           </div>
         </div>
         <div id="int-modal-error" class="form-error" role="alert"></div>
@@ -259,39 +212,26 @@ export function openInterviewModal({
     bindSafeModalClose(modal, close, { closeOnBackdrop: false });
   }
 
-  const isFinal = stage === 'Final Interview';
   const form = $('#int-modal-form', modal);
   const errorBox = $('#int-modal-error', modal);
+  const candSelect = form.elements.candidate_key;
+  const dateInput = form.elements.interview_date;
+  const addInterviewerBtn = $('#int-add-interviewer-btn', modal);
+  const slotsList = $('#int-slots-list', modal);
+  const printPkwtBtn = $('#int-modal-print-pkwt', modal);
+  const resolvedUmkAmount = parseNumericCurrency(currUmkAmount) || DEFAULT_CONTRACT_SETTINGS.currUmkAmount;
+
   $('#int-modal-kicker', modal).textContent = 'INTERVIEW PIPELINE';
   $('#int-modal-title', modal).textContent = `${existing ? 'Edit' : 'Add Candidate'} · ${INTERVIEW_STAGE_LABELS[stage] || stage}`;
   errorBox.textContent = '';
 
-  const candSelect = form.elements.candidate_key;
-  candSelect.innerHTML = `<option value="">Select candidate…</option>` +
-    candidates.map(c => {
-      const sourceBadge = c.source_type === 'stage1' ? 'Lead Register' : 'Candidate List';
-      return `<option value="${esc(c.key)}">[${sourceBadge}] ${esc(c.candidate_name)} — ${esc(c.applied_position || 'Unspecified')}${c.candidate_nik ? ` (${esc(c.candidate_nik)})` : ''}</option>`;
-    }).join('');
-
-  if (existing) {
-    const existingKey = existing.source_type === 'stage1' ? `stage1:${existing.stage1_id}` : `applicant:${existing.applicant_id}`;
-    if (![...candSelect.options].some(o => o.value === existingKey)) {
-      const opt = document.createElement('option');
-      opt.value = existingKey;
-      opt.textContent = `${existing.candidate_name} — ${existing.applied_position || '—'}`;
-      candSelect.append(opt);
-    }
-    candSelect.value = existingKey;
-  } else {
-    candSelect.value = '';
-  }
-  enhanceSearchableSelect(candSelect, { placeholder: 'Ketik nama / NIK / posisi kandidat…' });
-
-  form.elements.interview_date.value = existing?.interview_date ||
+  dateInput.value = existing?.interview_date ||
     (existing?.created_at ? String(existing.created_at).slice(0, 10) : new Date().toISOString().slice(0, 10));
 
-  const picSelect = form.elements.pic_value;
-  const defaultPic = findDefaultInterviewer(stage, employees);
+  if (addInterviewerBtn) {
+    addInterviewerBtn.classList.toggle('hidden', Boolean(existing));
+  }
+
   const picOptions = (employees || []).map(emp => ({
     value: `emp:${emp.id}`,
     label: `${emp.full_name || emp.employee_no} — ${emp.employee_no}${emp.position ? ` (${emp.position})` : ''}`,
@@ -299,105 +239,15 @@ export function openInterviewModal({
     nik: emp.employee_no || '',
     name: emp.full_name || emp.employee_no || ''
   }));
-  picSelect.innerHTML = `<option value="">${picOptions.length ? 'Select PIC Interviewer (Employee Directory)…' : 'Employee Directory is empty…'}</option>` +
-    picOptions.map(o => `<option value="${esc(o.value)}" data-emp-id="${esc(o.empId)}" data-nik="${esc(o.nik)}" data-name="${esc(o.name)}">${esc(o.label)}</option>`).join('');
 
-  if (existing?.pic_employee_id && [...picSelect.options].some(o => o.value === `emp:${existing.pic_employee_id}`)) {
-    picSelect.value = `emp:${existing.pic_employee_id}`;
-  } else if (existing?.pic_name) {
-    const matchOpt = [...picSelect.options].find(o => o.dataset.name?.toLowerCase() === existing.pic_name.toLowerCase());
-    if (matchOpt) {
-      picSelect.value = matchOpt.value;
-    } else {
-      const opt = document.createElement('option');
-      opt.value = `custom:${existing.pic_name}`;
-      opt.dataset.name = existing.pic_name;
-      opt.dataset.nik = existing.pic_nik || '';
-      opt.textContent = existing.pic_name;
-      picSelect.append(opt);
-      picSelect.value = opt.value;
-    }
-  } else if (defaultPic?.employeeId) {
-    picSelect.value = `emp:${defaultPic.employeeId}`;
-  } else if (stage === 'Final Interview') {
-    const opt = document.createElement('option');
-    opt.value = 'custom:Samsul Hariyadi';
-    opt.dataset.name = 'Samsul Hariyadi';
-    opt.dataset.nik = '';
-    opt.textContent = 'Samsul Hariyadi';
-    picSelect.append(opt);
-    picSelect.value = opt.value;
-  } else {
-    picSelect.value = '';
-  }
-  enhanceSearchableSelect(picSelect, { placeholder: 'Ketik nama atau NIK PIC…' });
-
-  const decisionSelect = form.elements.decision;
-  const decisions = isFinal ? FINAL_INTERVIEW_DECISIONS : INTERVIEW_DECISIONS;
-  decisionSelect.innerHTML = `<option value="">Select decision…</option>` +
-    decisions.map(d => `<option value="${esc(d)}">${esc(d)}</option>`).join('');
-  const normalizedExistingDecision = existing?.decision ? normalizeInterviewDecision(existing.decision) : '';
-  decisionSelect.value = decisions.includes(normalizedExistingDecision) ? normalizedExistingDecision : '';
-
-  const resolvedUmkAmount = parseNumericCurrency(currUmkAmount) || DEFAULT_CONTRACT_SETTINGS.currUmkAmount;
-  const initialSalaryTier = normalizeSalaryTier(existing?.salary_tier, existing?.salary, resolvedUmkAmount);
-
-  form.elements.notes.value = existing?.notes || '';
-  form.elements.rejection_reason_category.value = existing?.rejection_reason_category || '';
-  form.elements.rejection_reason_detail.value = existing?.rejection_reason_detail || '';
-  form.elements.work_start_date.value = existing?.work_start_date || new Date().toISOString().slice(0, 10);
-  form.elements.salary_tier.value = initialSalaryTier;
-  form.elements.salary.value = (initialSalaryTier === 'below_umk' && existing?.salary) ? formatCurrencyDigits(existing.salary) : '';
-  form.elements.contract_duration_months.value = existing?.contract_duration_months ? String(existing.contract_duration_months) : '12';
-  form.elements.official_position.value = existing?.official_position || '';
-  form.elements.official_department.value = existing?.official_department || '';
-  form.elements.assigned_nik.value = existing?.assigned_nik || '';
-
-  const rejectGroup = $('#int-final-reject-group', modal);
-  const rejectDetailWrap = $('#int-reject-detail-wrap', modal);
-  const acceptGroup = $('#int-final-accept-group', modal);
-  const salaryManualWrap = $('#int-salary-manual-wrap', modal);
-
-  const syncContractRange = () => {
-    const calc = calculateContractDates(form.elements.work_start_date.value, Number(form.elements.contract_duration_months.value));
-    form.elements.contract_range_display.value = calc ? calc.displayRange : '';
-  };
-
-  const syncSalaryTierUi = () => {
-    const tier = form.elements.salary_tier.value === 'below_umk' ? 'below_umk' : 'umk_or_above';
-    salaryManualWrap.classList.toggle('hidden', tier !== 'below_umk');
-  };
-
-  const printPkwtBtn = $('#int-modal-print-pkwt', modal);
-
-  const syncConditionalFields = () => {
-    const dec = normalizeInterviewDecision(decisionSelect.value);
-    if (!isFinal) {
-      rejectGroup.classList.add('hidden');
-      acceptGroup.classList.add('hidden');
-      printPkwtBtn?.classList.add('hidden');
-      return;
-    }
-    rejectGroup.classList.toggle('hidden', dec !== 'Rejected');
-    acceptGroup.classList.toggle('hidden', dec !== 'Accepted');
-    printPkwtBtn?.classList.toggle('hidden', !(dec === 'Accepted' && typeof onPrintPkwt === 'function'));
-    rejectDetailWrap.classList.toggle('hidden', !form.elements.rejection_reason_category.value);
-    if (dec === 'Accepted') {
-      if (!form.elements.official_position.value.trim()) {
-        const selectedCand = candidates.find(c => c.key === candSelect.value);
-        if (selectedCand?.applied_position) {
-          form.elements.official_position.value = selectedCand.applied_position;
-        }
-      }
-      syncSalaryTierUi();
-      syncContractRange();
-    }
-  };
-
-  if (printPkwtBtn) {
-    printPkwtBtn.onclick = () => {
-      if (typeof onPrintPkwt !== 'function') return;
-      const cand = candidates.find(c => c.key === candSelect.value) || (existing ? {
+  const getSelectedCandidate = () => {
+    const val = candSelect.value;
+    if (!val) return null;
+    const found = candidates.find(c => c.key === val);
+    if (found) return found;
+    if (existing) {
+      return {
+        key: existing.source_type === 'stage1' ? `stage1:${existing.stage1_id}` : `applicant:${existing.applicant_id}`,
         source_type: existing.source_type,
         applicant_id: existing.applicant_id,
         stage1_id: existing.stage1_id,
@@ -405,84 +255,388 @@ export function openInterviewModal({
         candidate_nik: existing.candidate_nik,
         candidate_whatsapp: existing.candidate_whatsapp,
         applied_position: existing.applied_position
-      } : null);
-      if (!cand) {
-        errorBox.textContent = 'Please select a candidate first.';
-        return;
+      };
+    }
+    return null;
+  };
+
+  const getSlotCards = () => [...slotsList.querySelectorAll('.int-slot-card')];
+  const getActiveStages = () => {
+    const picked = getSlotCards().map(card => card.querySelector('.int-slot-stage')?.value).filter(Boolean);
+    return picked.length ? picked : [stage];
+  };
+
+  const refreshCandidateDropdown = (preserveValue = '') => {
+    const activeStages = existing ? [stage] : [getActiveStages()[0] || stage];
+    const eligible = filterAvailableInterviewCandidates({
+      candidates,
+      interviews,
+      stages: activeStages,
+      existing
+    });
+    const placeholder = eligible.length
+      ? 'Select candidate…'
+      : 'Semua kandidat pada tahap & posisi ini sudah terjadwal';
+    candSelect.innerHTML = `<option value="">${placeholder}</option>` +
+      eligible.map(c => {
+        const sourceBadge = c.source_type === 'stage1' ? 'Lead Register' : 'Candidate List';
+        return `<option value="${esc(c.key)}">[${sourceBadge}] ${esc(c.candidate_name)} — ${esc(c.applied_position || 'Unspecified')}${c.candidate_nik ? ` (${esc(c.candidate_nik)})` : ''}</option>`;
+      }).join('');
+
+    if (existing) {
+      const existingKey = existing.source_type === 'stage1' ? `stage1:${existing.stage1_id}` : `applicant:${existing.applicant_id}`;
+      if (![...candSelect.options].some(o => o.value === existingKey)) {
+        const opt = document.createElement('option');
+        opt.value = existingKey;
+        opt.textContent = `${existing.candidate_name} — ${existing.applied_position || '—'}`;
+        candSelect.append(opt);
       }
-      const workStart = form.elements.work_start_date.value;
-      const dur = Number(form.elements.contract_duration_months.value) || 12;
-      const calc = calculateContractDates(workStart, dur);
-      const salaryTier = form.elements.salary_tier.value === 'below_umk' ? 'below_umk' : 'umk_or_above';
-      const manualSalaryNum = Number(String(form.elements.salary.value || '').replace(/\D/g, ''));
-      if (salaryTier === 'below_umk' && (!manualSalaryNum || manualSalaryNum >= resolvedUmkAmount)) {
-        errorBox.textContent = `Gaji manual di bawah UMK harus lebih besar dari 0 dan kurang dari Rp ${resolvedUmkAmount.toLocaleString('id-ID')}.`;
-        form.elements.salary.focus();
-        return;
+      candSelect.value = existingKey;
+    } else if (preserveValue && [...candSelect.options].some(o => o.value === preserveValue)) {
+      candSelect.value = preserveValue;
+    } else {
+      candSelect.value = '';
+    }
+    enhanceSearchableSelect(candSelect, { placeholder: 'Ketik nama / NIK / posisi kandidat…' });
+  };
+
+  const applyPicValueForStage = (picSelect, slotStage, existingRow = null) => {
+    picSelect.innerHTML = `<option value="">${picOptions.length ? 'Select PIC Interviewer (Employee Directory)…' : 'Employee Directory is empty…'}</option>` +
+      picOptions.map(o => `<option value="${esc(o.value)}" data-emp-id="${esc(o.empId)}" data-nik="${esc(o.nik)}" data-name="${esc(o.name)}">${esc(o.label)}</option>`).join('');
+    const defaultPic = findDefaultInterviewer(slotStage, employees);
+    if (existingRow?.pic_employee_id && [...picSelect.options].some(o => o.value === `emp:${existingRow.pic_employee_id}`)) {
+      picSelect.value = `emp:${existingRow.pic_employee_id}`;
+    } else if (existingRow?.pic_name) {
+      const matchOpt = [...picSelect.options].find(o => o.dataset.name?.toLowerCase() === existingRow.pic_name.toLowerCase());
+      if (matchOpt) {
+        picSelect.value = matchOpt.value;
+      } else {
+        const opt = document.createElement('option');
+        opt.value = `custom:${existingRow.pic_name}`;
+        opt.dataset.name = existingRow.pic_name;
+        opt.dataset.nik = existingRow.pic_nik || '';
+        opt.textContent = existingRow.pic_name;
+        picSelect.append(opt);
+        picSelect.value = opt.value;
       }
-      const resolvedSalary = resolveSalaryByTier({
-        salaryTier,
-        manualSalary: manualSalaryNum,
-        currUmkAmount: resolvedUmkAmount
-      });
-      onPrintPkwt({
-        id: existing?.id || null,
-        applicant_id: cand.applicant_id || null,
-        candidate_name: cand.candidate_name,
-        candidate_nik: cand.candidate_nik || '',
-        candidate_whatsapp: cand.candidate_whatsapp || '',
-        applied_position: cand.applied_position || '',
-        official_position: form.elements.official_position.value.trim() || cand.applied_position || '',
-        official_department: form.elements.official_department.value.trim(),
-        assigned_nik: form.elements.assigned_nik.value.trim().toUpperCase(),
-        contract_number: existing?.contract_number || '',
-        work_start_date: workStart,
-        contract_duration_months: dur,
-        contract_start_date: calc?.startIso || workStart,
-        contract_end_date: calc?.endIso || '',
-        salary_tier: salaryTier,
-        salary: resolvedSalary
-      }, cand);
+    } else if (defaultPic?.employeeId) {
+      picSelect.value = `emp:${defaultPic.employeeId}`;
+    } else if (slotStage === 'Final Interview') {
+      const opt = document.createElement('option');
+      opt.value = 'custom:Samsul Hariyadi';
+      opt.dataset.name = 'Samsul Hariyadi';
+      opt.dataset.nik = '';
+      opt.textContent = 'Samsul Hariyadi';
+      picSelect.append(opt);
+      picSelect.value = opt.value;
+    } else {
+      picSelect.value = '';
+    }
+    enhanceSearchableSelect(picSelect, { placeholder: 'Ketik nama atau NIK PIC…' });
+  };
+
+  const populateDecisionSelect = (decSelect, slotStage, currentValue = '') => {
+    const isFinalSlot = slotStage === 'Final Interview';
+    const decisions = isFinalSlot ? FINAL_INTERVIEW_DECISIONS : INTERVIEW_DECISIONS;
+    decSelect.innerHTML = `<option value="">Select decision…</option>` +
+      decisions.map(d => `<option value="${esc(d)}">${esc(d)}</option>`).join('');
+    const norm = currentValue ? normalizeInterviewDecision(currentValue) : '';
+    decSelect.value = decisions.includes(norm) ? norm : '';
+  };
+
+  const syncPrintPkwtVisibility = () => {
+    if (!printPkwtBtn) return;
+    const acceptedFinalCard = getSlotCards().find(card => {
+      const st = card.querySelector('.int-slot-stage')?.value;
+      const dec = normalizeInterviewDecision(card.querySelector('.int-slot-decision')?.value || '');
+      return st === 'Final Interview' && dec === 'Accepted';
+    });
+    printPkwtBtn.classList.toggle('hidden', !(acceptedFinalCard && typeof onPrintPkwt === 'function'));
+  };
+
+  const syncAllSlotsState = () => {
+    const cand = getSelectedCandidate();
+    const cards = getSlotCards();
+    const stageCounts = new Map();
+    cards.forEach(c => {
+      const st = c.querySelector('.int-slot-stage')?.value || '';
+      if (st) stageCounts.set(st, (stageCounts.get(st) || 0) + 1);
+    });
+
+    cards.forEach((card, idx) => {
+      const badge = card.querySelector('.int-slot-title');
+      if (badge) badge.textContent = `Interviewer #${idx + 1}`;
+      const removeBtn = card.querySelector('.int-slot-remove');
+      if (removeBtn) removeBtn.classList.toggle('hidden', idx === 0 || Boolean(existing));
+
+      const st = card.querySelector('.int-slot-stage')?.value || '';
+      const warnEl = card.querySelector('.int-slot-dup-warn');
+      if (warnEl) {
+        let warnMsg = '';
+        if (st && (stageCounts.get(st) || 0) > 1) {
+          warnMsg = `Tahap ${INTERVIEW_STAGE_LABELS[st] || st} dipilih lebih dari 1 kali pada form ini.`;
+        } else if (cand && st && hasDuplicateInterviewForStage({
+          interviews,
+          stage: st,
+          candidate: cand,
+          appliedPosition: cand.applied_position,
+          excludeId: idx === 0 ? existing?.id : null
+        })) {
+          warnMsg = `${cand.candidate_name} (${cand.applied_position || 'Unspecified'}) sudah tercatat di ${INTERVIEW_STAGE_LABELS[st] || st}.`;
+        }
+        warnEl.textContent = warnMsg;
+        warnEl.classList.toggle('hidden', !warnMsg);
+      }
+    });
+
+    if (addInterviewerBtn && !existing) {
+      addInterviewerBtn.disabled = cards.length >= INTERVIEW_STAGES.length;
+    }
+    syncPrintPkwtVisibility();
+  };
+
+  const createSlotCard = (slotStage, existingRow = null, isPrimary = false) => {
+    const card = document.createElement('div');
+    card.className = 'int-slot-card';
+    card.style.cssText = 'border:1px solid #cbd5e1;border-radius:10px;padding:12px;background:#f8fafc;display:flex;flex-direction:column;gap:10px';
+    const initialSalaryTier = normalizeSalaryTier(existingRow?.salary_tier, existingRow?.salary, resolvedUmkAmount);
+    const initialSalaryVal = (initialSalaryTier === 'below_umk' && existingRow?.salary) ? formatCurrencyDigits(existingRow.salary) : '';
+
+    card.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+        <strong class="int-slot-title" style="font-size:12.5px;color:#0f172a">Interviewer</strong>
+        <button type="button" class="icon-btn danger int-slot-remove hidden">Hapus</button>
+      </div>
+      <div class="employee-form-grid" style="padding:0">
+        <label>Pos / Tahap Interview
+          <select class="select int-slot-stage" required>
+            ${INTERVIEW_STAGES.map(st => `<option value="${esc(st)}">${esc(INTERVIEW_STAGE_LABELS[st] || st)}</option>`).join('')}
+          </select>
+        </label>
+        <label>PIC Interviewer (Employee Directory)
+          <select class="select int-slot-pic" required></select>
+        </label>
+        <label class="employee-notes">Decision
+          <select class="select int-slot-decision" required></select>
+        </label>
+        <label class="employee-notes">Interviewer Notes
+          <textarea class="textarea int-slot-notes" rows="2" maxlength="2000" placeholder="Interview assessment notes…"></textarea>
+        </label>
+        <div class="int-slot-final-reject employee-notes hidden">
+          <div class="employee-form-grid" style="padding-top:0">
+            <label class="employee-notes">Rejection Reason
+              <select class="select int-slot-rej-cat">
+                <option value="">Select reason…</option>
+                ${FINAL_REJECTION_REASONS.map(r => `<option value="${esc(r)}">${esc(r)}</option>`).join('')}
+              </select>
+            </label>
+            <label class="int-slot-rej-detail-wrap employee-notes hidden">Reason Details (Optional)
+              <textarea class="textarea int-slot-rej-detail" rows="2" maxlength="1000" placeholder="Provide additional rejection context if needed…"></textarea>
+            </label>
+          </div>
+        </div>
+        <div class="int-slot-final-accept employee-notes hidden">
+          <div class="employee-form-grid" style="padding-top:0">
+            <label>Join / Start Date
+              <input class="input int-slot-work-start" type="date">
+            </label>
+            <label>Salary Rule
+              <select class="select int-slot-salary-tier">
+                <option value="umk_or_above">1 rangkap</option>
+                <option value="below_umk">5 rangkap</option>
+              </select>
+            </label>
+            <label class="int-slot-salary-wrap hidden employee-notes">Manual Salary (IDR)
+              <input class="input int-slot-salary" type="text" inputmode="numeric" placeholder="Nominal gaji">
+            </label>
+            <label>Contract Duration
+              <select class="select int-slot-duration">
+                <option value="">Select contract duration…</option>
+                ${CONTRACT_DURATION_OPTIONS.map(o => `<option value="${o.months}">${esc(o.label)}</option>`).join('')}
+              </select>
+            </label>
+            <label>Contract Period (Auto)
+              <input class="input contract-range-preview int-slot-range-display" type="text" readonly placeholder="Select join date &amp; duration">
+            </label>
+            <label>Official Position Title
+              <input class="input int-slot-off-pos" type="text" maxlength="120" placeholder="Matches applied position">
+            </label>
+            <label>Official Departemen Title
+              <input class="input int-slot-off-dept" type="text" maxlength="120" placeholder="e.g., PRODUCTION / OFFICE / DRIVER">
+            </label>
+            <label class="employee-notes">Employee NIK
+              <input class="input int-slot-nik" type="text" maxlength="40" placeholder="e.g., ST 260706">
+            </label>
+          </div>
+        </div>
+      </div>
+      <div class="int-slot-dup-warn form-error hidden" role="status" style="margin:0"></div>
+    `;
+
+    const stageSel = card.querySelector('.int-slot-stage');
+    const picSel = card.querySelector('.int-slot-pic');
+    const decSel = card.querySelector('.int-slot-decision');
+    const notesEl = card.querySelector('.int-slot-notes');
+    const rejGroup = card.querySelector('.int-slot-final-reject');
+    const rejCatSel = card.querySelector('.int-slot-rej-cat');
+    const rejDetailWrap = card.querySelector('.int-slot-rej-detail-wrap');
+    const rejDetailEl = card.querySelector('.int-slot-rej-detail');
+    const accGroup = card.querySelector('.int-slot-final-accept');
+    const workStartEl = card.querySelector('.int-slot-work-start');
+    const salaryTierSel = card.querySelector('.int-slot-salary-tier');
+    const salaryWrap = card.querySelector('.int-slot-salary-wrap');
+    const salaryEl = card.querySelector('.int-slot-salary');
+    const durationSel = card.querySelector('.int-slot-duration');
+    const rangeDisplayEl = card.querySelector('.int-slot-range-display');
+    const offPosEl = card.querySelector('.int-slot-off-pos');
+    const offDeptEl = card.querySelector('.int-slot-off-dept');
+    const assignedNikEl = card.querySelector('.int-slot-nik');
+    const removeBtn = card.querySelector('.int-slot-remove');
+
+    stageSel.value = slotStage;
+    if (existing && isPrimary) {
+      stageSel.disabled = true;
+    }
+
+    let picTouched = Boolean(existingRow?.pic_employee_id || existingRow?.pic_name);
+    applyPicValueForStage(picSel, slotStage, existingRow);
+    populateDecisionSelect(decSel, slotStage, existingRow?.decision || '');
+
+    notesEl.value = existingRow?.notes || '';
+    rejCatSel.value = existingRow?.rejection_reason_category || '';
+    rejDetailEl.value = existingRow?.rejection_reason_detail || '';
+    workStartEl.value = existingRow?.work_start_date || dateInput.value || new Date().toISOString().slice(0, 10);
+    salaryTierSel.value = initialSalaryTier;
+    salaryEl.value = initialSalaryVal;
+    durationSel.value = existingRow?.contract_duration_months ? String(existingRow.contract_duration_months) : '12';
+    offPosEl.value = existingRow?.official_position || '';
+    offDeptEl.value = existingRow?.official_department || '';
+    assignedNikEl.value = existingRow?.assigned_nik || '';
+
+    const syncRange = () => {
+      const calc = calculateContractDates(workStartEl.value, Number(durationSel.value));
+      rangeDisplayEl.value = calc ? calc.displayRange : '';
+    };
+    const syncTierUi = () => {
+      const tier = salaryTierSel.value === 'below_umk' ? 'below_umk' : 'umk_or_above';
+      salaryWrap.classList.toggle('hidden', tier !== 'below_umk');
+    };
+    const syncFinalUi = () => {
+      const st = stageSel.value;
+      const dec = normalizeInterviewDecision(decSel.value);
+      const isFinalSlot = st === 'Final Interview';
+      rejGroup.classList.toggle('hidden', !(isFinalSlot && dec === 'Rejected'));
+      accGroup.classList.toggle('hidden', !(isFinalSlot && dec === 'Accepted'));
+      rejDetailWrap.classList.toggle('hidden', !rejCatSel.value);
+      if (isFinalSlot && dec === 'Accepted') {
+        if (!offPosEl.value.trim()) {
+          const selectedCand = getSelectedCandidate();
+          if (selectedCand?.applied_position) {
+            offPosEl.value = selectedCand.applied_position;
+          }
+        }
+        syncTierUi();
+        syncRange();
+      }
+      syncPrintPkwtVisibility();
+    };
+
+    stageSel.addEventListener('change', () => {
+      const nextStage = stageSel.value;
+      const prevDec = decSel.value;
+      if (!picTouched) {
+        applyPicValueForStage(picSel, nextStage, null);
+      }
+      populateDecisionSelect(decSel, nextStage, prevDec);
+      if (isPrimary && !existing) {
+        refreshCandidateDropdown(candSelect.value);
+      }
+      syncFinalUi();
+      syncAllSlotsState();
+    });
+    picSel.addEventListener('change', () => {
+      picTouched = Boolean(picSel.value);
+    });
+    decSel.addEventListener('change', syncFinalUi);
+    rejCatSel.addEventListener('change', syncFinalUi);
+    workStartEl.addEventListener('change', syncRange);
+    durationSel.addEventListener('change', syncRange);
+    salaryTierSel.addEventListener('change', syncTierUi);
+    salaryEl.addEventListener('input', () => {
+      salaryEl.value = formatCurrencyDigits(salaryEl.value);
+    });
+    removeBtn.addEventListener('click', () => {
+      card.remove();
+      syncAllSlotsState();
+    });
+
+    syncFinalUi();
+    return card;
+  };
+
+  slotsList.innerHTML = '';
+  slotsList.append(createSlotCard(stage, existing, true));
+  refreshCandidateDropdown(existing ? (existing.source_type === 'stage1' ? `stage1:${existing.stage1_id}` : `applicant:${existing.applicant_id}`) : '');
+  syncAllSlotsState();
+
+  const pickNextUnusedStage = () => {
+    const used = new Set(getActiveStages());
+    const cand = getSelectedCandidate();
+    for (const st of INTERVIEW_STAGES) {
+      if (used.has(st)) continue;
+      if (cand && hasDuplicateInterviewForStage({ interviews, stage: st, candidate: cand, appliedPosition: cand.applied_position })) {
+        continue;
+      }
+      return st;
+    }
+    return INTERVIEW_STAGES.find(st => !used.has(st)) || INTERVIEW_STAGES[0];
+  };
+
+  if (addInterviewerBtn) {
+    addInterviewerBtn.onclick = () => {
+      if (existing) return;
+      const nextStage = pickNextUnusedStage();
+      slotsList.append(createSlotCard(nextStage, null, false));
+      syncAllSlotsState();
     };
   }
 
   candSelect.onchange = () => {
-    const selectedCand = candidates.find(c => c.key === candSelect.value);
-    if (selectedCand && isFinal && !existing) {
-      form.elements.official_position.value = selectedCand.applied_position || '';
+    const selectedCand = getSelectedCandidate();
+    if (selectedCand && !existing) {
+      getSlotCards().forEach(card => {
+        const offPosEl = card.querySelector('.int-slot-off-pos');
+        if (card.querySelector('.int-slot-stage')?.value === 'Final Interview' && offPosEl && !offPosEl.value.trim()) {
+          offPosEl.value = selectedCand.applied_position || '';
+        }
+      });
     }
+    syncAllSlotsState();
   };
-  decisionSelect.onchange = syncConditionalFields;
-  form.elements.rejection_reason_category.onchange = syncConditionalFields;
-  form.elements.work_start_date.onchange = syncContractRange;
-  form.elements.contract_duration_months.onchange = syncContractRange;
-  form.elements.salary_tier.onchange = syncSalaryTierUi;
-  form.elements.salary.oninput = () => {
-    form.elements.salary.value = formatCurrencyDigits(form.elements.salary.value);
-  };
-  syncConditionalFields();
 
-  form.onsubmit = async event => {
-    event.preventDefault();
-    errorBox.textContent = '';
-    const saveBtn = $('#int-modal-save', modal);
-    const cand = candidates.find(c => c.key === candSelect.value) || (existing ? {
-      source_type: existing.source_type,
-      applicant_id: existing.applicant_id,
-      stage1_id: existing.stage1_id,
-      candidate_name: existing.candidate_name,
-      candidate_nik: existing.candidate_nik,
-      candidate_whatsapp: existing.candidate_whatsapp,
-      applied_position: existing.applied_position
-    } : null);
-    if (!cand) { errorBox.textContent = 'Please select a candidate.'; return; }
-    const interviewDate = form.elements.interview_date.value;
-    if (!interviewDate) { errorBox.textContent = 'Please select an interview date.'; return; }
-    const picOpt = picSelect.selectedOptions[0];
-    if (!picOpt || !picOpt.value) { errorBox.textContent = 'Please select a PIC Interviewer.'; return; }
-    const dec = normalizeInterviewDecision(decisionSelect.value);
-    if (!dec) { errorBox.textContent = 'Please select an interview decision.'; return; }
+  const collectAndValidateSlotPayload = (card, cand, interviewDate, idx) => {
+    const slotStage = card.querySelector('.int-slot-stage')?.value || '';
+    const picSelectEl = card.querySelector('.int-slot-pic');
+    const picOpt = picSelectEl?.selectedOptions?.[0];
+    const dec = normalizeInterviewDecision(card.querySelector('.int-slot-decision')?.value || '');
+    const notes = card.querySelector('.int-slot-notes')?.value?.trim() || '';
 
+    if (!slotStage) throw new Error(`Pilih pos tahap interview untuk Interviewer #${idx + 1}.`);
+    if (!picOpt || !picOpt.value) throw new Error(`Pilih PIC Interviewer untuk Interviewer #${idx + 1}.`);
+    if (!dec) throw new Error(`Pilih Decision untuk Interviewer #${idx + 1}.`);
+
+    const isDup = hasDuplicateInterviewForStage({
+      interviews,
+      stage: slotStage,
+      candidate: cand,
+      appliedPosition: cand.applied_position,
+      excludeId: idx === 0 ? existing?.id : null
+    });
+    if (isDup) {
+      throw new Error(`${cand.candidate_name} untuk posisi ${cand.applied_position || 'Unspecified'} sudah terdaftar di ${INTERVIEW_STAGE_LABELS[slotStage] || slotStage}.`);
+    }
+
+    const isFinalSlot = slotStage === 'Final Interview';
     let extra = {
       rejection_reason_category: '',
       rejection_reason_detail: '',
@@ -495,32 +649,32 @@ export function openInterviewModal({
       official_position: '',
       official_department: '',
       assigned_nik: '',
-      contract_number: existing?.contract_number || ''
+      contract_number: (idx === 0 ? existing?.contract_number : '') || ''
     };
 
-    if (isFinal && dec === 'Rejected') {
-      const cat = form.elements.rejection_reason_category.value;
-      if (!cat) { errorBox.textContent = 'Please choose a rejection reason (Technical, Salary, or Other).'; return; }
+    if (isFinalSlot && dec === 'Rejected') {
+      const cat = card.querySelector('.int-slot-rej-cat')?.value || '';
+      if (!cat) throw new Error('Please choose a rejection reason (Technical, Salary, or Other).');
       extra.rejection_reason_category = cat;
-      extra.rejection_reason_detail = form.elements.rejection_reason_detail.value.trim();
+      extra.rejection_reason_detail = card.querySelector('.int-slot-rej-detail')?.value?.trim() || '';
     }
 
-    if (isFinal && dec === 'Accepted') {
-      const workStart = form.elements.work_start_date.value;
-      const dur = Number(form.elements.contract_duration_months.value);
+    if (isFinalSlot && dec === 'Accepted') {
+      const workStart = card.querySelector('.int-slot-work-start')?.value || '';
+      const dur = Number(card.querySelector('.int-slot-duration')?.value);
       const calc = calculateContractDates(workStart, dur);
-      const salaryTier = form.elements.salary_tier.value === 'below_umk' ? 'below_umk' : 'umk_or_above';
-      const manualSalaryNum = Number(String(form.elements.salary.value || '').replace(/\D/g, ''));
-      const officialPos = form.elements.official_position.value.trim();
-      const officialDept = form.elements.official_department.value.trim();
-      const nik = form.elements.assigned_nik.value.trim().toUpperCase();
-      if (!calc) { errorBox.textContent = 'Please complete Join Date and Contract Duration.'; return; }
-      if (!officialPos) { errorBox.textContent = 'Official Position Title is required.'; return; }
-      if (!nik) { errorBox.textContent = 'Employee NIK is required before saving.'; return; }
+      const salaryTier = card.querySelector('.int-slot-salary-tier')?.value === 'below_umk' ? 'below_umk' : 'umk_or_above';
+      const salaryInputEl = card.querySelector('.int-slot-salary');
+      const manualSalaryNum = Number(String(salaryInputEl?.value || '').replace(/\D/g, ''));
+      const officialPos = card.querySelector('.int-slot-off-pos')?.value?.trim() || '';
+      const officialDept = card.querySelector('.int-slot-off-dept')?.value?.trim() || '';
+      const nik = card.querySelector('.int-slot-nik')?.value?.trim().toUpperCase() || '';
+      if (!calc) throw new Error('Please complete Join Date and Contract Duration.');
+      if (!officialPos) throw new Error('Official Position Title is required.');
+      if (!nik) throw new Error('Employee NIK is required before saving.');
       if (salaryTier === 'below_umk' && (!manualSalaryNum || manualSalaryNum >= resolvedUmkAmount)) {
-        errorBox.textContent = `Gaji manual di bawah UMK harus diisi dan kurang dari Rp ${resolvedUmkAmount.toLocaleString('id-ID')}.`;
-        form.elements.salary.focus();
-        return;
+        salaryInputEl?.focus();
+        throw new Error(`Gaji manual di bawah UMK harus diisi dan kurang dari Rp ${resolvedUmkAmount.toLocaleString('id-ID')}.`);
       }
       const resolvedSalary = resolveSalaryByTier({
         salaryTier,
@@ -537,32 +691,113 @@ export function openInterviewModal({
         contract_end_date: calc.endIso,
         official_position: officialPos,
         official_department: officialDept,
-        assigned_nik: nik,
-        contract_number: existing?.contract_number || ''
+        assigned_nik: nik
       };
+    }
+
+    return {
+      id: idx === 0 ? (existing?.id || null) : null,
+      source_type: cand.source_type,
+      applicant_id: cand.applicant_id || null,
+      stage1_id: cand.stage1_id || null,
+      candidate_name: cand.candidate_name,
+      candidate_nik: cand.candidate_nik || '',
+      candidate_whatsapp: cand.candidate_whatsapp || '',
+      applied_position: cand.applied_position || '',
+      interview_stage: slotStage,
+      interview_date: interviewDate,
+      pic_employee_id: picOpt.dataset.empId || null,
+      pic_nik: picOpt.dataset.nik || '',
+      pic_name: picOpt.dataset.name || picOpt.textContent,
+      notes,
+      decision: dec,
+      ...extra
+    };
+  };
+
+  if (printPkwtBtn) {
+    printPkwtBtn.onclick = () => {
+      if (typeof onPrintPkwt !== 'function') return;
+      const cand = getSelectedCandidate();
+      if (!cand) {
+        errorBox.textContent = 'Please select a candidate first.';
+        return;
+      }
+      const acceptedCard = getSlotCards().find(card => {
+        const st = card.querySelector('.int-slot-stage')?.value;
+        const dec = normalizeInterviewDecision(card.querySelector('.int-slot-decision')?.value || '');
+        return st === 'Final Interview' && dec === 'Accepted';
+      });
+      if (!acceptedCard) return;
+      const workStart = acceptedCard.querySelector('.int-slot-work-start')?.value || '';
+      const dur = Number(acceptedCard.querySelector('.int-slot-duration')?.value) || 12;
+      const calc = calculateContractDates(workStart, dur);
+      const salaryTier = acceptedCard.querySelector('.int-slot-salary-tier')?.value === 'below_umk' ? 'below_umk' : 'umk_or_above';
+      const salaryInputEl = acceptedCard.querySelector('.int-slot-salary');
+      const manualSalaryNum = Number(String(salaryInputEl?.value || '').replace(/\D/g, ''));
+      if (salaryTier === 'below_umk' && (!manualSalaryNum || manualSalaryNum >= resolvedUmkAmount)) {
+        errorBox.textContent = `Gaji manual di bawah UMK harus lebih besar dari 0 dan kurang dari Rp ${resolvedUmkAmount.toLocaleString('id-ID')}.`;
+        salaryInputEl?.focus();
+        return;
+      }
+      const resolvedSalary = resolveSalaryByTier({
+        salaryTier,
+        manualSalary: manualSalaryNum,
+        currUmkAmount: resolvedUmkAmount
+      });
+      onPrintPkwt({
+        id: existing?.id || null,
+        applicant_id: cand.applicant_id || null,
+        candidate_name: cand.candidate_name,
+        candidate_nik: cand.candidate_nik || '',
+        candidate_whatsapp: cand.candidate_whatsapp || '',
+        applied_position: cand.applied_position || '',
+        official_position: acceptedCard.querySelector('.int-slot-off-pos')?.value?.trim() || cand.applied_position || '',
+        official_department: acceptedCard.querySelector('.int-slot-off-dept')?.value?.trim() || '',
+        assigned_nik: acceptedCard.querySelector('.int-slot-nik')?.value?.trim().toUpperCase() || '',
+        contract_number: existing?.contract_number || '',
+        work_start_date: workStart,
+        contract_duration_months: dur,
+        contract_start_date: calc?.startIso || workStart,
+        contract_end_date: calc?.endIso || '',
+        salary_tier: salaryTier,
+        salary: resolvedSalary
+      }, cand);
+    };
+  }
+
+  form.onsubmit = async event => {
+    event.preventDefault();
+    errorBox.textContent = '';
+    const saveBtn = $('#int-modal-save', modal);
+    const cand = getSelectedCandidate();
+    if (!cand) { errorBox.textContent = 'Please select a candidate.'; return; }
+    const interviewDate = dateInput.value;
+    if (!interviewDate) { errorBox.textContent = 'Please select an interview date.'; return; }
+
+    const cards = getSlotCards();
+    if (!cards.length) { errorBox.textContent = 'Minimal harus ada 1 interviewer.'; return; }
+
+    const seenStages = new Set();
+    const entries = [];
+    try {
+      for (let i = 0; i < cards.length; i += 1) {
+        const entry = collectAndValidateSlotPayload(cards[i], cand, interviewDate, i);
+        if (seenStages.has(entry.interview_stage)) {
+          throw new Error(`Tahap ${INTERVIEW_STAGE_LABELS[entry.interview_stage] || entry.interview_stage} duplikat di form ini. Setiap tahap cukup 1 baris.`);
+        }
+        seenStages.add(entry.interview_stage);
+        entries.push(entry);
+      }
+    } catch (validationErr) {
+      errorBox.textContent = validationErr.message || 'Periksa kembali data interviewer.';
+      return;
     }
 
     saveBtn.disabled = true;
     saveBtn.textContent = 'Saving…';
     try {
-      await onSave({
-        id: existing?.id || null,
-        source_type: cand.source_type,
-        applicant_id: cand.applicant_id || null,
-        stage1_id: cand.stage1_id || null,
-        candidate_name: cand.candidate_name,
-        candidate_nik: cand.candidate_nik || '',
-        candidate_whatsapp: cand.candidate_whatsapp || '',
-        applied_position: cand.applied_position || '',
-        interview_stage: stage,
-        interview_date: interviewDate,
-        pic_employee_id: picOpt.dataset.empId || null,
-        pic_nik: picOpt.dataset.nik || '',
-        pic_name: picOpt.dataset.name || picOpt.textContent,
-        notes: form.elements.notes.value.trim(),
-        decision: dec,
-        ...extra
-      }, cand);
+      await onSave(entries, cand);
       modal.classList.add('hidden');
     } catch (err) {
       errorBox.textContent = formatAppError(err, 'Gagal menyimpan data interview.');

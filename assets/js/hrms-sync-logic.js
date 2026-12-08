@@ -121,6 +121,12 @@ export function normalizeHrmsValue(fieldDef, rawValue) {
   const kind = typeof fieldDef === 'string'
     ? (HRMS_SYNC_FIELDS.find(f => f.key === fieldDef)?.kind || 'text_ci')
     : (fieldDef?.kind || 'text_ci');
+  if (kind === 'date') {
+    const isoDirect = parseSpreadsheetDateToIso(rawValue);
+    if (isoDirect) {
+      return { value: isoDirect, compareKey: isoDirect, display: formatDmyDash(isoDirect) || isoDirect };
+    }
+  }
   const raw = cleanScalar(rawValue);
   if (!raw) return { value: '', compareKey: '', display: '—' };
 

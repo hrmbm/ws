@@ -265,3 +265,49 @@
 ### Step 3: Verification
 - [x] Extended `tests/logic.test.mjs` with Summary & Print alignment assertions (`buildRecruitmentConclusionSummary`, `buildConclusionSummaryFromTrackingRows`, `print.js` & `admin.js` wiring).
 - [x] Verified `node --check` on all JS modules, `node --test tests/*.mjs` (`96/102` passed; 6 pre-existing `ENOENT` local fixture checks), `compile_applet`, `lint_applet`, and dev server restart.
+
+## Phase 15: Tracking & Report Sync/Layout, Multi-Interviewer & Dedup, Global `dd-mm-yyyy` Date Format + External Date Recognition
+### Segment 0: Deep Codebase Audit & Architecture Plan (Reading & Analysis)
+#### Sub-Segment 0.1: File Reading & Audit Log
+- [x] Read `PROGRESS.md` (lines 200–268) to align Phase 15 tracking conventions.
+- [x] Read `assets/js/common.js` (`idDate`, `parseSortableDateMs`, `renderChunkedRows`, `enhanceSearchableSelect`, `initExcelTableFilters`).
+- [x] Read `assets/js/workspace-logic.js` (date parsers/formatters lines 270–340, 1000–1060, 1690–1750; tracking/summary builders 1100–1676; spreadsheet import parsers 1814–2583).
+- [x] Read `assets/js/admin.js` (demo seeding & cache slice engine lines 570–955, fetchers & snapshot sync lines 1240–1620, dashboard 1620–1965, invited/screening views 3600–4185, interview pipeline 4182–4587, tracking & report 4592–4889, contract history 6090–6094, data import cards 6639–7520, user management & template manager 10356, 10587–10590).
+- [x] Read `assets/js/admin-modals.js` (`openInterviewModal` lines 158–600).
+- [x] Read `assets/js/print.js` (`printDate`, `fmtReportDate`, `buildTrackingReportHtml` lines 65, 940–1268).
+- [x] Read `assets/js/attendance-logic.js` (`excelSerialToIsoDate`, `parseExcelOrTextDate`, `parseAttendanceDateTime` lines 1–250).
+- [x] Read `assets/js/driver-logic.js` (`getDriverPeriodWindow`, `parseDriverScheduleImportRows`) and `assets/js/stationery-logic.js` (`computeNextPurchasePlanWindow`, `normalizeStationeryPrRecords`).
+- [x] Read `assets/js/hrms-sync-logic.js` (`normalizeHrmsValue`, `formatWorkspaceEmployeeToHrmsRow`) and audited date rendering across `assets/js/ops-views.js`, `assets/js/driver-reports.js`, `assets/js/applicant.js`, `assets/js/disc.js`.
+- [x] Audited `tests/logic.test.mjs` and `tests/ops-logic.test.mjs` for date, contract prose, and slice boundary constraints (verified `tests/ops-logic.test.mjs` slices `ops-views.js` on `function formatIndoLongDate` and `tests/logic.test.mjs` checks `calculateContractDates().displayRange` and PKWT legal body copy).
+- [x] Ran workspace-wide date formatter/interpolation greps across `assets/js/` and `tests/` to locate every display & parse site.
+
+#### Sub-Segment 0.2: Root-Cause Findings
+- [x] **Req #1 & #6 (Tracking & Report Count Drift / Selisih)**:
+  1. `admin.js` Demo-mode `Candidate List`, `Lead Register`, and `DISC Assessment` imports mutated `applicants`/`stage1Leads` in memory without calling `bumpDataRevision()`, leaving `getMemoizedTrackingRows()` stale.
+  2. `computeListSignature()` (`admin.js:876`) only inspected `length:first:last`, missing middle-row edits (DISC additions, stage transitions, `updated_at` changes) during background revalidation & IndexedDB slice sync across reloads/versions.
+  3. `fetchApplicantsLean`, `fetchStage1Safe`, `fetchInterviewsSafe`, `fetchInvitedSafe`, `fetchCvScreeningsSafe`, and `fetchEmployeesSafe` used static `.limit(200..1000)` queries that can silently truncate after large imports.
+  4. `buildConclusionSummaryFromTrackingRows` unconditionally incremented `invitedCount` for every tracking row (ignoring `inviteStatus === 'No Response'` and date range) and failed to scope stage counts by stage date inside `range` the way `buildRecruitmentConclusionSummary` does; `buildRecruitmentConclusionSummary` also dropped `invitedRows` with blank `position` instead of normalizing to `Unspecified` like Tracking rows do.
+- [x] **Req #2 (Page 1 Summary Column Uniformity)**: `.summary-table` in `assets/js/print.js` had no `<colgroup>` / `table-layout: fixed`, causing numeric columns to vary unevenly.
+- [x] **Req #3 (`POSITION` Column + Remove NIK/Phone)**: Tracking Detail table (`admin.js`), Print Page 2 (`print.js`), Tracking row builder (`workspace-logic.js`), and Tracking Export (`buildTrackingExportRows`) embedded NIK/phone under Candidate Name (`sub` / `'NIK / Phone'`) without a dedicated `POSITION` column next to `NAME`.
+- [x] **Req #4 (Menu Interview)**: `openInterviewModal` only handled one stage/interviewer per save, allowed duplicate candidate+position entries in a stage dropdown/save, and `interviewStageRowHtml` lacked a `Delete` action.
+- [x] **Req #5 & #6 (Global `dd-mm-yyyy` + External Date Recognition)**: External parsers (`workspace-logic.js`, `attendance-logic.js`, `common.js`, `hrms-sync-logic.js`) and UI/print date formatters (`idDate`, `printDate`, `fmtReportDate`, `generatedAt`, `ops-views.js`, `driver-reports.js`, `applicant.js`, `admin.js`) mixed `yyyy-mm-dd`, `DD/MM/YYYY`, short/long month names, and lacked unified external text/serial/DMY/MDY/ISO timestamp recognition.
+
+### Segment 1: Global `dd-mm-yyyy` Date Format & External Date Recognition
+- [x] **Sub-Segment 1.1**: Added `parseExternalDateToIso` + UTC calendar validation, upgraded `formatEnglishDateLong` -> `dd-mm-yyyy`, exported `formatDmyDash`, upgraded `normalizeIsoDateOnly`, `parseSpreadsheetDateToIso`, `parseSpreadsheetTimestampToIso`, and added `created_at` parsing in `parseLeadImportRows` (`assets/js/workspace-logic.js`); exported `formatDmyDash`, aligned `idDate` to `dd-mm-yyyy`, and upgraded `parseSortableDateMs` (`assets/js/common.js`).
+- [x] **Sub-Segment 1.2**: Delegated `parseExcelOrTextDate` to `parseExternalDateToIso` and formatted weekly meal period labels as `dd-mm-yyyy` (`assets/js/attendance-logic.js`); formatted purchase plan windows & delegated `parseImportDateValue` (`assets/js/stationery-logic.js`); formatted driver period windows (`assets/js/driver-logic.js`); updated `normalizeHrmsValue` raw Date/serial parsing and `dd-mm-yyyy` formatting (`assets/js/hrms-sync-logic.js`).
+- [x] **Sub-Segment 1.3**: Converted UI, preview, signatory, and print date displays to `dd-mm-yyyy` across `assets/js/print.js`, `assets/js/applicant.js`, `assets/js/driver-reports.js`, `assets/js/ops-views.js` (keeping `<input type="date">` ISO values, `data-sort-value` ISO keys, PKWT body copy, and `function formatIndoLongDate` test-slice anchor intact), and `assets/js/admin.js`.
+
+### Segment 2: Tracking & Report Sync, Page 1 Uniform Columns, `POSITION` Column & Remove NIK/Phone
+- [x] **Sub-Segment 2.1**: Upgraded `computeListSignature` in `assets/js/admin.js` to hash every record's IDs, timestamps, stages, DISC count/dates, and interview fields; added `WORKSPACE_CACHE_SCHEMA_REV` cache invalidation across version upgrades; added `fetchAllPagedRows` pagination across `fetchEmployeesSafe`, `fetchStage1Safe`, `fetchInterviewsSafe`, `fetchInvitedSafe`, `fetchCvScreeningsSafe`, and `fetchApplicantsLean`; added `bumpDataRevision()` & awaited `invalidateDataCache()` across Candidate List, Lead Register, and DISC Data Imports.
+- [x] **Sub-Segment 2.2**: Cleared NIK/phone `sub` from `buildUnifiedTrackingRows`, normalized blank positions in `buildRecruitmentConclusionSummary`, added per-stage date range filtering in `buildConclusionSummaryFromTrackingRows`, and removed `'NIK / Phone'` from `buildTrackingExportRows` (`assets/js/workspace-logic.js`).
+- [x] **Sub-Segment 2.3**: Added `POSITION` column beside `NAME` and removed NIK/phone subline across `#tracking-table` + `trackingRowHtml` + `trackingSheet['!cols']` (`assets/js/admin.js`); added uniform `10%` `<colgroup>` widths + `table-layout: fixed` to Page 1 `.summary-table` and updated Page 2 `.detail-table` to 14 columns with `POSITION` beside `NAME` and zero NIK/phone (`assets/js/print.js`).
+
+### Segment 3: Interview Pipeline Multi-Interviewer, Stage+Position Dedup & Delete
+- [x] **Sub-Segment 3.1**: Export `resolveInterviewCandidateIdentity`, `doInterviewCandidatesMatch`, `hasDuplicateInterviewForStage`, and `filterAvailableInterviewCandidates` in `assets/js/workspace-logic.js` enforcing per-stage + applied-position uniqueness.
+- [x] **Sub-Segment 3.2**: Upgrade `openInterviewModal` in `assets/js/admin-modals.js` with `+ Tambah Interviewer` multi-row support, stage+position candidate dropdown exclusion, per-row conditional Final Interview fields, and full multi-row duplicate validation.
+- [x] **Sub-Segment 3.3**: Wire multi-entry routing per stage + `Delete` row button (`data-interview-delete`) & confirmation handler in `assets/js/admin.js`.
+
+### Segment 4: Automated Verification, Regression Suite & Progress Closure
+- [x] **Sub-Segment 4.1**: Added comprehensive Phase 15 tests in `tests/logic.test.mjs` and `tests/ops-logic.test.mjs` covering external date parsing (`parseExternalDateToIso`, `parseLeadImportRows`, HRMS sync, `parseExcelOrTextDate`), `dd-mm-yyyy` display (`formatDmyDash`, `idDate`, operational windows), Tracking & Conclusion summary 1:1 parity (`buildConclusionSummaryFromTrackingRows` including blank positions, `No Response` parity, date-scoped stages), Print Page 1 uniform `10%` columns & Page 2 `POSITION` column without NIK/phone, multi-interviewer stage routing (`+ Tambah Interviewer`), stage+position deduplication, and interview row delete restoration.
+- [x] **Sub-Segment 4.2**: Verified `node --check` on all JS modules (`server.js`, `sw.js`, `assets/js/*.js`, `tests/*.mjs`), ran `node --test tests/logic.test.mjs tests/ops-logic.test.mjs` (`4/4` Phase 15 suites passed; `100/106` total passed, remaining `6` are pre-existing local fixture `ENOENT` checks for gitignored `.xlsx`/`database/migrations/*.sql`), executed `compile_applet` + `lint_applet`, restarted dev server, and confirmed HTTP 200.
+

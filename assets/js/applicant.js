@@ -1,6 +1,6 @@
 import { supabase, isConfigured } from './supabase.js?v=20261124-hrga-workspace-22';
 import { MAX_CV_BYTES, CV_BUCKET, CV_PATH_PREFIX } from './config.js?v=20261124-hrga-workspace-22';
-import { $, esc, ageFrom, cacheCandidateNik, setBusy } from './common.js?v=20261124-hrga-workspace-22';
+import { $, esc, ageFrom, cacheCandidateNik, setBusy, formatDmyDash } from './common.js?v=20261124-hrga-workspace-22';
 import {
   DEFAULT_STAGE2_SCHEMA,
   STEP_SECTION_DEFAULTS,
@@ -583,7 +583,7 @@ function computeActiveStepDefs(adminMode = false){
 function renderOcrMappingPanel(data){
   if(!data)return '';
   const gender=data.gender==='L'?'Laki-laki':data.gender==='P'?'Perempuan':data.gender||'';
-  const ttl=[data.tempat_lahir,data.tanggal_lahir?new Date(`${data.tanggal_lahir}T00:00:00`).toLocaleDateString('id-ID'):''].filter(Boolean).join(' · ');
+  const ttl=[data.tempat_lahir,data.tanggal_lahir?formatDmyDash(data.tanggal_lahir,''):''].filter(Boolean).join(' · ');
   const street=[data.alamat_tipe,data.alamat_jalan].filter(Boolean).join(' ');
   const rtRw=(data.alamat_rt||data.alamat_rw)?`RT ${data.alamat_rt||'—'} / RW ${data.alamat_rw||'—'}`:'';
   const village=[data.alamat_wilayah_type,data.alamat_desa].filter(Boolean).join(' ');

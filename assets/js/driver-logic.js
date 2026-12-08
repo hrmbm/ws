@@ -25,16 +25,6 @@ export const CHECKSHEET_TIME_SLOTS = [
   { id: 'slot_17_end', label: '17:00 - _____', startMin: 1020, endMin: 1439 }
 ];
 
-const MONTHS_ID_UPPER = [
-  'JANUARI', 'FEBRUARI', 'MARET', 'APRIL', 'MEI', 'JUNI',
-  'JULI', 'AGUSTUS', 'SEPTEMBER', 'OKTOBER', 'NOVEMBER', 'DESEMBER'
-];
-
-const MONTHS_ID_SHORT = [
-  'Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun',
-  'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'
-];
-
 export function timeToMinutes(hhmm = '') {
   const m = String(hhmm || '').trim().match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?/);
   if (!m) return null;
@@ -92,9 +82,9 @@ export function getDriverPeriodWindow(monthKey = '2026-11', halfPeriod = 'P1') {
   }
 
   const nextDate = new Date(Date.UTC(year, month - 1, endDay + 1));
-  const printDateLabel = `${nextDate.getUTCDate()} ${MONTHS_ID_UPPER[nextDate.getUTCMonth()]} ${nextDate.getUTCFullYear()}`;
-  const monthUpper = MONTHS_ID_UPPER[month - 1] || 'NOVEMBER';
-  const monthShort = MONTHS_ID_SHORT[month - 1] || 'Nov';
+  const startDmy = `${pad2(startDay)}-${pad2(month)}-${year}`;
+  const endDmy = `${pad2(endDay)}-${pad2(month)}-${year}`;
+  const printDateLabel = `${pad2(nextDate.getUTCDate())}-${pad2(nextDate.getUTCMonth() + 1)}-${nextDate.getUTCFullYear()}`;
 
   return {
     periodKey: `${year}-${pad2(month)}-${half}`,
@@ -107,8 +97,8 @@ export function getDriverPeriodWindow(monthKey = '2026-11', halfPeriod = 'P1') {
     startDate: `${year}-${pad2(month)}-${pad2(startDay)}`,
     endDate: `${year}-${pad2(month)}-${pad2(endDay)}`,
     dates,
-    headerLabel: `${startDay} - ${endDay} ${monthUpper} ${year}`,
-    checksheetLabel: `${pad2(startDay)} - ${pad2(endDay)} ${monthShort} ${year}`,
+    headerLabel: `${startDmy} s/d ${endDmy}`,
+    checksheetLabel: `${startDmy} s/d ${endDmy}`,
     printDateLabel
   };
 }

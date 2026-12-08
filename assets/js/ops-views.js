@@ -117,7 +117,8 @@ import {
   getLocalTodayIso,
   getLocalCurrentMonthKey,
   getCurrentDriverHalfPeriod,
-  isRootAdminAccount
+  isRootAdminAccount,
+  formatDmyDash
 } from './workspace-logic.js?v=20261124-hrga-workspace-22';
 import {
   formatAppError,
@@ -869,10 +870,10 @@ export async function renderAttendanceUploadView(host, ctx) {
     state.uploadBatches,
     b => `
       <tr>
-        <td data-sort-value="${esc((b.created_at || '').slice(0, 19))}">${esc((b.created_at || '').slice(0, 16).replace('T', ' '))}</td>
+        <td data-sort-value="${esc((b.created_at || '').slice(0, 19))}">${esc(formatDmyDash(b.created_at))} ${esc(String(b.created_at || '').slice(11, 16))}</td>
         <td><b>${esc(b.filename)}</b></td>
         <td><span class="pill">${esc(b.source_type)}</span></td>
-        <td data-sort-value="${esc(b.period_start || '')}">${esc(b.period_start || '-')} s/d ${esc(b.period_end || '-')}</td>
+        <td data-sort-value="${esc(b.period_start || '')}">${esc(formatDmyDash(b.period_start, '-'))} s/d ${esc(formatDmyDash(b.period_end, '-'))}</td>
         <td class="num">${b.row_count}</td>
         <td class="num"><b>${b.inserted_count}</b></td>
         <td class="num">${b.duplicate_count}</td>
@@ -891,7 +892,7 @@ export async function renderAttendanceUploadView(host, ctx) {
     exceptions,
     ev => `
       <tr>
-        <td data-sort-value="${esc(ev.work_date || '')}">${esc(ev.work_date)}</td>
+        <td data-sort-value="${esc(ev.work_date || '')}">${esc(formatDmyDash(ev.work_date))}</td>
         <td><code>${esc(ev.employee_no)}</code></td>
         <td>${esc(ev.employee_name)} <small>(${esc(ev.source_type)})</small></td>
         <td><span class="pill gold">${esc(ev.exception_reason || 'Perlu pemetaan')}</span></td>
@@ -1200,7 +1201,7 @@ export async function renderStaffHolidayView(host, ctx) {
     state.conditionalHolidays,
     h => `
       <tr>
-        <td data-sort-value="${esc(h.work_date || '')}">${esc(h.work_date)}</td>
+        <td data-sort-value="${esc(h.work_date || '')}">${esc(formatDmyDash(h.work_date))}</td>
         <td><code>${esc(h.employee_no)}</code></td>
         <td>${esc(h.employee_name || h.employee_no)}</td>
         <td>${esc(h.notes || '-')}</td>
@@ -1605,7 +1606,7 @@ export async function renderStaffManagementView(host, ctx) {
           <label class="ops-field"><span>Fokus Tanggal Penyesuaian</span>
             <select id="ops-staff-focus-date" class="input">
               <option value="ALL" ${focusDate === 'ALL' ? 'selected' : ''}>Semua Tanggal (Pilih per Karyawan)</option>
-              ${computed.window.dayMeta.map(m => `<option value="${m.dateStr}" ${focusDate === m.dateStr ? 'selected' : ''}>${m.dateStr} (${m.dayShort})</option>`).join('')}
+              ${computed.window.dayMeta.map(m => `<option value="${m.dateStr}" ${focusDate === m.dateStr ? 'selected' : ''}>${formatDmyDash(m.dateStr)} (${m.dayShort})</option>`).join('')}
             </select>
           </label>
           <label class="ops-field"><span>Filter Status</span>
@@ -1732,7 +1733,7 @@ export async function renderStaffManagementView(host, ctx) {
             <select class="input ops-rev-date" style="min-width:170px" data-nik="${esc(row.employee_no)}" aria-label="Pilih tanggal untuk ${esc(row.employee_name)}">
               ${validDays.map(d => {
                 const tag = d.code === 'PERLU_PEMERIKSAAN_HR' ? 'Belum' : d.code;
-                return `<option value="${d.work_date}" ${selDate === d.work_date ? 'selected' : ''}>${d.work_date} (${d.dayShort}) · ${tag}${d.is_confirmed ? ' ✓' : ''}</option>`;
+                return `<option value="${d.work_date}" ${selDate === d.work_date ? 'selected' : ''}>${formatDmyDash(d.work_date)} (${d.dayShort}) · ${tag}${d.is_confirmed ? ' ✓' : ''}</option>`;
               }).join('')}
             </select>
           </td>
@@ -2062,11 +2063,11 @@ export async function renderStaffReportsView(host, ctx) {
             <tr>
               <th rowspan="2" class="${forPrint ? 'l' : 'stf-sticky-name l'}">Nama</th>
               <th rowspan="2" class="${forPrint ? '' : 'stf-sticky-nik'}">NIK</th>
-              <th colspan="${absData.window.dayMeta.length}">Tanggal (${esc(absData.window.startDate)} s/d ${esc(absData.window.endDate)})</th>
+              <th colspan="${absData.window.dayMeta.length}">Tanggal (${esc(formatDmyDash(absData.window.startDate))} s/d ${esc(formatDmyDash(absData.window.endDate))})</th>
               <th colspan="${totalCols.length}">Total</th>
             </tr>
             <tr>
-              ${absData.window.dayMeta.map(m => `<th title="${m.dateStr} (${m.dayShort})" class="${m.isSunday ? (forPrint ? 'stf-print-sun' : 'stf-col-sun') : ''}">${m.dayNum}</th>`).join('')}
+              ${absData.window.dayMeta.map(m => `<th title="${esc(formatDmyDash(m.dateStr))} (${m.dayShort})" class="${m.isSunday ? (forPrint ? 'stf-print-sun' : 'stf-col-sun') : ''}">${m.dayNum}</th>`).join('')}
               ${totalCols.map(c => `<th class="stf-tot-th">${esc(c)}</th>`).join('')}
             </tr>
           </thead>
@@ -2236,7 +2237,7 @@ export async function renderStaffReportsView(host, ctx) {
       btn.classList.toggle('is-active', btn.dataset.staffCard === activeCard);
     });
     const absMeta = host.querySelector('#ops-srep-meta-abs');
-    if (absMeta) absMeta.textContent = `Periode ${absWin.startDate} s/d ${absWin.endDate} · Kode H, S, I, A, T, PA, CT, L, DS`;
+    if (absMeta) absMeta.textContent = `Periode ${formatDmyDash(absWin.startDate)} s/d ${formatDmyDash(absWin.endDate)} · Kode H, S, I, A, T, PA, CT, L, DS`;
     const mealMeta = host.querySelector('#ops-srep-meta-meal');
     if (mealMeta) {
       mealMeta.textContent = groupedMeal
@@ -2290,7 +2291,7 @@ export async function renderStaffReportsView(host, ctx) {
         <div class="card ops-card">
           <div class="drv-upah-toolbar">
             <div>
-              <h3>1. Report Absensi Staff — ${esc(absWin.startDate)} s/d ${esc(absWin.endDate)}</h3>
+              <h3>1. Report Absensi Staff — ${esc(formatDmyDash(absWin.startDate))} s/d ${esc(formatDmyDash(absWin.endDate))}</h3>
               <div class="stf-legend-row">${legendHtml}</div>
             </div>
             <div class="ops-actions">
@@ -2486,11 +2487,11 @@ export async function renderStaffReportsView(host, ctx) {
           <div class="drv-pdf-header">
             <div>PT. MITRA BINAMANDIRI MAKMUR</div>
             <div>REPORT ABSENSI STAFF</div>
-            <div class="drv-pdf-header-line"><span class="drv-pdf-header-lbl">PERIODE</span>: ${esc(computed.window.startDate)} s/d ${esc(computed.window.endDate)}</div>
+            <div class="drv-pdf-header-line"><span class="drv-pdf-header-lbl">PERIODE</span>: ${esc(formatDmyDash(computed.window.startDate))} s/d ${esc(formatDmyDash(computed.window.endDate))}</div>
           </div>
           ${buildAbsensiTableHtml({ forPrint: true })}
           <div class="stf-print-legend">${legendHtml}</div>
-          ${renderTwoSignatoriesHtml(stfSig, loc, computed.window.endDate)}
+          ${renderTwoSignatoriesHtml(stfSig, loc, formatDmyDash(computed.window.endDate))}
         </div>
       `;
       openDomPrintPreview({
@@ -2505,13 +2506,13 @@ export async function renderStaffReportsView(host, ctx) {
       }
       const pagesHtml = visibleMealDepts.map(dept => buildMealPrintSheetHtml({ deptObj: dept })).join('');
       openDomPrintPreview({
-        title: `Report Uang Makan Per Departemen — ${mealRep.window.startDate} s/d ${mealRep.window.endDate}`,
+        title: `Report Uang Makan Per Departemen — ${formatDmyDash(mealRep.window.startDate)} s/d ${formatDmyDash(mealRep.window.endDate)}`,
         pagesHtml,
         landscape: true
       });
     } else if (event.target.closest('#ops-srep-print-global')) {
       openDomPrintPreview({
-        title: `Report Uang Makan Staff (Global) — ${mealRep.window.startDate} s/d ${mealRep.window.endDate}`,
+        title: `Report Uang Makan Staff (Global) — ${formatDmyDash(mealRep.window.startDate)} s/d ${formatDmyDash(mealRep.window.endDate)}`,
         pagesHtml: buildMealPrintSheetHtml({ deptObj: null }),
         landscape: true
       });
@@ -2526,7 +2527,7 @@ export async function renderStaffReportsView(host, ctx) {
     const deptObj = groupedMeal.departments.find(d => d.department === deptName);
     if (!deptObj) return;
     openDomPrintPreview({
-      title: `Report Uang Makan ${deptObj.department} — ${mealRep.window.startDate} s/d ${mealRep.window.endDate}`,
+      title: `Report Uang Makan ${deptObj.department} — ${formatDmyDash(mealRep.window.startDate)} s/d ${formatDmyDash(mealRep.window.endDate)}`,
       pagesHtml: buildMealPrintSheetHtml({ deptObj }),
       landscape: true
     });
@@ -2591,7 +2592,7 @@ export async function renderDriverScheduleView(host, ctx) {
       `).join('');
       return `
         <tr>
-          <td data-sort-value="${esc(s.work_date || '')}"><b>${esc(s.work_date)}</b></td>
+          <td data-sort-value="${esc(s.work_date || '')}"><b>${esc(formatDmyDash(s.work_date))}</b></td>
           <td><b>${esc(s.driver_name)}</b><br><small><code>${esc(s.employee_no)}</code></small></td>
           <td><span class="pill">${esc(String(s.section || 'Support').toUpperCase())}</span></td>
           <td>${actsHtml}</td>
@@ -2989,7 +2990,7 @@ export async function renderDriverManagementView(host, ctx) {
               <div class="drv-anomaly-item">
                 <div>
                   <span class="pill danger">${esc(a.anomalyType)}</span>
-                  <b>${esc(a.driver_name)}</b> (${esc(a.work_date)}) · Tap: <code>${esc(a.punchIn || '-')}</code> s/d <code>${esc(a.punchOut || 'KOSONG')}</code>
+                  <b>${esc(a.driver_name)}</b> (${esc(formatDmyDash(a.work_date))}) · Tap: <code>${esc(a.punchIn || '-')}</code> s/d <code>${esc(a.punchOut || 'KOSONG')}</code>
                   <div class="ops-sub">${esc(a.anomalyMessage)}</div>
                 </div>
                 <button type="button" class="btn btn-sm btn-primary ops-drv-open-abnormal" data-key="${esc(a.key)}">Atur Case Abnormal</button>
@@ -3005,7 +3006,7 @@ export async function renderDriverManagementView(host, ctx) {
         <div class="card ops-card drv-abnormal-editor">
           <div class="ops-head">
             <div>
-              <h3>Kalkulator &amp; Koreksi Case Abnormal — ${esc(editingRow.driver_name)} (${esc(editingRow.work_date)})</h3>
+              <h3>Kalkulator &amp; Koreksi Case Abnormal — ${esc(editingRow.driver_name)} (${esc(formatDmyDash(editingRow.work_date))})</h3>
             </div>
             <button type="button" class="btn btn-sm btn-secondary" id="ops-abn-cancel">Tutup Editor</button>
           </div>
@@ -3057,13 +3058,13 @@ export async function renderDriverManagementView(host, ctx) {
       const deptSummary = r.schedules.map(s => `${s.section} (${s.start_time || '-'}-${s.end_time || 'Pulang'})`).join(' + ') || '-';
       return `
         <tr>
-          <td data-sort-value="${esc(r.work_date || '')}"><b>${esc(r.work_date)}</b><br><small>${esc(r.metrics.dayRule.dayLabel)}</small></td>
+          <td data-sort-value="${esc(r.work_date || '')}"><b>${esc(formatDmyDash(r.work_date))}</b><br><small>${esc(r.metrics.dayRule.dayLabel)}</small></td>
           <td><b>${esc(r.driver_name)}</b><br><small><code>${esc(r.employee_no)}</code></small></td>
           <td><small>${esc(deptSummary)}</small></td>
           <td><code>${esc(r.punchIn || '-')}</code> – <code>${esc(r.punchOut || '-')}</code></td>
           <td>
             <b>${esc(r.effectiveIn || '-')} – ${esc(r.effectiveOut || '-')}</b>
-            ${r.isOvernight ? `<span class="pill gold">Lewat Hari (${esc(r.checkoutDate)})</span>` : ''}
+            ${r.isOvernight ? `<span class="pill gold">Lewat Hari (${esc(formatDmyDash(r.checkoutDate))})</span>` : ''}
           </td>
           <td class="num">${r.metrics.presentDays} hr<br><small>(${r.metrics.normalHours}j)</small></td>
           <td class="num"><b>${r.metrics.overtimeHours} j</b>${r.metrics.breakDeductionHours ? `<br><small>pot. ${r.metrics.breakDeductionHours}j</small>` : ''}</td>
@@ -3175,7 +3176,7 @@ export async function renderDriverManagementView(host, ctx) {
       }
       delete host.dataset.drvEditKey;
       await renderDriverManagementView(host, ctx);
-      showInlineBanner(host, `Case abnormal ${row.driver_name} (${row.work_date}) berhasil diselesaikan dan siap masuk ke Report.`, 'ok');
+      showInlineBanner(host, `Case abnormal ${row.driver_name} (${formatDmyDash(row.work_date)}) berhasil diselesaikan dan siap masuk ke Report.`, 'ok');
     });
   }
 }
@@ -3254,7 +3255,7 @@ export async function renderStationeryInputView(host, ctx) {
     return `
       <tr data-order-key="${esc(ord.key)}" class="emp-row-clickable">
         <td class="nowrap"><code>${esc(ord.order_no)}</code></td>
-        <td class="nowrap" data-sort-value="${esc(ord.tx_date || '')}">${esc(ord.tx_date)}</td>
+        <td class="nowrap" data-sort-value="${esc(ord.tx_date || '')}">${esc(formatDmyDash(ord.tx_date))}</td>
         <td class="nowrap"><b>${esc(ord.department)}</b></td>
         <td class="num nowrap"><b>${ord.item_count}</b> item</td>
         <td class="c nowrap">${statusBadge}</td>
@@ -3277,7 +3278,7 @@ export async function renderStationeryInputView(host, ctx) {
       : '<span class="pill green">posted</span>';
     return `
       <tr data-order-key="${esc(ln.order_key)}" class="emp-row-clickable">
-        <td class="nowrap">${esc(ln.tx_date)}</td>
+        <td class="nowrap">${esc(formatDmyDash(ln.tx_date))}</td>
         <td class="nowrap"><span class="pill ${typePillCls}">${esc(ln.type_label)}</span></td>
         <td class="nowrap"><b>${esc(ln.department)}</b></td>
         <td><b>${esc(ln.item_name)}</b></td>
@@ -3435,7 +3436,7 @@ export async function renderStationeryInputView(host, ctx) {
       <section class="employee-modal-card ops-modal-wide" role="dialog" aria-modal="true" aria-labelledby="ops-atk-detail-title">
         <div class="employee-modal-head">
           <div>
-            <small>${esc(ord.order_no)} · ${esc(ord.tx_date)} · ${esc(ord.department)}</small>
+            <small>${esc(ord.order_no)} · ${esc(formatDmyDash(ord.tx_date))} · ${esc(ord.department)}</small>
             <h2 id="ops-atk-detail-title">Detail Order Barang (${ord.item_count} item · ${esc(ord.status)})</h2>
           </div>
           <button type="button" class="btn btn-sm btn-secondary" id="ops-atk-detail-close" aria-label="Tutup">×</button>
@@ -3507,7 +3508,7 @@ export async function renderStationeryInputView(host, ctx) {
     const { openConfirmDialog } = await import('./admin-modals.js?v=20261124-hrga-workspace-22');
     const confirmed = await openConfirmDialog({
       title: `Hapus Order ${ord.order_no}`,
-      message: `Hapus draft order ${ord.order_no} (${ord.tx_date} · ${ord.department}, ${ord.item_count} item)? Tindakan ini tidak dapat dibatalkan.`,
+      message: `Hapus draft order ${ord.order_no} (${formatDmyDash(ord.tx_date)} · ${ord.department}, ${ord.item_count} item)? Tindakan ini tidak dapat dibatalkan.`,
       confirmLabel: 'Hapus',
       cancelLabel: 'Batal',
       danger: true
@@ -3559,7 +3560,7 @@ export async function renderStationeryInputView(host, ctx) {
     const { openConfirmDialog } = await import('./admin-modals.js?v=20261124-hrga-workspace-22');
     const confirmed = await openConfirmDialog({
       title: `Unpost Order ${ord.order_no}`,
-      message: `Unpost ${ord.order_no} (${ord.tx_date} · ${ord.department}, ${ord.item_count} item)? Stok akan dikembalikan dan order berubah menjadi Draft agar bisa diedit.`,
+      message: `Unpost ${ord.order_no} (${formatDmyDash(ord.tx_date)} · ${ord.department}, ${ord.item_count} item)? Stok akan dikembalikan dan order berubah menjadi Draft agar bisa diedit.`,
       confirmLabel: 'Unpost',
       danger: false
     });
@@ -4679,15 +4680,7 @@ export async function renderStationeryStockView(host, ctx) {
 }
 
 function formatIndoLongDate(iso = '') {
-  const s = String(iso || getLocalTodayIso()).slice(0, 10);
-  const m = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  if (!m) return s;
-  const months = [
-    'Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni',
-    'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'
-  ];
-  const monthLabel = months[Math.max(0, Math.min(11, Number(m[2]) - 1))] || m[2];
-  return `${Number(m[3])} ${monthLabel} ${m[1]}`;
+  return formatDmyDash(iso || getLocalTodayIso());
 }
 
 function buildPurchaseRequisitionPrintPagesHtml({ draft, reqRows, periodWindow, stationerySettings }) {
@@ -4971,7 +4964,7 @@ export async function renderStationeryReportsView(host, ctx) {
     return `
       <tr data-pr-id="${esc(d.id)}" class="emp-row-clickable">
         <td class="nowrap"><code>${esc(d.draftCode)}</code></td>
-        <td class="nowrap">${esc(d.docDate || '-')}</td>
+        <td class="nowrap" data-sort-value="${esc(d.docDate || '')}">${esc(formatDmyDash(d.docDate, '-'))}</td>
         <td>
           <b>${esc(d.title)}</b>
           <small class="table-subline">${esc(periodText)}</small>
@@ -6696,7 +6689,7 @@ export async function renderVehicleReportsView(host, ctx) {
     schedules,
     s => `
       <tr>
-        <td class="nowrap" data-sort-value="${esc(s.work_date || '')}"><b>${esc(s.work_date)}</b></td>
+        <td class="nowrap" data-sort-value="${esc(s.work_date || '')}"><b>${esc(formatDmyDash(s.work_date))}</b></td>
         <td><span class="pill">${esc(String(s.section || 'Support').toUpperCase())}</span></td>
         <td><b>${esc(s.driver_name)}</b> <small><code>${esc(s.employee_no)}</code></small></td>
         <td>${esc(s.vehicle_no || s.notes || '-')}</td>
@@ -6997,7 +6990,7 @@ export async function renderOpsSettingsView(host, ctx) {
                   <tbody>
                     ${state.staffMealOverrides.map(m => `
                       <tr>
-                        <td data-sort-value="${esc(m.work_date || '')}">${esc(m.work_date)}</td>
+                        <td data-sort-value="${esc(m.work_date || '')}">${esc(formatDmyDash(m.work_date))}</td>
                         <td><code>${esc(m.employee_no)}</code></td>
                         <td>${esc(m.employee_name)}</td>
                         <td>${m.eligible ? '<span class="pill green">Dapat Uang Makan</span>' : '<span class="pill danger">Tidak Dapat</span>'}</td>

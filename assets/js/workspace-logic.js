@@ -270,24 +270,147 @@ export function buildEmployeeUserOptionLabel(emp = {}) {
   return roleMeta ? `${base} (${roleMeta})` : base;
 }
 
+const EXTERNAL_MONTH_MAP = {
+  jan: 1, januari: 1, january: 1,
+  feb: 2, peb: 2, februari: 2, february: 2, pebruari: 2,
+  mar: 3, mart: 3, maret: 3, march: 3,
+  apr: 4, april: 4,
+  mei: 5, may: 5,
+  jun: 6, juni: 6, june: 6,
+  jul: 7, juli: 7, july: 7,
+  agu: 8, agt: 8, agustus: 8, aug: 8, august: 8,
+  sep: 9, sept: 9, september: 9,
+  okt: 10, oktober: 10, oct: 10, october: 10,
+  nov: 11, nop: 11, november: 11, nopember: 11,
+  des: 12, desember: 12, dec: 12, december: 12
+};
+
+function buildValidatedIsoDate(year, month, day) {
+  const y = Number(year);
+  const m = Number(month);
+  const d = Number(day);
+  if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) return null;
+  if (y < 1900 || y > 2199 || m < 1 || m > 12 || d < 1 || d > 31) return null;
+  const utc = new Date(Date.UTC(y, m - 1, d));
+  if (utc.getUTCFullYear() !== y || utc.getUTCMonth() !== m - 1 || utc.getUTCDate() !== d) {
+    return null;
+  }
+  return `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+}
+
+export function parseExternalDateToIso(raw, { allowExcelSerial = true } = {}) {
+  if (raw === null || raw === undefined || raw === '') return null;
+  if (raw instanceof Date) {
+    if (Number.isNaN(raw.getTime())) return null;
+    return buildValidatedIsoDate(raw.getUTCFullYear(), raw.getUTCMonth() + 1, raw.getUTCDate());
+  }
+  if (typeof raw === 'number') {
+    if (!allowExcelSerial || !Number.isFinite(raw) || raw < 1000 || raw >= 100000) return null;
+    const utcMs = Date.UTC(1899, 11, 30) + Math.floor(raw + 1e-6) * 86400000;
+    const dt = new Date(utcMs);
+    return buildValidatedIsoDate(dt.getUTCFullYear(), dt.getUTCMonth() + 1, dt.getUTCDate());
+  }
+
+  let str = String(raw).trim();
+  if (!str || str === '-' || str === '—' || /^#(REF|VALUE|NAME|DIV|N\/A)/i.test(str)) return null;
+  const lower = str.toLowerCase();
+  if (lower === 'null' || lower === 'undefined' || lower === 'nan') return null;
+
+  // Excel serial passed as 5-digit text (e.g. "46098" or "46098.5")
+  if (allowExcelSerial && /^\d{5}(?:\.\d+)?$/.test(str)) {
+    const n = Number(str);
+    if (Number.isFinite(n) && n >= 1000 && n < 100000) {
+      const utcMs = Date.UTC(1899, 11, 30) + Math.floor(n + 1e-6) * 86400000;
+      const dt = new Date(utcMs);
+      return buildValidatedIsoDate(dt.getUTCFullYear(), dt.getUTCMonth() + 1, dt.getUTCDate());
+    }
+  }
+
+  // Strip optional leading weekday (e.g. "Senin, 08 Des 2026" or "Tue Mar 17 2026 ...")
+  str = str.replace(
+    /^(?:senin|selasa|rabu|kamis|jumat|jum'at|sabtu|minggu|mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)[,\s]+/i,
+    ''
+  ).trim();
+
+  // ISO / YMD with '-', '/' or '.' and optional time
+  const ymdMatch = str.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:$|T|\s|,)/);
+  if (ymdMatch) {
+    return buildValidatedIsoDate(ymdMatch[1], ymdMatch[2], ymdMatch[3]);
+  }
+
+  // Compact YYYYMMDD
+  const compactYmd = str.match(/^(\d{4})(\d{2})(\d{2})$/);
+  if (compactYmd) {
+    return buildValidatedIsoDate(compactYmd[1], compactYmd[2], compactYmd[3]);
+  }
+
+  // Numeric DMY or MDY (e.g. 08-12-2026, 08/12/2026, 08.12.2026, 08/12/26, 12/25/2026, 3/17/2026 08:30 AM)
+  const numMatch = str.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})(?:\s+\d{1,2}:\d{2}(?::\d{2})?(?:\s*(AM|PM))?)?$/i);
+  if (numMatch) {
+    const p1 = Number(numMatch[1]);
+    const p2 = Number(numMatch[2]);
+    let year = Number(numMatch[3]);
+    if (numMatch[3].length === 2) year += year >= 70 ? 1900 : 2000;
+    const hasAmPm = Boolean(numMatch[4]);
+    let day = p1;
+    let month = p2;
+    if (hasAmPm) {
+      if (p1 <= 12 && p2 <= 31) {
+        month = p1;
+        day = p2;
+      }
+    } else if (p2 > 12 && p1 <= 12) {
+      month = p1;
+      day = p2;
+    }
+    return buildValidatedIsoDate(year, month, day);
+  }
+
+  // Day Month Year with text month (Indonesian / English short or full)
+  const dmyNamed = str.match(/^(\d{1,2})[\s\-./,]+([a-zA-Z]+)[\s\-./,]+(\d{2,4})(?:\s|,|$)/);
+  if (dmyNamed) {
+    const month = EXTERNAL_MONTH_MAP[dmyNamed[2].toLowerCase()];
+    if (month) {
+      let year = Number(dmyNamed[3]);
+      if (dmyNamed[3].length === 2) year += year >= 70 ? 1900 : 2000;
+      return buildValidatedIsoDate(year, month, dmyNamed[1]);
+    }
+  }
+
+  // Month Day Year (e.g. "Mar 17, 2026" or JS Date string "Mar 17 2026 00:00:00 GMT+0700")
+  const mdyNamed = str.match(/^([a-zA-Z]+)[\s\-./]+(\d{1,2})[\s,]+(\d{2,4})(?:\s|,|$)/);
+  if (mdyNamed) {
+    const month = EXTERNAL_MONTH_MAP[mdyNamed[1].toLowerCase()];
+    if (month) {
+      let year = Number(mdyNamed[3]);
+      if (mdyNamed[3].length === 2) year += year >= 70 ? 1900 : 2000;
+      return buildValidatedIsoDate(year, month, mdyNamed[2]);
+    }
+  }
+
+  return null;
+}
+
 export function formatEnglishDateLong(isoDate = '') {
-  const match = String(isoDate ?? '').trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  if (!match) return '';
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
+  const iso = parseExternalDateToIso(isoDate, { allowExcelSerial: false });
+  if (!iso) return '';
+  const [, yearStr, monthStr, dayStr] = iso.match(/^(\d{4})-(\d{2})-(\d{2})$/) || [];
+  const month = Number(monthStr);
+  const day = Number(dayStr);
   if (month < 1 || month > 12 || day < 1 || day > 31) return '';
-  return `${day} ${EN_MONTHS_LONG[month - 1]} ${year}`;
+  return `${day} ${EN_MONTHS_LONG[month - 1]} ${yearStr}`;
 }
 
 export function formatIndonesianDateLong(isoDate = '') {
   return formatEnglishDateLong(isoDate);
 }
 
-export function formatDmyDash(isoDate = '') {
-  const raw = String(isoDate ?? '').trim();
-  if (!raw || raw === '-') return '-';
-  const match = raw.match(/^(\d{4})-(\d{2})-(\d{2})/);
+export function formatDmyDash(value = '', fallback = '-') {
+  const raw = String(value ?? '').trim();
+  if (!raw || raw === '-' || raw === '—') return fallback;
+  const iso = parseExternalDateToIso(value, { allowExcelSerial: true });
+  if (!iso) return raw;
+  const match = iso.match(/^(\d{4})-(\d{2})-(\d{2})$/);
   if (!match) return raw;
   return `${match[3]}-${match[2]}-${match[1]}`;
 }
@@ -1006,21 +1129,7 @@ export function buildInvitedCandidatesViewRows({ manualInvites = [], applicants 
 }
 
 export function normalizeIsoDateOnly(raw = '') {
-  if (!raw) return '';
-  if (raw instanceof Date && !Number.isNaN(raw.getTime())) {
-    return `${raw.getUTCFullYear()}-${String(raw.getUTCMonth() + 1).padStart(2, '0')}-${String(raw.getUTCDate()).padStart(2, '0')}`;
-  }
-  const str = String(raw).trim();
-  if (!str || str === '-' || str === '—') return '';
-  const isoMatch = str.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
-  if (isoMatch) {
-    return `${isoMatch[1]}-${isoMatch[2].padStart(2, '0')}-${isoMatch[3].padStart(2, '0')}`;
-  }
-  const dmyMatch = str.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
-  if (dmyMatch) {
-    return `${dmyMatch[3]}-${dmyMatch[2].padStart(2, '0')}-${dmyMatch[1].padStart(2, '0')}`;
-  }
-  return '';
+  return parseExternalDateToIso(raw, { allowExcelSerial: true }) || '';
 }
 
 export function isIsoDateInRange(isoDate = '', { startDate = '', endDate = '' } = {}) {
@@ -1228,8 +1337,8 @@ export function buildUnifiedTrackingRows({
     rows.push({
       id: `app:${a.id}`,
       name: a.full_name || '—',
-      position: a.position || '',
-      sub: `${a.position || '—'}${a.nik ? ` · ${a.nik}` : ''}`,
+      position: a.position || a.application_data?.posisi || '',
+      sub: '',
       inviteDate: linkedInv?.invite_date || String(a.created_at || '').slice(0, 10),
       inviteStatus: 'Responded',
       inviteSource: resolvedSource,
@@ -1302,7 +1411,7 @@ export function buildUnifiedTrackingRows({
       id: `stage1:${s.id}`,
       name: s.full_name || '—',
       position: s.position || '',
-      sub: `${s.position || '—'}${s.whatsapp ? ` · ${s.whatsapp}` : ''}`,
+      sub: '',
       inviteDate: String(s.created_at || '').slice(0, 10),
       inviteStatus: invStatus,
       inviteSource: leadSource || 'Lead Register',
@@ -1335,7 +1444,7 @@ export function buildUnifiedTrackingRows({
       id: `inv:${inv.id}`,
       name: inv.candidate_name || '—',
       position: inv.applied_position || '',
-      sub: `${inv.applied_position || '—'} · ${inv.source || '—'}`,
+      sub: '',
       inviteDate: inv.invite_date || String(inv.created_at || '').slice(0, 10),
       inviteStatus: isResponded ? 'Responded' : 'No Response',
       inviteSource: inv.source || '—',
@@ -1454,9 +1563,7 @@ export function buildRecruitmentConclusionSummary({
   const invitedRows = buildInvitedCandidatesViewRows({ manualInvites: invitedCandidates, applicants, stage1Leads, indexes: idx });
   for (const row of invitedRows) {
     if (hasDateFilter && !isIsoDateInRange(row.inviteDate, range)) continue;
-    const pos = String(row.appliedPosition || '').trim();
-    if (!pos || pos === '—') continue;
-    ensureBucket(pos).invitedCount += 1;
+    ensureBucket(row.appliedPosition).invitedCount += 1;
   }
 
   // 3. HR Test (DISC Completed + HR Pretest) & Interview / Accepted from applicants (including shared same-NIK continuity)
@@ -1466,7 +1573,6 @@ export function buildRecruitmentConclusionSummary({
   for (const app of (applicants || [])) {
     if (app.stage === 'stage1_pending') continue;
     const pos = String(app.position || app.application_data?.posisi || '').trim();
-    if (!pos) continue;
     const bucket = ensureBucket(pos);
     const candKey = `app:${app.id}`;
     const resolvedDisc = resolveSharedDiscForApplicant(app, applicants, idx);
@@ -1518,7 +1624,6 @@ export function buildRecruitmentConclusionSummary({
   for (const lead of (stage1Leads || [])) {
     if (matchedAppByStage1Id.has(lead.id)) continue;
     const pos = String(lead.position || '').trim();
-    if (!pos) continue;
     resolveLeadEffectiveRecommendation(lead, { vacancies, scoringConfig });
     const leadDate = normalizeIsoDateOnly(lead.created_at || '');
     if (hasDateFilter && !isIsoDateInRange(leadDate, range)) continue;
@@ -1535,7 +1640,6 @@ export function buildRecruitmentConclusionSummary({
     if (hasDateFilter && !isIsoDateInRange(intDate, range)) continue;
     const linkedLead = row.stage1_id ? leadById.get(row.stage1_id) : null;
     const rawPos = String(linkedLead?.position || row.applied_position || '').trim();
-    if (!rawPos) continue;
 
     const bucket = ensureBucket(rawPos);
     const candKey = row.applicant_id
@@ -1631,12 +1735,21 @@ export function buildConclusionSummaryFromTrackingRows({
   for (const r of (trackingRows || [])) {
     const subFirst = String(r?.sub || '').split('·')[0]?.trim() || '';
     const b = ensureBucket(r?.position || subFirst);
-    b.invitedCount += 1;
-    if (r?.hrTestLabel || r?.hrTestDone) b.hrTestCount += 1;
-    if (r?.hr1 || r?.hr2) b.hrInterviewCount += 1;
-    if (r?.user1 || r?.user2) b.userInterviewCount += 1;
-    if (r?.finalInt) b.finalInterviewCount += 1;
-    if (r?.decision === 'Accepted') b.acceptedCount += 1;
+    const inRange = d => !hasDateFilter || isIsoDateInRange(normalizeIsoDateOnly(d), range);
+    if (inRange(r?.inviteDate)) b.invitedCount += 1;
+    if ((r?.hrTestLabel || r?.hrTestDone) && inRange(r?.hrTestDate)) b.hrTestCount += 1;
+    if ((r?.hr1 || r?.hr2) && (!hasDateFilter || [r?.hr1?.date, r?.hr2?.date].some(d => d && isIsoDateInRange(normalizeIsoDateOnly(d), range)))) {
+      b.hrInterviewCount += 1;
+    }
+    if ((r?.user1 || r?.user2) && (!hasDateFilter || [r?.user1?.date, r?.user2?.date].some(d => d && isIsoDateInRange(normalizeIsoDateOnly(d), range)))) {
+      b.userInterviewCount += 1;
+    }
+    if (r?.finalInt && inRange(r?.finalInt?.date)) {
+      b.finalInterviewCount += 1;
+    }
+    if (r?.decision === 'Accepted' && (!hasDateFilter || [r?.finalInt?.date, r?.decisionDate, r?.joinDate].some(d => d && isIsoDateInRange(normalizeIsoDateOnly(d), range)))) {
+      b.acceptedCount += 1;
+    }
   }
 
   for (const scr of (cvScreenings || [])) {
@@ -1691,31 +1804,88 @@ export function findDefaultInterviewer(stage, employees = []) {
   };
 }
 
+export function resolveInterviewCandidateIdentity(item = {}) {
+  if (!item || typeof item !== 'object') return '';
+  if (item.applicant_id) return `applicant:${String(item.applicant_id).trim()}`;
+  if (item.stage1_id) return `stage1:${String(item.stage1_id).trim()}`;
+  const nik = String(item.candidate_nik || item.nik || '').replace(/\D/g, '');
+  if (nik) return `nik:${nik}`;
+  const name = normalizePersonName(item.candidate_name || item.full_name || '');
+  const phone = normalizePhone(item.candidate_whatsapp || item.whatsapp || item.telepon || '');
+  return name ? `name:${name}|${phone}` : '';
+}
+
+function normalizeAppliedPositionKey(pos = '') {
+  return String(pos || '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+export function doInterviewCandidatesMatch(a = {}, b = {}) {
+  if (!a || !b) return false;
+  if (a.applicant_id && b.applicant_id) {
+    return String(a.applicant_id).trim() === String(b.applicant_id).trim();
+  }
+  if (a.stage1_id && b.stage1_id) {
+    return String(a.stage1_id).trim() === String(b.stage1_id).trim();
+  }
+  const nikA = String(a.candidate_nik || a.nik || '').replace(/\D/g, '');
+  const nikB = String(b.candidate_nik || b.nik || '').replace(/\D/g, '');
+  if (nikA && nikB && nikA === nikB) return true;
+  const nameA = normalizePersonName(a.candidate_name || a.full_name || '');
+  const nameB = normalizePersonName(b.candidate_name || b.full_name || '');
+  if (!nameA || !nameB || nameA !== nameB) return false;
+  const phoneA = normalizePhone(a.candidate_whatsapp || a.whatsapp || a.telepon || '');
+  const phoneB = normalizePhone(b.candidate_whatsapp || b.whatsapp || b.telepon || '');
+  if (phoneA && phoneB) return phoneA === phoneB;
+  return true;
+}
+
+export function hasDuplicateInterviewForStage({
+  interviews = [],
+  stage = '',
+  candidate = null,
+  appliedPosition = '',
+  excludeId = null
+} = {}) {
+  const targetStage = String(stage || '').trim();
+  if (!targetStage || !candidate) return false;
+  const targetPos = normalizeAppliedPositionKey(appliedPosition ?? candidate?.applied_position ?? '');
+  return (interviews || []).some(row => {
+    if (!row) return false;
+    if (excludeId && row.id === excludeId) return false;
+    if (String(row.interview_stage || '').trim() !== targetStage) return false;
+    if (!doInterviewCandidatesMatch(row, candidate)) return false;
+    const rowPos = normalizeAppliedPositionKey(row.applied_position || '');
+    return rowPos === targetPos;
+  });
+}
+
+export function filterAvailableInterviewCandidates({
+  candidates = [],
+  interviews = [],
+  stages = [],
+  existing = null
+} = {}) {
+  const stageList = (Array.isArray(stages) ? stages : [stages])
+    .map(s => String(s || '').trim())
+    .filter(Boolean);
+  if (!stageList.length) return Array.isArray(candidates) ? candidates : [];
+  const existingKey = existing
+    ? (existing.source_type === 'stage1' ? `stage1:${existing.stage1_id}` : `applicant:${existing.applicant_id}`)
+    : '';
+  return (candidates || []).filter(cand => {
+    if (existingKey && cand.key === existingKey) return true;
+    return stageList.some(st => !hasDuplicateInterviewForStage({
+      interviews,
+      stage: st,
+      candidate: cand,
+      appliedPosition: cand.applied_position,
+      excludeId: existing?.id || null
+    }));
+  });
+}
+
 export function parseSpreadsheetDateToIso(raw) {
-  if (raw === null || raw === undefined) return null;
-  if (raw instanceof Date && !Number.isNaN(raw.getTime())) {
-    const y = raw.getUTCFullYear();
-    const m = String(raw.getUTCMonth() + 1).padStart(2, '0');
-    const d = String(raw.getUTCDate()).padStart(2, '0');
-    return `${y}-${m}-${d}`;
-  }
-  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 1000 && raw < 100000) {
-    // Excel serial date (epoch 1899-12-30)
-    const utcMs = Date.UTC(1899, 11, 30) + Math.floor(raw) * 86400000;
-    const dt = new Date(utcMs);
-    return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`;
-  }
-  const str = String(raw).trim();
-  if (!str || str === '-' || str === '—') return null;
-  const isoMatch = str.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:$|T|\s)/);
-  if (isoMatch) {
-    return `${isoMatch[1]}-${isoMatch[2].padStart(2, '0')}-${isoMatch[3].padStart(2, '0')}`;
-  }
-  const dmyMatch = str.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
-  if (dmyMatch) {
-    return `${dmyMatch[3]}-${dmyMatch[2].padStart(2, '0')}-${dmyMatch[1].padStart(2, '0')}`;
-  }
-  return null;
+  return parseExternalDateToIso(raw, { allowExcelSerial: true });
 }
 
 export function parseSpreadsheetTimestampToIso(raw) {
@@ -1732,6 +1902,28 @@ export function parseSpreadsheetTimestampToIso(raw) {
   if (/^\d{4}-\d{2}-\d{2}T/.test(str)) {
     const parsed = new Date(str);
     if (!Number.isNaN(parsed.getTime())) return parsed.toISOString();
+  }
+  const ymdDt = str.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+  if (ymdDt) {
+    const iso = buildValidatedIsoDate(ymdDt[1], ymdDt[2], ymdDt[3]);
+    if (iso) {
+      return `${iso}T${String(ymdDt[4]).padStart(2, '0')}:${String(ymdDt[5]).padStart(2, '0')}:${String(ymdDt[6] || '0').padStart(2, '0')}.000Z`;
+    }
+  }
+  const numDt = str.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*(AM|PM))?$/i);
+  if (numDt) {
+    const dateIso = parseExternalDateToIso(str, { allowExcelSerial: false });
+    if (dateIso) {
+      let hh = Number(numDt[4]);
+      const mm = Number(numDt[5]);
+      const ss = Number(numDt[6] || 0);
+      const ampm = String(numDt[7] || '').toUpperCase();
+      if (ampm === 'PM' && hh < 12) hh += 12;
+      if (ampm === 'AM' && hh === 12) hh = 0;
+      if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59 && ss >= 0 && ss <= 59) {
+        return `${dateIso}T${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}.000Z`;
+      }
+    }
   }
   const dateOnly = parseSpreadsheetDateToIso(str);
   return dateOnly ? `${dateOnly}T00:00:00.000Z` : null;
@@ -1975,7 +2167,15 @@ const LEAD_IMPORT_HEADER_MAP = {
   hp: 'whatsapp',
   recommendation: 'recommendation',
   rekomendasi: 'recommendation',
-  remarks: 'recommendation'
+  remarks: 'recommendation',
+  date: 'created_at',
+  tanggal: 'created_at',
+  tgl: 'created_at',
+  createdat: 'created_at',
+  applieddate: 'created_at',
+  tanggaldaftar: 'created_at',
+  tanggallamar: 'created_at',
+  tgllamar: 'created_at'
 };
 
 export function parseLeadImportRows(rawRows = []) {
@@ -2009,6 +2209,7 @@ export function parseLeadImportRows(rawRows = []) {
 
     const rec = normalizeLeadRecommendation(mapped.recommendation || 'Pending');
     const status = rec === 'Recommended' ? 'invited' : rec === 'Not Recommended' ? 'rejected' : 'reviewed';
+    const createdAtIso = parseSpreadsheetTimestampToIso(mapped.created_at);
 
     rows.push({
       full_name: fullName,
@@ -2016,7 +2217,8 @@ export function parseLeadImportRows(rawRows = []) {
       source: String(mapped.source ?? '').trim() || 'Jobstreet',
       whatsapp,
       recommendation: rec,
-      status
+      status,
+      ...(createdAtIso ? { created_at: createdAtIso } : {})
     });
   });
 
@@ -2546,8 +2748,6 @@ export function parseDiscImportRows(rawRows = []) {
 
 export function buildTrackingExportRows(rows = []) {
   return (rows || []).map((row, idx) => {
-    const subParts = String(row.sub || '').split('·').map(s => s.trim()).filter(Boolean);
-    const extractedNikOrPhone = row.nik || (subParts.length > 1 ? subParts[1] : '');
     const formSubmitted = row.formSubmittedDate
       ? formatDmyDash(row.formSubmittedDate)
       : (row.formSubmitted ? 'Submitted' : '-');
@@ -2561,7 +2761,6 @@ export function buildTrackingExportRows(rows = []) {
       No: idx + 1,
       'Candidate Name': row.name || row.fullName || '',
       Position: row.position || '',
-      'NIK / Phone': extractedNikOrPhone,
       Source: row.inviteSource || row.source || '',
       'Invite Status': row.inviteStatus || row.inviteNote || '',
       'Invite Date': (row.inviteDate || row.invitedAt) ? formatDmyDash(row.inviteDate || row.invitedAt) : '',

@@ -1,7 +1,28 @@
 export const $ = (selector, root=document) => root.querySelector(selector);
 export const $$ = (selector, root=document) => [...root.querySelectorAll(selector)];
 export const esc = (value='') => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-export const idDate = value => value ? new Date(value).toLocaleDateString('id-ID',{day:'2-digit',month:'short',year:'numeric'}) : '—';
+export function formatDmyDash(value = '', fallback = '-') {
+  if (value === null || value === undefined || value === '') return fallback;
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) return fallback;
+    const d = String(value.getUTCDate()).padStart(2, '0');
+    const m = String(value.getUTCMonth() + 1).padStart(2, '0');
+    const y = String(value.getUTCFullYear()).padStart(4, '0');
+    return `${d}-${m}-${y}`;
+  }
+  const raw = String(value).trim();
+  if (!raw || raw === '-' || raw === '—') return fallback;
+  const ms = parseSortableDateMs(raw);
+  if (ms !== null) {
+    const dt = new Date(ms);
+    const d = String(dt.getUTCDate()).padStart(2, '0');
+    const m = String(dt.getUTCMonth() + 1).padStart(2, '0');
+    const y = String(dt.getUTCFullYear()).padStart(4, '0');
+    return `${d}-${m}-${y}`;
+  }
+  return raw;
+}
+export const idDate = value => formatDmyDash(value, '—');
 export const ageFrom = value => {
   if (!value) return '';
   const d = new Date(`${value}T00:00:00`); if (Number.isNaN(d.getTime())) return '';
@@ -109,8 +130,8 @@ export async function savePortalSettingsBatch(supabase, entries) {
 
 const SORT_MONTHS = {
   jan: 0, januari: 0, january: 0,
-  feb: 1, februari: 1, february: 1,
-  mar: 2, maret: 2, march: 2,
+  feb: 1, peb: 1, februari: 1, february: 1, pebruari: 1,
+  mar: 2, mart: 2, maret: 2, march: 2,
   apr: 3, april: 3,
   mei: 4, may: 4,
   jun: 5, juni: 5, june: 5,
@@ -118,44 +139,92 @@ const SORT_MONTHS = {
   agu: 7, agt: 7, agustus: 7, aug: 7, august: 7,
   sep: 8, sept: 8, september: 8,
   okt: 9, oktober: 9, oct: 9, october: 9,
-  nov: 10, november: 10,
+  nov: 10, nop: 10, november: 10, nopember: 10,
   des: 11, desember: 11, dec: 11, december: 11
 };
 
+function validatedUtcMs(y, monthIndex0, d, hh = 0, mm = 0, ss = 0) {
+  if (y < 1900 || y > 2199 || monthIndex0 < 0 || monthIndex0 > 11 || d < 1 || d > 31) return null;
+  const ms = Date.UTC(y, monthIndex0, d, hh, mm, ss);
+  const dt = new Date(ms);
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== monthIndex0 || dt.getUTCDate() !== d) return null;
+  return ms;
+}
+
 export function parseSortableDateMs(value = '') {
-  const s = String(value ?? '').trim();
+  if (value === null || value === undefined) return null;
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? null : value.getTime();
+  }
+  if (typeof value === 'number' && Number.isFinite(value) && value > 1000 && value < 100000) {
+    return Date.UTC(1899, 11, 30) + Math.floor(value + 1e-6) * 86400000;
+  }
+  let s = String(value ?? '').trim();
   if (!s || s === '-' || s === '—') return null;
 
-  const iso = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T\s](\d{1,2}):(\d{2})(?::(\d{2}))?)?/);
+  s = s.replace(
+    /^(?:senin|selasa|rabu|kamis|jumat|jum'at|sabtu|minggu|mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)[,\s]+/i,
+    ''
+  ).trim();
+
+  const iso = s.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:[T\s](\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?$/i);
   if (iso) {
-    const y = Number(iso[1]);
-    const m = Number(iso[2]);
-    const d = Number(iso[3]);
-    if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
-      return Date.UTC(y, m - 1, d, Number(iso[4] || 0), Number(iso[5] || 0), Number(iso[6] || 0));
+    const ms = validatedUtcMs(Number(iso[1]), Number(iso[2]) - 1, Number(iso[3]), Number(iso[4] || 0), Number(iso[5] || 0), Number(iso[6] || 0));
+    if (ms !== null) {
+      if (iso[4] !== undefined && /(?:Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
+        const nativeMs = Date.parse(s);
+        if (Number.isFinite(nativeMs)) return nativeMs;
+      }
+      return ms;
     }
   }
 
-  const dmy = s.match(/^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{2,4})$/);
+  const dmy = s.match(/^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{2,4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*(AM|PM))?)?$/i);
   if (dmy) {
-    let day = Number(dmy[1]);
-    let month = Number(dmy[2]);
+    const p1 = Number(dmy[1]);
+    const p2 = Number(dmy[2]);
     let year = Number(dmy[3]);
-    if (year < 100) year += year >= 70 ? 1900 : 2000;
-    if (month > 12 && day <= 12) [day, month] = [month, day];
-    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
-      return Date.UTC(year, month - 1, day);
+    if (dmy[3].length === 2) year += year >= 70 ? 1900 : 2000;
+    const ampm = String(dmy[7] || '').toUpperCase();
+    let day = p1;
+    let month = p2;
+    if (ampm) {
+      if (p1 <= 12 && p2 <= 31) {
+        month = p1;
+        day = p2;
+      }
+    } else if (p2 > 12 && p1 <= 12) {
+      day = p2;
+      month = p1;
     }
+    let hh = Number(dmy[4] || 0);
+    if (ampm === 'PM' && hh < 12) hh += 12;
+    if (ampm === 'AM' && hh === 12) hh = 0;
+    const ms = validatedUtcMs(year, month - 1, day, hh, Number(dmy[5] || 0), Number(dmy[6] || 0));
+    if (ms !== null) return ms;
   }
 
-  const named = s.match(/^(\d{1,2})[\s\-]+([a-zA-Z]+)[\s\-,]+(\d{2,4})$/);
+  const named = s.match(/^(\d{1,2})[\s\-./,]+([a-zA-Z]+)[\s\-./,]+(\d{2,4})(?:\s|,|$)/);
   if (named) {
     const day = Number(named[1]);
     const month = SORT_MONTHS[named[2].toLowerCase()];
     let year = Number(named[3]);
-    if (year < 100) year += year >= 70 ? 1900 : 2000;
-    if (month !== undefined && day >= 1 && day <= 31) {
-      return Date.UTC(year, month, day);
+    if (named[3].length === 2) year += year >= 70 ? 1900 : 2000;
+    if (month !== undefined) {
+      const ms = validatedUtcMs(year, month, day);
+      if (ms !== null) return ms;
+    }
+  }
+
+  const mdyNamed = s.match(/^([a-zA-Z]+)[\s\-./]+(\d{1,2})[\s,]+(\d{2,4})(?:\s|,|$)/);
+  if (mdyNamed) {
+    const month = SORT_MONTHS[mdyNamed[1].toLowerCase()];
+    const day = Number(mdyNamed[2]);
+    let year = Number(mdyNamed[3]);
+    if (mdyNamed[3].length === 2) year += year >= 70 ? 1900 : 2000;
+    if (month !== undefined) {
+      const ms = validatedUtcMs(year, month, day);
+      if (ms !== null) return ms;
     }
   }
 

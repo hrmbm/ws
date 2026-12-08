@@ -9,7 +9,9 @@ import {
 import {
   normalizeCompanyEntity,
   isReholzCompanyEntity,
-  normalizeHomeBase
+  normalizeHomeBase,
+  parseExternalDateToIso,
+  formatDmyDash
 } from './workspace-logic.js';
 
 export {
@@ -43,28 +45,7 @@ export function excelSerialToIsoDate(serial) {
 }
 
 export function parseExcelOrTextDate(raw) {
-  if (raw === null || raw === undefined || raw === '') return null;
-  if (typeof raw === 'string' && /^#/.test(raw.trim())) return null; // Reject #REF!, #VALUE!, #N/A!
-  if (typeof raw === 'number') return excelSerialToIsoDate(raw);
-  const str = String(raw).trim();
-  if (!str || str === '-' || /^#(REF|VALUE|NAME|DIV|N\/A)/i.test(str)) return null;
-  if (/^\d{4}-\d{2}-\d{2}$/.test(str)) return str;
-  if (/^\d{4}-\d{2}-\d{2}[T ]/.test(str)) return str.slice(0, 10);
-  // dd-mm-yyyy or dd/mm/yyyy or dd/mm/yy
-  const dmy = str.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})$/);
-  if (dmy) {
-    let day = Number(dmy[1]);
-    let month = Number(dmy[2]);
-    let year = Number(dmy[3]);
-    if (year < 100) year += year >= 70 ? 1900 : 2000;
-    if (month > 12 && day <= 12) {
-      [day, month] = [month, day];
-    }
-    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
-      return `${year}-${pad2(month)}-${pad2(day)}`;
-    }
-  }
-  return null;
+  return parseExternalDateToIso(raw, { allowExcelSerial: true });
 }
 
 export function parseAttendanceDateTime(raw) {
@@ -433,12 +414,11 @@ export function shiftIsoDate(isoDate = '2026-11-06', deltaDays = 0) {
 
 const ID_DAY_SHORTS = ['Min', 'Sen', 'Sel', 'Rab', 'Kam', 'Jum', 'Sab'];
 const ID_DAY_FULL = ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'];
-const ID_MONTH_SHORTS = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
 
 function formatShortIdDate(isoDate) {
   const d = new Date(`${isoDate}T00:00:00Z`);
   const dow = d.getUTCDay();
-  return `${ID_DAY_FULL[dow]}, ${pad2(d.getUTCDate())} ${ID_MONTH_SHORTS[d.getUTCMonth()]} ${d.getUTCFullYear()}`;
+  return `${ID_DAY_FULL[dow]}, ${formatDmyDash(isoDate)}`;
 }
 
 export function getWeeklyMealPeriodWindow(anchorDateIso = '2026-11-06', settings = DEFAULT_OPS_SETTINGS) {

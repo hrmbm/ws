@@ -1,5 +1,6 @@
 // Pure Stationery & ATK Inventory, Material/Department Management, Batch Ledger, 4 ATK Reports & Purchase Plan Engine
 import { DEFAULT_CANONICAL_SLOCS, DEFAULT_OPS_SETTINGS, normalizeOpsSettings } from './ops-settings-logic.js';
+import { formatDmyDash, parseExternalDateToIso } from './workspace-logic.js';
 
 export function normText(v = '') {
   return String(v || '').trim().replace(/\s+/g, ' ').toUpperCase();
@@ -733,7 +734,7 @@ export function computeNextPurchasePlanWindow(purchasePeriod = '1w', referenceDa
       periodDays: 30,
       startDate,
       endDate,
-      dateRangeLabel: `${startDate} to ${endDate}`
+      dateRangeLabel: `${formatDmyDash(startDate)} s/d ${formatDmyDash(endDate)}`
     };
   }
 
@@ -750,7 +751,7 @@ export function computeNextPurchasePlanWindow(purchasePeriod = '1w', referenceDa
     periodDays,
     startDate,
     endDate,
-    dateRangeLabel: `${startDate} to ${endDate} (Sun - Sat)`
+    dateRangeLabel: `${formatDmyDash(startDate)} s/d ${formatDmyDash(endDate)} (Sun - Sat)`
   };
 }
 
@@ -1169,33 +1170,7 @@ function getCellCI(row, candidates = []) {
 }
 
 function parseImportDateValue(raw) {
-  if (raw === undefined || raw === null || raw === '') return '';
-  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 20000 && raw < 90000) {
-    const utcMs = Math.round((raw - 25569) * 86400 * 1000);
-    return new Date(utcMs).toISOString().slice(0, 10);
-  }
-  const s = String(raw).trim();
-  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
-  const slashMatch = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})$/);
-  if (slashMatch) {
-    let a = Number(slashMatch[1]);
-    let b = Number(slashMatch[2]);
-    let y = Number(slashMatch[3]);
-    if (y < 100) y += 2000;
-    // Assume DD/MM/YYYY unless month > 12 fallback
-    let day = a;
-    let month = b;
-    if (month > 12 && day <= 12) {
-      month = a;
-      day = b;
-    }
-    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
-      return `${String(y).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
-    }
-  }
-  const parsed = new Date(s);
-  if (!Number.isNaN(parsed.getTime())) return parsed.toISOString().slice(0, 10);
-  return '';
+  return parseExternalDateToIso(raw, { allowExcelSerial: true }) || '';
 }
 
 function parseImportTxType(raw) {

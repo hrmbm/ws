@@ -2962,3 +2962,23 @@ test('Report ATK and Purchase Plan Suggestion gate heavy plan computations on in
   );
 });
 
+test('Phase 15: Operational date parsers handle external text/serials and format display periods as dd-mm-yyyy', () => {
+  assert.equal(parseExcelOrTextDate('08-12-2026'), '2026-12-08');
+  assert.equal(parseExcelOrTextDate('8 Des 2026'), '2026-12-08');
+  assert.equal(parseExcelOrTextDate(46364), '2026-12-08');
+
+  const mealWin = getWeeklyMealPeriodWindow('2026-12-08');
+  assert.match(mealWin.label, /\d{2}-\d{2}-\d{4} s\/d .*\d{2}-\d{2}-\d{4}$/);
+
+  const drvWin = getDriverPeriodWindow('2026-12', 'P1');
+  assert.equal(drvWin.headerLabel, '01-12-2026 s/d 15-12-2026');
+
+  const planWin = computeNextPurchasePlanWindow('1w', '2026-12-08');
+  assert.match(planWin.dateRangeLabel, /^\d{2}-\d{2}-\d{4} s\/d \d{2}-\d{2}-\d{4} \(/);
+
+  const opsViewsText = fs.readFileSync('assets/js/ops-views.js', 'utf8');
+  assert.ok(opsViewsText.includes('formatDmyDash'));
+  assert.ok(opsViewsText.includes('function formatIndoLongDate'), 'Keep formatIndoLongDate test-slice anchor intact');
+});
+
+

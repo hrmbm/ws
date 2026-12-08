@@ -873,20 +873,46 @@ const WORKSPACE_SLICE_KEYS = {
   screenings: 'ws_v2_screenings'
 };
 
+const WORKSPACE_CACHE_SCHEMA_REV = '20261208-sync-v1';
+
 function computeListSignature(list, mode = 'default') {
   if (!Array.isArray(list) || !list.length) return '0';
-  const first = list[0];
-  const last = list[list.length - 1];
-  const stamp = item => `${item?.id || ''}:${item?.updated_at || item?.created_at || item?.screening_date || item?.invite_date || ''}`;
+  let h = 2166136261;
   if (mode === 'screenings') {
-    const sum = list.reduce((acc, row) => acc + Number(row?.screening_count || 0), 0);
-    return `${list.length}:${sum}:${stamp(first)}:${stamp(last)}`;
+    let sum = 0;
+    for (let i = 0; i < list.length; i += 1) {
+      const row = list[i];
+      const cnt = Number(row?.screening_count || 0);
+      sum += cnt;
+      const s = `${row?.id || i}:${row?.updated_at || row?.created_at || ''}:${row?.screening_date || ''}:${cnt}:${row?.source || ''}:${row?.position || ''}`;
+      for (let j = 0; j < s.length; j += 1) {
+        h ^= s.charCodeAt(j);
+        h = Math.imul(h, 16777619);
+      }
+    }
+    return `${list.length}:${sum}:${(h >>> 0).toString(36)}`;
   }
-  return `${list.length}:${stamp(first)}:${stamp(last)}`;
+  for (let i = 0; i < list.length; i += 1) {
+    const item = list[i];
+    const discCount = Array.isArray(item?.disc_submissions)
+      ? item.disc_submissions.length
+      : (item?.disc_submissions ? 1 : 0);
+    const discStamp = Array.isArray(item?.disc_submissions)
+      ? (item.disc_submissions[0]?.completed_at || item.disc_submissions[0]?.id || '')
+      : (item?.disc_submissions?.completed_at || item?.disc_submissions?.id || '');
+    const empCount = Array.isArray(item?.employees) ? item.employees.length : (item?.employees ? 1 : 0);
+    const s = `${item?.id || i}:${item?.updated_at || item?.created_at || ''}:${item?.stage || item?.status || ''}:${item?.position || item?.applied_position || ''}:${item?.recommendation || ''}:${item?.interview_stage || ''}:${item?.interview_date || ''}:${item?.decision || ''}:${item?.work_start_date || ''}:${item?.invite_date || ''}:${item?.join_date || ''}:${discCount}:${discStamp}:${empCount}`;
+    for (let j = 0; j < s.length; j += 1) {
+      h ^= s.charCodeAt(j);
+      h = Math.imul(h, 16777619);
+    }
+  }
+  return `${list.length}:${(h >>> 0).toString(36)}`;
 }
 
 function getSliceStateMap() {
   const metaValue = {
+    schemaRev: WORKSPACE_CACHE_SCHEMA_REV,
     dismissedInvitedKeys,
     interviewsTableMissing,
     invitedTableMissing,
@@ -895,6 +921,7 @@ function getSliceStateMap() {
     employeesExtendedMissing
   };
   const metaSig = [
+    WORKSPACE_CACHE_SCHEMA_REV,
     dismissedInvitedKeys.length,
     dismissedInvitedKeys[0] || '',
     interviewsTableMissing ? 1 : 0,
@@ -950,7 +977,7 @@ function invalidateDataCache() {
   lastSavedSliceSigs = {};
   bumpDataRevision();
   contractWorkspaceLoaded = false;
-  cacheDeleteMany([...Object.values(WORKSPACE_SLICE_KEYS), 'workspace_snapshot']).catch(() => {});
+  return cacheDeleteMany([...Object.values(WORKSPACE_SLICE_KEYS), 'workspace_snapshot']).catch(() => {});
 }
 
 function isMissingSchemaError(err) {
@@ -1245,26 +1272,43 @@ function bindSearch(selector, rerender, delay = 180) {
   input.addEventListener('input', run);
 }
 
+async function fetchAllPagedRows(buildPageQuery, pageSize = 1000, maxPages = 25) {
+  const allRows = [];
+  for (let page = 0; page < maxPages; page += 1) {
+    const from = page * pageSize;
+    const to = from + pageSize - 1;
+    const res = await buildPageQuery(from, to);
+    if (res.error) return res;
+    const batch = Array.isArray(res.data) ? res.data : [];
+    allRows.push(...batch);
+    if (batch.length < pageSize) {
+      return { data: allRows, error: null };
+    }
+  }
+  return { data: allRows, error: null };
+}
+
 async function fetchEmployeesSafe() {
   const fullV10Cols = 'id,applicant_id,employee_no,full_name,department,position,employment_status,join_date,contract_start_date,contract_end_date,address,ktp_nik,birth_place,birth_date,phone,education,gender,religion,home_base,company_entity,salary,salary_tier,notes,created_at,updated_at';
   const fullCols = 'id,applicant_id,employee_no,full_name,department,position,employment_status,join_date,contract_start_date,contract_end_date,address,ktp_nik,birth_place,birth_date,phone,education,gender,religion,home_base,company_entity,salary,notes,created_at,updated_at';
   employeesV8Missing = false;
   employeesSalaryTierMissing = false;
-  let res = await supabase.from('employees').select(fullV10Cols).order('created_at', { ascending: false }).limit(1000);
+  const runEmp = cols => fetchAllPagedRows((from, to) =>
+    supabase.from('employees').select(cols).order('created_at', { ascending: false }).order('id', { ascending: true }).range(from, to)
+  );
+  let res = await runEmp(fullV10Cols);
   if (res.error && isMissingSchemaError(res.error) && String(res.error.message || '').toLowerCase().includes('salary_tier')) {
     employeesSalaryTierMissing = true;
-    res = await supabase.from('employees').select(fullCols).order('created_at', { ascending: false }).limit(1000);
+    res = await runEmp(fullCols);
   }
   if (res.error && isMissingSchemaError(res.error)) {
     employeesV8Missing = true;
     employeesSalaryTierMissing = true;
     const legacyV3Cols = 'id,applicant_id,employee_no,full_name,department,position,employment_status,join_date,contract_start_date,contract_end_date,address,ktp_nik,birth_place,birth_date,phone,education,gender,religion,salary,notes,created_at,updated_at';
-    res = await supabase.from('employees').select(legacyV3Cols).order('created_at', { ascending: false }).limit(1000);
+    res = await runEmp(legacyV3Cols);
     if (res.error && isMissingSchemaError(res.error)) {
       employeesExtendedMissing = true;
-      res = await supabase.from('employees')
-        .select('id,applicant_id,employee_no,department,position,employment_status,join_date,notes,created_at,updated_at')
-        .order('created_at', { ascending: false }).limit(1000);
+      res = await runEmp('id,applicant_id,employee_no,department,position,employment_status,join_date,notes,created_at,updated_at');
     } else {
       employeesExtendedMissing = false;
     }
@@ -1278,19 +1322,20 @@ async function fetchEmployeesSafe() {
 async function fetchStage1Safe() {
   stage1HasSourceCol = true;
   stage1HasRecommendationCol = true;
-  let res = await supabase.from('candidate_stage1_applications')
-    .select('id,full_name,position,source,city,district,whatsapp,experience_details,cv_path,cv_filename,recommendation,recommendation_notes,status,created_at')
-    .order('created_at', { ascending: false }).limit(500);
+  const runStage1 = cols => fetchAllPagedRows((from, to) =>
+    supabase.from('candidate_stage1_applications')
+      .select(cols)
+      .order('created_at', { ascending: false })
+      .order('id', { ascending: true })
+      .range(from, to)
+  );
+  let res = await runStage1('id,full_name,position,source,city,district,whatsapp,experience_details,cv_path,cv_filename,recommendation,recommendation_notes,status,created_at');
   if (res.error && isMissingSchemaError(res.error)) {
     stage1HasSourceCol = false;
-    res = await supabase.from('candidate_stage1_applications')
-      .select('id,full_name,position,whatsapp,experience_details,cv_path,cv_filename,recommendation,recommendation_notes,status,created_at')
-      .order('created_at', { ascending: false }).limit(500);
+    res = await runStage1('id,full_name,position,whatsapp,experience_details,cv_path,cv_filename,recommendation,recommendation_notes,status,created_at');
     if (res.error && isMissingSchemaError(res.error)) {
       stage1HasRecommendationCol = false;
-      res = await supabase.from('candidate_stage1_applications')
-        .select('id,full_name,position,whatsapp,experience_details,cv_path,cv_filename,status,created_at')
-        .order('created_at', { ascending: false }).limit(500);
+      res = await runStage1('id,full_name,position,whatsapp,experience_details,cv_path,cv_filename,status,created_at');
     }
   }
   if (res.error) throw res.error;
@@ -1308,10 +1353,13 @@ async function fetchStage1Safe() {
 }
 
 async function fetchInterviewsSafe() {
-  const res = await supabase.from('candidate_interviews')
-    .select('*')
-    .order('updated_at', { ascending: false })
-    .limit(500);
+  const res = await fetchAllPagedRows((from, to) =>
+    supabase.from('candidate_interviews')
+      .select('*')
+      .order('updated_at', { ascending: false })
+      .order('id', { ascending: true })
+      .range(from, to)
+  );
   if (res.error) {
     if (isMissingSchemaError(res.error)) {
       interviewsTableMissing = true;
@@ -1324,11 +1372,14 @@ async function fetchInterviewsSafe() {
 }
 
 async function fetchInvitedSafe() {
-  const res = await supabase.from('invited_candidates')
-    .select('*')
-    .order('invite_date', { ascending: false })
-    .order('created_at', { ascending: false })
-    .limit(1000);
+  const res = await fetchAllPagedRows((from, to) =>
+    supabase.from('invited_candidates')
+      .select('*')
+      .order('invite_date', { ascending: false })
+      .order('created_at', { ascending: false })
+      .order('id', { ascending: true })
+      .range(from, to)
+  );
   if (res.error) {
     if (isMissingSchemaError(res.error)) {
       invitedTableMissing = true;
@@ -1341,10 +1392,13 @@ async function fetchInvitedSafe() {
 }
 
 async function fetchCvScreeningsSafe() {
-  const res = await supabase.from('cv_screenings')
-    .select('*')
-    .order('source', { ascending: true })
-    .limit(200);
+  const res = await fetchAllPagedRows((from, to) =>
+    supabase.from('cv_screenings')
+      .select('*')
+      .order('source', { ascending: true })
+      .order('id', { ascending: true })
+      .range(from, to)
+  );
   if (res.error) {
     if (isMissingSchemaError(res.error)) {
       cvScreeningsTableMissing = true;
@@ -1396,7 +1450,7 @@ function stripEmbeddedKtpPhoto(rows = []) {
 async function fetchApplicantsLean() {
   try {
     const { data, error } = await supabase.rpc('list_applicants_lean');
-    if (!error && Array.isArray(data)) {
+    if (!error && Array.isArray(data) && data.length < 1000) {
       return stripEmbeddedKtpPhoto(data);
     }
     if (error && !isMissingSchemaError(error) && !String(error.message || '').includes('list_applicants_lean')) {
@@ -1407,9 +1461,13 @@ async function fetchApplicantsLean() {
       throw err;
     }
   }
-  const candidateResult = await supabase.from('applicants')
-    .select('id,full_name,nik,position,stage,application_data,cv_path,ktp_path,created_at,disc_submissions(id,answers,completed_at),employees(id)')
-    .order('created_at', { ascending: false }).limit(1000);
+  const candidateResult = await fetchAllPagedRows((from, to) =>
+    supabase.from('applicants')
+      .select('id,full_name,nik,position,stage,application_data,cv_path,ktp_path,created_at,updated_at,disc_submissions(id,answers,completed_at),employees(id)')
+      .order('created_at', { ascending: false })
+      .order('id', { ascending: true })
+      .range(from, to)
+  );
   if (candidateResult.error) throw candidateResult.error;
   return stripEmbeddedKtpPhoto(candidateResult.data || []);
 }
@@ -1444,6 +1502,9 @@ async function loadCachedWorkspaceSnapshot() {
   const metaEntry = sliceEntries?.[WORKSPACE_SLICE_KEYS.meta];
   if (metaEntry?.value && sliceEntries[WORKSPACE_SLICE_KEYS.applicants]?.value) {
     const meta = metaEntry.value || {};
+    if (meta.schemaRev !== WORKSPACE_CACHE_SCHEMA_REV) {
+      return { hit: false, stale: true, savedAt: 0 };
+    }
     const snapshot = {
       applicants: sliceEntries[WORKSPACE_SLICE_KEYS.applicants]?.value || [],
       employees: sliceEntries[WORKSPACE_SLICE_KEYS.employees]?.value || [],
@@ -1682,7 +1743,7 @@ function applyDashboardOpsSummaryToDom(summary, attWarnIcon) {
     'staff-attendance',
     `${summary.staffCount || 0} active staff non-driver`,
     summary.staffPendingSelectedDate,
-    summary.staffPendingSelectedDate > 0 ? `${summary.staffPendingSelectedDate} pending (${summary.staffFocusDate})` : ''
+    summary.staffPendingSelectedDate > 0 ? `${summary.staffPendingSelectedDate} pending (${formatDmyDash(summary.staffFocusDate)})` : ''
   );
   patchCard(
     'drivers-command',
@@ -1786,7 +1847,7 @@ async function renderDashboard(opsCtx = null) {
       statLine: `${opsSummary.staffCount} active staff non-driver`,
       attentionCount: opsSummary.staffPendingSelectedDate,
       attentionNote: opsSummary.staffPendingSelectedDate > 0
-        ? `${opsSummary.staffPendingSelectedDate} pending (${opsSummary.staffFocusDate})`
+        ? `${opsSummary.staffPendingSelectedDate} pending (${formatDmyDash(opsSummary.staffFocusDate)})`
         : ''
     },
     {
@@ -1837,12 +1898,8 @@ async function renderDashboard(opsCtx = null) {
   const allowedSet = resolveAllowedViewsForProfile(currentAdminProfile, userMenuPermissions);
   const visibleModuleCards = moduleCards.filter(card => allowedSet.has(card.targetView));
 
-  const todayLabel = new Intl.DateTimeFormat('en-GB', {
-    weekday: 'long',
-    day: 'numeric',
-    month: 'short',
-    year: 'numeric'
-  }).format(new Date());
+  const todayWeekday = new Intl.DateTimeFormat('en-GB', { weekday: 'long' }).format(new Date());
+  const todayLabel = `${todayWeekday}, ${formatDmyDash(getLocalTodayIso())}`;
 
   const attWarnIcon = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>';
 
@@ -4227,12 +4284,14 @@ function interviewStageRowHtml(row, isFinal) {
       extra = `${esc(row.official_position || row.applied_position)}${deptPart} · NIK ${esc(row.assigned_nik)}${contractPart} · ${period}`;
     }
   }
-  const actionHtml = isFinal && dec === 'Accepted'
-    ? `<div class="row-actions">
-        <button type="button" class="icon-btn" data-interview-edit="${esc(row.id)}">Edit</button>
-        <button type="button" class="icon-btn pkwt-inline-btn" data-interview-pkwt="${esc(row.id)}">Print PKWT</button>
-      </div>`
-    : `<button type="button" class="icon-btn" data-interview-edit="${esc(row.id)}">Edit</button>`;
+  const actionButtons = [
+    `<button type="button" class="icon-btn" data-interview-edit="${esc(row.id)}">Edit</button>`
+  ];
+  if (isFinal && dec === 'Accepted') {
+    actionButtons.push(`<button type="button" class="icon-btn pkwt-inline-btn" data-interview-pkwt="${esc(row.id)}">Print PKWT</button>`);
+  }
+  actionButtons.push(`<button type="button" class="icon-btn danger" data-interview-delete="${esc(row.id)}">Delete</button>`);
+  const actionHtml = `<div class="row-actions">${actionButtons.join('')}</div>`;
   return `<tr>
     <td><b>${esc(row.candidate_name)}</b><small class="table-subline">${esc(row.applied_position || '-')}</small></td>
     <td style="white-space:nowrap" data-sort-value="${esc(dateRaw)}"><span class="interview-date-meta">${esc(dateLabel)}</span></td>
@@ -4305,14 +4364,16 @@ function renderInterviewView() {
       existing,
       candidates,
       employees,
+      interviews,
       currUmkAmount: getActiveUmkThreshold(),
       onPrintPkwt: (draftRow, cand) => {
         openPkwtForRecord(buildContractRecordFromInterview(draftRow, cand));
       },
-      onSave: async (payload, selectedCand) => {
-        const dec = normalizeInterviewDecision(payload.decision);
+      onSave: async (payloadOrEntries, selectedCand) => {
+        const entries = (Array.isArray(payloadOrEntries) ? payloadOrEntries : [payloadOrEntries]).filter(Boolean);
+        if (!entries.length) return;
         const nowIso = new Date().toISOString();
-        const buildFinalEmpPayload = () => {
+        const buildFinalEmpPayload = payload => {
           const app = selectedCand?.applicantRef || applicants.find(a => a.id === payload.applicant_id);
           const appData = app?.application_data || {};
           const genderRaw = appData.gender || '';
@@ -4343,140 +4404,175 @@ function renderInterviewView() {
           });
         };
 
+        const finalEntries = entries.filter(item => (item.interview_stage || stage) === 'Final Interview');
+        const hasFinalEntry = finalEntries.length > 0;
+        const savedStageLabels = [];
+
         if (isDemoMode) {
-          const demoRow = {
-            id: payload.id || `intv-demo-${Date.now()}`,
-            ...payload,
-            decision: dec,
-            updated_at: nowIso
-          };
-          const idx = interviews.findIndex(i => i.id === demoRow.id);
-          if (idx >= 0) interviews[idx] = demoRow;
-          else interviews.unshift(demoRow);
-          if (stage === 'Final Interview' && dec === 'Accepted') {
-            const empFields = buildFinalEmpPayload();
-            const nikKey = String(empFields.employee_no || '').trim().toUpperCase();
-            const existingEmpIdx = employees.findIndex(e =>
-              (payload.applicant_id && e.applicant_id === payload.applicant_id) ||
-              (nikKey && String(e.employee_no || '').trim().toUpperCase() === nikKey)
-            );
-            if (existingEmpIdx >= 0) {
-              employees[existingEmpIdx] = { ...employees[existingEmpIdx], ...empFields };
-            } else {
-              employees.unshift({ id: `emp-demo-${Date.now()}`, ...empFields });
-            }
-            if (payload.applicant_id) {
+          for (let i = 0; i < entries.length; i += 1) {
+            const payload = entries[i];
+            const rowStage = payload.interview_stage || stage;
+            const dec = normalizeInterviewDecision(payload.decision);
+            const demoRow = {
+              id: payload.id || `intv-demo-${Date.now()}-${i}`,
+              ...payload,
+              interview_stage: rowStage,
+              decision: dec,
+              updated_at: nowIso
+            };
+            const idx = interviews.findIndex(item => item.id === demoRow.id);
+            if (idx >= 0) interviews[idx] = demoRow;
+            else interviews.unshift(demoRow);
+            savedStageLabels.push(INTERVIEW_STAGE_LABELS[rowStage] || rowStage);
+
+            if (rowStage === 'Final Interview' && dec === 'Accepted') {
+              const empFields = buildFinalEmpPayload(payload);
+              const nikKey = String(empFields.employee_no || '').trim().toUpperCase();
+              const existingEmpIdx = employees.findIndex(e =>
+                (payload.applicant_id && e.applicant_id === payload.applicant_id) ||
+                (nikKey && String(e.employee_no || '').trim().toUpperCase() === nikKey)
+              );
+              if (existingEmpIdx >= 0) {
+                employees[existingEmpIdx] = { ...employees[existingEmpIdx], ...empFields };
+              } else {
+                employees.unshift({ id: `emp-demo-${Date.now()}-${i}`, ...empFields });
+              }
+              if (payload.applicant_id) {
+                const appIdx = applicants.findIndex(a => a.id === payload.applicant_id);
+                if (appIdx >= 0) applicants[appIdx] = { ...applicants[appIdx], stage: 'hired' };
+              }
+            } else if (rowStage === 'Final Interview' && payload.applicant_id) {
+              const nextAppStage = dec === 'Rejected'
+                ? 'rejected'
+                : dec === 'Sent to OS'
+                  ? 'os_sent'
+                  : 'stage4_pending';
               const appIdx = applicants.findIndex(a => a.id === payload.applicant_id);
-              if (appIdx >= 0) applicants[appIdx] = { ...applicants[appIdx], stage: 'hired' };
+              if (appIdx >= 0) applicants[appIdx] = { ...applicants[appIdx], stage: nextAppStage };
             }
-            bumpDataRevision();
-            say(`${payload.candidate_name} accepted & added to Employee Directory.`);
+          }
+          bumpDataRevision();
+          const acceptedFinal = finalEntries.find(item => normalizeInterviewDecision(item.decision) === 'Accepted');
+          if (acceptedFinal) {
+            say(`${acceptedFinal.candidate_name} accepted & added to Employee Directory.`);
           } else {
-            bumpDataRevision();
-            say(`Saved ${INTERVIEW_STAGE_LABELS[stage]} record.`);
+            say(entries.length > 1
+              ? `Saved ${entries.length} interview records (${savedStageLabels.join(', ')}).`
+              : `Saved ${savedStageLabels[0]} record.`);
           }
           renderInterviewView();
           return;
         }
+
         if (interviewsTableMissing) {
           throw new Error('Please run database/migrations/20261121_hrga_workspace_v3.sql in Supabase SQL Editor first.');
         }
-        const recordPayload = {
-          source_type: payload.source_type,
-          applicant_id: payload.applicant_id,
-          stage1_id: payload.stage1_id,
-          candidate_name: payload.candidate_name,
-          candidate_nik: payload.candidate_nik,
-          candidate_whatsapp: payload.candidate_whatsapp,
-          applied_position: payload.applied_position,
-          interview_stage: payload.interview_stage,
-          ...(interviewDateColMissing ? {} : { interview_date: payload.interview_date }),
-          pic_employee_id: payload.pic_employee_id || null,
-          pic_nik: payload.pic_nik,
-          pic_name: payload.pic_name,
-          notes: payload.notes,
-          decision: dec,
-          rejection_reason_category: payload.rejection_reason_category,
-          rejection_reason_detail: payload.rejection_reason_detail,
-          work_start_date: payload.work_start_date,
-          salary: payload.salary,
-          ...(interviewSalaryTierColMissing ? {} : { salary_tier: payload.salary_tier || 'umk_or_above' }),
-          contract_duration_months: payload.contract_duration_months,
-          contract_start_date: payload.contract_start_date,
-          contract_end_date: payload.contract_end_date,
-          official_position: payload.official_position,
-          ...(interviewOfficialDeptColMissing ? {} : { official_department: payload.official_department || '' }),
-          assigned_nik: payload.assigned_nik,
-          ...(interviewContractNoColMissing ? {} : { contract_number: payload.contract_number || '' }),
-          updated_at: nowIso
-        };
 
-        const persistRecord = async body => {
-          if (payload.id) {
-            return supabase.from('candidate_interviews').update(body).eq('id', payload.id);
+        let toastMessage = '';
+        const orderedEntries = [
+          ...entries.filter(item => (item.interview_stage || stage) !== 'Final Interview'),
+          ...finalEntries
+        ];
+
+        for (const payload of orderedEntries) {
+          const rowStage = payload.interview_stage || stage;
+          const dec = normalizeInterviewDecision(payload.decision);
+          const recordPayload = {
+            source_type: payload.source_type,
+            applicant_id: payload.applicant_id,
+            stage1_id: payload.stage1_id,
+            candidate_name: payload.candidate_name,
+            candidate_nik: payload.candidate_nik,
+            candidate_whatsapp: payload.candidate_whatsapp,
+            applied_position: payload.applied_position,
+            interview_stage: rowStage,
+            ...(interviewDateColMissing ? {} : { interview_date: payload.interview_date }),
+            pic_employee_id: payload.pic_employee_id || null,
+            pic_nik: payload.pic_nik,
+            pic_name: payload.pic_name,
+            notes: payload.notes,
+            decision: dec,
+            rejection_reason_category: payload.rejection_reason_category,
+            rejection_reason_detail: payload.rejection_reason_detail,
+            work_start_date: payload.work_start_date,
+            salary: payload.salary,
+            ...(interviewSalaryTierColMissing ? {} : { salary_tier: payload.salary_tier || 'umk_or_above' }),
+            contract_duration_months: payload.contract_duration_months,
+            contract_start_date: payload.contract_start_date,
+            contract_end_date: payload.contract_end_date,
+            official_position: payload.official_position,
+            ...(interviewOfficialDeptColMissing ? {} : { official_department: payload.official_department || '' }),
+            assigned_nik: payload.assigned_nik,
+            ...(interviewContractNoColMissing ? {} : { contract_number: payload.contract_number || '' }),
+            updated_at: nowIso
+          };
+
+          const persistRecord = async body => {
+            if (payload.id) {
+              return supabase.from('candidate_interviews').update(body).eq('id', payload.id);
+            }
+            return supabase.from('candidate_interviews').insert({ ...body, created_by: currentUserId });
+          };
+
+          let { error } = await persistRecord(recordPayload);
+          if (error && isMissingSchemaError(error)) {
+            const msg = String(error.message || '').toLowerCase();
+            if (msg.includes('interview_date')) interviewDateColMissing = true;
+            if (msg.includes('contract_number')) interviewContractNoColMissing = true;
+            if (msg.includes('official_department')) interviewOfficialDeptColMissing = true;
+            if (msg.includes('salary_tier')) interviewSalaryTierColMissing = true;
+            const fallbackBody = { ...recordPayload };
+            if (interviewDateColMissing) delete fallbackBody.interview_date;
+            if (interviewContractNoColMissing) delete fallbackBody.contract_number;
+            if (interviewOfficialDeptColMissing) delete fallbackBody.official_department;
+            if (interviewSalaryTierColMissing) delete fallbackBody.salary_tier;
+            ({ error } = await persistRecord(fallbackBody));
           }
-          return supabase.from('candidate_interviews').insert({ ...body, created_by: currentUserId });
-        };
+          if (error) throw error;
+          savedStageLabels.push(INTERVIEW_STAGE_LABELS[rowStage] || rowStage);
 
-        let { error } = await persistRecord(recordPayload);
-        if (error && isMissingSchemaError(error)) {
-          const msg = String(error.message || '').toLowerCase();
-          if (msg.includes('interview_date')) interviewDateColMissing = true;
-          if (msg.includes('contract_number')) interviewContractNoColMissing = true;
-          if (msg.includes('official_department')) interviewOfficialDeptColMissing = true;
-          if (msg.includes('salary_tier')) interviewSalaryTierColMissing = true;
-          const fallbackBody = { ...recordPayload };
-          if (interviewDateColMissing) delete fallbackBody.interview_date;
-          if (interviewContractNoColMissing) delete fallbackBody.contract_number;
-          if (interviewOfficialDeptColMissing) delete fallbackBody.official_department;
-          if (interviewSalaryTierColMissing) delete fallbackBody.salary_tier;
-          ({ error } = await persistRecord(fallbackBody));
-        }
-        if (error) throw error;
-
-        if (stage === 'Final Interview') {
-          if (dec === 'Accepted') {
-            const empPayload = buildFinalEmpPayload();
-            if (employeesSalaryTierMissing) delete empPayload.salary_tier;
-            let { error: empErr } = await supabase.from('employees')
-              .upsert(empPayload, { onConflict: 'employee_no' });
-            if (empErr && isMissingSchemaError(empErr) && String(empErr.message || '').toLowerCase().includes('salary_tier')) {
-              employeesSalaryTierMissing = true;
-              delete empPayload.salary_tier;
-              ({ error: empErr } = await supabase.from('employees').upsert(empPayload, { onConflict: 'employee_no' }));
-            }
-            if (empErr) throw empErr;
-            if (payload.applicant_id) {
+          if (rowStage === 'Final Interview') {
+            if (dec === 'Accepted') {
+              const empPayload = buildFinalEmpPayload(payload);
+              if (employeesSalaryTierMissing) delete empPayload.salary_tier;
+              let { error: empErr } = await supabase.from('employees')
+                .upsert(empPayload, { onConflict: 'employee_no' });
+              if (empErr && isMissingSchemaError(empErr) && String(empErr.message || '').toLowerCase().includes('salary_tier')) {
+                employeesSalaryTierMissing = true;
+                delete empPayload.salary_tier;
+                ({ error: empErr } = await supabase.from('employees').upsert(empPayload, { onConflict: 'employee_no' }));
+              }
+              if (empErr) throw empErr;
+              if (payload.applicant_id) {
+                await supabase.from('applicants')
+                  .update({ stage: 'hired', updated_at: nowIso })
+                  .eq('id', payload.applicant_id);
+              }
+              toastMessage = `${payload.candidate_name} accepted & added to Employee Directory.`;
+            } else if (dec === 'Rejected' && payload.applicant_id) {
               await supabase.from('applicants')
-                .update({ stage: 'hired', updated_at: nowIso })
+                .update({ stage: 'rejected', updated_at: nowIso })
                 .eq('id', payload.applicant_id);
-            }
-            say(`${payload.candidate_name} accepted & added to Employee Directory.`);
-          } else if (dec === 'Rejected' && payload.applicant_id) {
-            await supabase.from('applicants')
-              .update({ stage: 'rejected', updated_at: nowIso })
-              .eq('id', payload.applicant_id);
-            say(`Final Interview decision (${payload.candidate_name}: Rejected) saved.`);
-          } else if (dec === 'Holded' && payload.applicant_id) {
-            await supabase.from('applicants')
-              .update({ stage: 'stage4_pending', updated_at: nowIso })
-              .eq('id', payload.applicant_id);
-            say(`Final Interview decision (${payload.candidate_name}: Holded) saved.`);
-          } else if (dec === 'Sent to OS' && payload.applicant_id) {
-            const { error: osErr } = await supabase.from('applicants')
-              .update({ stage: 'os_sent', updated_at: nowIso })
-              .eq('id', payload.applicant_id);
-            if (osErr) {
+              toastMessage = `Final Interview decision (${payload.candidate_name}: Rejected) saved.`;
+            } else if (dec === 'Holded' && payload.applicant_id) {
               await supabase.from('applicants')
                 .update({ stage: 'stage4_pending', updated_at: nowIso })
                 .eq('id', payload.applicant_id);
+              toastMessage = `Final Interview decision (${payload.candidate_name}: Holded) saved.`;
+            } else if (dec === 'Sent to OS' && payload.applicant_id) {
+              const { error: osErr } = await supabase.from('applicants')
+                .update({ stage: 'os_sent', updated_at: nowIso })
+                .eq('id', payload.applicant_id);
+              if (osErr) {
+                await supabase.from('applicants')
+                  .update({ stage: 'stage4_pending', updated_at: nowIso })
+                  .eq('id', payload.applicant_id);
+              }
+              toastMessage = `${payload.candidate_name} marked as Sent to OS.`;
+            } else {
+              toastMessage = 'Final Interview result saved.';
             }
-            say(`${payload.candidate_name} marked as Sent to OS.`);
-          } else {
-            say('Final Interview result saved.');
-          }
-        } else {
-          if (payload.applicant_id) {
+          } else if (payload.applicant_id && !hasFinalEntry) {
             const app = applicants.find(a => a.id === payload.applicant_id);
             if (app && ['application_submitted', 'disc_completed'].includes(app.stage)) {
               await supabase.from('applicants')
@@ -4484,11 +4580,14 @@ function renderInterviewView() {
                 .eq('id', payload.applicant_id);
             }
           }
-          say(`Saved ${INTERVIEW_STAGE_LABELS[stage]} record.`);
         }
 
+        say(toastMessage || (entries.length > 1
+          ? `Saved ${entries.length} interview records (${savedStageLabels.join(', ')}).`
+          : `Saved ${savedStageLabels[0]} record.`));
+
         await refreshWorkspaceSlices(
-          stage === 'Final Interview'
+          hasFinalEntry
             ? ['interviews', 'employees', 'applicants']
             : ['interviews', 'applicants']
         );
@@ -4533,7 +4632,7 @@ function renderInterviewView() {
     host.querySelector('[data-interview-add]')?.addEventListener('click', ev => {
       openForStage(ev.currentTarget.dataset.interviewAdd, null);
     });
-    $('#interview-rows')?.addEventListener('click', event => {
+    $('#interview-rows')?.addEventListener('click', async event => {
       const editBtn = event.target.closest('[data-interview-edit]');
       if (editBtn) {
         const existing = interviews.find(item => item.id === editBtn.dataset.interviewEdit);
@@ -4544,6 +4643,35 @@ function renderInterviewView() {
       if (pkwtBtn) {
         const existing = interviews.find(item => item.id === pkwtBtn.dataset.interviewPkwt);
         if (existing) openPkwtForRecord(buildContractRecordFromInterview(existing));
+        return;
+      }
+      const delBtn = event.target.closest('[data-interview-delete]');
+      if (delBtn) {
+        const targetRow = interviews.find(item => item.id === delBtn.dataset.interviewDelete);
+        if (!targetRow) return;
+        const { openConfirmDialog } = await loadAdminModalsModule();
+        const stageLabel = INTERVIEW_STAGE_LABELS[targetRow.interview_stage] || targetRow.interview_stage || 'Interview';
+        const confirmed = await openConfirmDialog({
+          title: `Hapus ${stageLabel}`,
+          message: `Hapus data ${targetRow.candidate_name || 'kandidat'} (${targetRow.applied_position || 'Unspecified'}) dari ${stageLabel}? Kandidat akan kembali tersedia di dropdown tahap ini.`,
+          confirmLabel: 'Hapus',
+          danger: true
+        });
+        if (!confirmed) return;
+        try {
+          if (isDemoMode || !supabase) {
+            interviews = interviews.filter(item => item.id !== targetRow.id);
+            bumpDataRevision();
+          } else {
+            const { error } = await supabase.from('candidate_interviews').delete().eq('id', targetRow.id);
+            if (error) throw error;
+            await refreshWorkspaceSlices(['interviews', 'applicants']);
+          }
+          renderInterviewView();
+          say(`${targetRow.candidate_name || 'Candidate'} removed from ${stageLabel}.`);
+        } catch (err) {
+          say(err?.message || 'Failed to delete interview record.', true);
+        }
       }
     });
 
@@ -4608,7 +4736,7 @@ function trackingStageCellHtml(cell) {
 
 function getTrackingRowSearch(r) {
   if (r._search !== undefined) return r._search;
-  r._search = `${r.name} ${r.position} ${r.sub} ${r.inviteSource} ${r.inviteStatus} ${r.hrTestLabel || ''} ${r.hrPretestLabel || ''} ${r.decision} ${r.rejectionReason}`.toLowerCase();
+  r._search = `${r.name} ${r.position} ${r.inviteSource} ${r.inviteStatus} ${r.hrTestLabel || ''} ${r.hrPretestLabel || ''} ${r.decision} ${r.rejectionReason}`.toLowerCase();
   return r._search;
 }
 
@@ -4616,7 +4744,8 @@ function trackingRowHtml(r) {
   const hrTestLabel = r.hrTestLabel || (r.hrTestDone ? 'DISC Completed' : '');
   const hrTestTone = r.hrTestTone || (r.hrTestDone ? 'green' : 'gray');
   return `<tr data-tracking-id="${esc(r.id)}">
-    <td><b>${esc(r.name)}</b><small class="table-subline">${esc(r.sub)}</small></td>
+    <td><b>${esc(r.name)}</b></td>
+    <td>${esc(r.position || '-')}</td>
     <td>${esc(r.inviteSource || '-')}</td>
     <td data-sort-value="${esc(r.inviteDate || '')}"><div class="tracking-stage-cell">
       <span class="status-pill ${r.inviteStatus === 'Responded' ? 'green' : r.inviteStatus === 'Lead Register' ? 'blue' : 'gray'}">${esc(r.inviteStatus)}</span>
@@ -4674,7 +4803,7 @@ function renderTrackingView() {
       <div class="table-wrap recruitment-data-scroll">
         <table class="data-table" id="tracking-table">
           <thead><tr>
-            <th>NAME</th><th>SOURCE</th><th>INVITE</th><th>FORM SUBMITTED</th><th>HR TEST</th>
+            <th>NAME</th><th>POSITION</th><th>SOURCE</th><th>INVITE</th><th>FORM SUBMITTED</th><th>HR TEST</th>
             <th>HR INTERVIEW 1</th><th>HR INTERVIEW 2</th><th>USER INTERVIEW 1</th><th>USER INTERVIEW 2</th>
             <th>FINAL INTERVIEW</th><th>DECISION</th><th>DECISION DATE</th><th>JOIN DATE</th>
           </tr></thead>
@@ -4704,7 +4833,7 @@ function renderTrackingView() {
     renderChunkedRows($('#tracking-rows'), paged.items, trackingRowHtml, {
       initialCount: 20,
       chunkSize: 30,
-      emptyHtml: emptyRow(13, (trackingDateRange.startDate || trackingDateRange.endDate)
+      emptyHtml: emptyRow(14, (trackingDateRange.startDate || trackingDateRange.endDate)
         ? 'No candidate tracking records in this period'
         : 'No candidate tracking records yet')
     });
@@ -4795,8 +4924,8 @@ function renderTrackingView() {
         summaryRowsData.length ? summaryRowsData : [{ No: '', Position: 'No summary rows' }]
       );
       trackingSheet['!cols'] = [
-        { wch: 6 }, { wch: 24 }, { wch: 20 }, { wch: 18 }, { wch: 15 }, { wch: 14 }, { wch: 14 },
-        { wch: 15 }, { wch: 22 }, { wch: 22 }, { wch: 22 }, { wch: 22 }, { wch: 22 },
+        { wch: 6 }, { wch: 24 }, { wch: 20 }, { wch: 15 }, { wch: 14 }, { wch: 14 },
+        { wch: 15 }, { wch: 24 }, { wch: 22 }, { wch: 22 }, { wch: 22 }, { wch: 22 },
         { wch: 22 }, { wch: 16 }, { wch: 24 }, { wch: 14 }, { wch: 14 }
       ];
       summarySheet['!cols'] = [
@@ -6922,13 +7051,14 @@ async function renderSystemImport(opsCtx = null) {
             created_at: r.created_at || nowIso
           }));
           applicants = [...newRows, ...applicants];
+          bumpDataRevision();
         } else {
           for (let i = 0; i < toInsert.length; i += 100) {
             const batch = toInsert.slice(i, i + 100);
             const { error } = await supabase.from('applicants').insert(batch);
             if (error) throw error;
           }
-          invalidateDataCache();
+          await invalidateDataCache();
           await fetchAndCacheFreshSnapshot();
         }
       }
@@ -6996,13 +7126,14 @@ async function renderSystemImport(opsCtx = null) {
           created_at: nowIso
         }));
         stage1Leads = [...newRows, ...stage1Leads];
+        bumpDataRevision();
       } else {
         for (let i = 0; i < parsedLeads.length; i += 100) {
           const batch = parsedLeads.slice(i, i + 100);
           const { error } = await supabase.from('candidate_stage1_applications').insert(batch);
           if (error) throw error;
         }
-        invalidateDataCache();
+        await invalidateDataCache();
         await fetchAndCacheFreshSnapshot();
       }
       const importedCount = parsedLeads.length;
@@ -7101,6 +7232,7 @@ async function renderSystemImport(opsCtx = null) {
             }]
           };
         });
+        bumpDataRevision();
       } else {
         const upsertRows = matchedPairs.map(({ row, app }) => ({
           applicant_id: app.id,
@@ -7121,7 +7253,7 @@ async function renderSystemImport(opsCtx = null) {
             .update({ stage: 'disc_completed', updated_at: nowIso })
             .in('id', promoteIds);
         }
-        invalidateDataCache();
+        await invalidateDataCache();
         await fetchAndCacheFreshSnapshot();
       }
 
@@ -7274,14 +7406,14 @@ async function renderSystemImport(opsCtx = null) {
       const totalInQty = inRows.reduce((s, r) => s + r.qty, 0);
       const totalOutQty = outRows.reduce((s, r) => s + r.qty, 0);
       const uniqueItems = new Set(rows.map(r => r.item_name));
-      const minDate = rows[0]?.tx_date || '-';
-      const maxDate = rows[rows.length - 1]?.tx_date || '-';
+      const minDate = formatDmyDash(rows[0]?.tx_date, '-');
+      const maxDate = formatDmyDash(rows[rows.length - 1]?.tx_date, '-');
 
       atkMvPreview.classList.remove('hidden');
       atkMvPreview.innerHTML = `
         <b>${rows.length} transaksi siap diimport</b> (${uniqueItems.size} jenis item · ${esc(minDate)} s/d ${esc(maxDate)})
         <div style="margin-top:4px;font-size:12px">Masuk: <b>${inRows.length}</b> trx (${totalInQty} qty) · Keluar: <b>${outRows.length}</b> trx (${totalOutQty} qty)</div>
-        <div style="margin-top:6px;max-height:140px;overflow:auto">${rows.slice(0, 8).map(r => `<div>• ${esc(r.tx_date)} · <b>${r.tx_type === 'IN' ? 'Masuk' : 'Keluar'}</b> · ${esc(r.department)} · <b>${esc(r.item_name)}</b> (${r.qty} ${esc(r.unit || '')})</div>`).join('')}${rows.length > 8 ? `<div>… dan ${rows.length - 8} transaksi lainnya</div>` : ''}</div>`;
+        <div style="margin-top:6px;max-height:140px;overflow:auto">${rows.slice(0, 8).map(r => `<div>• ${esc(formatDmyDash(r.tx_date))} · <b>${r.tx_type === 'IN' ? 'Masuk' : 'Keluar'}</b> · ${esc(r.department)} · <b>${esc(r.item_name)}</b> (${r.qty} ${esc(r.unit || '')})</div>`).join('')}${rows.length > 8 ? `<div>… dan ${rows.length - 8} transaksi lainnya</div>` : ''}</div>`;
     } catch (err) {
       atkMvError.textContent = formatAppError(err, 'Gagal membaca file Stock Movement ATK.');
     }
@@ -7474,7 +7606,7 @@ async function renderSystemImport(opsCtx = null) {
       rawDsRows = raw;
       dsSubmit.disabled = false;
       dsPreview.classList.remove('hidden');
-      dsPreview.innerHTML = `<b>${schedules.length} jadwal driver siap diimport</b><div style="margin-top:6px;max-height:140px;overflow:auto">${schedules.slice(0, 8).map(s => `<div>• ${esc(s.work_date)} · <b>${esc(s.driver_name)}</b> (${esc(s.section)}) · ${(s.activities || []).length} kegiatan</div>`).join('')}${schedules.length > 8 ? `<div>… dan ${schedules.length - 8} jadwal lainnya</div>` : ''}</div>`;
+      dsPreview.innerHTML = `<b>${schedules.length} jadwal driver siap diimport</b><div style="margin-top:6px;max-height:140px;overflow:auto">${schedules.slice(0, 8).map(s => `<div>• ${esc(formatDmyDash(s.work_date))} · <b>${esc(s.driver_name)}</b> (${esc(s.section)}) · ${(s.activities || []).length} kegiatan</div>`).join('')}${schedules.length > 8 ? `<div>… dan ${schedules.length - 8} jadwal lainnya</div>` : ''}</div>`;
     } catch (err) {
       dsError.textContent = formatAppError(err, 'Gagal membaca file jadwal driver.');
     }

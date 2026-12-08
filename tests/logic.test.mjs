@@ -2914,6 +2914,259 @@ test('HR Pretest (Below Min / Qualified) and DISC Completed connect into Trackin
   assert.ok(adminJs.includes('buildConclusionSummaryFromTrackingRows'));
 });
 
+test('Phase 15: Global dd-mm-yyyy formatting & external date recognition across importers and HRMS sync', async () => {
+  const {
+    parseExternalDateToIso,
+    formatDmyDash,
+    parseLeadImportRows
+  } = await import('../assets/js/workspace-logic.js');
+  const { idDate, parseSortableDateMs } = await import('../assets/js/common.js');
+  const { normalizeHrmsValue } = await import('../assets/js/hrms-sync-logic.js');
+
+  assert.equal(parseExternalDateToIso('2026-12-08'), '2026-12-08');
+  assert.equal(parseExternalDateToIso('08-12-2026'), '2026-12-08');
+  assert.equal(parseExternalDateToIso('8/12/26'), '2026-12-08');
+  assert.equal(parseExternalDateToIso('08.12.2026'), '2026-12-08');
+  assert.equal(parseExternalDateToIso('12/25/2026 09:30 AM'), '2026-12-25');
+  assert.equal(parseExternalDateToIso(46364), '2026-12-08');
+  assert.equal(parseExternalDateToIso(new Date(Date.UTC(2026, 11, 8))), '2026-12-08');
+  assert.equal(parseExternalDateToIso('8 Des 2026'), '2026-12-08');
+  assert.equal(parseExternalDateToIso('08 December 2026'), '2026-12-08');
+  assert.equal(parseExternalDateToIso('31-02-2026'), null);
+
+  assert.equal(formatDmyDash('2026-12-08'), '08-12-2026');
+  assert.equal(formatDmyDash('25/12/2026'), '25-12-2026');
+  assert.equal(formatDmyDash('', '-'), '-');
+
+  assert.equal(idDate('2026-12-08T10:15:00Z'), '08-12-2026');
+  assert.equal(idDate('2026-03-05'), '05-03-2026');
+  assert.equal(
+    parseSortableDateMs('08-12-2026'),
+    Date.UTC(2026, 11, 8)
+  );
+
+  const leadParsed = parseLeadImportRows([
+    {
+      'Full Name': 'Lead Tanggal Eksternal',
+      'Position': 'CNC',
+      'WhatsApp': '081234567890',
+      'Tanggal Lamar': '08/12/2026'
+    }
+  ]);
+  assert.equal(leadParsed.errors.length, 0);
+  assert.equal(leadParsed.rows[0].created_at, '2026-12-08T00:00:00.000Z');
+
+  assert.equal(normalizeHrmsValue('join_date', '2026-12-08').display, '08-12-2026');
+  assert.equal(normalizeHrmsValue('join_date', '2026-12-08').compareKey, '2026-12-08');
+  assert.equal(normalizeHrmsValue('join_date', 46364).display, '08-12-2026');
+  assert.equal(normalizeHrmsValue('birth_date', new Date(Date.UTC(1995, 4, 14))).display, '14-05-1995');
+});
+
+test('Phase 15: Tracking & Report count sync, uniform Page 1 widths, POSITION column, and NIK/phone removal', async () => {
+  const {
+    buildUnifiedTrackingRows,
+    buildTrackingExportRows,
+    buildRecruitmentConclusionSummary,
+    buildConclusionSummaryFromTrackingRows
+  } = await import('../assets/js/workspace-logic.js');
+
+  const invitedCandidates = [
+    { id: 'inv-blank', candidate_name: 'Kandidat Posisi Kosong', applied_position: '', invite_date: '2026-12-04', status: 'Invited', source: 'Jobstreet' },
+    { id: 'inv-nosp', candidate_name: 'Kandidat No Response', applied_position: 'CNC', invite_date: '2026-12-04', status: 'No Response', source: 'Glints' }
+  ];
+  const stage1Leads = [
+    { id: 's1-1', full_name: 'Budi CNC', position: 'CNC', whatsapp: '0812000111', created_at: '2026-12-05T08:00:00Z', recommendation: 'Recommended' }
+  ];
+  const applicants = [
+    {
+      id: 'app-1',
+      full_name: 'Sari QA',
+      nik: '3514010101990001',
+      position: 'QA',
+      stage: 'stage4_pending',
+      created_at: '2026-12-06T09:00:00Z',
+      application_data: { telepon: '081299988877' },
+      disc_submissions: [{ completed_at: '2026-12-06T11:00:00Z' }]
+    }
+  ];
+  const interviews = [
+    {
+      id: 'int-outside',
+      source_type: 'applicant',
+      applicant_id: 'app-1',
+      candidate_name: 'Sari QA',
+      applied_position: 'QA',
+      interview_stage: 'HR 1',
+      interview_date: '2026-11-20',
+      decision: 'Recommended'
+    },
+    {
+      id: 'int-inside',
+      source_type: 'applicant',
+      applicant_id: 'app-1',
+      candidate_name: 'Sari QA',
+      applied_position: 'QA',
+      interview_stage: 'HR 2',
+      interview_date: '2026-12-07',
+      decision: 'Recommended'
+    }
+  ];
+
+  const rows = buildUnifiedTrackingRows({
+    applicants,
+    stage1Leads,
+    interviews,
+    employees: [],
+    invitedCandidates
+  });
+
+  // Every tracking row omits NIK / phone subline and exposes dedicated position field
+  for (const r of rows) {
+    assert.equal(r.sub, '', 'Tracking row sub must remain empty without NIK/phone');
+  }
+  const sariRow = rows.find(r => r.name === 'Sari QA');
+  assert.equal(sariRow?.position, 'QA');
+
+  const exportRows = buildTrackingExportRows(rows);
+  assert.ok(!Object.keys(exportRows[0]).includes('NIK / Phone'), 'Export must remove NIK / Phone column');
+  assert.equal(exportRows[0]['Candidate Name'], rows[0].name);
+  assert.equal(exportRows[0]['Position'], rows[0].position || '-');
+  assert.deepEqual(Object.keys(exportRows[0]).slice(0, 4), ['No', 'Candidate Name', 'Position', 'Source']);
+
+  // Summary parity between buildRecruitmentConclusionSummary and buildConclusionSummaryFromTrackingRows
+  const fullSummary = buildRecruitmentConclusionSummary({
+    positions: ['CNC', 'QA'],
+    cvScreenings: [],
+    invitedCandidates,
+    stage1Leads,
+    applicants,
+    interviews,
+    employees: [],
+    startDate: '2026-12-01',
+    endDate: '2026-12-31'
+  });
+  const scopedRows = rows.filter(r => r.id !== 'app:app-1' || true).filter(r =>
+    (r.inviteDate >= '2026-12-01' && r.inviteDate <= '2026-12-31') ||
+    (r.hr2?.date >= '2026-12-01' && r.hr2?.date <= '2026-12-31')
+  );
+  const trackingSummary = buildConclusionSummaryFromTrackingRows({
+    rows: scopedRows,
+    cvScreenings: [],
+    startDate: '2026-12-01',
+    endDate: '2026-12-31'
+  });
+
+  // Blank position included under Unspecified, Invited parity across manual/auto rows (4 === 4), and date-scoped HR Interview count (HR2 in Dec, HR1 in Nov -> 1)
+  assert.equal(fullSummary.totals.invitedCount, 4);
+  assert.equal(trackingSummary.totals.invitedCount, fullSummary.totals.invitedCount);
+  assert.equal(fullSummary.totals.hrTestCount, trackingSummary.totals.hrTestCount);
+  assert.equal(fullSummary.totals.hrInterviewCount, 1);
+  assert.equal(trackingSummary.totals.hrInterviewCount, 1);
+  assert.ok(fullSummary.rows.some(r => r.position === 'Unspecified' && r.invitedCount === 1));
+
+  // Admin & Print contracts
+  const adminText = fs.readFileSync('assets/js/admin.js', 'utf8');
+  assert.ok(adminText.includes('WORKSPACE_CACHE_SCHEMA_REV'));
+  assert.ok(adminText.includes('async function fetchAllPagedRows('));
+  assert.ok(adminText.includes('await invalidateDataCache();'));
+  assert.match(adminText, /<td><b>\$\{esc\(r\.name\)\}<\/b><\/td>\s*<td>\$\{esc\(r\.position \|\| '-'\)\}<\/td>/);
+  assert.ok(!adminText.slice(adminText.indexOf('function trackingRowHtml'), adminText.indexOf('function renderTrackingView')).includes('r.sub'));
+  assert.ok(adminText.includes('<th>POSITION</th><th>SOURCE</th>'));
+
+  const printText = fs.readFileSync('assets/js/print.js', 'utf8');
+  assert.ok(printText.includes('.summary-table') && printText.includes('table-layout: fixed;'));
+  const summaryColGroup = printText.slice(printText.indexOf('<table class="summary-table">'), printText.indexOf('<th>ACCEPTED</th>'));
+  assert.equal((summaryColGroup.match(/width:10%/g) || []).length, 7, 'Page 1 summary must have 7 uniform 10% count columns');
+  const detailHeadSlice = printText.slice(printText.indexOf('<table class="detail-table">'), printText.indexOf('<th>SOURCE</th>'));
+  assert.match(detailHeadSlice, /<th>NAME<\/th>\s*<th>POSITION<\/th>/);
+  assert.ok(!printText.includes('<span class="subline">'), 'Print detail must not emit subline NIK/phone');
+});
+
+test('Phase 15: Interview multi-interviewer modal, stage+position deduplication, and delete action', async () => {
+  const {
+    hasDuplicateInterviewForStage,
+    filterAvailableInterviewCandidates
+  } = await import('../assets/js/workspace-logic.js');
+
+  const candidates = [
+    { key: 'applicant:a1-cnc', source_type: 'applicant', applicant_id: 'a1-cnc', candidate_name: 'Andi Wijaya', candidate_nik: '35140001', applied_position: 'Operator CNC' },
+    { key: 'applicant:a1-adm', source_type: 'applicant', applicant_id: 'a1-adm', candidate_name: 'Andi Wijaya', candidate_nik: '35140001', applied_position: 'Staff Admin' },
+    { key: 'stage1:s1-las', source_type: 'stage1', stage1_id: 's1-las', candidate_name: 'Dian Pertiwi', candidate_nik: '', candidate_whatsapp: '081234', applied_position: 'Operator Las' }
+  ];
+  const interviews = [
+    {
+      id: 'int-1',
+      source_type: 'applicant',
+      applicant_id: 'a1-cnc',
+      candidate_name: 'Andi Wijaya',
+      candidate_nik: '35140001',
+      applied_position: 'Operator CNC',
+      interview_stage: 'HR 1'
+    }
+  ];
+
+  // Blocks duplicate on same candidate + stage + position
+  assert.equal(hasDuplicateInterviewForStage({
+    interviews,
+    stage: 'HR 1',
+    candidate: candidates[0],
+    appliedPosition: 'Operator CNC'
+  }), true);
+
+  // Allows same candidate on same stage when applied position differs
+  assert.equal(hasDuplicateInterviewForStage({
+    interviews,
+    stage: 'HR 1',
+    candidate: candidates[1],
+    appliedPosition: 'Staff Admin'
+  }), false);
+
+  // Allows same candidate & position on different stage
+  assert.equal(hasDuplicateInterviewForStage({
+    interviews,
+    stage: 'HR 2',
+    candidate: candidates[0],
+    appliedPosition: 'Operator CNC'
+  }), false);
+
+  // Dropdown exclusion removes only (Andi + Operator CNC) in HR 1, preserves (Andi + Staff Admin) & Dian
+  const availableHr1 = filterAvailableInterviewCandidates({
+    candidates,
+    interviews,
+    stages: ['HR 1']
+  });
+  assert.deepEqual(availableHr1.map(c => c.key), ['applicant:a1-adm', 'stage1:s1-las']);
+
+  // Deleting record restores candidate+position immediately
+  const afterDelete = filterAvailableInterviewCandidates({
+    candidates,
+    interviews: [],
+    stages: ['HR 1']
+  });
+  assert.equal(afterDelete.length, 3);
+
+  // Editing existing row keeps its own candidate selectable
+  const whenEditing = filterAvailableInterviewCandidates({
+    candidates,
+    interviews,
+    stages: ['HR 1'],
+    existing: interviews[0]
+  });
+  assert.equal(whenEditing.length, 3);
+
+  const modalsText = fs.readFileSync('assets/js/admin-modals.js', 'utf8');
+  assert.ok(modalsText.includes('id="int-add-interviewer-btn"'));
+  assert.ok(modalsText.includes('+ Tambah Interviewer'));
+  assert.ok(modalsText.includes('filterAvailableInterviewCandidates'));
+  assert.ok(modalsText.includes('await onSave(entries, cand);'));
+
+  const adminText = fs.readFileSync('assets/js/admin.js', 'utf8');
+  assert.ok(adminText.includes('data-interview-delete='));
+  assert.ok(adminText.includes("const rowStage = payload.interview_stage || stage;"));
+  assert.ok(adminText.includes(".from('candidate_interviews').delete().eq('id', targetRow.id)"));
+});
+
+
 
 
 

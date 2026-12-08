@@ -203,6 +203,23 @@ export function normalizeLeadRecommendation(value = '') {
   return raw;
 }
 
+export function resolveLeadEffectiveRecommendation(lead = {}, { vacancies = [], scoringConfig = null, scoring = null } = {}) {
+  const safeLead = lead && typeof lead === 'object' ? lead : {};
+  const manualRec = normalizeLeadRecommendation(safeLead.recommendation);
+  const liveScoring = scoring && typeof scoring === 'object'
+    ? scoring
+    : (Array.isArray(vacancies) && vacancies.length
+      ? recalculateLeadScore(safeLead, vacancies, scoringConfig)
+      : (safeLead.experience_details && typeof safeLead.experience_details === 'object' && safeLead.experience_details._scoring && typeof safeLead.experience_details._scoring === 'object'
+        ? safeLead.experience_details._scoring
+        : null));
+  if (liveScoring && typeof liveScoring === 'object' && liveScoring.totalScore !== undefined) {
+    if (!liveScoring.recommended) return 'Not Recommended';
+    return manualRec === 'Not Recommended' ? 'Not Recommended' : 'Recommended';
+  }
+  return manualRec;
+}
+
 export function normalizeLoginIdentifier(value = '') {
   return String(value ?? '').trim().toLowerCase().replace(/\s+/g, '');
 }
@@ -771,16 +788,20 @@ export function deriveCandidateProgress(applicant, candidateInterviews = [], emp
     return { label: 'Form Submitted', tone: 'blue', stageKey: 'application_submitted' };
   }
   if (stage1Lead) {
-    const rec = normalizeLeadRecommendation(stage1Lead.recommendation);
+    const rec = resolveLeadEffectiveRecommendation(stage1Lead, {
+      vacancies: options?.vacancies || [],
+      scoringConfig: options?.scoringConfig || null,
+      scoring: options?.scoring || null
+    });
     if (rec === 'Recommended') {
-      return { label: 'Lead Register · Recommended', tone: 'blue', stageKey: 'stage1_pending' };
+      return { label: 'Pretest : Recomended', tone: 'blue', stageKey: 'stage1_pending' };
     }
     if (rec === 'Not Recommended') {
-      return { label: 'Lead Register · Not Recommended', tone: 'gray', stageKey: 'stage1_pending' };
+      return { label: 'Pretest : Not Recomended', tone: 'gray', stageKey: 'stage1_pending' };
     }
-    return { label: 'Lead Register · Pending', tone: 'gray', stageKey: 'stage1_pending' };
+    return { label: 'Pretest : Pending', tone: 'gray', stageKey: 'stage1_pending' };
   }
-  return { label: 'Lead Register', tone: 'gray', stageKey: 'stage1_pending' };
+  return { label: 'Pretest : Pending', tone: 'gray', stageKey: 'stage1_pending' };
 }
 
 function normalizePhoneDigits(phone = '') {
@@ -1084,7 +1105,9 @@ export function buildUnifiedTrackingRows({
   interviews = [],
   employees = [],
   invitedCandidates = [],
-  indexes = null
+  indexes = null,
+  vacancies = [],
+  scoringConfig = null
 } = {}) {
   const idx = indexes || buildWorkspaceIndexes({ applicants, employees, interviews, invitedCandidates, stage1Leads });
   const rows = [];
@@ -1099,11 +1122,25 @@ export function buildUnifiedTrackingRows({
     const matched = findMatchingApplicantForLead(s, { applicants, interviews, invitedCandidates, indexes: idx });
     if (matched) {
       matchedStage1Set.add(s.id);
-      if (!leadByApplicantId.has(matched.id) && String(s.source || '').trim()) {
+      const prev = leadByApplicantId.get(matched.id);
+      if (!prev || (!String(prev.source || '').trim() && String(s.source || '').trim())) {
         leadByApplicantId.set(matched.id, s);
       }
     }
   }
+
+  const resolvePretestMeta = lead => {
+    if (!lead) return { label: '', tone: 'gray', date: '', rec: '' };
+    const rec = resolveLeadEffectiveRecommendation(lead, { vacancies, scoringConfig });
+    const date = String(lead.created_at || '').slice(0, 10);
+    if (rec === 'Recommended') {
+      return { label: 'Pretest : Recomended', tone: 'blue', date, rec };
+    }
+    if (rec === 'Not Recommended') {
+      return { label: 'Pretest : Not Recomended', tone: 'gray', date, rec };
+    }
+    return { label: 'Pretest : Pending', tone: 'gray', date, rec };
+  };
 
   const getDisc = a => resolveSharedDiscForApplicant(a, applicants, idx);
   const getEmp = a => (Array.isArray(a.employees) ? a.employees[0] : a.employees) ||
@@ -1135,11 +1172,12 @@ export function buildUnifiedTrackingRows({
     const disc = getDisc(a);
     const linkedInv = inviteByApplicantId.get(a.id) || null;
     const matchedLead = leadByApplicantId.get(a.id) || null;
+    const pretestMeta = resolvePretestMeta(matchedLead);
     const finalInt = byStage['Final Interview'];
     const finalDec = finalInt ? normalizeInterviewDecision(finalInt.decision) : '';
     const latestPreFinal = resolveLatestStageDecision(byStage);
     const latestPreFinalDec = latestPreFinal ? normalizeInterviewDecision(latestPreFinal.decision) : '';
-    const leadRec = matchedLead ? normalizeLeadRecommendation(matchedLead.recommendation) : '';
+    const leadRec = pretestMeta.rec;
 
     let decisionLabel = 'In Progress';
     let decisionTone = 'gold';
@@ -1181,6 +1219,11 @@ export function buildUnifiedTrackingRows({
 
     const joinDate = emp?.join_date || finalInt?.work_start_date || '';
     const resolvedSource = linkedInv?.source || String(matchedLead?.source || '').trim() || 'Jobstreet';
+    const hrTestDone = Boolean(disc || a.stage === 'disc_completed');
+    const discDate = disc?.completed_at ? String(disc.completed_at).slice(0, 10) : '';
+    const hrTestLabel = hrTestDone ? 'DISC Completed' : pretestMeta.label;
+    const hrTestTone = hrTestDone ? 'green' : pretestMeta.tone;
+    const hrTestDate = hrTestDone ? discDate : pretestMeta.date;
 
     rows.push({
       id: `app:${a.id}`,
@@ -1191,8 +1234,13 @@ export function buildUnifiedTrackingRows({
       inviteStatus: 'Responded',
       inviteSource: resolvedSource,
       formSubmittedDate: String(a.created_at || '').slice(0, 10),
-      hrTestDate: disc?.completed_at ? String(disc.completed_at).slice(0, 10) : '',
-      hrTestDone: Boolean(disc || a.stage === 'disc_completed'),
+      hrTestDate,
+      hrTestDone,
+      hrTestLabel,
+      hrTestTone,
+      hrPretestLabel: pretestMeta.label,
+      hrPretestTone: pretestMeta.tone,
+      hrPretestDate: pretestMeta.date,
       hr1: formatInterviewStageCell(byStage['HR 1']),
       hr2: formatInterviewStageCell(byStage['HR 2']),
       user1: formatInterviewStageCell(byStage['User 1']),
@@ -1216,7 +1264,8 @@ export function buildUnifiedTrackingRows({
     const finalDec = finalInt ? normalizeInterviewDecision(finalInt.decision) : '';
     const latestPreFinal = resolveLatestStageDecision(byStage);
     const latestPreFinalDec = latestPreFinal ? normalizeInterviewDecision(latestPreFinal.decision) : '';
-    const leadRec = normalizeLeadRecommendation(s.recommendation);
+    const pretestMeta = resolvePretestMeta(s);
+    const leadRec = pretestMeta.rec;
     let decisionLabel = 'In Progress';
     let decisionTone = 'gold';
     let rejectionReason = '';
@@ -1258,8 +1307,13 @@ export function buildUnifiedTrackingRows({
       inviteStatus: invStatus,
       inviteSource: leadSource || 'Lead Register',
       formSubmittedDate: '',
-      hrTestDate: '',
+      hrTestDate: pretestMeta.date,
       hrTestDone: false,
+      hrTestLabel: pretestMeta.label,
+      hrTestTone: pretestMeta.tone,
+      hrPretestLabel: pretestMeta.label,
+      hrPretestTone: pretestMeta.tone,
+      hrPretestDate: pretestMeta.date,
       hr1: formatInterviewStageCell(byStage['HR 1']),
       hr2: formatInterviewStageCell(byStage['HR 2']),
       user1: formatInterviewStageCell(byStage['User 1']),
@@ -1288,6 +1342,11 @@ export function buildUnifiedTrackingRows({
       formSubmittedDate: '',
       hrTestDate: '',
       hrTestDone: false,
+      hrTestLabel: '',
+      hrTestTone: 'gray',
+      hrPretestLabel: '',
+      hrPretestTone: 'gray',
+      hrPretestDate: '',
       hr1: null,
       hr2: null,
       user1: null,
@@ -2384,8 +2443,9 @@ export function buildTrackingExportRows(rows = []) {
     const formSubmitted = row.formSubmittedDate
       ? formatDmyDash(row.formSubmittedDate)
       : (row.formSubmitted ? 'Submitted' : '-');
-    const hrTest = row.hrTestDone
-      ? (row.hrTestDate ? `Completed (${formatDmyDash(row.hrTestDate)})` : 'Completed')
+    const hrTestLabel = row.hrTestLabel || (row.hrTestDone ? 'DISC Completed' : '');
+    const hrTest = hrTestLabel
+      ? (row.hrTestDate ? `${hrTestLabel} (${formatDmyDash(row.hrTestDate)})` : hrTestLabel)
       : (row.discTrait ? `${row.discTrait}${row.discPattern ? ` (${row.discPattern})` : ''}` : '-');
     const fmtStage = cell => cell ? `${cell.decision || ''}${cell.date ? ` (${formatDmyDash(cell.date)})` : ''}`.trim() : '-';
 

@@ -468,9 +468,12 @@ export function getLeadPinTone(unified = {}, scoreDisplay = {}, lead = {}) {
 
   const rec = String(lead?.recommendation || '').trim().toLowerCase();
   const unifiedLabel = String(unified?.label || '').trim().toLowerCase();
+  const hasPosRec = /\brecomm?ended\b/.test(unifiedLabel);
+  const hasNegRec = /\bnot recomm?ended\b/.test(unifiedLabel);
   const isRecommended = rec === 'recommended'
+    || rec === 'recomended'
     || rec === 'direkomendasikan'
-    || (unifiedLabel.includes('recommended') && !unifiedLabel.includes('not recommended'));
+    || (hasPosRec && !hasNegRec);
 
   if (isRecommended) {
     return { tone: 'green', hex: '#15803d', label: 'Qualified' };

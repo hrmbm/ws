@@ -1008,7 +1008,13 @@ export function buildTrackingReportHtml({ summary = { rows: [], totals: {} }, ro
         <td>${esc(r.inviteSource || '-')}</td>
         <td><div class="stage-cell">${reportBadge(r.inviteStatus || '-', r.inviteStatus === 'Responded' ? 'green' : r.inviteStatus === 'Lead Register' ? 'blue' : 'gray')}${r.inviteDate ? `<span class="subdate">${esc(fmtReportDate(r.inviteDate))}</span>` : ''}</div></td>
         <td>${r.formSubmittedDate ? `<div class="stage-cell">${reportBadge('Submitted', 'green')}<span class="subdate">${esc(fmtReportDate(r.formSubmittedDate))}</span></div>` : reportBadge('-', 'gray')}</td>
-        <td>${r.hrTestDone ? `<div class="stage-cell">${reportBadge('Completed', 'green')}${r.hrTestDate ? `<span class="subdate">${esc(fmtReportDate(r.hrTestDate))}</span>` : ''}</div>` : reportBadge('-', 'gray')}</td>
+        <td>${(() => {
+          const hrTestLabel = r.hrTestLabel || (r.hrTestDone ? 'DISC Completed' : '');
+          const hrTestTone = r.hrTestTone || (r.hrTestDone ? 'green' : 'gray');
+          return hrTestLabel
+            ? `<div class="stage-cell">${reportBadge(hrTestLabel, hrTestTone)}${r.hrTestDate ? `<span class="subdate">${esc(fmtReportDate(r.hrTestDate))}</span>` : ''}</div>`
+            : reportBadge('-', 'gray');
+        })()}</td>
         <td>${reportStageCell(r.hr1)}</td>
         <td>${reportStageCell(r.hr2)}</td>
         <td>${reportStageCell(r.user1)}</td>
@@ -1045,6 +1051,7 @@ export function buildTrackingReportHtml({ summary = { rows: [], totals: {} }, ro
   .hero h1 { margin: 0; font-size: 16.5px; font-weight: 700; letter-spacing: -.015em; color: #fff; }
   .hero-meta { text-align: right; font-size: 9.5px; line-height: 1.45; color: rgba(248,250,252,.84); }
   .hero-meta b { color: #fff; display: block; font-size: 10.5px; }
+  .hero-meta-period { display: block; font-size: 11px; font-weight: 700; color: #fde68a; letter-spacing: .01em; }
   .kpis { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 3mm; }
   .kpi { padding: 2.6mm 3.4mm; border: 1px solid #dbe2ea; border-top: 2.5px solid #0d5c6b; border-radius: 5px; background: #f8fafc; }
   .kpi.accent { border-top-color: #b08d57; }
@@ -1082,6 +1089,7 @@ export function buildTrackingReportHtml({ summary = { rows: [], totals: {} }, ro
   .nowrap { white-space: nowrap; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 6.7px; }
   .empty { text-align: center; padding: 18px; color: #64748b; font-style: italic; }
   .footer { margin-top: 2mm; padding-top: 2mm; border-top: 1px solid #e2e8f0; display: flex; justify-content: space-between; font-size: 7.8px; color: #64748b; font-weight: 600; }
+  .footer .meta-print-ts { font-size: 6.5px; font-weight: 400; color: #94a3b8; }
   @media print {
     html, body { width: 100% !important; height: auto !important; background: #fff !important; margin: 0 !important; padding: 0 !important; }
     .toolbar { display: none !important; }
@@ -1113,8 +1121,7 @@ export function buildTrackingReportHtml({ summary = { rows: [], totals: {} }, ro
         </div>
         <div class="hero-meta">
           <b>Conclusion Overview</b>
-          <span>Generated: ${esc(generatedAt)}</span>
-          ${dateRangeLabel ? `<span>Period: ${esc(dateRangeLabel)}</span>` : ''}
+          ${dateRangeLabel ? `<span class="hero-meta-period">Period: ${esc(dateRangeLabel)}</span>` : '<span class="hero-meta-period">Period: All Periode</span>'}
           ${filterQuery ? `<span>Filter: "${esc(filterQuery)}"</span>` : ''}
         </div>
       </header>
@@ -1164,7 +1171,7 @@ export function buildTrackingReportHtml({ summary = { rows: [], totals: {} }, ro
 
       <footer class="footer">
         <span>PT. Mitra Binamandiri Makmur · HR&amp;GA Workspace</span>
-        <span>Recruitment Conclusion Summary</span>
+        <span class="meta-print-ts">Generated ${esc(generatedAt)}</span>
       </footer>
     </section>
 
@@ -1180,8 +1187,8 @@ export function buildTrackingReportHtml({ summary = { rows: [], totals: {} }, ro
         </div>
         <div class="hero-meta">
           <b>Candidate Register</b>
-          <span>${rows.length} Candidates · Printed ${esc(generatedAt)}</span>
-          ${dateRangeLabel ? `<span>Period: ${esc(dateRangeLabel)}</span>` : ''}
+          ${dateRangeLabel ? `<span class="hero-meta-period">Period: ${esc(dateRangeLabel)}</span>` : '<span class="hero-meta-period">Period: All Periode</span>'}
+          <span>${rows.length} Candidates</span>
         </div>
       </header>
 
@@ -1223,7 +1230,7 @@ export function buildTrackingReportHtml({ summary = { rows: [], totals: {} }, ro
 
       <footer class="footer">
         <span>PT. Mitra Binamandiri Makmur · Confidential Recruitment Document</span>
-        <span>Detailed Candidate Tracking · Printed ${esc(generatedAt)}</span>
+        <span class="meta-print-ts">Generated ${esc(generatedAt)}</span>
       </footer>
     </section>
   </main>

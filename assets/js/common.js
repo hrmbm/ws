@@ -162,67 +162,90 @@ export function parseSortableDateMs(value = '') {
   return null;
 }
 
+const tableSortCollator = new Intl.Collator('id', { numeric: true, sensitivity: 'base' });
+
+export function sortTableByColumn(header, forcedDirection = null) {
+  if (!header || header.dataset.sortable === 'false' || header.dataset.noSort === 'true') return false;
+  const table = header.closest('table');
+  if (!table) return false;
+
+  if (table.dataset.customSort === 'true') {
+    const colIndex = Number(header.dataset.empSort ?? header.cellIndex);
+    const nextDir = forcedDirection || (header.dataset.sortDirection === 'asc' ? 'desc' : 'asc');
+    table.dispatchEvent(new CustomEvent('portal:set-sort', {
+      detail: { colIndex, direction: nextDir, header }
+    }));
+    return true;
+  }
+
+  const body = table.tBodies?.[0];
+  if (!body) return false;
+  if (typeof body._flushChunks === 'function') body._flushChunks();
+
+  const allBodyRows = [...body.rows];
+  const dataRows = allBodyRows.filter(row => !row.classList.contains('th-filter-empty-row') && !row.querySelector('.table-empty') && !row.querySelector('.empty'));
+  const emptyRows = allBodyRows.filter(row => row.classList.contains('th-filter-empty-row') || row.querySelector('.table-empty') || row.querySelector('.empty'));
+  if (dataRows.length < 2) return false;
+
+  const columnIndex = header.dataset.filterColIdx !== undefined ? Number(header.dataset.filterColIdx) : header.cellIndex;
+  const direction = forcedDirection === 'asc' || forcedDirection === 'desc'
+    ? forcedDirection
+    : (header.dataset.sortDirection === 'asc' ? 'desc' : 'asc');
+  const multiplier = direction === 'asc' ? 1 : -1;
+  const getValue = row => {
+    const cell = row.cells[columnIndex];
+    if (!cell) return '';
+    const rawVal = cell.dataset.sortValue !== undefined
+      ? cell.dataset.sortValue
+      : (cell.textContent ?? '');
+    const raw = String(rawVal).trim().replace(/\s+/g, ' ');
+    return raw === '—' || raw === '-' ? '' : raw;
+  };
+  const comparable = value => {
+    const dateMs = parseSortableDateMs(value);
+    if (dateMs !== null) return { type: 'date', value: dateMs };
+    if (/^-?\d+(?:[.,]\d+)?%?$/.test(value)) {
+      return { type: 'number', value: Number(value.replace(',', '.').replace('%', '')) };
+    }
+    if (/^Rp\.?\s*-?[\d.,]+$/i.test(value) || /^-?\d{1,3}(?:\.\d{3})+(?:,\d+)?$/.test(value)) {
+      const cleaned = value.replace(/^Rp\.?\s*/i, '').replace(/\./g, '').replace(',', '.');
+      const num = Number(cleaned);
+      if (Number.isFinite(num)) return { type: 'number', value: num };
+    }
+    return { type: 'text', value };
+  };
+  dataRows.sort((rowA, rowB) => {
+    const valueA = getValue(rowA);
+    const valueB = getValue(rowB);
+    if (!valueA && !valueB) return 0;
+    if (!valueA) return 1;
+    if (!valueB) return -1;
+    const a = comparable(valueA), b = comparable(valueB);
+    if (a.type === b.type && a.type !== 'text') return (a.value - b.value) * multiplier;
+    return tableSortCollator.compare(valueA, valueB) * multiplier;
+  });
+
+  table.querySelectorAll('thead th').forEach(th => {
+    delete th.dataset.sortDirection;
+    th.removeAttribute('aria-sort');
+  });
+  header.dataset.sortDirection = direction;
+  header.setAttribute('aria-sort', direction === 'asc' ? 'ascending' : 'descending');
+  [...dataRows, ...emptyRows].forEach(row => body.append(row));
+  return true;
+}
+
 // Header tabel dapat diklik untuk mengurutkan baris naik/turun.
 // Listener delegasi ini juga menangani tabel yang dirender ulang secara dinamis.
 if (typeof document !== 'undefined' && !window.__portalTableSortingInstalled) {
   window.__portalTableSortingInstalled = true;
-  const tableSortCollator = new Intl.Collator('id', { numeric: true, sensitivity: 'base' });
   document.addEventListener('click', event => {
+    if (event.target.closest('.th-filter-btn, .th-filter-popover')) return;
     const header = event.target.closest('table thead th');
     if (!header || header.dataset.sortable === 'false' || header.dataset.noSort === 'true') return;
     const table = header.closest('table');
     if (!table || table.dataset.customSort === 'true') return;
-    const body = table.tBodies?.[0];
-    if (!body) return;
-    if (typeof body._flushChunks === 'function') body._flushChunks();
-
-    const dataRows = [...body.rows].filter(row => !row.querySelector('.table-empty') && !row.querySelector('.empty'));
-    const emptyRows = [...body.rows].filter(row => row.querySelector('.table-empty') || row.querySelector('.empty'));
-    if (dataRows.length < 2) return;
-
-    const columnIndex = header.cellIndex;
-    const direction = header.dataset.sortDirection === 'asc' ? 'desc' : 'asc';
-    const multiplier = direction === 'asc' ? 1 : -1;
-    const getValue = row => {
-      const cell = row.cells[columnIndex];
-      if (!cell) return '';
-      const rawVal = cell.dataset.sortValue !== undefined
-        ? cell.dataset.sortValue
-        : (cell.innerText ?? cell.textContent ?? '');
-      const raw = String(rawVal).trim().replace(/\s+/g, ' ');
-      return raw === '—' || raw === '-' ? '' : raw;
-    };
-    const comparable = value => {
-      const dateMs = parseSortableDateMs(value);
-      if (dateMs !== null) return { type: 'date', value: dateMs };
-      if (/^-?\d+(?:[.,]\d+)?%?$/.test(value)) {
-        return { type: 'number', value: Number(value.replace(',', '.').replace('%', '')) };
-      }
-      if (/^Rp\.?\s*-?[\d.,]+$/i.test(value) || /^-?\d{1,3}(?:\.\d{3})+(?:,\d+)?$/.test(value)) {
-        const cleaned = value.replace(/^Rp\.?\s*/i, '').replace(/\./g, '').replace(',', '.');
-        const num = Number(cleaned);
-        if (Number.isFinite(num)) return { type: 'number', value: num };
-      }
-      return { type: 'text', value };
-    };
-    dataRows.sort((rowA, rowB) => {
-      const valueA = getValue(rowA);
-      const valueB = getValue(rowB);
-      if (!valueA && !valueB) return 0;
-      if (!valueA) return 1;
-      if (!valueB) return -1;
-      const a = comparable(valueA), b = comparable(valueB);
-      if (a.type === b.type && a.type !== 'text') return (a.value - b.value) * multiplier;
-      return tableSortCollator.compare(valueA, valueB) * multiplier;
-    });
-
-    table.querySelectorAll('thead th').forEach(th => {
-      delete th.dataset.sortDirection;
-      th.removeAttribute('aria-sort');
-    });
-    header.dataset.sortDirection = direction;
-    header.setAttribute('aria-sort', direction === 'asc' ? 'ascending' : 'descending');
-    [...dataRows, ...emptyRows].forEach(row => body.append(row));
+    sortTableByColumn(header);
   });
 }
 
@@ -524,10 +547,16 @@ export function renderChunkedRows(tbody, items, renderItemHtml, opts = {}) {
   const token = (tbody._chunkToken = (tbody._chunkToken || 0) + 1);
   tbody._flushChunks = null;
 
+  const notifyComplete = () => {
+    const parentTable = tbody.closest?.('table');
+    if (parentTable) applyActiveTableFilters(parentTable);
+    if (typeof onComplete === 'function') onComplete();
+  };
+
   const list = Array.isArray(items) ? items : [];
   if (!list.length) {
     tbody.innerHTML = emptyHtml || '';
-    if (typeof onComplete === 'function') onComplete();
+    notifyComplete();
     return;
   }
 
@@ -539,7 +568,7 @@ export function renderChunkedRows(tbody, items, renderItemHtml, opts = {}) {
   tbody.innerHTML = initialHtml;
 
   if (firstEnd >= list.length) {
-    if (typeof onComplete === 'function') onComplete();
+    notifyComplete();
     return;
   }
 
@@ -562,7 +591,7 @@ export function renderChunkedRows(tbody, items, renderItemHtml, opts = {}) {
       cursor = list.length;
     }
     tbody._flushChunks = null;
-    if (typeof onComplete === 'function') onComplete();
+    notifyComplete();
   };
   tbody._flushChunks = flushAll;
 
@@ -588,11 +617,572 @@ export function renderChunkedRows(tbody, items, renderItemHtml, opts = {}) {
       tbody._chunkRaf = scheduleFrame(step);
     } else {
       tbody._flushChunks = null;
-      if (typeof onComplete === 'function') onComplete();
+      notifyComplete();
     }
   };
 
   tbody._chunkRaf = scheduleFrame(step);
 }
+
+// ============================================================================
+// EXCEL-LIKE COLUMN HEADER FILTERS + INTEGRATED SORT POPOVER FOR ALL TABLES
+// ============================================================================
+export const TABLE_FILTER_EMPTY_VALUE = '(Kosong)';
+
+const EXCLUDED_FILTER_TABLE_SELECTOR = [
+  '[data-no-filter="true"]',
+  '.atk-batch-table',
+  '.pkwt-sheet',
+  '.drv-pdf-table',
+  '.cs-grid-table',
+  '.stf-print-table',
+  '.ocr-map-table',
+  '.recruit-map-table',
+  '.q-options-table',
+  '.vacancy-table',
+  '.hrms-diff-table',
+  '.no-col-filter'
+].join(', ');
+
+const SKIP_FILTER_HEADER_REGEX = /^(?:aksi|action|actions|cv|disc graphs|lampiran|pilih|select)$/i;
+
+function readCleanNodeText(node) {
+  if (!node) return '';
+  if (node.nodeType === 3) return node.nodeValue || '';
+  if (node.nodeType !== 1) return '';
+  const tag = node.tagName;
+  if (tag === 'SVG' || tag === 'STYLE' || tag === 'SCRIPT' || tag === 'BUTTON') return '';
+  if (tag === 'BR') return ' ';
+  let out = '';
+  for (let child = node.firstChild; child; child = child.nextSibling) {
+    out += readCleanNodeText(child);
+  }
+  if (tag === 'DIV' || tag === 'P' || tag === 'LI' || tag === 'SMALL' || (tag === 'SPAN' && out)) {
+    out += ' ';
+  }
+  return out;
+}
+
+export function extractTableCellFilterValue(cell) {
+  if (!cell) return TABLE_FILTER_EMPTY_VALUE;
+  const raw = cell.dataset?.filterValue !== undefined
+    ? String(cell.dataset.filterValue)
+    : readCleanNodeText(cell);
+  const cleaned = String(raw || '').replace(/\s+/g, ' ').trim();
+  if (!cleaned || cleaned === '-' || cleaned === '—') return TABLE_FILTER_EMPTY_VALUE;
+  return cleaned;
+}
+
+export function isTableColumnFilterable(th, labelText = '') {
+  if (!th) return false;
+  if (th.dataset?.noFilter === 'true') return false;
+  if (Number(th.colSpan || 1) > 1) return false;
+  if (th.querySelector?.('input[type="checkbox"]')) return false;
+  const cleanLabel = String(labelText || th.dataset?.colTitle || th.textContent || '').replace(/\s+/g, ' ').trim();
+  if (!cleanLabel) return false;
+  if (SKIP_FILTER_HEADER_REGEX.test(cleanLabel)) return false;
+  return true;
+}
+
+export function computeTableHeaderColumnIndices(table) {
+  const entries = [];
+  const tHead = table?.tHead;
+  if (!tHead?.rows?.length) return entries;
+  const occupied = [];
+  const rowCount = tHead.rows.length;
+  for (let r = 0; r < rowCount; r++) {
+    occupied[r] = occupied[r] || [];
+    let colCursor = 0;
+    const row = tHead.rows[r];
+    for (let c = 0; c < row.cells.length; c++) {
+      const th = row.cells[c];
+      while (occupied[r][colCursor]) colCursor++;
+      const rs = Math.max(1, Number(th.rowSpan || 1));
+      const cs = Math.max(1, Number(th.colSpan || 1));
+      for (let dr = 0; dr < rs; dr++) {
+        occupied[r + dr] = occupied[r + dr] || [];
+        for (let dc = 0; dc < cs; dc++) {
+          occupied[r + dr][colCursor + dc] = true;
+        }
+      }
+      if (cs === 1 && (r === rowCount - 1 || rs === rowCount - r)) {
+        entries.push({ th, colIdx: colCursor });
+      }
+      colCursor += cs;
+    }
+  }
+  return entries;
+}
+
+const tableFilterStateMap = new WeakMap();
+const rowCellFilterCache = new WeakMap();
+let activeFilterPopover = null;
+
+function isEligibleDataTable(table) {
+  if (!table || table.nodeType !== 1 || table.tagName !== 'TABLE') return false;
+  if (!table.tHead?.rows?.length || !table.tBodies?.length) return false;
+  if (typeof table.matches === 'function' && table.matches(EXCLUDED_FILTER_TABLE_SELECTOR)) return false;
+  if (table.closest('[data-panel="schedules"], [data-panel="driver"], [data-panel="cuti"], #print-area')) return false;
+  const body = table.tBodies[0];
+  const firstDataRow = body ? [...body.rows].find(r => !r.querySelector('.empty, .table-empty')) : null;
+  if (firstDataRow && firstDataRow.querySelector('input:not([type="checkbox"]), select, textarea')) return false;
+  return true;
+}
+
+function getRowCellValues(row) {
+  if (!row) return [];
+  let cached = rowCellFilterCache.get(row);
+  if (!cached) {
+    const cells = row.cells || [];
+    cached = new Array(cells.length);
+    for (let i = 0; i < cells.length; i++) {
+      cached[i] = extractTableCellFilterValue(cells[i]);
+    }
+    rowCellFilterCache.set(row, cached);
+  }
+  return cached;
+}
+
+function getOrCreateTableFilterState(table) {
+  let state = tableFilterStateMap.get(table);
+  if (!state) {
+    state = { filters: new Map() };
+    tableFilterStateMap.set(table, state);
+  }
+  return state;
+}
+
+function syncTableHeaderFilterBadges(table) {
+  const state = tableFilterStateMap.get(table);
+  const filters = state?.filters;
+  const headerEntries = computeTableHeaderColumnIndices(table);
+  for (const { th, colIdx } of headerEntries) {
+    const active = Boolean(filters && filters.has(colIdx));
+    th.classList.toggle('th-has-filter', active);
+    const btn = th.querySelector(':scope > .th-filter-btn');
+    if (btn) btn.classList.toggle('is-active', active);
+  }
+}
+
+export function applyActiveTableFilters(table) {
+  if (!table || !table.tBodies?.length) return;
+  const state = tableFilterStateMap.get(table);
+  const filters = state?.filters;
+  const body = table.tBodies[0];
+  if (!body) return;
+
+  const hasFilters = Boolean(filters && filters.size > 0);
+  if (hasFilters && typeof body._flushChunks === 'function') {
+    body._flushChunks();
+  }
+
+  const existingNotice = body.querySelector(':scope > tr.th-filter-empty-row');
+  if (!hasFilters) {
+    if (existingNotice) existingNotice.remove();
+    for (let i = 0; i < body.rows.length; i++) {
+      body.rows[i].classList.remove('th-filter-hidden-row');
+    }
+    syncTableHeaderFilterBadges(table);
+    return;
+  }
+
+  const activeEntries = [...filters.entries()];
+  let dataCount = 0;
+  let visibleCount = 0;
+  for (let i = 0; i < body.rows.length; i++) {
+    const row = body.rows[i];
+    if (row.classList.contains('th-filter-empty-row')) continue;
+    if (row.querySelector('.table-empty, .empty')) {
+      row.classList.remove('th-filter-hidden-row');
+      continue;
+    }
+    dataCount++;
+    const vals = getRowCellValues(row);
+    let matches = true;
+    for (let f = 0; f < activeEntries.length; f++) {
+      const [colIdx, allowedSet] = activeEntries[f];
+      const cellVal = colIdx < vals.length ? vals[colIdx] : TABLE_FILTER_EMPTY_VALUE;
+      if (!allowedSet.has(cellVal)) {
+        matches = false;
+        break;
+      }
+    }
+    row.classList.toggle('th-filter-hidden-row', !matches);
+    if (matches) visibleCount++;
+  }
+
+  if (dataCount > 0 && visibleCount === 0) {
+    if (!existingNotice) {
+      const colSpan = Math.max(1, body.rows[0]?.cells?.length || table.tHead?.rows?.[0]?.cells?.length || 1);
+      const tr = document.createElement('tr');
+      tr.className = 'th-filter-empty-row';
+      tr.innerHTML = `<td colspan="${colSpan}" class="empty">Tidak ada baris yang cocok dengan filter kolom.</td>`;
+      body.appendChild(tr);
+    }
+  } else if (existingNotice) {
+    existingNotice.remove();
+  }
+
+  syncTableHeaderFilterBadges(table);
+}
+
+export function refreshTableColumnFilters(table) {
+  if (!isEligibleDataTable(table)) return false;
+  const headerEntries = computeTableHeaderColumnIndices(table);
+  for (const { th, colIdx } of headerEntries) {
+    const existingBtn = th.querySelector(':scope > .th-filter-btn');
+    const cleanTitle = String(th.dataset.colTitle || th.textContent || '').replace(/\s+/g, ' ').trim();
+    if (!isTableColumnFilterable(th, cleanTitle)) {
+      if (existingBtn) existingBtn.remove();
+      continue;
+    }
+    th.dataset.colTitle = cleanTitle;
+    th.dataset.filterColIdx = String(colIdx);
+    if (!existingBtn) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'th-filter-btn';
+      btn.setAttribute('aria-label', `Filter & urutkan ${cleanTitle}`);
+      btn.setAttribute('aria-haspopup', 'dialog');
+      btn.title = `Filter & Sort ${cleanTitle}`;
+      btn.innerHTML = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 3h12l-4.5 5.2v4.1l-3 1.4V8.2L2 3z"/></svg>';
+      th.appendChild(btn);
+    }
+  }
+  syncTableHeaderFilterBadges(table);
+  const state = tableFilterStateMap.get(table);
+  if (state?.filters?.size) applyActiveTableFilters(table);
+  return true;
+}
+
+function closeExcelFilterPopover() {
+  if (!activeFilterPopover) return;
+  const { el, cleanup } = activeFilterPopover;
+  cleanup?.();
+  el?.remove();
+  activeFilterPopover = null;
+}
+
+function openExcelFilterPopover(table, th, triggerBtn) {
+  const alreadySame = activeFilterPopover && activeFilterPopover.triggerBtn === triggerBtn;
+  closeExcelFilterPopover();
+  if (alreadySame) return;
+
+  const colIdx = Number(th.dataset.filterColIdx ?? th.cellIndex);
+  const colTitle = th.dataset.colTitle || String(th.textContent || '').trim() || 'Kolom';
+  const body = table.tBodies?.[0];
+  if (!body) return;
+  if (typeof body._flushChunks === 'function') body._flushChunks();
+
+  const dataRows = [...body.rows].filter(r => !r.classList.contains('th-filter-empty-row') && !r.querySelector('.table-empty, .empty'));
+  const valueCounts = new Map();
+  for (let i = 0; i < dataRows.length; i++) {
+    const vals = getRowCellValues(dataRows[i]);
+    const val = colIdx < vals.length ? vals[colIdx] : TABLE_FILTER_EMPTY_VALUE;
+    valueCounts.set(val, (valueCounts.get(val) || 0) + 1);
+  }
+
+  const uniqueValues = [...valueCounts.keys()].sort((a, b) => {
+    if (a === TABLE_FILTER_EMPTY_VALUE) return 1;
+    if (b === TABLE_FILTER_EMPTY_VALUE) return -1;
+    return tableSortCollator.compare(a, b);
+  });
+
+  const state = getOrCreateTableFilterState(table);
+  const activeColSet = state.filters.get(colIdx) || null;
+  const draftSelected = new Set(activeColSet ? uniqueValues.filter(v => activeColSet.has(v)) : uniqueValues);
+  const canSort = th.dataset.sortable !== 'false' && th.dataset.noSort !== 'true';
+  const currentSortDir = th.dataset.sortDirection || '';
+
+  const pop = document.createElement('div');
+  pop.className = 'th-filter-popover';
+  pop.setAttribute('role', 'dialog');
+  pop.setAttribute('aria-label', `Filter ${colTitle}`);
+  pop.innerHTML = `
+    <div class="th-filter-pop-head">
+      <strong>${esc(colTitle)}</strong>
+      <button type="button" class="th-filter-pop-close" aria-label="Tutup">×</button>
+    </div>
+    ${canSort ? `
+      <div class="th-filter-sort-row">
+        <button type="button" class="th-filter-sort-btn ${currentSortDir === 'asc' ? 'is-active' : ''}" data-pop-sort="asc">↑ A → Z</button>
+        <button type="button" class="th-filter-sort-btn ${currentSortDir === 'desc' ? 'is-active' : ''}" data-pop-sort="desc">↓ Z → A</button>
+      </div>
+    ` : ''}
+    <div class="th-filter-search-wrap">
+      <input type="search" class="input th-filter-search" placeholder="Cari nilai kolom…">
+    </div>
+    <div class="th-filter-selectall">
+      <label><input type="checkbox" id="th-pop-all"> <span>(Pilih Semua)</span></label>
+      <span class="th-filter-count">${uniqueValues.length} nilai</span>
+    </div>
+    <div class="th-filter-options"></div>
+    <div class="th-filter-foot">
+      <button type="button" class="btn btn-secondary btn-xs" id="th-pop-clear-col">Reset</button>
+      ${state.filters.size > 0 ? '<button type="button" class="btn btn-secondary btn-xs" id="th-pop-clear-all">Reset Semua</button>' : ''}
+      <button type="button" class="btn btn-primary btn-xs" id="th-pop-apply">Terapkan</button>
+    </div>
+  `;
+  document.body.appendChild(pop);
+
+  const anchorRect = (triggerBtn || th).getBoundingClientRect();
+  const popRect = pop.getBoundingClientRect();
+  const vw = window.innerWidth || 1280;
+  const vh = window.innerHeight || 720;
+  let left = Math.min(vw - popRect.width - 10, Math.max(10, anchorRect.right - popRect.width));
+  if (anchorRect.left + popRect.width <= vw - 10 && left < 10) {
+    left = Math.max(10, anchorRect.left);
+  }
+  let top = anchorRect.bottom + 6;
+  if (top + popRect.height > vh - 10) {
+    top = Math.max(10, anchorRect.top - popRect.height - 6);
+  }
+  pop.style.left = `${Math.round(left)}px`;
+  pop.style.top = `${Math.round(top)}px`;
+
+  const searchEl = pop.querySelector('.th-filter-search');
+  const allCb = pop.querySelector('#th-pop-all');
+  const optionsEl = pop.querySelector('.th-filter-options');
+
+  let visibleValues = uniqueValues;
+
+  const syncSelectAllCheckbox = () => {
+    if (!allCb) return;
+    if (!visibleValues.length) {
+      allCb.checked = false;
+      allCb.indeterminate = false;
+      return;
+    }
+    let checkedCount = 0;
+    for (const v of visibleValues) {
+      if (draftSelected.has(v)) checkedCount++;
+    }
+    allCb.checked = checkedCount === visibleValues.length;
+    allCb.indeterminate = checkedCount > 0 && checkedCount < visibleValues.length;
+  };
+
+  const renderOptions = (q = '') => {
+    const query = String(q || '').trim().toLowerCase();
+    visibleValues = query
+      ? uniqueValues.filter(v => v.toLowerCase().includes(query))
+      : uniqueValues;
+    if (!visibleValues.length) {
+      optionsEl.innerHTML = '<div class="th-filter-no-opt">Tidak ada nilai cocok.</div>';
+      syncSelectAllCheckbox();
+      return;
+    }
+    const maxRender = 250;
+    const sliced = visibleValues.slice(0, maxRender);
+    optionsEl.innerHTML = sliced.map((val, idx) => `
+      <label class="th-filter-option">
+        <input type="checkbox" data-opt-idx="${idx}" ${draftSelected.has(val) ? 'checked' : ''}>
+        <span class="th-filter-opt-lbl" title="${esc(val)}">${esc(val)}</span>
+        <span class="th-filter-opt-cnt">${valueCounts.get(val) || 0}</span>
+      </label>
+    `).join('') + (visibleValues.length > maxRender
+      ? `<div class="th-filter-no-opt">Menampilkan ${maxRender} dari ${visibleValues.length} nilai — ketik pencarian…</div>`
+      : '');
+    syncSelectAllCheckbox();
+  };
+  renderOptions('');
+
+  optionsEl.addEventListener('change', event => {
+    const cb = event.target.closest('input[type="checkbox"][data-opt-idx]');
+    if (!cb) return;
+    const val = visibleValues[Number(cb.dataset.optIdx)];
+    if (val === undefined) return;
+    if (cb.checked) draftSelected.add(val);
+    else draftSelected.delete(val);
+    syncSelectAllCheckbox();
+  });
+
+  allCb?.addEventListener('change', () => {
+    if (allCb.checked) {
+      visibleValues.forEach(v => draftSelected.add(v));
+    } else {
+      visibleValues.forEach(v => draftSelected.delete(v));
+    }
+    renderOptions(searchEl?.value || '');
+  });
+
+  searchEl?.addEventListener('input', () => {
+    renderOptions(searchEl.value);
+  });
+
+  const applySelection = () => {
+    if (draftSelected.size >= uniqueValues.length) {
+      state.filters.delete(colIdx);
+    } else {
+      state.filters.set(colIdx, new Set(draftSelected));
+    }
+    applyActiveTableFilters(table);
+    closeExcelFilterPopover();
+  };
+
+  pop.querySelector('.th-filter-pop-close')?.addEventListener('click', closeExcelFilterPopover);
+  pop.querySelector('#th-pop-apply')?.addEventListener('click', applySelection);
+  pop.querySelector('#th-pop-clear-col')?.addEventListener('click', () => {
+    state.filters.delete(colIdx);
+    applyActiveTableFilters(table);
+    closeExcelFilterPopover();
+  });
+  pop.querySelector('#th-pop-clear-all')?.addEventListener('click', () => {
+    state.filters.clear();
+    applyActiveTableFilters(table);
+    closeExcelFilterPopover();
+  });
+
+  pop.querySelectorAll('[data-pop-sort]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      sortTableByColumn(th, btn.dataset.popSort);
+      closeExcelFilterPopover();
+    });
+  });
+
+  searchEl?.addEventListener('keydown', event => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      applySelection();
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      closeExcelFilterPopover();
+    }
+  });
+
+  const onDocDown = event => {
+    if (pop.contains(event.target) || triggerBtn?.contains(event.target)) return;
+    closeExcelFilterPopover();
+  };
+  const onDocKey = event => {
+    if (event.key === 'Escape') closeExcelFilterPopover();
+  };
+  const onWindowScrollOrResize = event => {
+    if (event?.target && pop.contains(event.target)) return;
+    closeExcelFilterPopover();
+  };
+
+  document.addEventListener('pointerdown', onDocDown, true);
+  document.addEventListener('keydown', onDocKey, true);
+  window.addEventListener('resize', onWindowScrollOrResize);
+  window.addEventListener('scroll', onWindowScrollOrResize, true);
+
+  activeFilterPopover = {
+    el: pop,
+    triggerBtn,
+    cleanup: () => {
+      document.removeEventListener('pointerdown', onDocDown, true);
+      document.removeEventListener('keydown', onDocKey, true);
+      window.removeEventListener('resize', onWindowScrollOrResize);
+      window.removeEventListener('scroll', onWindowScrollOrResize, true);
+    }
+  };
+  searchEl?.focus();
+}
+
+export function initExcelTableFilters(root = typeof document !== 'undefined' ? document : null) {
+  if (!root || typeof window === 'undefined') return;
+  const adminShell = document.getElementById('admin-shell');
+  if (!adminShell) return;
+
+  const scanTables = () => {
+    const tables = document.querySelectorAll('#admin-shell table, .modal-backdrop table');
+    for (let i = 0; i < tables.length; i++) {
+      refreshTableColumnFilters(tables[i]);
+    }
+  };
+
+  if (!window.__portalExcelFiltersInstalled) {
+    window.__portalExcelFiltersInstalled = true;
+
+    document.addEventListener('click', event => {
+      const btn = event.target.closest('.th-filter-btn');
+      if (!btn) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const th = btn.closest('th');
+      const table = th?.closest('table');
+      if (!th || !table) return;
+      openExcelFilterPopover(table, th, btn);
+    });
+
+    const dirtyTables = new Set();
+    let scanQueued = false;
+    let fullRescanQueued = false;
+
+    const flushQueuedScans = () => {
+      scanQueued = false;
+      if (fullRescanQueued) {
+        fullRescanQueued = false;
+        dirtyTables.clear();
+        scanTables();
+        return;
+      }
+      const list = [...dirtyTables];
+      dirtyTables.clear();
+      for (let i = 0; i < list.length; i++) {
+        const tbl = list[i];
+        if (!tbl.isConnected) continue;
+        const body = tbl.tBodies?.[0];
+        if (body) {
+          for (let r = 0; r < body.rows.length; r++) {
+            rowCellFilterCache.delete(body.rows[r]);
+          }
+        }
+        refreshTableColumnFilters(tbl);
+      }
+    };
+
+    const scheduleFlush = () => {
+      if (scanQueued) return;
+      scanQueued = true;
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(flushQueuedScans);
+      else setTimeout(flushQueuedScans, 0);
+    };
+
+    const isSelfFilterNode = node => node?.nodeType === 1 && (node.classList?.contains('th-filter-btn') || node.classList?.contains('th-filter-empty-row'));
+
+    const observer = new MutationObserver(mutations => {
+      for (let i = 0; i < mutations.length; i++) {
+        const m = mutations[i];
+        if (m.type !== 'childList') continue;
+        const targetEl = m.target?.nodeType === 1 ? m.target : m.target?.parentElement;
+        if (!targetEl) continue;
+        if (targetEl.closest?.('.th-filter-popover')) continue;
+        const addedOnlySelf = m.addedNodes.length > 0 && [...m.addedNodes].every(isSelfFilterNode);
+        const removedOnlySelf = m.removedNodes.length > 0 && [...m.removedNodes].every(isSelfFilterNode);
+        if ((addedOnlySelf || m.addedNodes.length === 0) && (removedOnlySelf || m.removedNodes.length === 0)) {
+          continue;
+        }
+        const tbl = targetEl.closest?.('table');
+        if (tbl) {
+          if (targetEl.closest('thead') || targetEl.tagName === 'TBODY') {
+            dirtyTables.add(tbl);
+            scheduleFlush();
+          }
+        } else {
+          for (let n = 0; n < m.addedNodes.length; n++) {
+            const node = m.addedNodes[n];
+            if (node.nodeType !== 1) continue;
+            if (node.tagName === 'TABLE' || node.querySelector?.('table')) {
+              fullRescanQueued = true;
+              scheduleFlush();
+              break;
+            }
+          }
+        }
+      }
+    });
+
+    observer.observe(adminShell, { childList: true, subtree: true });
+    observer.observe(document.body, { childList: true, subtree: false });
+  }
+
+  scanTables();
+}
+
+if (typeof document !== 'undefined' && document.getElementById('admin-shell')) {
+  initExcelTableFilters(document);
+}
+
 
 

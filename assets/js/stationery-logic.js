@@ -1981,4 +1981,29 @@ export function filterStationeryPrRecords(records = [], query = '') {
   });
 }
 
+export function deleteStationeryOrderFromDataset({
+  items = [],
+  ledger = [],
+  drafts = [],
+  order = {}
+} = {}) {
+  if (!order || typeof order !== 'object' || !order.order_no) {
+    throw new Error('Data Order Barang tidak ditemukan.');
+  }
+  if (order.status !== 'draft') {
+    throw new Error('Order Barang berstatus posted tidak dapat dihapus. Lakukan Unpost terlebih dahulu.');
+  }
+  const orderNoKey = String(order.order_no || '');
+  const nextDrafts = (Array.isArray(drafts) ? drafts : []).filter(d =>
+    String(d?.order_no || '') !== orderNoKey && String(d?.id || '') !== String(order.id || '')
+  );
 
+  return {
+    status: 'draft',
+    items: normalizeStationeryItems(items),
+    ledger: Array.isArray(ledger) ? [...ledger] : [],
+    drafts: nextDrafts,
+    removedMovementIds: [],
+    itemUpdates: []
+  };
+}

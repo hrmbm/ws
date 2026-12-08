@@ -239,6 +239,62 @@ const loadOpsViewsModule = () => (opsViewsPromise ??= import('./ops-views.js?v=2
   return mod;
 }));
 
+let hrmsSyncLogicPromise = null;
+const loadHrmsSyncLogicModule = () => (hrmsSyncLogicPromise ??= import('./hrms-sync-logic.js?v=20261124-hrga-workspace-22'));
+
+let hrmsConnectorConfig = null;
+async function loadHrmsConnectorConfig(force = false) {
+  const mod = await loadHrmsSyncLogicModule();
+  if (!force && hrmsConnectorConfig) return hrmsConnectorConfig;
+  if (isDemoMode || !supabase) {
+    try {
+      const raw = JSON.parse(localStorage.getItem(mod.DEMO_HRMS_CONNECTOR_KEY) || 'null');
+      hrmsConnectorConfig = mod.normalizeHrmsConnectorConfig(raw || {});
+    } catch {
+      hrmsConnectorConfig = mod.normalizeHrmsConnectorConfig({});
+    }
+    return hrmsConnectorConfig;
+  }
+  try {
+    const { data, error } = await supabase
+      .from('portal_settings')
+      .select('value')
+      .eq('key', mod.HRMS_CONNECTOR_SETTINGS_KEY)
+      .maybeSingle();
+    if (!error && data?.value && typeof data.value === 'object') {
+      hrmsConnectorConfig = mod.normalizeHrmsConnectorConfig(data.value);
+      return hrmsConnectorConfig;
+    }
+  } catch {}
+  try {
+    const raw = JSON.parse(localStorage.getItem(mod.DEMO_HRMS_CONNECTOR_KEY) || 'null');
+    hrmsConnectorConfig = mod.normalizeHrmsConnectorConfig(raw || {});
+  } catch {
+    hrmsConnectorConfig = mod.normalizeHrmsConnectorConfig({});
+  }
+  return hrmsConnectorConfig;
+}
+
+async function saveHrmsConnectorConfig(nextConfig = {}) {
+  const mod = await loadHrmsSyncLogicModule();
+  const norm = mod.normalizeHrmsConnectorConfig({
+    ...(nextConfig || {}),
+    updatedAt: new Date().toISOString()
+  });
+  hrmsConnectorConfig = norm;
+  try {
+    localStorage.setItem(mod.DEMO_HRMS_CONNECTOR_KEY, JSON.stringify(norm));
+    if (norm.webAppUrl) localStorage.setItem('hrga_hrms_webapp_url_v1', norm.webAppUrl);
+  } catch {}
+  if (!isDemoMode && supabase) {
+    const { error } = await savePortalSettingsBatch(supabase, [
+      { key: mod.HRMS_CONNECTOR_SETTINGS_KEY, value: norm }
+    ]);
+    if (error) throw error;
+  }
+  return norm;
+}
+
 let xlsxLibPromise = null;
 const loadXlsxLib = () => (xlsxLibPromise ??= (() => {
   const isStaticPagesHost = typeof location !== 'undefined' && /\.github\.io$/i.test(location.hostname || '');
@@ -971,18 +1027,24 @@ function getMemoizedInvitedRows() {
 }
 
 function getMemoizedTrackingRows() {
-  if (trackingRowsMemo && trackingRowsMemo.rev === dataRevision) {
+  const revKey = `${dataRevision}|${recruitConfigRevision}`;
+  if (trackingRowsMemo && trackingRowsMemo.rev === revKey) {
     return trackingRowsMemo.rows;
   }
+  const activeVacancies = Array.isArray(recruitVacancies) && recruitVacancies.length
+    ? recruitVacancies
+    : DEFAULT_VACANCIES;
   const rows = buildUnifiedTrackingRows({
     applicants,
     stage1Leads,
     interviews,
     employees,
     invitedCandidates,
-    indexes: getWorkspaceIndexes()
+    indexes: getWorkspaceIndexes(),
+    vacancies: activeVacancies,
+    scoringConfig: recruitScoringConfig
   });
-  trackingRowsMemo = { rev: dataRevision, rows };
+  trackingRowsMemo = { rev: revKey, rows };
   return rows;
 }
 
@@ -2111,8 +2173,13 @@ function renderStage1() {
   const entries = filteredLeads.map(row => {
     const scoreDisplay = getLeadScoreDisplay(row);
     const manualRec = normalizeLeadRecommendation(row.recommendation);
-    const effectiveLead = scoreDisplay.scoring && manualRec !== 'Not Recommended'
-      ? { ...row, recommendation: scoreDisplay.scoring.recommended ? 'Recommended' : 'Pending' }
+    const effectiveLead = scoreDisplay.scoring
+      ? {
+          ...row,
+          recommendation: scoreDisplay.scoring.recommended
+            ? (manualRec === 'Not Recommended' ? 'Not Recommended' : 'Recommended')
+            : 'Not Recommended'
+        }
       : row;
     const unified = resolveLeadUnifiedStatus(effectiveLead, {
       applicants,
@@ -2453,7 +2520,6 @@ async function renderStage1MapCard(host, entries, activeVacancies) {
             </div>
             <div class="leads-map-cluster-metrics">
               <span class="leads-map-count-pill">${cluster.count} lead${cluster.count > 1 ? 's' : ''}</span>
-              ${cluster.count > 1 ? '<span class="leads-map-jejer-tag">jejer</span>' : ''}
             </div>
           </button>
         `).join('')
@@ -4541,11 +4607,13 @@ function trackingStageCellHtml(cell) {
 
 function getTrackingRowSearch(r) {
   if (r._search !== undefined) return r._search;
-  r._search = `${r.name} ${r.position} ${r.sub} ${r.inviteSource} ${r.inviteStatus} ${r.decision} ${r.rejectionReason}`.toLowerCase();
+  r._search = `${r.name} ${r.position} ${r.sub} ${r.inviteSource} ${r.inviteStatus} ${r.hrTestLabel || ''} ${r.hrPretestLabel || ''} ${r.decision} ${r.rejectionReason}`.toLowerCase();
   return r._search;
 }
 
 function trackingRowHtml(r) {
+  const hrTestLabel = r.hrTestLabel || (r.hrTestDone ? 'DISC Completed' : '');
+  const hrTestTone = r.hrTestTone || (r.hrTestDone ? 'green' : 'gray');
   return `<tr>
     <td><b>${esc(r.name)}</b><small class="table-subline">${esc(r.sub)}</small></td>
     <td>${esc(r.inviteSource || '-')}</td>
@@ -4556,8 +4624,8 @@ function trackingRowHtml(r) {
     <td data-sort-value="${esc(r.formSubmittedDate || '')}">${r.formSubmittedDate
       ? `<div class="tracking-stage-cell"><span class="status-pill green">Submitted</span><small class="tracking-date-sub">${esc(formatDmyDash(r.formSubmittedDate))}</small></div>`
       : '<span class="status-pill gray">-</span>'}</td>
-    <td data-sort-value="${esc(r.hrTestDate || '')}">${r.hrTestDone
-      ? `<div class="tracking-stage-cell"><span class="status-pill green">Completed</span>${r.hrTestDate ? `<small class="tracking-date-sub">${esc(formatDmyDash(r.hrTestDate))}</small>` : ''}</div>`
+    <td data-sort-value="${esc(r.hrTestDate || '')}">${hrTestLabel
+      ? `<div class="tracking-stage-cell"><span class="status-pill ${esc(hrTestTone)}">${esc(hrTestLabel)}</span>${r.hrTestDate ? `<small class="tracking-date-sub">${esc(formatDmyDash(r.hrTestDate))}</small>` : ''}</div>`
       : '<span class="status-pill gray">-</span>'}</td>
     <td data-sort-value="${esc(r.hr1?.date || '')}">${trackingStageCellHtml(r.hr1)}</td>
     <td data-sort-value="${esc(r.hr2?.date || '')}">${trackingStageCellHtml(r.hr2)}</td>
@@ -4965,24 +5033,35 @@ function renderEmployees() {
   };
   paintEmployees();
 
-  $$('#employee-table thead th[data-emp-sort]').forEach(th => {
-    th.addEventListener('click', () => {
-      const col = Number(th.dataset.empSort);
-      if (empSortCol === col) {
-        empSortDir = empSortDir === 'asc' ? 'desc' : 'asc';
-      } else {
-        empSortCol = col;
-        empSortDir = 'asc';
-      }
-      $$('#employee-table thead th').forEach(h => {
-        delete h.dataset.sortDirection;
-        h.removeAttribute('aria-sort');
-      });
-      th.dataset.sortDirection = empSortDir;
-      th.setAttribute('aria-sort', empSortDir === 'asc' ? 'ascending' : 'descending');
-      empPage = 1;
-      paintEmployees();
+  const applyEmployeeSort = (col, dir, thEl) => {
+    empSortCol = col;
+    empSortDir = dir === 'desc' ? 'desc' : 'asc';
+    $$('#employee-table thead th').forEach(h => {
+      delete h.dataset.sortDirection;
+      h.removeAttribute('aria-sort');
     });
+    const targetTh = thEl || $(`#employee-table thead th[data-emp-sort="${col}"]`);
+    if (targetTh) {
+      targetTh.dataset.sortDirection = empSortDir;
+      targetTh.setAttribute('aria-sort', empSortDir === 'asc' ? 'ascending' : 'descending');
+    }
+    empPage = 1;
+    paintEmployees();
+  };
+
+  $$('#employee-table thead th[data-emp-sort]').forEach(th => {
+    th.addEventListener('click', event => {
+      if (event.target.closest('.th-filter-btn, .th-filter-popover')) return;
+      const col = Number(th.dataset.empSort);
+      const nextDir = empSortCol === col && empSortDir === 'asc' ? 'desc' : 'asc';
+      applyEmployeeSort(col, nextDir, th);
+    });
+  });
+
+  $('#employee-table')?.addEventListener('portal:set-sort', event => {
+    const { colIndex, direction, header } = event.detail || {};
+    if (colIndex === undefined || Number.isNaN(Number(colIndex))) return;
+    applyEmployeeSort(Number(colIndex), direction || 'asc', header || null);
   });
 
   bindSearch('#table-search', query => {
@@ -5041,11 +5120,20 @@ function renderEmployees() {
   });
   $('#export-employees').addEventListener('click', exportEmployees);
   $('#sync-hrms-employees').addEventListener('click', async () => {
-    const { openHrmsSyncModal } = await loadAdminModalsModule();
+    const [{ openHrmsSyncModal }, savedConfig] = await Promise.all([
+      loadAdminModalsModule(),
+      loadHrmsConnectorConfig()
+    ]);
     openHrmsSyncModal({
       employees,
       applicants,
       currentProfile: currentAdminProfile,
+      savedConfig,
+      onSaveConfig: saveHrmsConnectorConfig,
+      onOpenSettings: () => {
+        content.dataset.opsSetTab = 'hrms';
+        void loadView('opsSettings', false);
+      },
       onApplyLocal: async (localUpdates = [], localInserts = []) => {
         const nowIso = new Date().toISOString();
         const combined = [...localUpdates, ...localInserts].map(r => normalizeEmployeeRecordUppercase(r));
@@ -10837,7 +10925,8 @@ async function loadView(view, forceRefresh = false) {
     profile: currentAdminProfile,
     getEmployees: () => employees,
     getLastDelta: () => lastEmployeeDelta,
-    setLastDelta: d => { lastEmployeeDelta = d; }
+    setLastDelta: d => { lastEmployeeDelta = d; },
+    onHrmsConfigUpdated: cfg => { hrmsConnectorConfig = cfg; }
   };
 
   const needsOpsModule = view.startsWith('attendance') || view.startsWith('stationery') || view === 'opsSettings' || view === 'vehicleReports';

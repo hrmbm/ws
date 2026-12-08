@@ -2129,10 +2129,10 @@ test('Leads Map uses strictly 2 unambiguous statuses (Qualified & Below Min) mat
     buildLeadMapDataset
   } = await import('../assets/js/lead-map-logic.js');
 
-  // 1. Live scoring Qualified stays green even if unified status is Lead Register · Recommended (tone blue) or Invited/Form Submitted (teal/blue)
+  // 1. Live scoring Qualified stays green even if unified status is Pretest : Recomended (tone blue) or Invited/Form Submitted (teal/blue)
   assert.deepEqual(
     getLeadPinTone(
-      { tone: 'blue', label: 'Lead Register · Recommended' },
+      { tone: 'blue', label: 'Pretest : Recomended' },
       { scoring: { recommended: true, totalScore: 90, maxScore: 100 } },
       { recommendation: 'Recommended' }
     ),
@@ -2157,10 +2157,10 @@ test('Leads Map uses strictly 2 unambiguous statuses (Qualified & Below Min) mat
     { tone: 'gold', hex: '#b45309', label: 'Below Min' }
   );
 
-  // 3. When scoring rubric is absent (null), Lead Register · Recommended / recommendation=Recommended equals Qualified
+  // 3. When scoring rubric is absent (null), Pretest : Recomended / recommendation=Recommended equals Qualified
   assert.deepEqual(
     getLeadPinTone(
-      { tone: 'blue', label: 'Lead Register · Recommended' },
+      { tone: 'blue', label: 'Pretest : Recomended' },
       { scoring: null },
       { recommendation: 'Recommended' }
     ),
@@ -2168,7 +2168,7 @@ test('Leads Map uses strictly 2 unambiguous statuses (Qualified & Below Min) mat
   );
   assert.deepEqual(
     getLeadPinTone(
-      { tone: 'gray', label: 'Lead Register · Not Recommended' },
+      { tone: 'gray', label: 'Pretest : Not Recomended' },
       { scoring: null },
       { recommendation: 'Not Recommended' }
     ),
@@ -2176,7 +2176,7 @@ test('Leads Map uses strictly 2 unambiguous statuses (Qualified & Below Min) mat
   );
   assert.deepEqual(
     getLeadPinTone(
-      { tone: 'gray', label: 'Lead Register · Pending' },
+      { tone: 'gray', label: 'Pretest : Pending' },
       { scoring: null },
       { recommendation: 'Pending' }
     ),
@@ -2185,9 +2185,9 @@ test('Leads Map uses strictly 2 unambiguous statuses (Qualified & Below Min) mat
 
   // 4. Filter & cluster qualifiedCount work cleanly across both statuses
   const entries = [
-    { row: { id: 'q1', full_name: 'Rizky', position: 'CNC', city: 'Pasuruan', district: 'Bangil', recommendation: 'Recommended' }, unified: { tone: 'blue', label: 'Lead Register · Recommended' }, scoreDisplay: { scoring: { recommended: true } }, searchText: 'rizky cnc' },
-    { row: { id: 'q2', full_name: 'Siti', position: 'QC Inspektur', city: 'Pasuruan', district: 'Bangil', recommendation: 'Recommended' }, unified: { tone: 'blue', label: 'Lead Register · Recommended' }, scoreDisplay: { scoring: null }, searchText: 'siti qc' },
-    { row: { id: 'b1', full_name: 'Wahyu', position: 'OP. Produksi', city: 'Pasuruan', district: 'Bangil', recommendation: 'Recommended' }, unified: { tone: 'gray', label: 'Lead Register · Pending' }, scoreDisplay: { scoring: { recommended: false } }, searchText: 'wahyu op' }
+    { row: { id: 'q1', full_name: 'Rizky', position: 'CNC', city: 'Pasuruan', district: 'Bangil', recommendation: 'Recommended' }, unified: { tone: 'blue', label: 'Pretest : Recomended' }, scoreDisplay: { scoring: { recommended: true } }, searchText: 'rizky cnc' },
+    { row: { id: 'q2', full_name: 'Siti', position: 'QC Inspektur', city: 'Pasuruan', district: 'Bangil', recommendation: 'Recommended' }, unified: { tone: 'blue', label: 'Pretest : Recomended' }, scoreDisplay: { scoring: null }, searchText: 'siti qc' },
+    { row: { id: 'b1', full_name: 'Wahyu', position: 'OP. Produksi', city: 'Pasuruan', district: 'Bangil', recommendation: 'Recommended' }, unified: { tone: 'gray', label: 'Pretest : Not Recomended' }, scoreDisplay: { scoring: { recommended: false } }, searchText: 'wahyu op' }
   ];
   assert.deepEqual(filterLeadMapEntries(entries, { tone: 'green' }).map(e => e.row.id), ['q1', 'q2']);
   assert.deepEqual(filterLeadMapEntries(entries, { tone: 'gold' }).map(e => e.row.id), ['b1']);
@@ -2453,8 +2453,117 @@ test('Stock Movement Order Barang auto-numbering, legacy date/dept normalization
   const opsViewsText = fs.readFileSync('assets/js/ops-views.js', 'utf8');
   assert.ok(opsViewsText.includes('<th>Nomor Order Barang</th>'));
   assert.ok(opsViewsText.includes('ops-atk-order-unpost'));
+  assert.ok(opsViewsText.includes('ops-atk-order-delete'));
+  assert.ok(opsViewsText.includes('deleteStationeryOrderFromDataset'));
   assert.ok(opsViewsText.includes('Post</button>'));
   assert.ok(opsViewsText.includes('Simpan Draft'));
+});
+
+test('Order Barang & Purchase Requisition forbid deleting posted records until Root Admin unposts to draft', async () => {
+  const { deleteStationeryOrderFromDataset, reversePostedOrderStockEffect } = await import('../assets/js/stationery-logic.js');
+  const items = normalizeStationeryItems(SEED_STATIONERY_ITEMS.slice(0, 2)).map((it, idx) => ({
+    ...it,
+    current_stock: idx === 0 ? 10 : 8
+  }));
+  const batchOut = applyStationeryBatchTransactions({
+    items,
+    ledger: [],
+    txDate: '2026-12-07',
+    txType: 'OUT',
+    department: 'HR GA',
+    referenceNo: 'OB-20261207-001',
+    rows: [
+      { item_id: items[0].id, qty: 3, notes: 'Tes hapus posted' },
+      { item_id: items[1].id, qty: 2, notes: 'Tes hapus posted 2' }
+    ]
+  });
+  assert.equal(batchOut.items[0].current_stock, 7);
+  assert.equal(batchOut.items[1].current_stock, 6);
+
+  const orders = normalizeStationeryOrders({
+    movements: batchOut.ledger,
+    drafts: [
+      {
+        id: 'draft-del-1',
+        order_no: 'OB-20261207-002',
+        tx_date: '2026-12-07',
+        department: 'PACKING',
+        tx_type: 'OUT',
+        status: 'draft',
+        lines: [{ item_id: items[0].id, qty: 2 }]
+      }
+    ]
+  });
+
+  // Delete draft order keeps stock & ledger intact
+  const draftOrd = orders.find(o => o.order_no === 'OB-20261207-002');
+  const afterDraftDel = deleteStationeryOrderFromDataset({
+    items: batchOut.items,
+    ledger: batchOut.ledger,
+    drafts: [draftOrd],
+    order: draftOrd
+  });
+  assert.equal(afterDraftDel.status, 'draft');
+  assert.equal(afterDraftDel.drafts.length, 0);
+  assert.equal(afterDraftDel.ledger.length, 2);
+
+  // Deleting posted order directly must fail until Root Admin unposts it to draft
+  const postedOrd = orders.find(o => o.order_no === 'OB-20261207-001');
+  assert.throws(
+    () => deleteStationeryOrderFromDataset({
+      items: batchOut.items,
+      ledger: batchOut.ledger,
+      drafts: [],
+      order: postedOrd
+    }),
+    /posted tidak dapat dihapus.*Unpost/i
+  );
+
+  // Once Root Admin unposts posted order, stock reverses and draft order can be deleted cleanly
+  const unposted = reversePostedOrderStockEffect({
+    items: batchOut.items,
+    ledger: batchOut.ledger,
+    order: postedOrd
+  });
+  assert.equal(unposted.draftOrder.status, 'draft');
+  assert.equal(unposted.items.find(i => i.id === items[0].id).current_stock, 10);
+  assert.equal(unposted.items.find(i => i.id === items[1].id).current_stock, 8);
+  assert.equal(unposted.ledger.length, 0);
+
+  const afterUnpostDel = deleteStationeryOrderFromDataset({
+    items: unposted.items,
+    ledger: unposted.ledger,
+    drafts: [unposted.draftOrder],
+    order: unposted.draftOrder
+  });
+  assert.equal(afterUnpostDel.status, 'draft');
+  assert.equal(afterUnpostDel.drafts.length, 0);
+
+  // Verify UI hides delete when posted, gates Unpost to Root Admin, and requires confirmation for PR draft delete
+  const opsViewsText = fs.readFileSync('assets/js/ops-views.js', 'utf8');
+  const orderRowSlice = opsViewsText.slice(
+    opsViewsText.indexOf('const renderOrderRowHtml = ord =>'),
+    opsViewsText.indexOf('const renderLineRowHtml = ln =>')
+  );
+  assert.ok(orderRowSlice.includes('const deleteBtnHtml = isDraft'));
+  assert.ok(orderRowSlice.includes('(!isDraft && isRootAdmin)'));
+
+  const orderModalSlice = opsViewsText.slice(
+    opsViewsText.indexOf('const openOrderDetailModal = ord =>'),
+    opsViewsText.indexOf('const openTransactionModal = ')
+  );
+  assert.ok(orderModalSlice.includes("${isDraft ? '<button type=\"button\" class=\"btn btn-danger\" id=\"ops-atk-detail-delete\">Hapus</button>' : ''}"));
+  assert.ok(orderModalSlice.includes('(!isDraft && isRootAdmin)'));
+  assert.ok(orderModalSlice.includes("if (!ord || ord.status !== 'draft') return;"));
+
+  const prSlice = opsViewsText.slice(
+    opsViewsText.indexOf('const renderPrHistoryRowHtml = d =>'),
+    opsViewsText.indexOf("host.querySelector('#ops-srep-atk-xlsx')")
+  );
+  assert.ok(prSlice.includes('if (!isRootAdmin || !target || target.status !== \'posted\') return;'));
+  assert.ok(prSlice.includes('id="ops-pr-delete-draft"'));
+  assert.ok(prSlice.includes("if (!target || target.status !== 'draft') return;"));
+  assert.ok(prSlice.includes('triggerPrDraftDelete(target)'));
 });
 
 test('Report ATK compact Nama Item width, uniform Report 2 & 3 dept column width, grid borders, and Stock Movement Rincian Barang card', () => {

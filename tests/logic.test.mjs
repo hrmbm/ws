@@ -231,7 +231,10 @@ test('deriveCandidateProgress and resolveLeadUnifiedStatus keep Candidate List a
   assert.equal(resolved.linkedApplicant?.id, 'a9');
 
   const unlinked = resolveLeadUnifiedStatus({ id: 'l2', full_name: 'Andi', recommendation: 'Direkomendasikan' }, {});
-  assert.equal(unlinked.label, 'Lead Register · Recommended');
+  assert.equal(unlinked.label, 'Pretest : Recomended');
+
+  const notRec = resolveLeadUnifiedStatus({ id: 'l3', full_name: 'Budi', recommendation: 'Not Recommended' }, {});
+  assert.equal(notRec.label, 'Pretest : Not Recomended');
 });
 
 test('buildInvitedCandidatesViewRows prevents duplicates on link and reflects candidate duplication twice', () => {
@@ -2608,6 +2611,258 @@ test('Recruitment views enforce current-month default + All Periode, card switch
   assert.ok(workspaceCss.includes('.period-month-select'));
   assert.ok(workspaceCss.includes('.stage1-card-switch.interview-card-switch'));
 });
+
+test('HRMS Connector Settings & zero-prompt Employee Directory sync work with masked password and User-Management eye reveal', async () => {
+  const {
+    HRMS_DEFAULT_WEB_APP_URL,
+    HRMS_CONNECTOR_SETTINGS_KEY,
+    normalizeHrmsConnectorConfig,
+    hasCompleteHrmsConnectorConfig
+  } = await import('../assets/js/hrms-sync-logic.js');
+
+  assert.equal(HRMS_CONNECTOR_SETTINGS_KEY, 'hrms_connector_config_v1');
+  const emptyCfg = normalizeHrmsConnectorConfig({});
+  assert.equal(emptyCfg.webAppUrl, HRMS_DEFAULT_WEB_APP_URL);
+  assert.equal(emptyCfg.email, '');
+  assert.equal(emptyCfg.password, '');
+  assert.equal(hasCompleteHrmsConnectorConfig(emptyCfg), false);
+
+  const partialCfg = normalizeHrmsConnectorConfig({ email: 'hr@mitra.co.id', password: '' });
+  assert.equal(hasCompleteHrmsConnectorConfig(partialCfg), false);
+
+  const fullCfg = normalizeHrmsConnectorConfig({
+    webAppUrl: ' https://script.google.com/macros/s/test/exec ',
+    email: ' hr@mitra.co.id ',
+    password: 'secret-hrms-password'
+  });
+  assert.equal(fullCfg.webAppUrl, 'https://script.google.com/macros/s/test/exec');
+  assert.equal(fullCfg.email, 'hr@mitra.co.id');
+  assert.equal(hasCompleteHrmsConnectorConfig(fullCfg), true);
+
+  const opsJs = fs.readFileSync('assets/js/ops-views.js', 'utf8');
+  assert.ok(opsJs.includes('data-tab="hrms"'));
+  assert.ok(opsJs.includes('id="set-hrms-url"'));
+  assert.ok(opsJs.includes('id="set-hrms-email"'));
+  assert.ok(opsJs.includes('id="set-hrms-password"'));
+  assert.ok(opsJs.includes('id="set-hrms-password-eye"'));
+  assert.ok(opsJs.includes('openPinRevealPrompt'));
+
+  const modalsJs = fs.readFileSync('assets/js/admin-modals.js', 'utf8');
+  assert.ok(modalsJs.includes('id="hrms-conn-saved-bar"'));
+  assert.ok(modalsJs.includes('id="hrms-password-eye"'));
+  assert.ok(modalsJs.includes('executeHrmsPull'));
+  assert.ok(modalsJs.includes('hasCompleteHrmsConnectorConfig(normSaved)'));
+
+  const adminJs = fs.readFileSync('assets/js/admin.js', 'utf8');
+  assert.ok(adminJs.includes('loadHrmsConnectorConfig'));
+  assert.ok(adminJs.includes('saveHrmsConnectorConfig'));
+  assert.ok(adminJs.includes('onOpenSettings'));
+});
+
+test('Universal Excel-like table column filters support clean cell extraction, multi-row headers, and integrated sorting', async () => {
+  const {
+    TABLE_FILTER_EMPTY_VALUE,
+    extractTableCellFilterValue,
+    isTableColumnFilterable,
+    computeTableHeaderColumnIndices
+  } = await import('../assets/js/common.js');
+
+  assert.equal(TABLE_FILTER_EMPTY_VALUE, '(Kosong)');
+  assert.equal(extractTableCellFilterValue(null), '(Kosong)');
+  assert.equal(extractTableCellFilterValue({ dataset: { filterValue: '  Pretest : Recomended  ' } }), 'Pretest : Recomended');
+  assert.equal(extractTableCellFilterValue({ dataset: { filterValue: '—' } }), '(Kosong)');
+
+  // Mock DOM text node traversal excluding SVG & BUTTON text and inserting spaces on <br>/<span>
+  const mockCell = {
+    nodeType: 1,
+    tagName: 'TD',
+    dataset: {},
+    firstChild: {
+      nodeType: 1,
+      tagName: 'B',
+      firstChild: { nodeType: 3, nodeValue: 'BUDI SANTOSO', nextSibling: null },
+      nextSibling: {
+        nodeType: 1,
+        tagName: 'BR',
+        firstChild: null,
+        nextSibling: {
+          nodeType: 1,
+          tagName: 'SMALL',
+          firstChild: { nodeType: 3, nodeValue: 'MP-001', nextSibling: null },
+          nextSibling: {
+            nodeType: 1,
+            tagName: 'BUTTON',
+            firstChild: { nodeType: 3, nodeValue: 'Copy', nextSibling: null },
+            nextSibling: null
+          }
+        }
+      }
+    }
+  };
+  assert.equal(extractTableCellFilterValue(mockCell), 'BUDI SANTOSO MP-001');
+
+  // Column eligibility skips Actions/CV/checkbox/colspan>1 columns
+  assert.equal(isTableColumnFilterable({ dataset: {}, colSpan: 1 }, 'APPLICANT NAME'), true);
+  assert.equal(isTableColumnFilterable({ dataset: {}, colSpan: 1 }, 'ACTIONS'), false);
+  assert.equal(isTableColumnFilterable({ dataset: {}, colSpan: 1 }, 'Aksi'), false);
+  assert.equal(isTableColumnFilterable({ dataset: {}, colSpan: 1 }, 'CV'), false);
+  assert.equal(isTableColumnFilterable({ dataset: { noFilter: 'true' }, colSpan: 1 }, 'NAME'), false);
+  assert.equal(isTableColumnFilterable({ dataset: {}, colSpan: 2 }, 'GROUP'), false);
+
+  // Multi-row header column mapping (e.g. Staff Absensi Matrix with rowspan=2 + grouped dates)
+  const thNama = { rowSpan: 2, colSpan: 1 };
+  const thNik = { rowSpan: 2, colSpan: 1 };
+  const thGroup = { rowSpan: 1, colSpan: 2 };
+  const thD1 = { rowSpan: 1, colSpan: 1 };
+  const thD2 = { rowSpan: 1, colSpan: 1 };
+  const mapped = computeTableHeaderColumnIndices({
+    tHead: {
+      rows: [
+        { cells: [thNama, thNik, thGroup] },
+        { cells: [thD1, thD2] }
+      ]
+    }
+  });
+  assert.deepEqual(mapped.map(m => m.colIdx), [0, 1, 2, 3]);
+
+  const commonJs = fs.readFileSync('assets/js/common.js', 'utf8');
+  assert.ok(commonJs.includes('export function initExcelTableFilters'));
+  assert.ok(commonJs.includes('export function sortTableByColumn'));
+  assert.ok(commonJs.includes('th-filter-popover'));
+
+  const adminJs = fs.readFileSync('assets/js/admin.js', 'utf8');
+  assert.ok(adminJs.includes("portal:set-sort"));
+
+  const css = fs.readFileSync('assets/css/workspace.css', 'utf8');
+  assert.ok(css.includes('.th-filter-btn'));
+  assert.ok(css.includes('.th-filter-popover'));
+  assert.ok(css.includes('.th-filter-hidden-row'));
+});
+
+test('HR Pretest (Below Min / Qualified) and DISC Completed connect into Tracking & Report HR TEST column and export', async () => {
+  const {
+    resolveLeadEffectiveRecommendation,
+    buildUnifiedTrackingRows,
+    buildTrackingExportRows
+  } = await import('../assets/js/workspace-logic.js');
+
+  assert.equal(
+    resolveLeadEffectiveRecommendation({
+      recommendation: 'Pending',
+      experience_details: { _scoring: { totalScore: 20, recommended: false } }
+    }),
+    'Not Recommended'
+  );
+  assert.equal(
+    resolveLeadEffectiveRecommendation({
+      recommendation: 'Pending',
+      experience_details: { _scoring: { totalScore: 85, recommended: true } }
+    }),
+    'Recommended'
+  );
+
+  const stage1Leads = [
+    {
+      id: 'lead-below',
+      full_name: 'Kandidat Below Min',
+      position: 'Spray',
+      source: 'Jobstreet',
+      whatsapp: '0811110001',
+      recommendation: 'Pending',
+      experience_details: { _scoring: { totalScore: 15, recommended: false } },
+      created_at: '2026-12-05T08:00:00Z'
+    },
+    {
+      id: 'lead-qual-nosrc',
+      full_name: 'Kandidat Pretest Lolos',
+      position: 'CNC',
+      source: '',
+      whatsapp: '0811110002',
+      recommendation: 'Pending',
+      experience_details: { _scoring: { totalScore: 88, recommended: true } },
+      created_at: '2026-12-06T08:00:00Z'
+    },
+    {
+      id: 'lead-disc-done',
+      full_name: 'Kandidat Selesai DISC',
+      position: 'QA',
+      source: 'Glints',
+      whatsapp: '0811110003',
+      recommendation: 'Recommended',
+      created_at: '2026-12-04T08:00:00Z'
+    }
+  ];
+
+  const applicants = [
+    {
+      id: 'app-pretest-only',
+      full_name: 'Kandidat Pretest Lolos',
+      position: 'CNC',
+      stage: 'application_submitted',
+      created_at: '2026-12-06T12:00:00Z',
+      application_data: { telepon: '0811110002' },
+      disc_submissions: []
+    },
+    {
+      id: 'app-disc-done',
+      full_name: 'Kandidat Selesai DISC',
+      position: 'QA',
+      stage: 'disc_completed',
+      created_at: '2026-12-05T09:00:00Z',
+      application_data: { telepon: '0811110003' },
+      disc_submissions: [{ completed_at: '2026-12-07T10:00:00Z' }]
+    }
+  ];
+
+  const rows = buildUnifiedTrackingRows({
+    applicants,
+    stage1Leads,
+    interviews: [],
+    employees: [],
+    invitedCandidates: []
+  });
+
+  const belowRow = rows.find(r => r.id === 'stage1:lead-below');
+  assert.equal(belowRow?.hrTestDone, false);
+  assert.equal(belowRow?.hrTestLabel, 'Pretest : Not Recomended');
+  assert.equal(belowRow?.hrTestTone, 'gray');
+  assert.equal(belowRow?.hrTestDate, '2026-12-05');
+  assert.equal(belowRow?.decision, 'Not Recommended');
+
+  const qualAppRow = rows.find(r => r.id === 'app:app-pretest-only');
+  assert.equal(qualAppRow?.hrTestDone, false);
+  assert.equal(qualAppRow?.hrTestLabel, 'Pretest : Recomended');
+  assert.equal(qualAppRow?.hrTestTone, 'blue');
+  assert.equal(qualAppRow?.hrTestDate, '2026-12-06');
+
+  const discRow = rows.find(r => r.id === 'app:app-disc-done');
+  assert.equal(discRow?.hrTestDone, true);
+  assert.equal(discRow?.hrTestLabel, 'DISC Completed');
+  assert.equal(discRow?.hrTestTone, 'green');
+  assert.equal(discRow?.hrTestDate, '2026-12-07');
+  assert.equal(discRow?.hrPretestLabel, 'Pretest : Recomended');
+
+  const exported = buildTrackingExportRows([belowRow, qualAppRow, discRow]);
+  assert.equal(exported[0]['HR Test (DISC)'], 'Pretest : Not Recomended (05-12-2026)');
+  assert.equal(exported[1]['HR Test (DISC)'], 'Pretest : Recomended (06-12-2026)');
+  assert.equal(exported[2]['HR Test (DISC)'], 'DISC Completed (07-12-2026)');
+
+  const adminJs = fs.readFileSync('assets/js/admin.js', 'utf8');
+  const trackSlice = adminJs.slice(
+    adminJs.indexOf('function getTrackingRowSearch'),
+    adminJs.indexOf('function renderTrackingView')
+  );
+  assert.ok(trackSlice.includes('r.hrTestLabel'));
+  assert.ok(trackSlice.includes("'DISC Completed'"));
+  assert.ok(!trackSlice.includes('>Completed<'));
+
+  const printJs = fs.readFileSync('assets/js/print.js', 'utf8');
+  assert.ok(printJs.includes('r.hrTestLabel'));
+  assert.ok(printJs.includes("'DISC Completed'"));
+});
+
+
+
 
 
 

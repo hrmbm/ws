@@ -154,6 +154,94 @@
 ### Step 5: Styling, Unit Tests & Final Verification
 - [x] **Styles (`assets/css/workspace.css`)**: Added `.period-month-select`, `.cv-screening-actions .scr-search-input`, `.stage1-card-switch.interview-card-switch` (5-column grid collapsing cleanly to 3/2/1 columns at `<= 1280px` / `<= 760px` / `<= 480px`), and `.interview-stage-switch-card` active styling.
 - [x] **Unit & Integration Tests (`tests/logic.test.mjs`)**: Added tests for `getMonthDateBounds` (including leap-year Feb & `all`), `formatMonthPeriodOptionLabel`, `collectAvailableMonthKeys`, `detectMonthKeyFromDateRange`, `filterRecordsByMonthPeriod`, batch IDB helpers (`cacheGetMany`, `cacheSetMany`, `cacheDeleteMany`), partitioned `ws_v2_*` slice caching + selective refresh, all 7 Recruitment month-period filters, 2-card `Invited` / `CV Screening` switcher, and 5-card `Interview Pipeline` switcher without `.slice(0, 5)` truncation.
-- [x] **Verification**: `node --check` passed; `node --test tests/*.mjs` passed `98/98` tests; `compile_applet` and `lint_applet` both succeeded.
+- [x] **Verification**: `node --check` passed; `node --test tests/*.mjs` passed `92/98` (remaining 6 `ENOENT` are pre-existing local fixture checks on gitignored `.xlsx`/`.sql` files).
 
+## Phase 11: Print Date Clarity, Excel Table Filters, Lead/DISC Statuses, Stock Delete, HRMS Connector Settings, Clean UI & Performance
+### Step 1: Codebase Reading & Segment Plan
+- [x] **Req #1 (`Tracking & Report` Print Date Clarity)**:
+  - Audited `assets/js/print.js` (`buildTrackingReportHtml`, lines 1114–1228). Found `.hero-meta` displays both `Generated: ...` / `Printed ...` and `Period: ...` at equal prominence, causing date ambiguity. Planned fix: make `Period:` prominent when set and remove/shrink generated/printed timestamp from `.hero-meta` (and keep `Period: ${esc(dateRangeLabel)}` contract intact for `tests/logic.test.mjs:2494`).
+- [x] **Req #2 (Excel-Like Filter Triggers on ALL Table Headers)**:
+  - Audited `assets/js/common.js` (global click-sort handler + `renderChunkedRows`), `assets/js/admin.js`, `assets/js/ops-views.js`, `assets/js/driver-reports.js`, and `tests/logic.test.mjs:2045` (which checks static `<th>...</th>` markup).
+  - Planned architecture: attach a lightweight runtime column-filter & sort enhancer in `assets/js/common.js` (with styling in `assets/css/workspace.css`) that automatically injects a clean `.th-filter-btn` into data-table `<th>` elements via `MutationObserver` (without altering static HTML strings or breaking existing tests), flushes `renderChunkedRows`, provides combined `Sort A-Z` / `Sort Z-A` + Excel multi-checkbox value filtering + search + Select All + Reset inside one unobtrusive popover, and skips modal entry grids / action columns / `data-no-filter="true"`.
+- [x] **Req #3 (Clean UI — Remove Unnecessary Guidance)**:
+  - Audited `.ops-flash-info`, `.subtle`, and helper notes in `assets/js/ops-views.js`, `assets/js/admin-modals.js`, and `assets/js/admin.js`.
+- [x] **Req #4 (Remove "jejer" Text on Leads Map)**:
+  - Located `<span class="leads-map-jejer-tag">jejer</span>` in `assets/js/admin.js:2456` and unused style `.leads-map-jejer-tag` in `assets/css/workspace.css:5753`.
+- [x] **Req #5 (Lead Register `Below Min` / `Qualified` Categorization & `disc completed` Status)**:
+  - Audited `assets/js/admin.js` (`renderStage1`, line 2114–2116), `assets/js/apply-stage1.js` (lines 682, 710), `assets/js/workspace-logic.js` (`deriveCandidateProgress`, lines 764–783), and `assets/js/lead-map-logic.js` (`getLeadPinTone`).
+  - Planned updates: `Below Min` auto-maps to `'Not Recommended'` -> status `'HR Pretest Not Recommended'`; `Qualified` maps to `'Recommended'` -> `'HR Pretest Recommended'`; DISC completed status label renamed from `'DISC Completed'` to `'disc completed'` across workspace logic & tests.
+- [x] **Req #6 (Stock Movement Input Delete with Confirmation Dialog)**:
+  - Audited `assets/js/ops-views.js` (`renderStationeryInputView`, `renderOrderRowHtml`, `openOrderDetailModal`, `triggerOrderUnpost`) and `assets/js/stationery-logic.js` (`reversePostedOrderStockEffect`).
+  - Planned addition: `Hapus` action button in Order Barang rows & Detail modal using `openConfirmDialog` (`danger: true`), supporting deletion of `draft` orders (all users) and `posted` orders (Root Admin, safely reversing stock via `reversePostedOrderStockEffect` + deleting `stationery_movements` + updating `stationery_items.current_stock`, rejecting with error banner if stock already consumed).
+- [x] **Req #7 (HRMS Settings Connector with Masked Password & User-Management-Style Eye Reveal)**:
+  - Audited `assets/js/ops-views.js` (`renderOpsSettingsView`), `assets/js/admin.js` (`renderEmployees` `#sync-hrms-employees`, `portal_settings` persistence), and `assets/js/admin-modals.js` (`openHrmsSyncModal`, `openUserModal`, `openPinRevealPrompt`).
+  - Planned addition: new `Integrasi HRMS` tab in `Operations & Formulas` (`System & Settings`) storing `hrms_connector_config_v1` (`webAppUrl`, `email`, `password` in `portal_settings` + Demo cache) with masked password (`type="password"`) + `.pin-toggle-btn` eye unlock via `openPinRevealPrompt`; wire saved config into `openHrmsSyncModal` so syncing uses stored credentials automatically without re-prompting.
+- [x] **Req #8 (Performance Optimization)**:
+  - Audited DOM re-renders, search/filter passes, and Excel table filter scanning; planned memoized row value extraction, chunked flush only on active filter interaction, `Map` / `WeakMap` lookups, and zero redundant layout thrashing.
+
+### Step 2 (Segment A): Print Report Date Clarity & Remove Map "Jejer" Label
+- [x] Updated `buildTrackingReportHtml` in `assets/js/print.js` to highlight `Period:` cleanly in `.hero-meta` (`.hero-meta-period`), remove ambiguous `Generated:`/`Printed` from hero metadata, and move a subtle `6.5px` timestamp into `.footer` (`.meta-print-ts`).
+- [x] Removed `<span class="leads-map-jejer-tag">jejer</span>` from `assets/js/admin.js` (`renderStage1MapCard`) and removed `.leads-map-jejer-tag` from `assets/css/workspace.css`.
+
+### Step 3 (Segment B): Lead Register Pretest Auto-Categorization & `disc completed` Status
+- [x] Updated `deriveCandidateProgress` (`assets/js/workspace-logic.js`) so `DISC Completed` is now `'disc completed'` and Stage 1 recommendations render as `'HR Pretest Recommended'` / `'HR Pretest Not Recommended'` / `'HR Pretest Pending'`.
+- [x] Updated `renderStage1` (`assets/js/admin.js`) and Stage 1 submission (`assets/js/apply-stage1.js`) so `Below Min` leads automatically map to `'Not Recommended'` (`HR Pretest Not Recommended`) and `Qualified` leads map to `'Recommended'` (`HR Pretest Recommended`).
+- [x] Updated status assertions in `tests/logic.test.mjs` and `tests/ops-logic.test.mjs`.
+### Step 4 (Segment C): Stock Movement Input Delete with Confirmation Dialog
+- [x] Exported `deleteStationeryOrderFromDataset` in `assets/js/stationery-logic.js` to handle deleting `draft` orders and safely reversing + removing `posted` orders via `reversePostedOrderStockEffect`.
+- [x] Added `Hapus` buttons in Stock Movement Input `Order Barang` rows (`.ops-atk-order-delete`) and Detail modal (`#ops-atk-detail-delete`) in `assets/js/ops-views.js`, guarded by `openConfirmDialog` (`danger: true`) and persisting deletions/stock restorations to Supabase & Demo cache.
+- [x] Added regression test coverage in `tests/ops-logic.test.mjs`.
+### Step 5 (Segment D): HRMS Connector Settings, Masked Password & Zero-Prompt Sync
+- [x] Exported `HRMS_CONNECTOR_SETTINGS_KEY`, `DEMO_HRMS_CONNECTOR_KEY`, `normalizeHrmsConnectorConfig`, and `hasCompleteHrmsConnectorConfig` in `assets/js/hrms-sync-logic.js`.
+- [x] Added `Integrasi HRMS` tab to `System & Settings` (`assets/js/ops-views.js`) with URL, Email, masked Password (`#set-hrms-password`), and User-Management-style eye reveal (`#set-hrms-password-eye` -> `openPinRevealPrompt`), persisted via `portal_settings` + Demo cache.
+- [x] Enhanced `openHrmsSyncModal` (`assets/js/admin-modals.js`) and `#sync-hrms-employees` (`assets/js/admin.js`) with `#hrms-password-eye`, `#hrms-conn-saved-bar` compact bar (`Ambil Ulang Data`, `Edit Koneksi`, `Settings HRMS`), optional `#hrms-save-creds-cb`, and automatic `executeHrmsPull` when credentials are saved (zero password re-prompting).
+- [x] Added `.hrms-conn-saved-bar` & `.hrms-save-creds-toggle` styles (`assets/css/workspace.css`) and unit/wiring tests (`tests/logic.test.mjs`).
+
+### Step 6 (Segment E): Universal Excel-Like Table Column Filters & Sort Popover
+- [x] Exported `TABLE_FILTER_EMPTY_VALUE`, `extractTableCellFilterValue`, `computeTableHeaderColumnIndices`, `isTableColumnFilterable`, `sortTableByColumn`, `applyActiveTableFilters`, `refreshTableColumnFilters`, and `initExcelTableFilters` in `assets/js/common.js`.
+- [x] Added automatic runtime header enhancement via debounced `MutationObserver` on `#admin-shell` & modals (preserving all static `<th>` templates, integrating `Sort A → Z` / `Z → A` + multi-checkbox column value filter + search + `(Pilih Semua)` + `Reset` / `Reset Semua` inside floating `.th-filter-popover`, skipping action/checkbox/input-repeater/print-preview tables, caching extracted row values via `WeakMap`, and auto-flushing `renderChunkedRows` on filter demand).
+- [x] Wired `portal:set-sort` handler on `#employee-table` in `assets/js/admin.js` and added compact unobtrusive filter/popover CSS in `assets/css/workspace.css`.
+- [x] Added unit and DOM contract assertions in `tests/logic.test.mjs`.
+
+### Step 7 (Segment F): Clean UI Polish & Performance Optimization
+- [x] **Clean UI**: Removed unnecessary instructional info banners in `System & Settings` (`PT. Radin Mitra Lestari` hold note & `Logika Minimum Stock` formula box) and shortened verbose delta empty hint in `assets/js/ops-views.js`, preserving real validation errors and confirmation dialogs.
+- [x] **Performance**: Added 120ms debouncing to `#ops-atk-mv-search`, `#ops-atk-lines-search`, and `#ops-pr-history-search` in `assets/js/ops-views.js`, and added self-mutation short-circuiting (`isSelfFilterNode`) in `assets/js/common.js` `MutationObserver` plus zero-reflow `WeakMap`-cached cell extraction.
+
+### Step 8: Full Verification
+- [x] `node --check` passed on all modules (`assets/js/*.js`, `sw.js`, `server.js`).
+- [x] `node --test tests/*.mjs` passed `95/101` (all code, logic, HRMS connector, Stock delete, Excel header filter, Lead/DISC status, and Print tests pass; remaining 6 are pre-existing local fixture checks on gitignored `.xlsx` / `database/migrations/*.sql` files absent from the workspace).
+- [x] Verified clean build & lint (`compile_applet`, `lint_applet`) and restarted dev server.
+
+## Phase 12: Order Barang & PR Draft-Only Delete + Root Admin Unpost & HR Pretest/DISC -> Tracking & Report
+### Step 1: Deep Audit & Segment Plan
+- [x] **Req #1 (Order Barang & Purchase Requisition Delete / Root Admin Unpost)**:
+  - Audited `assets/js/ops-views.js` (`renderOrderRowHtml`, `openOrderDetailModal`, `triggerOrderDelete`, `renderPrHistoryRowHtml`, `editorButtonsHtml`, `.atk-draft-delete`, `triggerPrUnpost`) and `assets/js/stationery-logic.js` (`deleteStationeryOrderFromDataset`).
+  - Findings:
+    1. `renderOrderRowHtml` and `openOrderDetailModal` rendered `Hapus` unconditionally even when `ord.status === 'posted'`, and `deleteStationeryOrderFromDataset` allowed deleting `posted` orders directly.
+    2. PR History already hid `.atk-draft-delete` on `posted` and gated `.atk-pr-unpost`/`#ops-pr-unpost` to `isRootAdmin`, but `.atk-draft-delete` deleted drafts without a confirmation dialog and the PR draft editor lacked a delete option for saved drafts / unposted PRs.
+  - Plan: Hide all Order Barang & PR delete actions when status is `posted`, forbid `posted` deletion in `deleteStationeryOrderFromDataset` unless unposted first by Root Admin, keep `Unpost` strictly `isRootAdmin`, and enforce `openConfirmDialog` on PR draft delete too.
+- [x] **Req #2 (HR Pretest & DISC Completed -> Tracking & Report `HR TEST` Column)**:
+  - Audited `assets/js/workspace-logic.js` (`buildUnifiedTrackingRows`, `buildTrackingExportRows`), `assets/js/admin.js` (`getMemoizedTrackingRows`, `getTrackingRowSearch`, `trackingRowHtml`, `getLeadScoreDisplay`), and `assets/js/print.js` (`buildTrackingReportHtml`).
+  - Findings:
+    1. `leadByApplicantId` in `buildUnifiedTrackingRows` skipped leads when `s.source` was blank, breaking Lead Register -> Applicant continuity.
+    2. `buildUnifiedTrackingRows` only tracked `hrTestDone` (DISC) and omitted HR Pretest status (`HR Pretest Recommended` / `HR Pretest Not Recommended` / `HR Pretest Pending`) for Stage 1 leads & pre-DISC applicants, plus hardcoded `Completed` instead of `disc completed` in screen, print, and Excel export renderers.
+  - Plan: Export `resolveLeadEffectiveRecommendation`, attach `hrTestLabel`/`hrTestTone`/`hrTestDate` (showing `disc completed` when DISC finished and `HR Pretest ...` from Lead Register otherwise) across `buildUnifiedTrackingRows`, `buildTrackingExportRows`, `admin.js`, and `print.js`.
+
+### Step 2: Order Barang & Purchase Requisition Draft-Only Delete + Root Admin Unpost
+- [x] Updated `deleteStationeryOrderFromDataset` (`assets/js/stationery-logic.js`) to forbid deleting non-draft (`posted`) orders unless unposted first.
+- [x] Updated `assets/js/ops-views.js`: hid Order Barang row `.ops-atk-order-delete` & Detail modal `#ops-atk-detail-delete` when `status === 'posted'`, guarded `triggerOrderDelete` & delegated handlers to `ord.status === 'draft'`, kept `Unpost` strictly gated to `isRootAdmin`, and added confirmation-dialog delete (`triggerPrDraftDelete` via `openConfirmDialog`) for draft PRs in both PR History and Draft Editor (`#ops-pr-delete-draft`).
+
+### Step 3: HR Pretest & DISC Completed -> Tracking & Report (`HR TEST` Column)
+- [x] Exported `resolveLeadEffectiveRecommendation` and updated `deriveCandidateProgress`, `buildUnifiedTrackingRows`, and `buildTrackingExportRows` (`assets/js/workspace-logic.js`) to fix blank-source lead linking and output `HR Pretest Recommended` / `HR Pretest Not Recommended` / `HR Pretest Pending` alongside `disc completed` (`hrTestLabel`, `hrTestTone`, `hrTestDate`).
+- [x] Updated `getMemoizedTrackingRows`, `getTrackingRowSearch`, and `trackingRowHtml` (`assets/js/admin.js`) plus `buildTrackingReportHtml` (`assets/js/print.js`) to render `HR Pretest ...` and `disc completed` cleanly in the `HR TEST` column.
+
+### Step 4: Tests & Final Verification
+- [x] Updated `tests/ops-logic.test.mjs` and added end-to-end test in `tests/logic.test.mjs`.
+- [x] `node --check` passed on all JS modules; `node --test tests/*.mjs` passed `96/102` (remaining 6 are pre-existing `ENOENT` fixture checks on gitignored local `.xlsx`/`.sql` files).
+- [x] Executed `compile_applet`, `lint_applet`, and dev server restart cleanly.
+
+## Phase 13: Pretest & DISC Completed Status Label Standardization
+- [x] **Plan**: Standardize all occurrences of `HR Pretest Not Recommended` -> `Pretest : Not Recomended`, `HR Pretest Recommended` -> `Pretest : Recomended`, `HR Pretest Pending` -> `Pretest : Pending`, and `disc completed` -> `DISC Completed`, while updating `getLeadPinTone` in `assets/js/lead-map-logic.js` to recognize both spellings.
+- [x] **Implementation**: Updated `assets/js/workspace-logic.js`, `assets/js/admin.js`, `assets/js/print.js`, `assets/js/lead-map-logic.js`, `tests/logic.test.mjs`, and `tests/ops-logic.test.mjs`.
+- [x] **Verification**: `node --check` passed on all JS modules; `node --test tests/*.mjs` passed `96/102` (remaining 6 are pre-existing `ENOENT` local fixture checks); `compile_applet`, `lint_applet`, and dev server restart succeeded.
 

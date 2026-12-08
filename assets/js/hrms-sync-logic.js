@@ -12,6 +12,25 @@ import {
 export const HRMS_DEFAULT_WEB_APP_URL =
   'https://script.google.com/macros/s/AKfycbzyc9LfxrFkguMja6eUhSh6ZcwsUl9-dLKhZ7BA5eoBMFWG9PDiLCpp3YFN1QgdjAIXHg/exec';
 
+export const HRMS_CONNECTOR_SETTINGS_KEY = 'hrms_connector_config_v1';
+export const DEMO_HRMS_CONNECTOR_KEY = 'hrga_demo_hrms_connector_v1';
+
+export function normalizeHrmsConnectorConfig(raw = {}) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const rawUrl = String(src.webAppUrl || '').trim();
+  return {
+    webAppUrl: rawUrl || HRMS_DEFAULT_WEB_APP_URL,
+    email: String(src.email || '').trim(),
+    password: String(src.password || ''),
+    updatedAt: String(src.updatedAt || '')
+  };
+}
+
+export function hasCompleteHrmsConnectorConfig(cfg = {}) {
+  const norm = normalizeHrmsConnectorConfig(cfg);
+  return Boolean(norm.webAppUrl && norm.email && norm.password);
+}
+
 export const HRMS_SYNC_FIELDS = [
   { key: 'full_name', hrmsHeader: 'NAMA', label: 'Nama', kind: 'upper' },
   { key: 'employee_no', hrmsHeader: 'NIK', label: 'Employee NIK', kind: 'nik' },

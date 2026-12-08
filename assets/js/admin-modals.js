@@ -34,6 +34,8 @@ import {
 } from './contract-logic.js?v=20261124-hrga-workspace-22';
 import {
   HRMS_DEFAULT_WEB_APP_URL,
+  normalizeHrmsConnectorConfig,
+  hasCompleteHrmsConnectorConfig,
   computeHrmsSyncComparison,
   buildHrmsSyncExecutionPlan
 } from './hrms-sync-logic.js?v=20261124-hrga-workspace-22';
@@ -1751,6 +1753,9 @@ export function openHrmsSyncModal({
   employees = [],
   applicants = [],
   currentProfile = null,
+  savedConfig = null,
+  onSaveConfig = null,
+  onOpenSettings = null,
   onApplyLocal,
   onCompleted
 } = {}) {
@@ -1764,6 +1769,17 @@ export function openHrmsSyncModal({
         <div><h2 id="hrms-sync-title">Sinkronkan dengan HRMS</h2></div>
         <button type="button" class="modal-close" id="hrms-sync-close" aria-label="Close">&times;</button>
       </div>
+      <div id="hrms-conn-saved-bar" class="hrms-conn-saved-bar hidden">
+        <div class="hrms-conn-saved-info">
+          <span class="status-pill green">HRMS Terhubung</span>
+          <span id="hrms-saved-account-label" style="font-size:12.5px;font-weight:600;color:var(--ink)"></span>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:6px">
+          <button type="button" class="btn btn-primary btn-xs" id="hrms-saved-repull">Ambil Ulang Data</button>
+          <button type="button" class="btn btn-secondary btn-xs" id="hrms-saved-edit">Edit Koneksi</button>
+          <button type="button" class="btn btn-secondary btn-xs" id="hrms-saved-settings">Settings HRMS</button>
+        </div>
+      </div>
       <form id="hrms-conn-form" class="hrms-conn-grid" autocomplete="off">
         <div class="hrms-conn-field">
           <label for="hrms-url">Web App URL HRMS (/exec)</label>
@@ -1775,9 +1791,18 @@ export function openHrmsSyncModal({
         </div>
         <div class="hrms-conn-field">
           <label for="hrms-password">Password HRMS</label>
-          <input id="hrms-password" class="input" type="password" required placeholder="Password HRMS">
+          <div class="pin-input-wrap">
+            <input id="hrms-password" class="input" type="password" required placeholder="Password HRMS">
+            <button type="button" id="hrms-password-eye" class="pin-toggle-btn" aria-label="Tampilkan password HRMS" aria-pressed="false" title="Reveal Password">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </div>
         </div>
         <button type="submit" class="btn btn-primary" id="hrms-pull-btn">Ambil Data HRMS</button>
+        <label class="hrms-save-creds-toggle" style="grid-column:1 / -1">
+          <input type="checkbox" id="hrms-save-creds-cb">
+          <span>Simpan alamat &amp; akun HRMS di Settings untuk sinkronisasi berikutnya</span>
+        </label>
       </form>
       <div id="hrms-sync-error" class="form-error" style="margin-top:8px"></div>
       <div id="hrms-sync-status" class="upload-preview-box hidden" style="margin-top:8px"></div>
@@ -1809,9 +1834,17 @@ export function openHrmsSyncModal({
   $('#hrms-cancel-btn', modal).onclick = closeModal;
   bindSafeModalClose(modal, closeModal);
 
+  const savedBar = $('#hrms-conn-saved-bar', modal);
+  const savedLabel = $('#hrms-saved-account-label', modal);
+  const savedRepullBtn = $('#hrms-saved-repull', modal);
+  const savedEditBtn = $('#hrms-saved-edit', modal);
+  const savedSettingsBtn = $('#hrms-saved-settings', modal);
+  const connFormEl = $('#hrms-conn-form', modal);
   const urlInput = $('#hrms-url', modal);
   const emailInput = $('#hrms-email', modal);
   const passInput = $('#hrms-password', modal);
+  const passEyeBtn = $('#hrms-password-eye', modal);
+  const saveCredsCb = $('#hrms-save-creds-cb', modal);
   const pullBtn = $('#hrms-pull-btn', modal);
   const errBox = $('#hrms-sync-error', modal);
   const statusBox = $('#hrms-sync-status', modal);
@@ -1823,13 +1856,41 @@ export function openHrmsSyncModal({
   const summaryLine = $('#hrms-sync-summary-line', modal);
   const postBtn = $('#hrms-post-btn', modal);
 
-  try {
-    urlInput.value = localStorage.getItem(URL_STORE_KEY) || HRMS_DEFAULT_WEB_APP_URL;
-    emailInput.value = sessionStorage.getItem(EMAIL_STORE_KEY) || '';
-  } catch {
-    urlInput.value = HRMS_DEFAULT_WEB_APP_URL;
+  const normSaved = savedConfig && typeof savedConfig === 'object'
+    ? normalizeHrmsConnectorConfig(savedConfig)
+    : null;
+  const hasSavedCreds = Boolean(normSaved && hasCompleteHrmsConnectorConfig(normSaved));
+
+  if (hasSavedCreds) {
+    urlInput.value = normSaved.webAppUrl;
+    emailInput.value = normSaved.email;
+    passInput.value = normSaved.password;
+  } else {
+    try {
+      urlInput.value = normSaved?.webAppUrl || localStorage.getItem(URL_STORE_KEY) || HRMS_DEFAULT_WEB_APP_URL;
+      emailInput.value = normSaved?.email || sessionStorage.getItem(EMAIL_STORE_KEY) || '';
+    } catch {
+      urlInput.value = normSaved?.webAppUrl || HRMS_DEFAULT_WEB_APP_URL;
+      emailInput.value = normSaved?.email || '';
+    }
+    passInput.value = normSaved?.password || '';
   }
-  passInput.value = '';
+  passInput.type = 'password';
+  passEyeBtn?.setAttribute('aria-pressed', 'false');
+  if (saveCredsCb) saveCredsCb.checked = hasSavedCreds;
+
+  if (hasSavedCreds) {
+    savedLabel.textContent = normSaved.email;
+    savedBar?.classList.remove('hidden');
+    connFormEl?.classList.add('hidden');
+  } else {
+    savedBar?.classList.add('hidden');
+    connFormEl?.classList.remove('hidden');
+  }
+  if (savedSettingsBtn) {
+    savedSettingsBtn.classList.toggle('hidden', typeof onOpenSettings !== 'function');
+  }
+
   errBox.textContent = '';
   statusBox.classList.add('hidden');
   toolbar.classList.add('hidden');
@@ -1841,6 +1902,37 @@ export function openHrmsSyncModal({
   let searchQuery = '';
   let fieldDecisions = {};
   let rowActions = {};
+
+  if (passEyeBtn) {
+    passEyeBtn.onclick = () => {
+      if (passInput.type === 'text') {
+        passInput.type = 'password';
+        passEyeBtn.setAttribute('aria-pressed', 'false');
+        return;
+      }
+      openPinRevealPrompt({
+        label: 'HRMS Password',
+        onUnlocked: () => {
+          passInput.type = 'text';
+          passEyeBtn.setAttribute('aria-pressed', 'true');
+        }
+      });
+    };
+  }
+
+  if (savedEditBtn) {
+    savedEditBtn.onclick = () => {
+      connFormEl?.classList.remove('hidden');
+      savedBar?.classList.add('hidden');
+      emailInput.focus();
+    };
+  }
+  if (savedSettingsBtn) {
+    savedSettingsBtn.onclick = () => {
+      closeModal();
+      if (typeof onOpenSettings === 'function') onOpenSettings();
+    };
+  }
 
   const getFilteredItems = () => {
     if (!comparison) return [];
@@ -2087,12 +2179,7 @@ export function openHrmsSyncModal({
     return parsed;
   };
 
-  const connForm = $('#hrms-conn-form', modal);
-  connForm.onsubmit = async event => {
-    event.preventDefault();
-    const webAppUrl = urlInput.value.trim();
-    const email = emailInput.value.trim();
-    const password = passInput.value;
+  const executeHrmsPull = async (webAppUrl, email, password, { saveIfChecked = true } = {}) => {
     errBox.textContent = '';
     statusBox.classList.add('hidden');
     if (!webAppUrl || !email || !password) {
@@ -2107,12 +2194,20 @@ export function openHrmsSyncModal({
 
     pullBtn.disabled = true;
     pullBtn.textContent = 'Mengambil Data…';
+    if (savedRepullBtn) {
+      savedRepullBtn.disabled = true;
+      savedRepullBtn.textContent = 'Menyinkronkan…';
+    }
     try {
       const json = await callHrmsSyncEndpoint('api/hrms/pull', webAppUrl, {
         action: 'hrms_sync_pull',
         email,
         password
       });
+      if (saveIfChecked && saveCredsCb?.checked && typeof onSaveConfig === 'function') {
+        await onSaveConfig({ webAppUrl, email, password, updatedAt: new Date().toISOString() }).catch(() => {});
+        if (savedLabel) savedLabel.textContent = email;
+      }
       const hrmsRows = Array.isArray(json.employees) ? json.employees : [];
       comparison = computeHrmsSyncComparison(hrmsRows, employees, applicants);
       fieldDecisions = {};
@@ -2127,10 +2222,28 @@ export function openHrmsSyncModal({
       renderResults();
     } catch (err) {
       errBox.textContent = formatAppError(err, 'Gagal mengambil data HRMS.');
+      if (hasSavedCreds) {
+        connFormEl?.classList.remove('hidden');
+      }
     } finally {
       pullBtn.disabled = false;
       pullBtn.textContent = 'Ambil Data HRMS';
+      if (savedRepullBtn) {
+        savedRepullBtn.disabled = false;
+        savedRepullBtn.textContent = 'Ambil Ulang Data';
+      }
     }
+  };
+
+  if (savedRepullBtn) {
+    savedRepullBtn.onclick = () => {
+      void executeHrmsPull(urlInput.value.trim(), emailInput.value.trim(), passInput.value, { saveIfChecked: false });
+    };
+  }
+
+  connFormEl.onsubmit = async event => {
+    event.preventDefault();
+    await executeHrmsPull(urlInput.value.trim(), emailInput.value.trim(), passInput.value, { saveIfChecked: true });
   };
 
   postBtn.onclick = async () => {
@@ -2194,7 +2307,11 @@ export function openHrmsSyncModal({
   };
 
   modal.classList.remove('hidden');
-  emailInput.focus();
+  if (hasSavedCreds) {
+    void executeHrmsPull(normSaved.webAppUrl, normSaved.email, normSaved.password, { saveIfChecked: false });
+  } else {
+    emailInput.focus();
+  }
 }
 
 export { maskPin };

@@ -103,6 +103,7 @@ import {
   flattenStationeryOrderLines,
   filterStationeryOrderLines,
   reversePostedOrderStockEffect,
+  deleteStationeryOrderFromDataset,
   normalizeStationeryPrRecords,
   buildPostedPrRecord,
   unpostPrRecord,
@@ -129,6 +130,11 @@ import {
   cacheSet,
   cacheDelete
 } from './cache.js?v=20261124-hrga-workspace-22';
+import {
+  HRMS_CONNECTOR_SETTINGS_KEY,
+  DEMO_HRMS_CONNECTOR_KEY,
+  normalizeHrmsConnectorConfig
+} from './hrms-sync-logic.js?v=20261124-hrga-workspace-22';
 
 const DEMO_OPS_STORAGE_KEY = 'hrga_demo_ops_v3';
 const OPS_SETTINGS_KEY = 'hrga_ops_settings_v1';
@@ -142,6 +148,24 @@ const ATK_STOCK_CLEANUP_KEY = 'hrga_atk_stock_reset_v22';
 const OPS_STATE_IDB_KEY = 'ops_state_snapshot';
 const OPS_STATE_TTL_MS = 120000;
 const OPS_STATE_IDB_MAX_AGE_MS = 15 * 60 * 1000;
+
+function readStoredDemoHrmsConfig() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(DEMO_HRMS_CONNECTOR_KEY) || 'null');
+    return normalizeHrmsConnectorConfig(raw || {});
+  } catch {
+    return normalizeHrmsConnectorConfig({});
+  }
+}
+
+function writeStoredDemoHrmsConfig(cfg = {}) {
+  const norm = normalizeHrmsConnectorConfig(cfg);
+  try {
+    localStorage.setItem(DEMO_HRMS_CONNECTOR_KEY, JSON.stringify(norm));
+    if (norm.webAppUrl) localStorage.setItem('hrga_hrms_webapp_url_v1', norm.webAppUrl);
+  } catch {}
+  return norm;
+}
 
 let opsStateCache = null;
 let opsStateCacheAt = 0;
@@ -496,7 +520,8 @@ function buildEmptyLiveOpsState() {
     stationeryMovements: [],
     stationeryPlanManual: readStoredPlanManual(),
     stationeryPrDrafts: readStoredPrDrafts(),
-    stationeryStockDrafts: readStoredStockDrafts()
+    stationeryStockDrafts: readStoredStockDrafts(),
+    hrmsConfig: readStoredDemoHrmsConfig()
   };
 }
 
@@ -521,7 +546,8 @@ function buildInitialDemoOpsState() {
     stationeryMovements: structuredClone(SEED_STATIONERY_MOVEMENTS),
     stationeryPlanManual: readStoredPlanManual(),
     stationeryPrDrafts: readStoredPrDrafts(),
-    stationeryStockDrafts: readStoredStockDrafts()
+    stationeryStockDrafts: readStoredStockDrafts(),
+    hrmsConfig: readStoredDemoHrmsConfig()
   };
 }
 
@@ -570,7 +596,10 @@ export function readDemoOpsState() {
           : readStoredPrDrafts(),
         stationeryStockDrafts: Array.isArray(raw.stationeryStockDrafts)
           ? raw.stationeryStockDrafts
-          : readStoredStockDrafts()
+          : readStoredStockDrafts(),
+        hrmsConfig: raw.hrmsConfig && typeof raw.hrmsConfig === 'object'
+          ? normalizeHrmsConnectorConfig(raw.hrmsConfig)
+          : readStoredDemoHrmsConfig()
       };
       if (!localStorage.getItem(ATK_STOCK_CLEANUP_KEY)) {
         localStorage.setItem(ATK_STOCK_CLEANUP_KEY, '1');
@@ -596,7 +625,7 @@ async function fetchFreshLiveOpsState(sb) {
   const state = buildEmptyLiveOpsState();
   try {
     const settled = await Promise.allSettled([
-      sb.from('portal_settings').select('key,value').in('key', [OPS_SETTINGS_KEY, DRIVER_ADJUSTMENTS_KEY, STATIONERY_DEPTS_KEY, STATIONERY_PLAN_MANUAL_KEY, STATIONERY_PR_DRAFTS_KEY, STATIONERY_STOCK_DRAFTS_KEY, STATIONERY_MATERIAL_META_KEY]),
+      sb.from('portal_settings').select('key,value').in('key', [OPS_SETTINGS_KEY, DRIVER_ADJUSTMENTS_KEY, STATIONERY_DEPTS_KEY, STATIONERY_PLAN_MANUAL_KEY, STATIONERY_PR_DRAFTS_KEY, STATIONERY_STOCK_DRAFTS_KEY, STATIONERY_MATERIAL_META_KEY, HRMS_CONNECTOR_SETTINGS_KEY]),
       sb.from('attendance_calendar_days').select('*').order('cal_date', { ascending: true }),
       sb.from('attendance_upload_batches').select('*').order('created_at', { ascending: false }).limit(30),
       sb.from('attendance_raw_events').select('*').order('work_date', { ascending: false }).limit(2500),
@@ -633,6 +662,7 @@ async function fetchFreshLiveOpsState(sb) {
       const draftsRow = setRes.data.find(r => r.key === STATIONERY_PR_DRAFTS_KEY);
       const stockDraftsRow = setRes.data.find(r => r.key === STATIONERY_STOCK_DRAFTS_KEY);
       const matMetaRow = setRes.data.find(r => r.key === STATIONERY_MATERIAL_META_KEY);
+      const hrmsRow = setRes.data.find(r => r.key === HRMS_CONNECTOR_SETTINGS_KEY);
       if (opsRow?.value) state.settings = normalizeOpsSettings(opsRow.value);
       if (adjRow?.value && typeof adjRow.value === 'object') state.driverAdjustments = adjRow.value;
       if (Array.isArray(deptRow?.value)) deptRows = deptRow.value;
@@ -641,6 +671,9 @@ async function fetchFreshLiveOpsState(sb) {
       if (Array.isArray(stockDraftsRow?.value)) state.stationeryStockDrafts = stockDraftsRow.value;
       if (matMetaRow?.value && typeof matMetaRow.value === 'object') {
         materialMeta = { ...materialMeta, ...matMetaRow.value };
+      }
+      if (hrmsRow?.value && typeof hrmsRow.value === 'object') {
+        state.hrmsConfig = normalizeHrmsConnectorConfig(hrmsRow.value);
       }
     }
     state.stationeryDepartments = normalizeStationeryDepartments(
@@ -1264,7 +1297,7 @@ export async function renderEmployeeExtensionsView(host, tab, ctx) {
               <tbody id="ops-delta-tbody"></tbody>
             </table>
           </div>
-        ` : '<p class="ops-empty-hint">Unggah file snapshot Excel atau klik Simulasi Snapshot Baru untuk melihat hasil rekonsiliasi delta.</p>'}
+        ` : '<p class="ops-empty-hint">Belum ada snapshot absensi yang diproses.</p>'}
       </div>
     `;
 
@@ -3215,6 +3248,9 @@ export async function renderStationeryInputView(host, ctx) {
     const unpostBtnHtml = (!isDraft && isRootAdmin)
       ? `<button type="button" class="btn btn-sm btn-secondary ops-atk-order-unpost" data-order-key="${esc(ord.key)}">Unpost</button>`
       : '';
+    const deleteBtnHtml = isDraft
+      ? `<button type="button" class="btn btn-sm btn-danger ops-atk-order-delete" data-order-key="${esc(ord.key)}">Hapus</button>`
+      : '';
     return `
       <tr data-order-key="${esc(ord.key)}" class="emp-row-clickable">
         <td class="nowrap"><code>${esc(ord.order_no)}</code></td>
@@ -3227,6 +3263,7 @@ export async function renderStationeryInputView(host, ctx) {
             ${editBtnHtml}
             ${unpostBtnHtml}
             <button type="button" class="btn btn-sm btn-secondary ops-atk-order-view" data-order-key="${esc(ord.key)}">Detail</button>
+            ${deleteBtnHtml}
           </div>
         </td>
       </tr>
@@ -3354,12 +3391,16 @@ export async function renderStationeryInputView(host, ctx) {
   });
   if (mvTbody) paintOrdersBody(filteredOrders);
 
+  let mvSearchTimer = null;
   host.querySelector('#ops-atk-mv-search')?.addEventListener('input', e => {
     mvSearchQuery = e.target.value || '';
     host.dataset.atkMvSearch = mvSearchQuery;
-    const nextFiltered = filterStationeryOrders(allOrders, mvSearchQuery);
-    paintOrdersBody(nextFiltered);
-    if (mvCountEl) mvCountEl.textContent = String(nextFiltered.length);
+    clearTimeout(mvSearchTimer);
+    mvSearchTimer = setTimeout(() => {
+      const nextFiltered = filterStationeryOrders(allOrders, mvSearchQuery);
+      paintOrdersBody(nextFiltered);
+      if (mvCountEl) mvCountEl.textContent = String(nextFiltered.length);
+    }, 120);
   });
 
   const linesTbody = host.querySelector('#ops-atk-lines-tbody');
@@ -3371,12 +3412,16 @@ export async function renderStationeryInputView(host, ctx) {
   });
   if (linesTbody) paintLinesBody(filteredLines);
 
+  let linesSearchTimer = null;
   host.querySelector('#ops-atk-lines-search')?.addEventListener('input', e => {
     linesSearchQuery = e.target.value || '';
     host.dataset.atkLinesSearch = linesSearchQuery;
-    const nextLines = filterStationeryOrderLines(allOrderLines || [], linesSearchQuery);
-    paintLinesBody(nextLines);
-    if (linesCountEl) linesCountEl.textContent = String(nextLines.length);
+    clearTimeout(linesSearchTimer);
+    linesSearchTimer = setTimeout(() => {
+      const nextLines = filterStationeryOrderLines(allOrderLines || [], linesSearchQuery);
+      paintLinesBody(nextLines);
+      if (linesCountEl) linesCountEl.textContent = String(nextLines.length);
+    }, 120);
   });
 
   const openOrderDetailModal = ord => {
@@ -3425,7 +3470,8 @@ export async function renderStationeryInputView(host, ctx) {
             </tbody>
           </table>
         </div>
-        <div style="margin-top:16px;display:flex;justify-content:flex-end;gap:10px">
+        <div style="margin-top:16px;display:flex;justify-content:flex-end;gap:10px;flex-wrap:wrap">
+          ${isDraft ? '<button type="button" class="btn btn-danger" id="ops-atk-detail-delete">Hapus</button>' : ''}
           ${isDraft ? `<button type="button" class="btn btn-primary" id="ops-atk-detail-edit">Edit Draft</button>` : ''}
           ${(!isDraft && isRootAdmin) ? `<button type="button" class="btn btn-secondary" id="ops-atk-detail-unpost">Unpost</button>` : ''}
           <button type="button" class="btn btn-secondary" id="ops-atk-detail-ok">Tutup</button>
@@ -3442,6 +3488,10 @@ export async function renderStationeryInputView(host, ctx) {
     modal.addEventListener('click', e => { if (e.target === modal) closeDetail(); });
     modal.querySelector('#ops-atk-detail-close')?.addEventListener('click', closeDetail);
     modal.querySelector('#ops-atk-detail-ok')?.addEventListener('click', closeDetail);
+    modal.querySelector('#ops-atk-detail-delete')?.addEventListener('click', async () => {
+      closeDetail();
+      await triggerOrderDelete(ord);
+    });
     modal.querySelector('#ops-atk-detail-edit')?.addEventListener('click', () => {
       closeDetail();
       openTransactionModal(ord);
@@ -3450,6 +3500,58 @@ export async function renderStationeryInputView(host, ctx) {
       closeDetail();
       await triggerOrderUnpost(ord);
     });
+  };
+
+  const triggerOrderDelete = async ord => {
+    if (!ord || ord.status !== 'draft') return;
+    const { openConfirmDialog } = await import('./admin-modals.js?v=20261124-hrga-workspace-22');
+    const confirmed = await openConfirmDialog({
+      title: `Hapus Order ${ord.order_no}`,
+      message: `Hapus draft order ${ord.order_no} (${ord.tx_date} · ${ord.department}, ${ord.item_count} item)? Tindakan ini tidak dapat dibatalkan.`,
+      confirmLabel: 'Hapus',
+      cancelLabel: 'Batal',
+      danger: true
+    });
+    if (!confirmed) return;
+
+    try {
+      const result = deleteStationeryOrderFromDataset({
+        items: state.stationeryItems,
+        ledger: state.stationeryMovements,
+        drafts: state.stationeryStockDrafts,
+        order: ord,
+        settings: state.settings
+      });
+
+      if (!ctx.isDemoMode && ctx.supabase && result.status === 'posted') {
+        if (result.removedMovementIds.length) {
+          const { error: delErr } = await ctx.supabase
+            .from('stationery_movements')
+            .delete()
+            .in('id', result.removedMovementIds);
+          if (delErr) throw delErr;
+        }
+        for (const itemUpd of result.itemUpdates) {
+          const { error: itErr } = await ctx.supabase
+            .from('stationery_items')
+            .update({
+              current_stock: itemUpd.current_stock,
+              updated_at: new Date().toISOString()
+            })
+            .eq('id', itemUpd.id);
+          if (itErr) throw itErr;
+        }
+      }
+
+      state.stationeryItems = result.items;
+      state.stationeryMovements = result.ledger;
+      await persistStockDrafts(result.drafts);
+      syncOpsStateCache(state, ctx);
+      await renderStationeryInputView(host, ctx);
+      showInlineBanner(host, `Order ${ord.order_no} berhasil dihapus.`, 'ok');
+    } catch (err) {
+      showInlineBanner(host, formatAppError(err, `Gagal menghapus order ${ord.order_no}.`), 'error');
+    }
   };
 
   const triggerOrderUnpost = async ord => {
@@ -4084,6 +4186,12 @@ export async function renderStationeryInputView(host, ctx) {
     if (viewBtn) {
       const ord = orderByKey.get(viewBtn.dataset.orderKey);
       if (ord) openOrderDetailModal(ord);
+      return;
+    }
+    const delBtn = e.target.closest('.ops-atk-order-delete');
+    if (delBtn) {
+      const ord = orderByKey.get(delBtn.dataset.orderKey);
+      if (ord && ord.status === 'draft') void triggerOrderDelete(ord);
       return;
     }
     if (!e.target.closest('button, a')) {
@@ -4955,6 +5063,7 @@ export async function renderStationeryReportsView(host, ctx) {
         `
       : `
           <button type="button" class="btn btn-secondary" id="ops-pr-back">&larr; Kembali ke Suggestion</button>
+          ${host._prWorkingDraft?.id ? '<button type="button" class="btn btn-danger" id="ops-pr-delete-draft">Hapus</button>' : ''}
           <button type="button" class="btn btn-secondary" id="ops-pr-save-draft">Simpan Draft</button>
           <button type="button" class="btn btn-primary" id="ops-pr-post">Posting PR</button>
           <button type="button" class="btn btn-secondary" id="ops-pr-print">Print Purchase Requisition</button>
@@ -5209,12 +5318,16 @@ export async function renderStationeryReportsView(host, ctx) {
   });
   if (prHistoryTbody) paintPrHistoryBody(filteredPrRecords);
 
+  let prSearchTimer = null;
   host.querySelector('#ops-pr-history-search')?.addEventListener('input', e => {
     prSearchQuery = e.target.value || '';
     host.dataset.atkPrSearch = prSearchQuery;
-    const nextFiltered = filterStationeryPrRecords(prRecords, prSearchQuery);
-    paintPrHistoryBody(nextFiltered);
-    if (prHistoryCountEl) prHistoryCountEl.textContent = String(nextFiltered.length);
+    clearTimeout(prSearchTimer);
+    prSearchTimer = setTimeout(() => {
+      const nextFiltered = filterStationeryPrRecords(prRecords, prSearchQuery);
+      paintPrHistoryBody(nextFiltered);
+      if (prHistoryCountEl) prHistoryCountEl.textContent = String(nextFiltered.length);
+    }, 120);
   });
 
   host.querySelector('#ops-pr-create-btn')?.addEventListener('click', () => {
@@ -5469,6 +5582,42 @@ export async function renderStationeryReportsView(host, ctx) {
     void triggerPrUnpost(target);
   });
 
+  const triggerPrDraftDelete = async target => {
+    if (!target || target.status !== 'draft') return;
+    const { openConfirmDialog } = await import('./admin-modals.js?v=20261124-hrga-workspace-22');
+    const confirmed = await openConfirmDialog({
+      title: `Hapus Draft ${target.draftCode || 'PR'}`,
+      message: `Hapus draft Purchase Requisition ${target.draftCode || ''} (${target.title || ''})? Tindakan ini tidak dapat dibatalkan.`,
+      confirmLabel: 'Hapus',
+      cancelLabel: 'Batal',
+      danger: true
+    });
+    if (!confirmed) return;
+
+    const id = String(target.id || '');
+    const nextDrafts = prRecords.filter(d => d.id !== id);
+    if (host._prWorkingDraft?.id === id) {
+      host._prWorkingDraft = { ...host._prWorkingDraft, id: '' };
+      if (mode === 'requisition') {
+        host.dataset.atkPlanMode = 'list';
+        host.dataset.atkPlanCard = 'history';
+      }
+    }
+    try {
+      await persistPrDrafts(nextDrafts);
+      await renderStationeryReportsView(host, ctx);
+      showInlineBanner(host, 'Draft Purchase Requisition dihapus.', 'ok');
+    } catch (err) {
+      showInlineBanner(host, `Gagal menghapus draft PR: ${formatAppError(err)}`, 'error');
+    }
+  };
+
+  host.querySelector('#ops-pr-delete-draft')?.addEventListener('click', () => {
+    if (isWorkingPosted || !wdRef?.id) return;
+    const target = prById.get(String(wdRef.id)) || wdRef;
+    if (target && target.status === 'draft') void triggerPrDraftDelete(target);
+  });
+
   // Print 2-part Purchase Requisition + Lampiran
   host.querySelector('#ops-pr-print')?.addEventListener('click', () => {
     const synced = syncDraftWithPrConfig(wdRef);
@@ -5567,16 +5716,8 @@ export async function renderStationeryReportsView(host, ctx) {
     if (delBtn) {
       const id = String(delBtn.dataset.id || '');
       const target = prById.get(id);
-      if (!target || target.status === 'posted') return;
-      const nextDrafts = prRecords.filter(d => d.id !== id);
-      if (host._prWorkingDraft?.id === id) host._prWorkingDraft.id = '';
-      try {
-        await persistPrDrafts(nextDrafts);
-        await renderStationeryReportsView(host, ctx);
-        showInlineBanner(host, 'Draft Purchase Requisition dihapus.', 'ok');
-      } catch (err) {
-        showInlineBanner(host, `Gagal menghapus draft PR: ${formatAppError(err)}`, 'error');
-      }
+      if (!target || target.status !== 'draft') return;
+      await triggerPrDraftDelete(target);
       return;
     }
     if (e.target.closest('button, a, input, select, .row-actions')) return;
@@ -6593,6 +6734,7 @@ export async function renderOpsSettingsView(host, ctx) {
   const s = state.settings;
   const ws = s.attendance.workSchedules;
   const sig = s.driver.signatories;
+  const hrmsCfg = normalizeHrmsConnectorConfig(state.hrmsConfig || {});
   const employees = getAllKnownEmployees(ctx).sort((a, b) => String(a.full_name || '').localeCompare(String(b.full_name || '')));
   const activeTab = host.dataset.opsSetTab || 'schedules';
 
@@ -6635,6 +6777,7 @@ export async function renderOpsSettingsView(host, ctx) {
           <button type="button" class="tab-btn ${activeTab === 'signatories' ? 'active' : ''}" data-tab="signatories">Penandatangan Laporan</button>
           <button type="button" class="tab-btn ${activeTab === 'cuti' ? 'active' : ''}" data-tab="cuti">Cuti Policy</button>
           <button type="button" class="tab-btn ${activeTab === 'stationery' ? 'active' : ''}" data-tab="stationery">Stationery &amp; Departemen</button>
+          <button type="button" class="tab-btn ${activeTab === 'hrms' ? 'active' : ''}" data-tab="hrms">Integrasi HRMS</button>
         </div>
       </div>
 
@@ -6661,9 +6804,6 @@ export async function renderOpsSettingsView(host, ctx) {
                 <label class="ops-field"><span>Sabtu Pulang</span><input id="ws-sby-sat-e" type="time" class="input" value="${esc(ws.surabayaJakarta.saturdayEnd)}"></label>
               </div>
             </div>
-          </div>
-          <div class="ops-flash-banner ops-flash-info" style="margin-top:12px;margin-bottom:0">
-            <b>PT. Radin Mitra Lestari (Status Hold):</b> ${esc(ws.radinPolicy.notes)}
           </div>
         </div>
 
@@ -7027,9 +7167,6 @@ export async function renderOpsSettingsView(host, ctx) {
       <div class="ops-stack ${activeTab === 'stationery' ? '' : 'hidden'}" data-panel="stationery">
         <div class="card ops-card">
           <h3>Pengaturan Stationery / ATK, Departemen &amp; Purchase Plan</h3>
-          <div class="ops-flash-banner ops-flash-info" style="margin-bottom:12px">
-            <b>Logika Minimum Stock (Otomatis):</b> Minimum Stock pada Purchase Plan dihitung otomatis dengan rumus <code>2 &times; Kebutuhan Rata-Rata Periode</code> (bukan input manual).
-          </div>
           <div class="ops-form-grid">
             <label class="ops-field"><span>Horizon Rencana Pembelian</span>
               <select id="set-stk-horizon" class="input">
@@ -7081,8 +7218,97 @@ export async function renderOpsSettingsView(host, ctx) {
           </div>
         </div>
       </div>
+
+      <!-- TAB 6: INTEGRASI HRMS -->
+      <div class="card ops-card ${activeTab === 'hrms' ? '' : 'hidden'}" data-panel="hrms">
+        <div class="ops-head">
+          <div>
+            <h3>Penghubung HRMS (Auto-Sync Employee Directory)</h3>
+          </div>
+          <div class="ops-actions">
+            <button type="button" class="btn btn-primary" id="ops-hrms-save-only">Simpan Kredensial HRMS</button>
+          </div>
+        </div>
+        <div class="ops-form-grid" style="margin-top:12px">
+          <label class="ops-field" style="grid-column:1 / -1">
+            <span>Alamat Web App URL HRMS (/exec)</span>
+            <input id="set-hrms-url" type="url" class="input" value="${esc(hrmsCfg.webAppUrl)}" placeholder="https://script.google.com/macros/s/.../exec" autocomplete="off">
+          </label>
+          <label class="ops-field">
+            <span>User / Email HRMS</span>
+            <input id="set-hrms-email" type="email" class="input" value="${esc(hrmsCfg.email)}" placeholder="Email akun admin/HR HRMS" autocomplete="off">
+          </label>
+          <div class="ops-field">
+            <span>Password HRMS</span>
+            <div class="pin-input-wrap">
+              <input id="set-hrms-password" type="password" class="input" placeholder="Password akun HRMS" autocomplete="new-password">
+              <button type="button" id="set-hrms-password-eye" class="pin-toggle-btn" aria-label="Tampilkan password HRMS" aria-pressed="false" title="Reveal Password">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
     </div>
   `;
+
+  const hrmsUrlInput = host.querySelector('#set-hrms-url');
+  const hrmsEmailInput = host.querySelector('#set-hrms-email');
+  const hrmsPassInput = host.querySelector('#set-hrms-password');
+  const hrmsEyeBtn = host.querySelector('#set-hrms-password-eye');
+  if (hrmsPassInput) {
+    hrmsPassInput.type = 'password';
+    hrmsPassInput.value = hrmsCfg.password || '';
+  }
+
+  hrmsEyeBtn?.addEventListener('click', async () => {
+    if (!hrmsPassInput) return;
+    if (hrmsPassInput.type === 'text') {
+      hrmsPassInput.type = 'password';
+      hrmsEyeBtn.setAttribute('aria-pressed', 'false');
+      return;
+    }
+    const { openPinRevealPrompt } = await import('./admin-modals.js?v=20261124-hrga-workspace-22');
+    openPinRevealPrompt({
+      label: 'HRMS Password',
+      onUnlocked: () => {
+        hrmsPassInput.type = 'text';
+        hrmsEyeBtn.setAttribute('aria-pressed', 'true');
+      }
+    });
+  });
+
+  const collectHrmsConfigFromForm = () => normalizeHrmsConnectorConfig({
+    webAppUrl: hrmsUrlInput?.value || '',
+    email: hrmsEmailInput?.value || '',
+    password: hrmsPassInput?.value ?? '',
+    updatedAt: new Date().toISOString()
+  });
+
+  host.querySelector('#ops-hrms-save-only')?.addEventListener('click', async () => {
+    const saveBtn = host.querySelector('#ops-hrms-save-only');
+    if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = 'Menyimpan…'; }
+    try {
+      const nextHrms = collectHrmsConfigFromForm();
+      state.hrmsConfig = nextHrms;
+      writeStoredDemoHrmsConfig(nextHrms);
+      if (ctx.isDemoMode) {
+        saveDemoOpsState(state);
+      } else if (ctx.supabase) {
+        const { error } = await savePortalSettingsBatch(ctx.supabase, [
+          { key: HRMS_CONNECTOR_SETTINGS_KEY, value: nextHrms }
+        ]);
+        if (error) throw error;
+        invalidateOpsStateCache();
+      }
+      ctx.onHrmsConfigUpdated?.(nextHrms);
+      showInlineBanner(host, 'Kredensial penghubung HRMS tersimpan. Sinkronisasi di Employee Directory akan otomatis memakai konfigurasi ini.', 'ok');
+    } catch (err) {
+      showInlineBanner(host, formatAppError(err, 'Gagal menyimpan kredensial HRMS.'), 'error');
+    } finally {
+      if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = 'Simpan Kredensial HRMS'; }
+    }
+  });
 
   host.querySelectorAll('.tab-btn').forEach(btn => {
     btn.addEventListener('click', () => {
@@ -7515,7 +7741,9 @@ export async function renderOpsSettingsView(host, ctx) {
         }
       });
 
+      const nextHrms = collectHrmsConfigFromForm();
       state.settings = next;
+      state.hrmsConfig = nextHrms;
       state.stationeryDepartments = normalizeStationeryDepartments(
         next.stationery.canonicalSlocs.map((name, idx) => ({
           id: `dept-${String(101 + idx)}`,
@@ -7525,18 +7753,21 @@ export async function renderOpsSettingsView(host, ctx) {
         next.stationery.canonicalSlocs
       );
       saveStoredDepartments(state.stationeryDepartments);
+      writeStoredDemoHrmsConfig(nextHrms);
       if (ctx.isDemoMode) {
         saveDemoOpsState(state);
       } else {
         const { error } = await savePortalSettingsBatch(ctx.supabase, [
           { key: OPS_SETTINGS_KEY, value: next },
-          { key: STATIONERY_DEPTS_KEY, value: state.stationeryDepartments }
+          { key: STATIONERY_DEPTS_KEY, value: state.stationeryDepartments },
+          { key: HRMS_CONNECTOR_SETTINGS_KEY, value: nextHrms }
         ]);
         if (error) throw error;
         invalidateOpsStateCache();
       }
+      ctx.onHrmsConfigUpdated?.(nextHrms);
       await renderOpsSettingsView(host, ctx);
-      showInlineBanner(host, 'Seluruh konfigurasi Jadwal Kerja, Driver, Tarif & Penandatangan berhasil disimpan.', 'ok');
+      showInlineBanner(host, 'Seluruh konfigurasi berhasil disimpan.', 'ok');
     } catch (err) {
       showInlineBanner(host, formatAppError(err, 'Periksa input pengaturan sebelum menyimpan.'), 'error');
     }

@@ -679,7 +679,7 @@ form?.addEventListener('submit', async e => {
       const extendedRecord = {
         ...fullRecord,
         ...(infoSource ? { source: infoSource } : {}),
-        ...(scoring ? { recommendation: scoring.recommended ? 'Recommended' : 'Pending' } : {})
+        ...(scoring ? { recommendation: scoring.recommended ? 'Recommended' : 'Not Recommended' } : {})
       };
 
       let { error: insertError } = await publicClient.from('candidate_stage1_applications').insert(extendedRecord);
@@ -707,7 +707,7 @@ form?.addEventListener('submit', async e => {
         id,
         ...baseRecord,
         source: infoSource,
-        recommendation: scoring ? (scoring.recommended ? 'Recommended' : 'Pending') : 'Pending',
+        recommendation: scoring ? (scoring.recommended ? 'Recommended' : 'Not Recommended') : 'Pending',
         cv_path: `demo-cv/${id}/${file.name}`,
         created_at: new Date().toISOString()
       });

@@ -1136,18 +1136,18 @@ export function buildPurchaseRequisitionXlsxSheets({
   const page1Aoa = [
     ['PT. MITRA BINAMANDIRI MAKMUR'],
     [meta.prTitle],
-    [prNoLabel, meta.draftCode],
-    ['JUDUL', meta.title],
-    ['PERIODE KEBUTUHAN', periodSummary],
     [],
     ['No', 'Kode Material', 'Nama Item', 'Purchase Qty', 'Unit']
   ];
+  const page1Merges = [];
 
   if (purchaseItems.length) {
     for (const item of purchaseItems) {
       page1Aoa.push([item.no, item.item_code, item.item_name, item.purchaseQty, item.unit]);
     }
+    const totalRowIdx = page1Aoa.length;
     page1Aoa.push(['TOTAL ITEM DIBELI', '', '', purchaseItems.length, 'ITEM']);
+    page1Merges.push({ s: { r: totalRowIdx, c: 0 }, e: { r: totalRowIdx, c: 2 } });
   } else {
     page1Aoa.push(['Belum ada item dengan Purchase Qty > 0.']);
   }
@@ -1224,7 +1224,9 @@ export function buildPurchaseRequisitionXlsxSheets({
       {
         name: 'Purchase Requisition',
         aoa: page1Aoa,
-        cols: [{ wch: 8 }, { wch: 16 }, { wch: 40 }, { wch: 15 }, { wch: 14 }]
+        cols: [{ wch: 6 }, { wch: 15 }, { wch: 44 }, { wch: 13 }, { wch: 12 }],
+        rows: [{ hpt: 16 }, { hpt: 16 }, { hpt: 10 }, { hpt: 28 }],
+        merges: page1Merges
       },
       {
         name: 'Lampiran PR',

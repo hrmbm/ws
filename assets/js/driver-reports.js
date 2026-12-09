@@ -218,6 +218,79 @@ const STANDALONE_PRINT_CSS = `
   }
   .atk-pr-sheet .drv-pdf-table { font-size: 9.5px; }
   .atk-pr-sheet .drv-pdf-table th, .atk-pr-sheet .drv-pdf-table td { padding: 6px 8px; }
+  .atk-pr-main-sheet {
+    padding: 13mm 17mm;
+    font-family: Calibri, 'Segoe UI', Arial, sans-serif;
+    font-size: 10px;
+    line-height: 1.25;
+    color: #000000;
+  }
+  .atk-pr-main-header {
+    font-family: Calibri, 'Segoe UI', Arial, sans-serif;
+    font-size: 11px;
+    font-weight: 400;
+    line-height: 1.38;
+    text-transform: uppercase;
+    color: #000000;
+    margin-bottom: 13px;
+    padding: 0;
+    border: 0;
+  }
+  .atk-pr-main-table {
+    width: 100%;
+    border-collapse: collapse;
+    table-layout: fixed;
+    font-family: Calibri, 'Segoe UI', Arial, sans-serif;
+    font-size: 10px;
+    line-height: 1.24;
+    color: #000000;
+  }
+  .atk-pr-main-table th,
+  .atk-pr-main-table td {
+    border: 1px solid #000000;
+    padding: 2.2px 6px;
+    vertical-align: middle;
+    color: #000000;
+    background: #ffffff;
+  }
+  .atk-pr-main-table thead th {
+    background: #b4c6e7 !important;
+    font-weight: 700;
+    font-size: 10px;
+    line-height: 1.22;
+    text-align: center;
+    padding: 3.5px 5px;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+  .atk-pr-main-table tbody td {
+    font-weight: 400;
+  }
+  .atk-pr-main-table tfoot th {
+    background: #ffffff;
+    font-weight: 400;
+    text-align: center;
+    padding: 2.2px 6px;
+  }
+  .atk-pr-main-table td.c, .atk-pr-main-table th.c { text-align: center; }
+  .atk-pr-main-table td.nowrap { white-space: nowrap; }
+  .atk-pr-main-footer {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    margin-top: 14px;
+    font-family: Calibri, 'Segoe UI', Arial, sans-serif;
+    font-size: 10px;
+    line-height: 1.35;
+    color: #000000;
+    page-break-inside: avoid;
+    break-inside: avoid;
+  }
+  .atk-pr-main-footer .drv-pdf-sig-col { min-width: 150px; }
+  .atk-pr-main-footer .drv-pdf-loc { margin-bottom: 1px; }
+  .atk-pr-main-footer .drv-pdf-sig-space { height: 62px; }
+  .atk-pr-main-footer .drv-pdf-sig-name { font-weight: 700; text-decoration: underline; text-underline-offset: 2px; }
+  .atk-pr-main-footer .drv-pdf-sig-title { font-weight: 400; margin-top: 1px; }
   .atk-pr-attach-sheet {
     width: 297mm;
     min-height: 210mm;
@@ -419,6 +492,7 @@ const STANDALONE_PRINT_CSS = `
   }
 
   @page drvPortrait { size: A4 portrait; margin: 10mm 8mm; }
+  @page atkPrPortrait { size: A4 portrait; margin: 13mm 17mm; }
   @page drvLandscape { size: A4 landscape; margin: 7mm 7mm; }
   @media print {
     html, body { background: #ffffff !important; height: auto !important; overflow: visible !important; }
@@ -434,6 +508,9 @@ const STANDALONE_PRINT_CSS = `
       margin: 0 !important;
       page-break-after: always;
       break-after: page;
+    }
+    .drv-pdf-sheet.atk-pr-main-sheet {
+      page: atkPrPortrait;
     }
     .cs-landscape-page {
       page: drvLandscape;
@@ -547,8 +624,10 @@ export function openDomPrintPreview({ title = 'Cetak Laporan', pagesHtml = '', l
   pageRule.textContent = mixed
     ? `@media print {
         @page drvPortrait { size: A4 portrait; margin: 10mm 8mm; }
+        @page atkPrPortrait { size: A4 portrait; margin: 13mm 17mm; }
         @page drvLandscape { size: A4 landscape; margin: 7mm 7mm; }
         #pkwt-print-stage .drv-pdf-sheet { page: drvPortrait; }
+        #pkwt-print-stage .drv-pdf-sheet.atk-pr-main-sheet { page: atkPrPortrait; }
         #pkwt-print-stage .cs-landscape-page, #pkwt-print-stage .atk-pr-attach-sheet { page: drvLandscape; }
       }`
     : `@media print { @page { size: A4 ${landscape ? 'landscape' : 'portrait'}; margin: ${landscape ? '7mm 7mm' : '10mm 8mm'}; } }`;

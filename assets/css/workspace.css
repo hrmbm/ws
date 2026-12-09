@@ -3157,6 +3157,78 @@ table th[data-no-sort="true"]::after {
   font-weight: 400;
 }
 
+.atk-pr-main-sheet {
+  padding: 13mm 17mm;
+  font-family: Calibri, 'Segoe UI', Arial, sans-serif;
+  font-size: 10px;
+  line-height: 1.25;
+  color: #000000;
+}
+.atk-pr-main-header {
+  font-family: Calibri, 'Segoe UI', Arial, sans-serif;
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.38;
+  text-transform: uppercase;
+  color: #000000;
+  margin-bottom: 13px;
+  padding: 0;
+  border: 0;
+}
+.atk-pr-main-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-family: Calibri, 'Segoe UI', Arial, sans-serif;
+  font-size: 10px;
+  line-height: 1.24;
+  color: #000000;
+}
+.atk-pr-main-table th,
+.atk-pr-main-table td {
+  border: 1px solid #000000;
+  padding: 2.2px 6px;
+  vertical-align: middle;
+  color: #000000;
+  background: #ffffff;
+}
+.atk-pr-main-table thead th {
+  background: #b4c6e7 !important;
+  font-weight: 700;
+  font-size: 10px;
+  line-height: 1.22;
+  text-align: center;
+  padding: 3.5px 5px;
+  -webkit-print-color-adjust: exact !important;
+  print-color-adjust: exact !important;
+}
+.atk-pr-main-table tbody td { font-weight: 400; }
+.atk-pr-main-table tfoot th {
+  background: #ffffff;
+  font-weight: 400;
+  text-align: center;
+  padding: 2.2px 6px;
+}
+.atk-pr-main-table td.c, .atk-pr-main-table th.c { text-align: center; }
+.atk-pr-main-table td.nowrap { white-space: nowrap; }
+.atk-pr-main-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  margin-top: 14px;
+  font-family: Calibri, 'Segoe UI', Arial, sans-serif;
+  font-size: 10px;
+  line-height: 1.35;
+  color: #000000;
+  page-break-inside: avoid;
+  break-inside: avoid;
+}
+.atk-pr-main-footer .drv-pdf-sig-col { min-width: 150px; }
+.atk-pr-main-footer .drv-pdf-loc { margin-bottom: 1px; }
+.atk-pr-main-footer .drv-pdf-sig-space { height: 62px; }
+.atk-pr-main-footer .drv-pdf-sig-name { font-weight: 700; text-decoration: underline; text-underline-offset: 2px; }
+.atk-pr-main-footer .drv-pdf-sig-title { font-weight: 400; margin-top: 1px; }
+
 /* Time Check Sheet (Screen 2-col Grid + Landscape 2-up Print) */
 .cs-screen-grid {
   display: grid;

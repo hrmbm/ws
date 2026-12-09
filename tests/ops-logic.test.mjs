@@ -2994,12 +2994,19 @@ test('PR Print Page 1 uses 5 columns without Current Stock, exports XLSX, and ma
   );
   assert.match(
     page1Slice,
-    /No<\/th>\s*<th[^>]*>Kode Material<\/th>\s*<th[^>]*>Nama Item<\/th>\s*<th[^>]*>Purchase Qty<\/th>\s*<th[^>]*>Unit<\/th>/,
-    'Page 1 PR table must contain strictly No, Kode Material, Nama Item, Purchase Qty, Unit'
+    /No<\/th>\s*<th[^>]*>Kode Material<\/th>\s*<th[^>]*>Nama Item<\/th>\s*<th[^>]*>Purchase<br>Qty<\/th>\s*<th[^>]*>Unit<\/th>/,
+    'Page 1 PR table must contain strictly No, Kode Material, Nama Item, Purchase<br>Qty, Unit'
   );
   assert.ok(!page1Slice.includes('Current Stock'), 'Page 1 PR table must not include Current Stock');
+  assert.ok(!page1Slice.includes('PERIODE KEBUTUHAN'), 'Page 1 PR header must omit PERIODE KEBUTUHAN per attached format');
+  assert.ok(!page1Slice.includes('JUDUL'), 'Page 1 PR header must omit JUDUL per attached format');
+  assert.ok(!page1Slice.includes('${prNoLabel}'), 'Page 1 PR header must omit NO. PR/NO. DRAFT per attached format');
+  assert.ok(printPrSlice.includes('<th class="c">${purchaseItems.length}</th>\n          <th class="c">ITEM</th>'), 'Page 1 PR footer must place count and ITEM in separate Purchase Qty & Unit columns');
   assert.ok(printPrSlice.includes('colspan="5"'), 'Empty PR Page 1 row must span 5 columns');
   assert.ok(printPrSlice.includes('meta.showApprovedSignature'), 'PR Print must conditionally render Menyetujui signature');
+
+  const driverReportsText = fs.readFileSync('assets/js/driver-reports.js', 'utf8');
+  assert.ok(driverReportsText.includes('.atk-pr-main-table thead th') && driverReportsText.includes('#b4c6e7'), 'PR Page 1 print CSS must use #b4c6e7 header fill');
 
   // Verify XLSX export triggers in both PR editor and PR history rows, plus settings toggle
   const planSlice = opsViewsText.slice(
@@ -3054,7 +3061,7 @@ test('PR Print Page 1 uses 5 columns without Current Stock, exports XLSX, and ma
     requirementColumnLabel: 'Kebutuhan 1 Minggu'
   };
 
-  // Default: only creator signature, strictly 5 columns on Sheet 1
+  // Default: only creator signature, strictly 5 columns on Sheet 1 matching attached Page 1 layout
   const xlsxDefault = buildPurchaseRequisitionXlsxSheets({
     draft: sampleDraft,
     reqRows: sampleReqRows,
@@ -3065,11 +3072,18 @@ test('PR Print Page 1 uses 5 columns without Current Stock, exports XLSX, and ma
   assert.equal(xlsxDefault.filename, 'Purchase_Requisition_PR-202612-001.xlsx');
   assert.equal(xlsxDefault.sheets.length, 2);
   const s1Aoa = xlsxDefault.sheets[0].aoa;
-  assert.deepEqual(s1Aoa[6], ['No', 'Kode Material', 'Nama Item', 'Purchase Qty', 'Unit']);
-  assert.deepEqual(s1Aoa[7], [1, '10001', 'KERTAS HVS A4', 12, 'RIM']);
-  assert.deepEqual(s1Aoa[8], ['TOTAL ITEM DIBELI', '', '', 1, 'ITEM']);
+  assert.deepEqual(s1Aoa[0], ['PT. MITRA BINAMANDIRI MAKMUR']);
+  assert.deepEqual(s1Aoa[1], ['PURCHASE REQUISITION']);
+  assert.deepEqual(s1Aoa[2], []);
+  assert.deepEqual(s1Aoa[3], ['No', 'Kode Material', 'Nama Item', 'Purchase Qty', 'Unit']);
+  assert.deepEqual(s1Aoa[4], [1, '10001', 'KERTAS HVS A4', 12, 'RIM']);
+  assert.deepEqual(s1Aoa[5], ['TOTAL ITEM DIBELI', '', '', 1, 'ITEM']);
+  assert.deepEqual(xlsxDefault.sheets[0].merges, [{ s: { r: 5, c: 0 }, e: { r: 5, c: 2 } }]);
+  assert.ok(!s1Aoa.some(row => row.includes('PERIODE KEBUTUHAN') || row.includes('NO. PR')), 'Sheet 1 XLSX must omit PERIODE KEBUTUHAN and NO. PR per attached format');
   assert.ok(!s1Aoa.some(row => row.includes('Menyetujui,')), 'Default XLSX export must omit Menyetujui signature');
   assert.ok(s1Aoa.some(row => row.includes('Dibuat oleh,') && row.length === 1), 'Default XLSX export must render creator signature only');
+  assert.equal(xlsxDefault.sheets[1].name, 'Lampiran PR');
+  assert.ok(xlsxDefault.sheets[1].aoa[3].includes('PERIODE KEBUTUHAN'), 'Lampiran PR sheet keeps its original header format');
 
   // Enabled in settings: both creator and Menyetujui signatures appear
   const xlsxWithApproved = buildPurchaseRequisitionXlsxSheets({

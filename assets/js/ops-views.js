@@ -308,6 +308,7 @@ async function exportMultiSheetAoaXlsx(filename, sheets = []) {
   for (const sh of sheets) {
     const ws = XLSX.utils.aoa_to_sheet(Array.isArray(sh?.aoa) ? sh.aoa : []);
     if (Array.isArray(sh?.cols) && sh.cols.length) ws['!cols'] = sh.cols;
+    if (Array.isArray(sh?.rows) && sh.rows.length) ws['!rows'] = sh.rows;
     if (Array.isArray(sh?.merges) && sh.merges.length) ws['!merges'] = sh.merges;
     XLSX.utils.book_append_sheet(wb, ws, String(sh?.name || 'Sheet').slice(0, 31));
   }
@@ -4711,9 +4712,9 @@ function buildPurchaseRequisitionPrintPagesHtml({ draft, reqRows, periodWindow, 
     ? purchaseItems.map(item => `
         <tr>
           <td class="c">${item.no}</td>
-          <td class="c nowrap"><code>${esc(item.item_code)}</code></td>
+          <td class="c nowrap">${esc(item.item_code)}</td>
           <td>${esc(item.item_name)}</td>
-          <td class="num"><b>${esc(item.purchaseQty)}</b></td>
+          <td class="c nowrap">${esc(item.purchaseQty)}</td>
           <td class="c nowrap">${esc(item.unit)}</td>
         </tr>
       `).join('')
@@ -4724,16 +4725,17 @@ function buildPurchaseRequisitionPrintPagesHtml({ draft, reqRows, periodWindow, 
       <tfoot>
         <tr>
           <th colspan="3" class="c">TOTAL ITEM DIBELI</th>
-          <th colspan="2" class="c">${purchaseItems.length} ITEM</th>
+          <th class="c">${purchaseItems.length}</th>
+          <th class="c">ITEM</th>
         </tr>
       </tfoot>
     `
     : '';
 
   const dateLine = `${esc(meta.locationLabel)}, ${esc(formatIndoLongDate(meta.docDate))}`;
-  const sigHtml = meta.showApprovedSignature
+  const renderPrSigFooter = footerClass => meta.showApprovedSignature
     ? `
-      <div class="drv-pdf-footer">
+      <div class="${footerClass}">
         <div class="drv-pdf-sig-col">
           <div class="drv-pdf-loc">${dateLine}</div>
           <div class="drv-pdf-sig-role">${esc(meta.preparedLabel || 'Dibuat oleh,')}</div>
@@ -4751,7 +4753,7 @@ function buildPurchaseRequisitionPrintPagesHtml({ draft, reqRows, periodWindow, 
       </div>
     `
     : `
-      <div class="drv-pdf-footer">
+      <div class="${footerClass}">
         <div class="drv-pdf-sig-col">
           <div class="drv-pdf-loc">${dateLine}</div>
           <div class="drv-pdf-sig-role">${esc(meta.preparedLabel || 'Dibuat oleh,')}</div>
@@ -4764,28 +4766,32 @@ function buildPurchaseRequisitionPrintPagesHtml({ draft, reqRows, periodWindow, 
 
   const prNoLabel = draft?.status === 'posted' ? 'NO. PR' : 'NO. DRAFT';
   const page1Html = `
-    <div class="drv-pdf-sheet atk-pr-sheet pkwt-print-sheet">
-      <div class="drv-pdf-header atk-pr-header">
+    <div class="drv-pdf-sheet atk-pr-sheet atk-pr-main-sheet pkwt-print-sheet">
+      <div class="atk-pr-main-header">
         <div>PT. MITRA BINAMANDIRI MAKMUR</div>
-        <div class="atk-pr-doc-title">${esc(meta.prTitle)}</div>
-        <div class="drv-pdf-header-line"><span class="drv-pdf-header-lbl">${prNoLabel}</span>: ${esc(meta.draftCode)}</div>
-        <div class="drv-pdf-header-line"><span class="drv-pdf-header-lbl">JUDUL</span>: ${esc(meta.title)}</div>
-        <div class="drv-pdf-header-line"><span class="drv-pdf-header-lbl">PERIODE KEBUTUHAN</span>: ${esc(periodWindow.periodLabel)} (${esc(periodWindow.dateRangeLabel)})</div>
+        <div>${esc(meta.prTitle)}</div>
       </div>
-      <table class="drv-pdf-table">
+      <table class="atk-pr-main-table">
+        <colgroup>
+          <col style="width:6.5%">
+          <col style="width:15.5%">
+          <col style="width:51.5%">
+          <col style="width:13.5%">
+          <col style="width:13%">
+        </colgroup>
         <thead>
           <tr>
-            <th style="width:34px">No</th>
-            <th style="width:88px">Kode Material</th>
+            <th>No</th>
+            <th>Kode Material</th>
             <th>Nama Item</th>
-            <th style="width:86px">Purchase Qty</th>
-            <th style="width:68px">Unit</th>
+            <th>Purchase<br>Qty</th>
+            <th>Unit</th>
           </tr>
         </thead>
         <tbody>${buyBodyHtml}</tbody>
         ${buyFootHtml}
       </table>
-      ${sigHtml}
+      ${renderPrSigFooter('atk-pr-main-footer')}
     </div>
   `;
 
@@ -4835,7 +4841,7 @@ function buildPurchaseRequisitionPrintPagesHtml({ draft, reqRows, periodWindow, 
         </thead>
         <tbody>${attachRowsHtml}</tbody>
       </table>
-      ${sigHtml}
+      ${renderPrSigFooter('drv-pdf-footer')}
     </div>
   `;
 

@@ -85,6 +85,7 @@ import {
   buildPurchaseRequisitionWorkspaceRows,
   buildNextPrDraftCode,
   buildPurchaseRequisitionPrintData,
+  buildPurchaseRequisitionXlsxSheets,
   STATIONERY_MASTER_IMPORT_HEADERS,
   STATIONERY_MASTER_SAMPLE_ROW,
   parseStationeryMasterImportRows,
@@ -2980,5 +2981,107 @@ test('Phase 15: Operational date parsers handle external text/serials and format
   assert.ok(opsViewsText.includes('formatDmyDash'));
   assert.ok(opsViewsText.includes('function formatIndoLongDate'), 'Keep formatIndoLongDate test-slice anchor intact');
 });
+
+test('PR Print Page 1 uses 5 columns without Current Stock, exports XLSX, and makes Menyetujui signature configurable', () => {
+  const opsViewsText = fs.readFileSync('assets/js/ops-views.js', 'utf8');
+  const printPrSlice = opsViewsText.slice(
+    opsViewsText.indexOf('function buildPurchaseRequisitionPrintPagesHtml'),
+    opsViewsText.indexOf('export async function renderStationeryReportsView')
+  );
+  const page1Slice = printPrSlice.slice(
+    printPrSlice.indexOf('const page1Html = `'),
+    printPrSlice.indexOf('const attachRowsHtml =')
+  );
+  assert.match(
+    page1Slice,
+    /No<\/th>\s*<th[^>]*>Kode Material<\/th>\s*<th[^>]*>Nama Item<\/th>\s*<th[^>]*>Purchase Qty<\/th>\s*<th[^>]*>Unit<\/th>/,
+    'Page 1 PR table must contain strictly No, Kode Material, Nama Item, Purchase Qty, Unit'
+  );
+  assert.ok(!page1Slice.includes('Current Stock'), 'Page 1 PR table must not include Current Stock');
+  assert.ok(printPrSlice.includes('colspan="5"'), 'Empty PR Page 1 row must span 5 columns');
+  assert.ok(printPrSlice.includes('meta.showApprovedSignature'), 'PR Print must conditionally render Menyetujui signature');
+
+  // Verify XLSX export triggers in both PR editor and PR history rows, plus settings toggle
+  const planSlice = opsViewsText.slice(
+    opsViewsText.indexOf('export async function renderStationeryReportsView'),
+    opsViewsText.indexOf('export async function renderStationeryMaterialsView')
+  );
+  assert.ok(planSlice.includes('id="ops-pr-xlsx"'), 'PR editor must include Export XLSX button');
+  assert.ok(planSlice.includes('atk-draft-xlsx'), 'PR history rows must include Export XLSX button');
+  assert.ok(planSlice.includes('buildPurchaseRequisitionXlsxSheets'), 'PR XLSX export must use buildPurchaseRequisitionXlsxSheets');
+
+  assert.ok(opsViewsText.includes('id="set-stk-pr-show-approved"'));
+  assert.ok(opsViewsText.includes('id="set-stk-pr-show-approved-tab5"'));
+
+  // Default setting omits approved signature
+  assert.equal(DEFAULT_OPS_SETTINGS.stationery.prConfig.showApprovedSignature, false);
+  const normDefault = normalizeOpsSettings({});
+  assert.equal(normDefault.stationery.prConfig.showApprovedSignature, false);
+  const normEnabled = normalizeOpsSettings({ stationery: { prConfig: { showApprovedSignature: true } } });
+  assert.equal(normEnabled.stationery.prConfig.showApprovedSignature, true);
+
+  const sampleReqRows = [
+    {
+      id: 'i1',
+      priority: 1,
+      rank: 1,
+      item_code: '10001',
+      item_name: 'KERTAS HVS A4',
+      currentStock: 4,
+      periodRequirement: 10,
+      minStock: 20,
+      warehouseCapacity: 50,
+      unit: 'RIM',
+      purchaseUnit: 'RIM',
+      suggestedPurchaseQty: 16,
+      decisionQty: '12',
+      convertedDecisionQty: 12,
+      frequency: 'Very Fast Moving'
+    }
+  ];
+  const sampleDraft = {
+    status: 'posted',
+    draftCode: 'PR-202612-001',
+    title: 'Purchase Requisition ATK (Weekly)',
+    docDate: '2026-12-09',
+    locationLabel: 'Pasuruan',
+    preparedBy: { name: 'AYUK NUR KHOTIFAH', title: 'STAFF HR & GA' },
+    approvedBy: { name: 'SAMSUL HARIYADI', title: 'HR & GA MANAGER' }
+  };
+  const sampleWin = {
+    periodLabel: 'Weekly',
+    dateRangeLabel: '09-12-2026 s/d 15-12-2026',
+    requirementColumnLabel: 'Kebutuhan 1 Minggu'
+  };
+
+  // Default: only creator signature, strictly 5 columns on Sheet 1
+  const xlsxDefault = buildPurchaseRequisitionXlsxSheets({
+    draft: sampleDraft,
+    reqRows: sampleReqRows,
+    periodWindow: sampleWin,
+    stationerySettings: normDefault.stationery,
+    formatDate: () => '09-12-2026'
+  });
+  assert.equal(xlsxDefault.filename, 'Purchase_Requisition_PR-202612-001.xlsx');
+  assert.equal(xlsxDefault.sheets.length, 2);
+  const s1Aoa = xlsxDefault.sheets[0].aoa;
+  assert.deepEqual(s1Aoa[6], ['No', 'Kode Material', 'Nama Item', 'Purchase Qty', 'Unit']);
+  assert.deepEqual(s1Aoa[7], [1, '10001', 'KERTAS HVS A4', 12, 'RIM']);
+  assert.deepEqual(s1Aoa[8], ['TOTAL ITEM DIBELI', '', '', 1, 'ITEM']);
+  assert.ok(!s1Aoa.some(row => row.includes('Menyetujui,')), 'Default XLSX export must omit Menyetujui signature');
+  assert.ok(s1Aoa.some(row => row.includes('Dibuat oleh,') && row.length === 1), 'Default XLSX export must render creator signature only');
+
+  // Enabled in settings: both creator and Menyetujui signatures appear
+  const xlsxWithApproved = buildPurchaseRequisitionXlsxSheets({
+    draft: sampleDraft,
+    reqRows: sampleReqRows,
+    periodWindow: sampleWin,
+    stationerySettings: normEnabled.stationery,
+    formatDate: () => '09-12-2026'
+  });
+  const s1WithApp = xlsxWithApproved.sheets[0].aoa;
+  assert.ok(s1WithApp.some(row => row.includes('Dibuat oleh,') && row.includes('Menyetujui,')), 'Enabled setting must include both Dibuat oleh and Menyetujui in XLSX');
+});
+
 
 

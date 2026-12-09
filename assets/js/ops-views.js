@@ -86,6 +86,7 @@ import {
   buildPurchaseRequisitionWorkspaceRows,
   buildNextPrDraftCode,
   buildPurchaseRequisitionPrintData,
+  buildPurchaseRequisitionXlsxSheets,
   deriveDefaultPurchaseUnit,
   parseStationeryMasterImportRows,
   importStationeryMasterDataset,
@@ -298,6 +299,18 @@ async function exportSheetXlsx(filename, sheetName, aoa) {
   const ws = XLSX.utils.aoa_to_sheet(aoa);
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, sheetName.slice(0, 31));
+  XLSX.writeFile(wb, filename);
+}
+
+async function exportMultiSheetAoaXlsx(filename, sheets = []) {
+  const XLSX = await loadXlsx();
+  const wb = XLSX.utils.book_new();
+  for (const sh of sheets) {
+    const ws = XLSX.utils.aoa_to_sheet(Array.isArray(sh?.aoa) ? sh.aoa : []);
+    if (Array.isArray(sh?.cols) && sh.cols.length) ws['!cols'] = sh.cols;
+    if (Array.isArray(sh?.merges) && sh.merges.length) ws['!merges'] = sh.merges;
+    XLSX.utils.book_append_sheet(wb, ws, String(sh?.name || 'Sheet').slice(0, 31));
+  }
   XLSX.writeFile(wb, filename);
 }
 
@@ -4700,18 +4713,17 @@ function buildPurchaseRequisitionPrintPagesHtml({ draft, reqRows, periodWindow, 
           <td class="c">${item.no}</td>
           <td class="c nowrap"><code>${esc(item.item_code)}</code></td>
           <td>${esc(item.item_name)}</td>
-          <td class="num nowrap">${item.currentStock}${item.baseUnit ? ` ${esc(item.baseUnit)}` : ''}</td>
           <td class="num"><b>${esc(item.purchaseQty)}</b></td>
           <td class="c nowrap">${esc(item.unit)}</td>
         </tr>
       `).join('')
-    : '<tr><td colspan="6" class="c">Belum ada item dengan Purchase Qty &gt; 0.</td></tr>';
+    : '<tr><td colspan="5" class="c">Belum ada item dengan Purchase Qty &gt; 0.</td></tr>';
 
   const buyFootHtml = purchaseItems.length
     ? `
       <tfoot>
         <tr>
-          <th colspan="4" class="c">TOTAL ITEM DIBELI</th>
+          <th colspan="3" class="c">TOTAL ITEM DIBELI</th>
           <th colspan="2" class="c">${purchaseItems.length} ITEM</th>
         </tr>
       </tfoot>
@@ -4719,24 +4731,36 @@ function buildPurchaseRequisitionPrintPagesHtml({ draft, reqRows, periodWindow, 
     : '';
 
   const dateLine = `${esc(meta.locationLabel)}, ${esc(formatIndoLongDate(meta.docDate))}`;
-  const sigHtml = `
-    <div class="drv-pdf-footer">
-      <div class="drv-pdf-sig-col">
-        <div class="drv-pdf-loc">${dateLine}</div>
-        <div class="drv-pdf-sig-role">${esc(meta.preparedLabel || 'Dibuat oleh,')}</div>
-        <div class="drv-pdf-sig-space"></div>
-        <div class="drv-pdf-sig-name">${esc(meta.preparedBy.name || '-')}</div>
-        <div class="drv-pdf-sig-title">${esc(meta.preparedBy.title || '')}</div>
+  const sigHtml = meta.showApprovedSignature
+    ? `
+      <div class="drv-pdf-footer">
+        <div class="drv-pdf-sig-col">
+          <div class="drv-pdf-loc">${dateLine}</div>
+          <div class="drv-pdf-sig-role">${esc(meta.preparedLabel || 'Dibuat oleh,')}</div>
+          <div class="drv-pdf-sig-space"></div>
+          <div class="drv-pdf-sig-name">${esc(meta.preparedBy.name || '-')}</div>
+          <div class="drv-pdf-sig-title">${esc(meta.preparedBy.title || '')}</div>
+        </div>
+        <div class="drv-pdf-sig-col drv-pdf-sig-right">
+          <div class="drv-pdf-loc">&nbsp;</div>
+          <div class="drv-pdf-sig-role">${esc(meta.approvedLabel || 'Menyetujui,')}</div>
+          <div class="drv-pdf-sig-space"></div>
+          <div class="drv-pdf-sig-name">${esc(meta.approvedBy.name || '-')}</div>
+          <div class="drv-pdf-sig-title">${esc(meta.approvedBy.title || '')}</div>
+        </div>
       </div>
-      <div class="drv-pdf-sig-col drv-pdf-sig-right">
-        <div class="drv-pdf-loc">&nbsp;</div>
-        <div class="drv-pdf-sig-role">${esc(meta.approvedLabel || 'Menyetujui,')}</div>
-        <div class="drv-pdf-sig-space"></div>
-        <div class="drv-pdf-sig-name">${esc(meta.approvedBy.name || '-')}</div>
-        <div class="drv-pdf-sig-title">${esc(meta.approvedBy.title || '')}</div>
+    `
+    : `
+      <div class="drv-pdf-footer">
+        <div class="drv-pdf-sig-col">
+          <div class="drv-pdf-loc">${dateLine}</div>
+          <div class="drv-pdf-sig-role">${esc(meta.preparedLabel || 'Dibuat oleh,')}</div>
+          <div class="drv-pdf-sig-space"></div>
+          <div class="drv-pdf-sig-name">${esc(meta.preparedBy.name || '-')}</div>
+          <div class="drv-pdf-sig-title">${esc(meta.preparedBy.title || '')}</div>
+        </div>
       </div>
-    </div>
-  `;
+    `;
 
   const prNoLabel = draft?.status === 'posted' ? 'NO. PR' : 'NO. DRAFT';
   const page1Html = `
@@ -4754,7 +4778,6 @@ function buildPurchaseRequisitionPrintPagesHtml({ draft, reqRows, periodWindow, 
             <th style="width:34px">No</th>
             <th style="width:88px">Kode Material</th>
             <th>Nama Item</th>
-            <th style="width:94px">Current Stock</th>
             <th style="width:86px">Purchase Qty</th>
             <th style="width:68px">Unit</th>
           </tr>
@@ -4954,11 +4977,13 @@ export async function renderStationeryReportsView(host, ctx) {
       ? `
           <button type="button" class="btn btn-sm btn-secondary atk-draft-open" data-id="${esc(d.id)}">Detail</button>
           <button type="button" class="btn btn-sm btn-secondary atk-draft-print" data-id="${esc(d.id)}">Print PR</button>
+          <button type="button" class="btn btn-sm btn-secondary atk-draft-xlsx" data-id="${esc(d.id)}">Export XLSX</button>
           ${isRootAdmin ? `<button type="button" class="btn btn-sm btn-secondary atk-pr-unpost" data-id="${esc(d.id)}">Unpost</button>` : ''}
         `
       : `
           <button type="button" class="btn btn-sm btn-secondary atk-draft-open" data-id="${esc(d.id)}">Edit</button>
           <button type="button" class="btn btn-sm btn-secondary atk-draft-print" data-id="${esc(d.id)}">Print PR</button>
+          <button type="button" class="btn btn-sm btn-secondary atk-draft-xlsx" data-id="${esc(d.id)}">Export XLSX</button>
           <button type="button" class="btn btn-sm btn-secondary atk-draft-delete" data-id="${esc(d.id)}">Hapus</button>
         `;
     return `
@@ -5052,6 +5077,7 @@ export async function renderStationeryReportsView(host, ctx) {
       ? `
           <button type="button" class="btn btn-secondary" id="ops-pr-back">&larr; Kembali ke Suggestion</button>
           ${isRootAdmin ? '<button type="button" class="btn btn-secondary" id="ops-pr-unpost">Unpost</button>' : ''}
+          <button type="button" class="btn btn-secondary" id="ops-pr-xlsx">Export XLSX</button>
           <button type="button" class="btn btn-primary" id="ops-pr-print">Print Purchase Requisition</button>
         `
       : `
@@ -5059,6 +5085,7 @@ export async function renderStationeryReportsView(host, ctx) {
           ${host._prWorkingDraft?.id ? '<button type="button" class="btn btn-danger" id="ops-pr-delete-draft">Hapus</button>' : ''}
           <button type="button" class="btn btn-secondary" id="ops-pr-save-draft">Simpan Draft</button>
           <button type="button" class="btn btn-primary" id="ops-pr-post">Posting PR</button>
+          <button type="button" class="btn btn-secondary" id="ops-pr-xlsx">Export XLSX</button>
           <button type="button" class="btn btn-secondary" id="ops-pr-print">Print Purchase Requisition</button>
         `;
     const disableManualAdd = isWorkingPosted || !reqData.availableToAdd.length;
@@ -5611,8 +5638,7 @@ export async function renderStationeryReportsView(host, ctx) {
     if (target && target.status === 'draft') void triggerPrDraftDelete(target);
   });
 
-  // Print 2-part Purchase Requisition + Lampiran
-  host.querySelector('#ops-pr-print')?.addEventListener('click', () => {
+  const resolveWorkingPrintContext = () => {
     const synced = syncDraftWithPrConfig(wdRef);
     const liveReqData = hasSnapshotRows ? { rows: wdRef.snapshotRows } : buildLiveReqRowsForWorking();
     const planWin = getPlanLazy().window;
@@ -5624,9 +5650,15 @@ export async function renderStationeryReportsView(host, ctx) {
           requirementColumnLabel: wdRef.requirementColumnLabel || planWin.requirementColumnLabel
         }
       : planWin;
+    return { synced, reqRows: liveReqData.rows, printWindow };
+  };
+
+  // Print 2-part Purchase Requisition + Lampiran
+  host.querySelector('#ops-pr-print')?.addEventListener('click', () => {
+    const { synced, reqRows, printWindow } = resolveWorkingPrintContext();
     const { title, pagesHtml } = buildPurchaseRequisitionPrintPagesHtml({
       draft: synced,
-      reqRows: liveReqData.rows,
+      reqRows,
       periodWindow: printWindow,
       stationerySettings: stkCfg
     });
@@ -5638,6 +5670,18 @@ export async function renderStationeryReportsView(host, ctx) {
     });
   });
 
+  host.querySelector('#ops-pr-xlsx')?.addEventListener('click', async () => {
+    const { synced, reqRows, printWindow } = resolveWorkingPrintContext();
+    const { filename, sheets } = buildPurchaseRequisitionXlsxSheets({
+      draft: synced,
+      reqRows,
+      periodWindow: printWindow,
+      stationerySettings: stkCfg,
+      formatDate: formatIndoLongDate
+    });
+    await exportMultiSheetAoaXlsx(filename, sheets);
+  });
+
   const openPrRecord = target => {
     if (!target) return;
     host._prWorkingDraft = structuredClone(target);
@@ -5647,8 +5691,7 @@ export async function renderStationeryReportsView(host, ctx) {
     renderStationeryReportsView(host, ctx);
   };
 
-  const printPrRecord = target => {
-    if (!target) return;
+  const resolvePrRecordPrintContext = target => {
     const dPlan = buildPurchasePlanSuggestions({
       items: state.stationeryItems,
       ledger: state.stationeryMovements,
@@ -5676,13 +5719,36 @@ export async function renderStationeryReportsView(host, ctx) {
           requirementColumnLabel: target.requirementColumnLabel || dPlan.window.requirementColumnLabel
         }
       : dPlan.window;
-    const { title, pagesHtml } = buildPurchaseRequisitionPrintPagesHtml({
-      draft: syncDraftWithPrConfig(target),
+    return {
+      synced: syncDraftWithPrConfig(target),
       reqRows: dReq.rows,
-      periodWindow: dWindow,
+      printWindow: dWindow
+    };
+  };
+
+  const printPrRecord = target => {
+    if (!target) return;
+    const { synced, reqRows, printWindow } = resolvePrRecordPrintContext(target);
+    const { title, pagesHtml } = buildPurchaseRequisitionPrintPagesHtml({
+      draft: synced,
+      reqRows,
+      periodWindow: printWindow,
       stationerySettings: stkCfg
     });
     openDomPrintPreview({ title, pagesHtml, landscape: true, mixed: true });
+  };
+
+  const exportPrRecordXlsx = async target => {
+    if (!target) return;
+    const { synced, reqRows, printWindow } = resolvePrRecordPrintContext(target);
+    const { filename, sheets } = buildPurchaseRequisitionXlsxSheets({
+      draft: synced,
+      reqRows,
+      periodWindow: printWindow,
+      stationerySettings: stkCfg,
+      formatDate: formatIndoLongDate
+    });
+    await exportMultiSheetAoaXlsx(filename, sheets);
   };
 
   // Purchase Requisition history table delegated actions (survives search re-renders)
@@ -5695,6 +5761,11 @@ export async function renderStationeryReportsView(host, ctx) {
     const printBtn = e.target.closest('.atk-draft-print');
     if (printBtn) {
       printPrRecord(prById.get(String(printBtn.dataset.id)));
+      return;
+    }
+    const xlsxBtn = e.target.closest('.atk-draft-xlsx');
+    if (xlsxBtn) {
+      await exportPrRecordXlsx(prById.get(String(xlsxBtn.dataset.id)));
       return;
     }
     const unpostBtn = e.target.closest('.atk-pr-unpost');
@@ -7137,10 +7208,18 @@ export async function renderOpsSettingsView(host, ctx) {
           </div>
         </div>
         <div class="card ops-card">
-          <h3>Penandatangan Purchase Requisition / ATK (2 Kolom — Kiri Dibuat Oleh, Kanan Menyetujui)</h3>
+          <div class="ops-head">
+            <h3>Penandatangan Purchase Requisition / ATK (Kiri Dibuat Oleh, Kanan Menyetujui Opsional)</h3>
+            <label class="ops-check" style="margin:0">
+              <input id="set-stk-pr-show-approved" type="checkbox" ${s.stationery.prConfig.showApprovedSignature ? 'checked' : ''}>
+              <span>Tampilkan Tanda Tangan Menyetujui</span>
+            </label>
+          </div>
           <div class="ops-schedule-blocks" style="margin-top:10px">
             ${renderSigSelector('sig-pr-l', s.stationery.prConfig.preparedLabel, s.stationery.prConfig.defaultPreparedNik, s.stationery.prConfig.defaultPreparedName, s.stationery.prConfig.defaultPreparedTitle)}
-            ${renderSigSelector('sig-pr-r', s.stationery.prConfig.approvedLabel, s.stationery.prConfig.defaultApprovedNik, s.stationery.prConfig.defaultApprovedName, s.stationery.prConfig.defaultApprovedTitle)}
+            <div id="sig-pr-r-wrap" style="${s.stationery.prConfig.showApprovedSignature ? '' : 'opacity:0.55;'}">
+              ${renderSigSelector('sig-pr-r', s.stationery.prConfig.approvedLabel, s.stationery.prConfig.defaultApprovedNik, s.stationery.prConfig.defaultApprovedName, s.stationery.prConfig.defaultApprovedTitle)}
+            </div>
           </div>
         </div>
       </div>
@@ -7207,6 +7286,10 @@ export async function renderOpsSettingsView(host, ctx) {
                 <option value="purchase_unit" ${s.stationery.prConfig.qtyPrintMode === 'purchase_unit' ? 'selected' : ''}>Purchase Unit (PACK / RIM / dll)</option>
                 <option value="converted_unit" ${s.stationery.prConfig.qtyPrintMode === 'converted_unit' ? 'selected' : ''}>Converted Unit (PCS / Stok Dasar)</option>
               </select>
+            </label>
+            <label class="ops-check" style="align-self:end">
+              <input id="set-stk-pr-show-approved-tab5" type="checkbox" ${s.stationery.prConfig.showApprovedSignature ? 'checked' : ''}>
+              <span>Tampilkan Tanda Tangan Menyetujui pada Print PR</span>
             </label>
           </div>
         </div>
@@ -7312,6 +7395,18 @@ export async function renderOpsSettingsView(host, ctx) {
       host.querySelectorAll('[data-panel]').forEach(panel => panel.classList.toggle('hidden', panel.dataset.panel !== nextTab));
     });
   });
+
+  const prShowApprovedMain = host.querySelector('#set-stk-pr-show-approved');
+  const prShowApprovedTab5 = host.querySelector('#set-stk-pr-show-approved-tab5');
+  const prRightWrap = host.querySelector('#sig-pr-r-wrap');
+  const syncPrApprovedToggle = checked => {
+    const on = Boolean(checked);
+    if (prShowApprovedMain) prShowApprovedMain.checked = on;
+    if (prShowApprovedTab5) prShowApprovedTab5.checked = on;
+    if (prRightWrap) prRightWrap.style.opacity = on ? '' : '0.55';
+  };
+  prShowApprovedMain?.addEventListener('change', e => syncPrApprovedToggle(e.target.checked));
+  prShowApprovedTab5?.addEventListener('change', e => syncPrApprovedToggle(e.target.checked));
 
   // Dynamic employee picker for Signatories
   host.querySelectorAll('.ops-sig-emp-pick').forEach(sel => {
@@ -7722,6 +7817,7 @@ export async function renderOpsSettingsView(host, ctx) {
             locationLabel: host.querySelector('#set-stk-pr-loc')?.value || 'Pasuruan',
             preparedLabel: prL.label || 'Dibuat oleh,',
             approvedLabel: prR.label || 'Menyetujui,',
+            showApprovedSignature: Boolean(host.querySelector('#set-stk-pr-show-approved')?.checked),
             signatureLayout: 'columns',
             qtyPrintMode: host.querySelector('#set-stk-pr-qty-mode')?.value || 'purchase_unit',
             defaultPreparedNik: prL.nik || '',

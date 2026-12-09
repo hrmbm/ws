@@ -1091,6 +1091,7 @@ export function buildPurchaseRequisitionPrintData({
       locationLabel: String(draft.locationLabel || prCfg.locationLabel || 'Pasuruan').trim(),
       preparedLabel: String(prCfg.preparedLabel || 'Dibuat oleh,').trim(),
       approvedLabel: String(prCfg.approvedLabel || 'Menyetujui,').trim(),
+      showApprovedSignature: prCfg.showApprovedSignature === true,
       signatureLayout: 'columns',
       preparedBy: {
         nik: String(draft.preparedBy?.nik || prCfg.defaultPreparedNik || '').trim(),
@@ -1107,6 +1108,143 @@ export function buildPurchaseRequisitionPrintData({
     },
     purchaseItems,
     attachmentItems
+  };
+}
+
+export function buildPurchaseRequisitionXlsxSheets({
+  draft = {},
+  reqRows = [],
+  periodWindow = {},
+  stationerySettings = DEFAULT_OPS_SETTINGS.stationery,
+  formatDate = iso => String(iso || '').slice(0, 10)
+} = {}) {
+  const mergedDraft = {
+    ...draft,
+    periodLabel: periodWindow.periodLabel || draft.periodLabel || '',
+    dateRangeLabel: periodWindow.dateRangeLabel || draft.dateRangeLabel || ''
+  };
+  const { meta, purchaseItems, attachmentItems } = buildPurchaseRequisitionPrintData({
+    draft: mergedDraft,
+    reqRows,
+    stationerySettings
+  });
+
+  const prNoLabel = draft?.status === 'posted' ? 'NO. PR' : 'NO. DRAFT';
+  const periodSummary = [meta.periodLabel, meta.dateRangeLabel ? `(${meta.dateRangeLabel})` : ''].filter(Boolean).join(' ');
+  const docDateLabel = formatDate(meta.docDate);
+
+  const page1Aoa = [
+    ['PT. MITRA BINAMANDIRI MAKMUR'],
+    [meta.prTitle],
+    [prNoLabel, meta.draftCode],
+    ['JUDUL', meta.title],
+    ['PERIODE KEBUTUHAN', periodSummary],
+    [],
+    ['No', 'Kode Material', 'Nama Item', 'Purchase Qty', 'Unit']
+  ];
+
+  if (purchaseItems.length) {
+    for (const item of purchaseItems) {
+      page1Aoa.push([item.no, item.item_code, item.item_name, item.purchaseQty, item.unit]);
+    }
+    page1Aoa.push(['TOTAL ITEM DIBELI', '', '', purchaseItems.length, 'ITEM']);
+  } else {
+    page1Aoa.push(['Belum ada item dengan Purchase Qty > 0.']);
+  }
+
+  page1Aoa.push([]);
+  page1Aoa.push([`${meta.locationLabel}, ${docDateLabel}`]);
+  if (meta.showApprovedSignature) {
+    page1Aoa.push([meta.preparedLabel || 'Dibuat oleh,', '', '', meta.approvedLabel || 'Menyetujui,']);
+    page1Aoa.push([]);
+    page1Aoa.push([]);
+    page1Aoa.push([]);
+    page1Aoa.push([meta.preparedBy.name || '-', '', '', meta.approvedBy.name || '-']);
+    page1Aoa.push([meta.preparedBy.title || '', '', '', meta.approvedBy.title || '']);
+  } else {
+    page1Aoa.push([meta.preparedLabel || 'Dibuat oleh,']);
+    page1Aoa.push([]);
+    page1Aoa.push([]);
+    page1Aoa.push([]);
+    page1Aoa.push([meta.preparedBy.name || '-']);
+    page1Aoa.push([meta.preparedBy.title || '']);
+  }
+
+  const reqColLabel = periodWindow?.requirementColumnLabel || draft?.requirementColumnLabel || 'Kebutuhan';
+  const page2Aoa = [
+    ['PT. MITRA BINAMANDIRI MAKMUR'],
+    [meta.attachmentTitle],
+    [prNoLabel, `${meta.draftCode} — ${meta.title}`],
+    ['PERIODE KEBUTUHAN', periodSummary],
+    [],
+    [
+      'Priority',
+      'Nama Item',
+      'Stok Saat ini',
+      reqColLabel,
+      'Stok Minimal',
+      'Kapasitas Gudang',
+      'Satuan',
+      'Saran Pembelian (Qty)',
+      'Satuan Pembelian',
+      'Keterangan',
+      'Keputusan Pembelian',
+      'Satuan'
+    ]
+  ];
+
+  if (attachmentItems.length) {
+    for (const r of attachmentItems) {
+      page2Aoa.push([
+        `#${r.priority ?? r.rank ?? '-'}`,
+        r.item_name,
+        r.currentStock ?? 0,
+        r.periodRequirement ?? 0,
+        r.minStock ?? 0,
+        r.warehouseCapacity > 0 ? r.warehouseCapacity : 'Tak Terbatas',
+        r.unit,
+        r.suggestedPurchaseQty ?? 0,
+        r.purchaseUnit,
+        r.frequency,
+        r.decisionQty !== '' && r.decisionQty !== undefined ? Number(r.decisionQty) : '',
+        r.purchaseUnit
+      ]);
+    }
+  } else {
+    page2Aoa.push(['Tidak ada barang dengan suggestion > 0 pada lampiran ini.']);
+  }
+
+  const safeCode = String(meta.draftCode || 'PR').replace(/[^A-Za-z0-9_-]/g, '_');
+  return {
+    filename: `Purchase_Requisition_${safeCode}.xlsx`,
+    meta,
+    purchaseItems,
+    attachmentItems,
+    sheets: [
+      {
+        name: 'Purchase Requisition',
+        aoa: page1Aoa,
+        cols: [{ wch: 8 }, { wch: 16 }, { wch: 40 }, { wch: 15 }, { wch: 14 }]
+      },
+      {
+        name: 'Lampiran PR',
+        aoa: page2Aoa,
+        cols: [
+          { wch: 10 },
+          { wch: 34 },
+          { wch: 14 },
+          { wch: 18 },
+          { wch: 14 },
+          { wch: 16 },
+          { wch: 10 },
+          { wch: 20 },
+          { wch: 18 },
+          { wch: 18 },
+          { wch: 20 },
+          { wch: 10 }
+        ]
+      }
+    ]
   };
 }
 

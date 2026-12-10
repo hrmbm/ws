@@ -58,7 +58,9 @@ import {
   isEmployeeExcludedFromAttendance,
   isEmployeeExcludedFromMeal,
   isReholzSurabayaEmployee,
-  buildDefaultReholzSurabayaMealExceptions
+  buildDefaultReholzSurabayaMealExceptions,
+  isReholzEmployeeRecord,
+  isReholzKetOntime
 } from './attendance-logic.js?v=20261124-hrga-workspace-22';
 import {
   isEligibleDriver,
@@ -136,7 +138,9 @@ import {
   formatAppError,
   savePortalSettingsBatch,
   enhanceSearchableSelect,
-  renderChunkedRows
+  renderChunkedRows,
+  normalizeTime24Hm,
+  formatTime24Typing
 } from './common.js?v=20261124-hrga-workspace-22';
 import {
   cacheGet,
@@ -217,8 +221,26 @@ let opsStateCacheMode = '';
 let opsStateLoadedDomains = new Set();
 let opsStatePromise = null;
 let opsStateRevalidatePromise = null;
+let opsIdbPersistTimer = null;
+
+function scheduleOpsStateIdbPersist(state) {
+  if (opsIdbPersistTimer) clearTimeout(opsIdbPersistTimer);
+  opsIdbPersistTimer = setTimeout(() => {
+    opsIdbPersistTimer = null;
+    const run = () => cacheSet(OPS_STATE_IDB_KEY, state).catch(() => {});
+    if (typeof requestIdleCallback === 'function') {
+      requestIdleCallback(run, { timeout: 1200 });
+    } else {
+      run();
+    }
+  }, 350);
+}
 
 export function invalidateOpsStateCache() {
+  if (opsIdbPersistTimer) {
+    clearTimeout(opsIdbPersistTimer);
+    opsIdbPersistTimer = null;
+  }
   opsStateCache = null;
   opsStateCacheAt = 0;
   opsStateCacheMode = '';
@@ -238,7 +260,7 @@ function syncOpsStateCache(state, ctx) {
   state._loadedDomains = [...opsStateLoadedDomains];
   opsStatePromise = null;
   opsStateRevalidatePromise = null;
-  cacheSet(OPS_STATE_IDB_KEY, state).catch(() => {});
+  scheduleOpsStateIdbPersist(state);
 }
 
 function buildOpsPaginationHtml(paged) {
@@ -1103,22 +1125,99 @@ export async function renderAttendanceUploadView(host, ctx) {
     }
   );
 
-  const handleBatchSave = async (filename, sourceType, rawPunches) => {
+  const setUploadButtonBusy = (busy, labelText = 'Memproses & Simpan Batch…') => {
+    const runBtn = host.querySelector('#ops-upload-run');
+    const fileInput = host.querySelector('#ops-upload-file');
+    const srcSel = host.querySelector('#ops-upload-source');
+    if (runBtn) {
+      runBtn.disabled = Boolean(busy);
+      runBtn.classList.toggle('is-loading', Boolean(busy));
+      if (busy) {
+        runBtn.setAttribute('aria-busy', 'true');
+        runBtn.innerHTML = `<span class="ops-btn-spinner" aria-hidden="true"></span>${esc(labelText)}`;
+      } else {
+        runBtn.removeAttribute('aria-busy');
+        runBtn.textContent = 'Proses & Simpan Batch';
+      }
+    }
+    if (fileInput) fileInput.disabled = Boolean(busy);
+    if (srcSel) srcSel.disabled = Boolean(busy);
+  };
+
+  const fetchFullUploadScope = async (minDate, maxDate) => {
     let scopeEvents = state.rawEvents || [];
     let scopeReviews = state.staffReviews || [];
-    const parsedDates = rawPunches.map(p => p.work_date).filter(Boolean).sort();
-    if (!ctx.isDemoMode && ctx.supabase && parsedDates.length) {
-      const minDate = parsedDates[0];
-      const maxDate = parsedDates[parsedDates.length - 1];
-      try {
-        const [evRes, revRes] = await Promise.all([
-          ctx.supabase.from('attendance_raw_events').select('*').gte('work_date', minDate).lte('work_date', maxDate).limit(10000),
-          ctx.supabase.from('staff_attendance_reviews').select('employee_no,work_date,is_confirmed').gte('work_date', minDate).lte('work_date', maxDate).limit(10000)
-        ]);
-        if (Array.isArray(evRes?.data)) scopeEvents = evRes.data;
-        if (Array.isArray(revRes?.data)) scopeReviews = revRes.data;
-      } catch {}
+    if (ctx.isDemoMode || !ctx.supabase || !minDate || !maxDate) {
+      return { scopeEvents, scopeReviews };
     }
+    try {
+      if (typeof ctx.supabase.rpc === 'function') {
+        const scopeRes = await ctx.supabase.rpc('get_attendance_events_for_dates', {
+          p_start_date: minDate,
+          p_end_date: maxDate
+        });
+        if (!scopeRes?.error && scopeRes?.data && Array.isArray(scopeRes.data.events)) {
+          return {
+            scopeEvents: scopeRes.data.events,
+            scopeReviews: Array.isArray(scopeRes.data.confirmedReviews) ? scopeRes.data.confirmedReviews : scopeReviews
+          };
+        }
+      }
+      const fetchPaged = async (tableName, cols) => {
+        const allRows = [];
+        for (let offset = 0; offset < 20000; offset += 1000) {
+          let q = ctx.supabase.from(tableName).select(cols).gte('work_date', minDate).lte('work_date', maxDate);
+          if (typeof q.order === 'function') q = q.order('work_date', { ascending: false }).order('id', { ascending: true });
+          if (typeof q.range === 'function') q = q.range(offset, offset + 999);
+          else if (typeof q.limit === 'function') q = q.limit(1000);
+          const res = await q;
+          if (res?.error || !Array.isArray(res?.data) || !res.data.length) break;
+          allRows.push(...res.data);
+          if (typeof q.range !== 'function' || res.data.length < 1000) break;
+        }
+        return allRows;
+      };
+      const [evRows, revRows] = await Promise.all([
+        fetchPaged('attendance_raw_events', '*'),
+        fetchPaged('staff_attendance_reviews', 'id,employee_no,work_date,is_confirmed')
+      ]);
+      if (evRows.length) scopeEvents = evRows;
+      if (revRows.length) scopeReviews = revRows;
+    } catch {}
+    return { scopeEvents, scopeReviews };
+  };
+
+  const mergeBatchResultIntoState = result => {
+    state.uploadBatches = [result.batch, ...(state.uploadBatches || [])];
+    const touchedMap = new Map([...result.accepted, ...result.updated].map(u => [u.id, u]));
+    const updatedStateEvents = (state.rawEvents || []).map(ex => {
+      if (touchedMap.has(ex.id)) {
+        const merged = touchedMap.get(ex.id);
+        touchedMap.delete(ex.id);
+        return merged;
+      }
+      return ex;
+    });
+    state.rawEvents = [...touchedMap.values(), ...updatedStateEvents];
+    if (result.updated.length && Array.isArray(state.staffReviews)) {
+      const completedSet = new Set(
+        result.updated
+          .filter(u => u.check_in && u.check_out)
+          .map(u => `${compactNik(u.employee_no)}|${u.work_date}`)
+      );
+      if (completedSet.size) {
+        state.staffReviews = state.staffReviews.filter(r =>
+          r.is_confirmed === true || !completedSet.has(`${compactNik(r.employee_no)}|${r.work_date}`)
+        );
+      }
+    }
+  };
+
+  const handleBatchSave = async (filename, sourceType, rawPunches) => {
+    const parsedDates = rawPunches.map(p => p.work_date).filter(Boolean).sort();
+    const minDate = parsedDates[0] || '';
+    const maxDate = parsedDates[parsedDates.length - 1] || '';
+    const { scopeEvents, scopeReviews } = await fetchFullUploadScope(minDate, maxDate);
 
     const result = buildAttendanceBatchResult({
       filename,
@@ -1131,87 +1230,123 @@ export async function renderAttendanceUploadView(host, ctx) {
     });
 
     if (ctx.isDemoMode) {
-      state.uploadBatches = [result.batch, ...state.uploadBatches];
-      const updatedMap = new Map(result.updated.map(u => [u.id, u]));
-      state.rawEvents = [
-        ...result.accepted,
-        ...state.rawEvents.map(ex => updatedMap.get(ex.id) || ex)
-      ];
-      if (result.updated.length && Array.isArray(state.staffReviews)) {
-        const completedSet = new Set(
-          result.updated
-            .filter(u => u.check_in && u.check_out)
-            .map(u => `${compactNik(u.employee_no)}|${u.work_date}`)
-        );
-        if (completedSet.size) {
-          state.staffReviews = state.staffReviews.filter(r =>
-            r.is_confirmed === true || !completedSet.has(`${compactNik(r.employee_no)}|${r.work_date}`)
-          );
-        }
-      }
+      mergeBatchResultIntoState(result);
       saveDemoOpsState(state);
     } else {
-      const { error: batErr } = await ctx.supabase.from('attendance_upload_batches').insert(result.batch);
-      if (batErr) {
-        showInlineBanner(host, `Gagal menyimpan batch absensi: ${formatAppError(batErr)}`, 'error');
-        return;
-      }
-      if (result.accepted.length) {
-        const { error: evErr } = await ctx.supabase.from('attendance_raw_events').insert(result.accepted);
-        if (evErr) {
-          showInlineBanner(host, `Batch tersimpan, namun sebagian log baru gagal disimpan: ${formatAppError(evErr)}`, 'error');
-          invalidateOpsStateCache();
-          return;
-        }
-      }
-      if (result.updated.length) {
-        for (let i = 0; i < result.updated.length; i += 15) {
-          const chunk = result.updated.slice(i, i + 15);
-          const chunkRes = await Promise.all(
-            chunk.map(u =>
-              ctx.supabase.from('attendance_raw_events').update({
-                batch_id: result.batch.id,
-                employee_no: u.employee_no,
-                employee_name: u.employee_name,
-                check_in: u.check_in,
-                check_out: u.check_out,
-                raw_code: u.raw_code,
-                source_status: u.source_status,
-                fingerprint: u.fingerprint,
-                raw_payload: u.raw_payload,
-                is_exception: Boolean(u.is_exception),
-                exception_reason: u.exception_reason || null
-              }).eq('id', u.id)
-            )
-          );
-          const firstErr = chunkRes.find(r => r?.error)?.error;
-          if (firstErr) {
-            showInlineBanner(host, `Batch tersimpan, namun sebagian pembaruan lanjutan gagal disimpan: ${formatAppError(firstErr)}`, 'error');
+      const touchedEvents = [...result.accepted, ...result.updated];
+      const completedKeys = result.updated
+        .filter(u => u.check_in && u.check_out)
+        .map(u => ({ employee_no: u.employee_no, work_date: u.work_date }));
+
+      let usedRpc = false;
+      if (typeof ctx.supabase.rpc === 'function') {
+        const chunkSize = 1200;
+        if (!touchedEvents.length) {
+          const rpcRes = await ctx.supabase.rpc('upsert_attendance_batch_rpc', {
+            p_batch: result.batch,
+            p_events: [],
+            p_completed_keys: []
+          });
+          if (!rpcRes?.error) {
+            usedRpc = true;
+          } else if (!isMissingOpsRpcError(rpcRes.error)) {
+            showInlineBanner(host, `Gagal menyimpan batch absensi: ${formatAppError(rpcRes.error)}`, 'error');
             invalidateOpsStateCache();
             return;
           }
-          const completedChunk = chunk.filter(u => u.check_in && u.check_out);
-          if (completedChunk.length) {
-            await Promise.all(
-              completedChunk.map(u =>
-                ctx.supabase
-                  .from('staff_attendance_reviews')
-                  .delete()
-                  .eq('employee_no', u.employee_no)
-                  .eq('work_date', u.work_date)
-                  .eq('is_confirmed', false)
-              )
-            ).catch(() => {});
+        } else {
+          for (let i = 0; i < touchedEvents.length; i += chunkSize) {
+            const evChunk = touchedEvents.slice(i, i + chunkSize);
+            const rpcRes = await ctx.supabase.rpc('upsert_attendance_batch_rpc', {
+              p_batch: result.batch,
+              p_events: evChunk,
+              p_completed_keys: i === 0 ? completedKeys : []
+            });
+            if (!rpcRes?.error) {
+              usedRpc = true;
+            } else if (isMissingOpsRpcError(rpcRes.error)) {
+              usedRpc = false;
+              break;
+            } else {
+              showInlineBanner(host, `Gagal menyimpan log absensi batch: ${formatAppError(rpcRes.error)}`, 'error');
+              invalidateOpsStateCache();
+              return;
+            }
           }
         }
       }
-      invalidateOpsStateCache();
+
+      if (!usedRpc) {
+        const { error: batErr } = await ctx.supabase.from('attendance_upload_batches').insert(result.batch);
+        if (batErr) {
+          showInlineBanner(host, `Gagal menyimpan batch absensi: ${formatAppError(batErr)}`, 'error');
+          return;
+        }
+        if (result.accepted.length) {
+          for (let i = 0; i < result.accepted.length; i += 200) {
+            const chunk = result.accepted.slice(i, i + 200);
+            const evQuery = ctx.supabase.from('attendance_raw_events');
+            const { error: evErr } = typeof evQuery.upsert === 'function'
+              ? await evQuery.upsert(chunk, { onConflict: 'id' })
+              : await evQuery.insert(chunk);
+            if (evErr) {
+              showInlineBanner(host, `Batch tersimpan, namun sebagian log baru gagal disimpan: ${formatAppError(evErr)}`, 'error');
+              invalidateOpsStateCache();
+              return;
+            }
+          }
+        }
+        if (result.updated.length) {
+          for (let i = 0; i < result.updated.length; i += 20) {
+            const chunk = result.updated.slice(i, i + 20);
+            const chunkRes = await Promise.all(
+              chunk.map(u =>
+                ctx.supabase.from('attendance_raw_events').update({
+                  batch_id: result.batch.id,
+                  employee_no: u.employee_no,
+                  employee_name: u.employee_name,
+                  check_in: u.check_in,
+                  check_out: u.check_out,
+                  raw_code: u.raw_code,
+                  source_status: u.source_status,
+                  fingerprint: u.fingerprint,
+                  raw_payload: u.raw_payload,
+                  is_exception: Boolean(u.is_exception),
+                  exception_reason: u.exception_reason || null
+                }).eq('id', u.id)
+              )
+            );
+            const firstErr = chunkRes.find(r => r?.error)?.error;
+            if (firstErr) {
+              showInlineBanner(host, `Batch tersimpan, namun sebagian pembaruan lanjutan gagal disimpan: ${formatAppError(firstErr)}`, 'error');
+              invalidateOpsStateCache();
+              return;
+            }
+            const completedChunk = chunk.filter(u => u.check_in && u.check_out);
+            if (completedChunk.length) {
+              await Promise.all(
+                completedChunk.map(u =>
+                  ctx.supabase
+                    .from('staff_attendance_reviews')
+                    .delete()
+                    .eq('employee_no', u.employee_no)
+                    .eq('work_date', u.work_date)
+                    .eq('is_confirmed', false)
+                )
+              ).catch(() => {});
+            }
+          }
+        }
+      }
+      mergeBatchResultIntoState(result);
+      syncOpsStateCache(state, ctx);
     }
+
     await renderAttendanceUploadView(host, ctx);
     const summaryParts = [`${result.accepted.length} baru masuk`];
-    if (result.continuedCount) summaryParts.push(`${result.continuedCount} melanjutkan/melengkapi data lama`);
+    if (result.continuedCount) summaryParts.push(`${result.continuedCount} memperbarui data lama`);
     summaryParts.push(`${result.duplicateCount} duplikat identik dilewati`);
-    if (result.hrLockedSkippedCount) summaryParts.push(`${result.hrLockedSkippedCount} dikunci penyesuaian HR`);
+    if (result.hrLockedSkippedCount) summaryParts.push(`${result.hrLockedSkippedCount} dipertahankan sesuai penyesuaian HR`);
     summaryParts.push(`${result.exceptions.length} pengecualian`);
     showInlineBanner(
       host,
@@ -1250,7 +1385,13 @@ export async function renderAttendanceUploadView(host, ctx) {
       showInlineBanner(host, 'Pilih file .xls / .xlsx terlebih dahulu.', 'error');
       return;
     }
+    setUploadButtonBusy(true, 'Membaca & Memvalidasi File…');
     try {
+      // Yield one frame so browser paints loading spinner before heavy XLSX decode
+      await new Promise(resolve => {
+        if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => setTimeout(resolve, 0));
+        else setTimeout(resolve, 0);
+      });
       const sheets = await readWorkbookSheets(file);
       const detected = detectAttendanceWorkbookSource(sheets);
       const resolvedSource = selectedSource === 'auto'
@@ -1279,17 +1420,25 @@ export async function renderAttendanceUploadView(host, ctx) {
       }
       const sourceSel = host.querySelector('#ops-upload-source');
       if (sourceSel) sourceSel.value = resolvedSource;
+      setUploadButtonBusy(true, `Menyimpan ${parsed.length} Baris…`);
       await handleBatchSave(file.name, resolvedSource, parsed);
     } catch (err) {
       showInlineBanner(host, err?.message || 'Gagal membaca file absensi.', 'error');
+    } finally {
+      setUploadButtonBusy(false);
     }
   });
 
   host.querySelector('#ops-att-demo-sample')?.addEventListener('click', async () => {
-    await handleBatchSave('Input Utama - Laporan Transaksi (Re-Upload).xls', 'mitra_transaksi', [
-      { employee_no: 'ST 120115', employee_name: 'SULIYANTO', work_date: '2026-11-02', punch_time: '07:07:00', raw_code: 'M' },
-      { employee_no: 'ST 130117', employee_name: 'ABDUL AJIS', work_date: '2026-11-04', punch_time: '07:28:00', raw_code: 'M' }
-    ]);
+    setUploadButtonBusy(true, 'Menyimpan Simulasi Batch…');
+    try {
+      await handleBatchSave('Input Utama - Laporan Transaksi (Re-Upload).xls', 'mitra_transaksi', [
+        { employee_no: 'ST 120115', employee_name: 'SULIYANTO', work_date: '2026-11-02', punch_time: '07:07:00', raw_code: 'M' },
+        { employee_no: 'ST 130117', employee_name: 'ABDUL AJIS', work_date: '2026-11-04', punch_time: '07:28:00', raw_code: 'M' }
+      ]);
+    } finally {
+      setUploadButtonBusy(false);
+    }
   });
 
   host.querySelector('#ops-att-exc-tbody')?.addEventListener('click', async event => {
@@ -1837,63 +1986,17 @@ export async function renderStaffManagementView(host, ctx) {
     host.dataset.staffDateTo = dateTo;
   }
 
-  const periodKey = host.dataset.staffPeriod || getStaffPayrollPeriodKeyForDate(dateFrom, state.settings);
-  host.dataset.staffPeriod = periodKey;
-  const entityFilter = host.dataset.staffEntity || 'ALL';
-  let statusFilter = host.dataset.staffStatus || 'PENDING';
+  let periodKey = getStaffPayrollPeriodKeyForDate(dateFrom, state.settings);
+  let entityFilter = host.dataset.staffEntity || 'ALL';
+  let statusFilter = host.dataset.staffStatus === 'AUTO_FLAG'
+    ? 'PENDING'
+    : (host.dataset.staffStatus || 'PENDING');
   host.dataset.staffStatus = statusFilter;
   const isSuperAdmin = Boolean(
     ctx?.profile?.isRootAdmin ||
     isRootAdminAccount(ctx?.profile || {}) ||
     /^superadmin$/i.test(String(ctx?.profile?.role || ''))
   );
-
-  const employees = getStaffEmployeesList(ctx, state.settings, entityFilter, false);
-  const startPk = getStaffPayrollPeriodKeyForDate(dateFrom, state.settings);
-  const endPk = getStaffPayrollPeriodKeyForDate(dateTo, state.settings);
-  const periodKeysToCompute = [periodKey];
-  if (!periodKeysToCompute.includes(startPk)) periodKeysToCompute.push(startPk);
-  let cursorPk = startPk;
-  for (let guard = 0; guard < 6 && cursorPk <= endPk; guard++) {
-    if (!periodKeysToCompute.includes(cursorPk)) periodKeysToCompute.push(cursorPk);
-    cursorPk = shiftMonthKey(cursorPk, 1);
-  }
-
-  const periodOutputs = periodKeysToCompute.map(pk =>
-    processStaffAttendancePeriod({
-      periodKey: pk,
-      employees,
-      rawEvents: state.rawEvents,
-      calendarDays: state.calendarDays,
-      holidaySchedules: state.conditionalHolidays,
-      leaveBalances: state.cutiBalances,
-      existingReviews: state.staffReviews,
-      mealOverrides: state.staffMealOverrides || [],
-      settings: state.settings
-    })
-  );
-  const baseComputed = periodOutputs[0];
-  const mergedDaysByNik = new Map();
-  for (const out of periodOutputs) {
-    for (const s of out.summaries) {
-      const nk = compactNik(s.employee_no);
-      if (!mergedDaysByNik.has(nk)) mergedDaysByNik.set(nk, new Map());
-      const dMap = mergedDaysByNik.get(nk);
-      for (const d of s.days) dMap.set(d.work_date, d);
-    }
-  }
-  const computed = {
-    window: baseComputed.window,
-    summaries: baseComputed.summaries.map(s => {
-      const nk = compactNik(s.employee_no);
-      const mergedDays = [...(mergedDaysByNik.get(nk)?.values() || s.days)].sort((a, b) =>
-        String(a.work_date).localeCompare(String(b.work_date))
-      );
-      return { ...s, days: mergedDays };
-    })
-  };
-
-  const isDateInRange = d => Boolean(d?.work_date && d.work_date >= dateFrom && d.work_date <= dateTo);
 
   const attCfg = state.settings.attendance;
   const codebook = attCfg.codebook || DEFAULT_STAFF_CODEBOOK;
@@ -1907,26 +2010,101 @@ export async function renderStaffManagementView(host, ctx) {
       .filter(ev => ev && ev.employee_no && ev.work_date)
       .map(ev => [`${compactNik(ev.employee_no)}|${ev.work_date}`, ev])
   );
-  const empByNik = new Map(employees.map(e => [compactNik(e.employee_no), e]));
-  const summaryByNik = new Map(computed.summaries.map(s => [compactNik(s.employee_no), s]));
 
-  const dayLookup = {};
-  for (const sum of computed.summaries) {
-    const nk = compactNik(sum.employee_no);
-    dayLookup[nk] = {};
-    for (const d of sum.days) {
-      const ov = mealOvMap.get(`${nk}|${d.work_date}`);
-      dayLookup[nk][d.work_date] = {
-        code: d.code,
-        check_in: d.check_in || '',
-        check_out: d.check_out || '',
-        ruleFlags: d.ruleFlags || [],
-        is_confirmed: Boolean(d.is_confirmed),
-        mealMode: ov ? (ov.eligible ? 'allow' : 'deny') : 'auto',
-        mealReason: ov?.reason || d.review_reason || ''
-      };
+  let employees = [];
+  let empByNik = new Map();
+  let computed = { window: null, summaries: [] };
+  let summaryByNik = new Map();
+  let dayLookup = {};
+
+  const isDateInRange = d => Boolean(d?.work_date && d.work_date >= dateFrom && d.work_date <= dateTo);
+  const isStaffDayAttention = d => Boolean(
+    d && !d.is_confirmed && (
+      d.code === 'PERLU_PEMERIKSAAN_HR' ||
+      d.code === 'T' ||
+      d.code === 'PA' ||
+      (Array.isArray(d.ruleFlags) && d.ruleFlags.length > 0)
+    )
+  );
+
+  const recomputeStaffRangeData = () => {
+    dateFrom = host.dataset.staffDateFrom || todayIso;
+    dateTo = host.dataset.staffDateTo || dateFrom;
+    if (dateTo < dateFrom) {
+      dateTo = dateFrom;
+      host.dataset.staffDateTo = dateTo;
     }
-  }
+    periodKey = getStaffPayrollPeriodKeyForDate(dateFrom, state.settings);
+    entityFilter = host.dataset.staffEntity || 'ALL';
+
+    employees = getStaffEmployeesList(ctx, state.settings, entityFilter, false);
+    empByNik = new Map(employees.map(e => [compactNik(e.employee_no), e]));
+
+    const startPk = getStaffPayrollPeriodKeyForDate(dateFrom, state.settings);
+    const endPk = getStaffPayrollPeriodKeyForDate(dateTo, state.settings);
+    const periodKeysToCompute = [periodKey];
+    if (!periodKeysToCompute.includes(startPk)) periodKeysToCompute.push(startPk);
+    let cursorPk = startPk;
+    for (let guard = 0; guard < 6 && cursorPk <= endPk; guard++) {
+      if (!periodKeysToCompute.includes(cursorPk)) periodKeysToCompute.push(cursorPk);
+      cursorPk = shiftMonthKey(cursorPk, 1);
+    }
+
+    const periodOutputs = periodKeysToCompute.map(pk =>
+      processStaffAttendancePeriod({
+        periodKey: pk,
+        employees,
+        rawEvents: state.rawEvents,
+        calendarDays: state.calendarDays,
+        holidaySchedules: state.conditionalHolidays,
+        leaveBalances: state.cutiBalances,
+        existingReviews: state.staffReviews,
+        mealOverrides: state.staffMealOverrides || [],
+        settings: state.settings,
+        dateRange: { startDate: dateFrom, endDate: dateTo }
+      })
+    );
+    const baseComputed = periodOutputs[0];
+    const mergedDaysByNik = new Map();
+    for (const out of periodOutputs) {
+      for (const s of out.summaries) {
+        const nk = compactNik(s.employee_no);
+        if (!mergedDaysByNik.has(nk)) mergedDaysByNik.set(nk, new Map());
+        const dMap = mergedDaysByNik.get(nk);
+        for (const d of s.days) dMap.set(d.work_date, d);
+      }
+    }
+    computed = {
+      window: baseComputed.window,
+      summaries: baseComputed.summaries.map(s => {
+        const nk = compactNik(s.employee_no);
+        const mergedDays = [...(mergedDaysByNik.get(nk)?.values() || s.days)].sort((a, b) =>
+          String(a.work_date).localeCompare(String(b.work_date))
+        );
+        return { ...s, days: mergedDays };
+      })
+    };
+    summaryByNik = new Map(computed.summaries.map(s => [compactNik(s.employee_no), s]));
+    dayLookup = {};
+    for (const sum of computed.summaries) {
+      const nk = compactNik(sum.employee_no);
+      dayLookup[nk] = {};
+      for (const d of sum.days) {
+        const ov = mealOvMap.get(`${nk}|${d.work_date}`);
+        dayLookup[nk][d.work_date] = {
+          code: d.code,
+          check_in: d.check_in || '',
+          check_out: d.check_out || '',
+          ruleFlags: d.ruleFlags || [],
+          is_confirmed: Boolean(d.is_confirmed),
+          mealMode: ov ? (ov.eligible ? 'allow' : 'deny') : 'auto',
+          mealReason: ov?.reason || d.review_reason || ''
+        };
+      }
+    }
+  };
+
+  recomputeStaffRangeData();
 
   const codeSelectOptsCache = new Map();
   const codeSelectOptionsHtml = selectedCode => {
@@ -1961,14 +2139,6 @@ export async function renderStaffManagementView(host, ctx) {
 
         <div class="ops-staff-controls-row">
           <div class="ops-field ops-field-stepper">
-            <span>Periode</span>
-            <div class="ops-period-stepper">
-              <button type="button" class="btn btn-sm btn-secondary" id="ops-staff-period-prev">&lt; Prev</button>
-              <input id="ops-staff-period" type="month" class="input" value="${esc(periodKey)}" aria-label="Pilih periode payroll staff">
-              <button type="button" class="btn btn-sm btn-secondary" id="ops-staff-period-next">Next &gt;</button>
-            </div>
-          </div>
-          <div class="ops-field ops-field-stepper">
             <span>Tanggal</span>
             <div class="ops-period-stepper">
               <button type="button" class="btn btn-sm btn-secondary" id="ops-staff-focus-prev">&lt; Prev</button>
@@ -1980,8 +2150,7 @@ export async function renderStaffManagementView(host, ctx) {
           </div>
           <label class="ops-field"><span>Filter Status</span>
             <select id="ops-staff-status" class="input">
-              <option value="PENDING" ${statusFilter === 'PENDING' ? 'selected' : ''}>Perlu Penyesuaian HR</option>
-              <option value="AUTO_FLAG" ${statusFilter === 'AUTO_FLAG' ? 'selected' : ''}>Terdeteksi T / PA</option>
+              <option value="PENDING" ${statusFilter === 'PENDING' ? 'selected' : ''}>Perlu Penyesuaian HR &amp; T / PA</option>
               <option value="CONFIRMED" ${statusFilter === 'CONFIRMED' ? 'selected' : ''}>Sudah Disesuaikan Manual</option>
               <option value="ALL" ${statusFilter === 'ALL' ? 'selected' : ''}>Semua Karyawan (${computed.summaries.length})</option>
             </select>
@@ -1996,13 +2165,13 @@ export async function renderStaffManagementView(host, ctx) {
 
       <div class="card ops-card">
         <div class="table-wrap">
-          <table>
+          <table data-no-filter="true">
             <thead>
               <tr>
                 <th>NIK</th>
                 <th>Nama</th>
                 <th>Tanggal</th>
-                <th>Jam Masuk / Pulang</th>
+                <th>Jam Masuk / Pulang (24j)</th>
                 <th>Penyesuaian Kehadiran</th>
                 <th>Uang Makan</th>
                 <th>Catatan</th>
@@ -2017,10 +2186,13 @@ export async function renderStaffManagementView(host, ctx) {
     </div>
   `;
 
+  let lastBulkCount = -1;
   const syncBulkSaveButton = () => {
     const bulkBtn = host.querySelector('#ops-staff-save-all');
     if (!bulkBtn) return;
     const count = pendingEditsByKey.size;
+    if (count === lastBulkCount) return;
+    lastBulkCount = count;
     bulkBtn.disabled = count === 0;
     bulkBtn.textContent = count > 0 ? `Simpan Penyesuaian (${count})` : 'Simpan Penyesuaian';
   };
@@ -2029,25 +2201,35 @@ export async function renderStaffManagementView(host, ctx) {
     const rangeLabel = dateFrom === dateTo
       ? formatDmyDash(dateFrom)
       : `${formatDmyDash(dateFrom)} s/d ${formatDmyDash(dateTo)}`;
-    const totalPending = computed.summaries.filter(r =>
-      r.days.some(d => isDateInRange(d) && d.code === 'PERLU_PEMERIKSAAN_HR')
-    ).length;
-    const totalAutoFlag = computed.summaries.filter(r =>
-      r.days.some(d => isDateInRange(d) && (d.code === 'T' || d.code === 'PA' || d.ruleFlags?.length))
-    ).length;
-    const totalConfirmed = computed.summaries.filter(r =>
-      r.days.some(d => isDateInRange(d) && d.is_confirmed)
-    ).length;
+    let totalUnifiedAttention = 0;
+    let totalLateEarly = 0;
+    let totalConfirmed = 0;
+    for (const r of computed.summaries) {
+      let hasAtt = false;
+      let hasLe = false;
+      let hasConf = false;
+      for (const d of r.days) {
+        if (!isDateInRange(d)) continue;
+        if (isStaffDayAttention(d)) hasAtt = true;
+        if (!d.is_confirmed && (d.code === 'T' || d.code === 'PA' || d.ruleFlags?.some(f => f === 'T' || f === 'PA'))) hasLe = true;
+        if (d.is_confirmed) hasConf = true;
+      }
+      if (hasAtt) totalUnifiedAttention++;
+      if (hasLe) totalLateEarly++;
+      if (hasConf) totalConfirmed++;
+    }
 
     const kpiBox = host.querySelector('#ops-staff-kpis');
     if (kpiBox) {
       kpiBox.innerHTML = `
         <div class="card kpi-card"><div class="kpi-label">Staff Non-Driver</div><div class="kpi-val">${computed.summaries.length}</div></div>
-        <div class="card kpi-card"><div class="kpi-label">Terlambat (T) / PA</div><div class="kpi-val">${totalAutoFlag}</div></div>
-        <div class="card kpi-card"><div class="kpi-label">Perlu Penyesuaian (${esc(rangeLabel)})</div><div class="kpi-val ${totalPending ? 'text-danger' : ''}">${totalPending}</div></div>
+        <div class="card kpi-card"><div class="kpi-label">Perlu Penyesuaian &amp; T / PA (${esc(rangeLabel)})</div><div class="kpi-val ${totalUnifiedAttention ? 'text-danger' : ''}">${totalUnifiedAttention}</div></div>
+        <div class="card kpi-card"><div class="kpi-label">Terlambat (T) / PA</div><div class="kpi-val">${totalLateEarly}</div></div>
         <div class="card kpi-card"><div class="kpi-label">Disesuaikan Manual</div><div class="kpi-val">${totalConfirmed}</div></div>
       `;
     }
+    const allOpt = host.querySelector('#ops-staff-status option[value="ALL"]');
+    if (allOpt) allOpt.textContent = `Semua Karyawan (${computed.summaries.length})`;
   };
 
   const renderRowStatusHtml = (nik, isConfirmed, workDate = '') => {
@@ -2076,15 +2258,15 @@ export async function renderStaffManagementView(host, ctx) {
   const renderPunchEditorHtml = (nik, empName, dInfo, readOnly, pendingOverride = null) => {
     const rawIn = pendingOverride ? pendingOverride.rawIn : String(dInfo?.check_in || '').slice(0, 5);
     const rawOut = pendingOverride ? pendingOverride.rawOut : String(dInfo?.check_out || '').slice(0, 5);
-    const inVal = String(rawIn || '').slice(0, 5);
-    const outVal = String(rawOut || '').slice(0, 5);
+    const inVal = normalizeTime24Hm(rawIn) || String(rawIn || '').slice(0, 5);
+    const outVal = normalizeTime24Hm(rawOut) || String(rawOut || '').slice(0, 5);
     const inMissing = Boolean(!inVal && outVal);
     const outMissing = Boolean(inVal && !outVal);
     return `
       <div class="ops-rev-time-pair">
-        <input type="time" class="input ops-rev-in ${inMissing ? 'is-missing' : ''}" data-nik="${esc(nik)}" value="${esc(inVal)}" ${readOnly ? 'disabled' : ''} title="Jam Masuk (Clock In)" aria-label="Jam Masuk ${esc(empName)}">
+        <input type="text" inputmode="numeric" maxlength="5" placeholder="HH:mm" autocomplete="off" class="input ops-rev-in ${inMissing ? 'is-missing' : ''}" data-nik="${esc(nik)}" value="${esc(inVal)}" ${readOnly ? 'disabled' : ''} title="Jam Masuk 24 Jam (HH:mm)" aria-label="Jam Masuk ${esc(empName)}">
         <span class="ops-rev-time-sep">–</span>
-        <input type="time" class="input ops-rev-out ${outMissing ? 'is-missing' : ''}" data-nik="${esc(nik)}" value="${esc(outVal)}" ${readOnly ? 'disabled' : ''} title="Jam Pulang (Clock Out)" aria-label="Jam Pulang ${esc(empName)}">
+        <input type="text" inputmode="numeric" maxlength="5" placeholder="HH:mm" autocomplete="off" class="input ops-rev-out ${outMissing ? 'is-missing' : ''}" data-nik="${esc(nik)}" value="${esc(outVal)}" ${readOnly ? 'disabled' : ''} title="Jam Pulang 24 Jam (HH:mm)" aria-label="Jam Pulang ${esc(empName)}">
       </div>
       ${dInfo?.ruleFlags?.length ? `<div class="ops-meta-line">Aturan: ${esc(dInfo.ruleFlags.join(' + '))}</div>` : ''}
     `;
@@ -2092,7 +2274,9 @@ export async function renderStaffManagementView(host, ctx) {
 
   const paintStaffRowsOnly = () => {
     const q = (host.dataset.staffQuery || '').trim().toLowerCase();
-    statusFilter = host.dataset.staffStatus || 'PENDING';
+    statusFilter = host.dataset.staffStatus === 'AUTO_FLAG'
+      ? 'PENDING'
+      : (host.dataset.staffStatus || 'PENDING');
 
     let filteredSummaries = computed.summaries;
     if (q) {
@@ -2104,11 +2288,7 @@ export async function renderStaffManagementView(host, ctx) {
     }
     if (statusFilter === 'PENDING') {
       filteredSummaries = filteredSummaries.filter(r =>
-        r.days.some(d => isDateInRange(d) && d.code === 'PERLU_PEMERIKSAAN_HR')
-      );
-    } else if (statusFilter === 'AUTO_FLAG') {
-      filteredSummaries = filteredSummaries.filter(r =>
-        r.days.some(d => isDateInRange(d) && (d.code === 'T' || d.code === 'PA' || d.ruleFlags?.length))
+        r.days.some(d => isDateInRange(d) && isStaffDayAttention(d))
       );
     } else if (statusFilter === 'CONFIRMED') {
       filteredSummaries = filteredSummaries.filter(r =>
@@ -2128,7 +2308,7 @@ export async function renderStaffManagementView(host, ctx) {
       const rangeValidDays = row.days.filter(d => d.code !== '-' && isDateInRange(d));
       const validDays = rangeValidDays.length ? rangeValidDays : row.days.filter(d => d.code !== '-');
       const defaultDay = (statusFilter === 'CONFIRMED' ? validDays.find(d => d.is_confirmed) : null)
-        || validDays.find(d => d.code === 'PERLU_PEMERIKSAAN_HR' || d.code === 'T' || d.code === 'PA' || d.ruleFlags?.length)
+        || validDays.find(d => isStaffDayAttention(d))
         || validDays[0];
       const selDate = defaultDay?.work_date || dateFrom;
       const selDay = row.days.find(d => d.work_date === selDate) || {};
@@ -2197,14 +2377,18 @@ export async function renderStaffManagementView(host, ctx) {
 
   paintStaffRowsOnly();
 
-  const applyPeriodShift = deltaMonths => {
-    const nextPeriod = shiftMonthKey(periodKey, deltaMonths);
-    const nextWin = getStaffPayrollPeriodWindow(nextPeriod, state.settings);
-    host.dataset.staffPeriod = nextPeriod;
-    host.dataset.staffDateFrom = nextWin.startDate;
-    host.dataset.staffDateTo = nextWin.endDate;
+  const applyDateRangeInPlace = (nextFrom, nextTo) => {
+    const cleanFrom = nextFrom || todayIso;
+    const cleanTo = !nextTo || nextTo < cleanFrom ? cleanFrom : nextTo;
+    host.dataset.staffDateFrom = cleanFrom;
+    host.dataset.staffDateTo = cleanTo;
     host.dataset.staffPage = '1';
-    renderStaffManagementView(host, ctx);
+    const fromInp = host.querySelector('#ops-staff-date-from');
+    const toInp = host.querySelector('#ops-staff-date-to');
+    if (fromInp && fromInp.value !== cleanFrom) fromInp.value = cleanFrom;
+    if (toInp && toInp.value !== cleanTo) toInp.value = cleanTo;
+    recomputeStaffRangeData();
+    paintStaffRowsOnly();
   };
 
   const applyDateRangeShift = direction => {
@@ -2213,39 +2397,16 @@ export async function renderStaffManagementView(host, ctx) {
     const spanDays = Number.isFinite(msA) && Number.isFinite(msB)
       ? Math.max(1, Math.round((msB - msA) / 86400000) + 1)
       : 1;
-    const nextFrom = shiftIsoDate(dateFrom, direction * spanDays);
-    const nextTo = shiftIsoDate(dateTo, direction * spanDays);
-    host.dataset.staffDateFrom = nextFrom;
-    host.dataset.staffDateTo = nextTo;
-    host.dataset.staffPeriod = getStaffPayrollPeriodKeyForDate(nextFrom, state.settings);
-    host.dataset.staffPage = '1';
-    renderStaffManagementView(host, ctx);
+    applyDateRangeInPlace(shiftIsoDate(dateFrom, direction * spanDays), shiftIsoDate(dateTo, direction * spanDays));
   };
 
-  host.querySelector('#ops-staff-period-prev')?.addEventListener('click', () => applyPeriodShift(-1));
-  host.querySelector('#ops-staff-period-next')?.addEventListener('click', () => applyPeriodShift(1));
   host.querySelector('#ops-staff-focus-prev')?.addEventListener('click', () => applyDateRangeShift(-1));
   host.querySelector('#ops-staff-focus-next')?.addEventListener('click', () => applyDateRangeShift(1));
 
-  host.querySelector('#ops-staff-period')?.addEventListener('change', e => {
-    const nextPeriod = e.target.value || getStaffPayrollPeriodKeyForDate(todayIso, state.settings);
-    const nextWin = getStaffPayrollPeriodWindow(nextPeriod, state.settings);
-    host.dataset.staffPeriod = nextPeriod;
-    host.dataset.staffDateFrom = nextWin.startDate;
-    host.dataset.staffDateTo = nextWin.endDate;
-    host.dataset.staffPage = '1';
-    renderStaffManagementView(host, ctx);
-  });
-
   const handleDateRangeInput = () => {
     const nextFrom = host.querySelector('#ops-staff-date-from')?.value || todayIso;
-    let nextTo = host.querySelector('#ops-staff-date-to')?.value || nextFrom;
-    if (nextTo < nextFrom) nextTo = nextFrom;
-    host.dataset.staffDateFrom = nextFrom;
-    host.dataset.staffDateTo = nextTo;
-    host.dataset.staffPeriod = getStaffPayrollPeriodKeyForDate(nextFrom, state.settings);
-    host.dataset.staffPage = '1';
-    renderStaffManagementView(host, ctx);
+    const nextTo = host.querySelector('#ops-staff-date-to')?.value || nextFrom;
+    applyDateRangeInPlace(nextFrom, nextTo);
   };
   host.querySelector('#ops-staff-date-from')?.addEventListener('change', handleDateRangeInput);
   host.querySelector('#ops-staff-date-to')?.addEventListener('change', handleDateRangeInput);
@@ -2253,7 +2414,8 @@ export async function renderStaffManagementView(host, ctx) {
   host.querySelector('#ops-staff-entity')?.addEventListener('change', e => {
     host.dataset.staffEntity = e.target.value || 'ALL';
     host.dataset.staffPage = '1';
-    renderStaffManagementView(host, ctx);
+    recomputeStaffRangeData();
+    paintStaffRowsOnly();
   });
 
   host.querySelector('#ops-staff-status')?.addEventListener('change', e => {
@@ -2267,12 +2429,14 @@ export async function renderStaffManagementView(host, ctx) {
     host.dataset.staffQuery = e.target.value || '';
     host.dataset.staffPage = '1';
     clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => paintStaffRowsOnly(), 120);
+    searchTimer = setTimeout(() => paintStaffRowsOnly(), 100);
   });
 
   const inferCodeFromTimes = (nik, workDate, rawIn, rawOut) => {
     const emp = empByNik.get(compactNik(nik));
     if (!emp || !workDate || !rawIn || !rawOut) return '';
+    const ev = rawEventByKey.get(`${compactNik(nik)}|${workDate}`) || null;
+    if (isReholzEmployeeRecord(emp, ev) && isReholzKetOntime(ev)) return 'H';
     const schedule = resolveStaffWorkSchedule(emp, workDate, state.settings);
     const arr = evaluateStaffArrivalStatus({ checkInTime: rawIn, scheduleStart: schedule.startTime, settings: state.settings });
     const dep = evaluateStaffDepartureStatus({ checkOutTime: rawOut, scheduleEnd: schedule.endTime, workDate, settings: state.settings });
@@ -2282,7 +2446,7 @@ export async function renderStaffManagementView(host, ctx) {
     return 'H';
   };
 
-  const captureRowEditState = tr => {
+  const captureRowEditState = (tr, { commitTimeFormat = false } = {}) => {
     if (!tr) return;
     const nik = tr.dataset.staffNik || '';
     const workDate = tr.querySelector('.ops-rev-date')?.value || '';
@@ -2293,13 +2457,28 @@ export async function renderStaffManagementView(host, ctx) {
     const mealSel = tr.querySelector('.ops-rev-meal');
     const noteInp = tr.querySelector('.ops-rev-note');
 
-    const rawIn = inInp?.value?.trim() || '';
-    const rawOut = outInp?.value?.trim() || '';
+    const typedIn = inInp?.value?.trim() || '';
+    const typedOut = outInp?.value?.trim() || '';
+    const normIn = normalizeTime24Hm(typedIn);
+    const normOut = normalizeTime24Hm(typedOut);
+    if (commitTimeFormat) {
+      if (inInp) {
+        if (normIn) inInp.value = normIn;
+        inInp.classList.toggle('is-invalid-time', Boolean(typedIn && !normIn));
+      }
+      if (outInp) {
+        if (normOut) outInp.value = normOut;
+        outInp.classList.toggle('is-invalid-time', Boolean(typedOut && !normOut));
+      }
+    }
+
+    const rawIn = normIn || typedIn;
+    const rawOut = normOut || typedOut;
     if (inInp) inInp.classList.toggle('is-missing', Boolean(!rawIn && rawOut));
     if (outInp) outInp.classList.toggle('is-missing', Boolean(rawIn && !rawOut));
 
-    if (codeSel && !codeSel.value && rawIn && rawOut) {
-      const inferred = inferCodeFromTimes(nik, workDate, `${rawIn}:00`, `${rawOut}:00`);
+    if (codeSel && !codeSel.value && normIn && normOut) {
+      const inferred = inferCodeFromTimes(nik, workDate, `${normIn}:00`, `${normOut}:00`);
       if (inferred) codeSel.value = inferred;
     }
 
@@ -2316,18 +2495,30 @@ export async function renderStaffManagementView(host, ctx) {
 
     const key = `${compactNik(nik)}|${workDate}`;
     const hasDiff = rawIn !== origIn || rawOut !== origOut || code !== origCode || mealMode !== origMeal || note !== origNote;
+    const wasDirty = tr.classList.contains('is-dirty-row');
 
     if (hasDiff) {
-      pendingEditsByKey.set(key, { nik, workDate, rawIn, rawOut, code, mealMode, note });
-      tr.classList.add('is-dirty-row');
+      pendingEditsByKey.set(key, {
+        nik,
+        workDate,
+        rawIn,
+        rawOut,
+        invalidTime: Boolean((typedIn && !normIn) || (typedOut && !normOut)),
+        code,
+        mealMode,
+        note
+      });
+      if (!wasDirty) tr.classList.add('is-dirty-row');
     } else {
       pendingEditsByKey.delete(key);
-      tr.classList.remove('is-dirty-row');
+      if (wasDirty) tr.classList.remove('is-dirty-row');
     }
 
-    const actionCell = tr.querySelector('.ops-rev-action-cell');
-    if (actionCell) {
-      actionCell.innerHTML = renderRowStatusHtml(nik, Boolean(dInfo.is_confirmed), workDate);
+    if (wasDirty !== hasDiff) {
+      const actionCell = tr.querySelector('.ops-rev-action-cell');
+      if (actionCell) {
+        actionCell.innerHTML = renderRowStatusHtml(nik, Boolean(dInfo.is_confirmed), workDate);
+      }
     }
     syncBulkSaveButton();
   };
@@ -2370,13 +2561,28 @@ export async function renderStaffManagementView(host, ctx) {
       return;
     }
 
-    const rowInput = e.target.closest('.ops-rev-in, .ops-rev-out, .ops-rev-code, .ops-rev-meal, .ops-rev-note');
+    const timeInp = e.target.closest('.ops-rev-in, .ops-rev-out');
+    if (timeInp) {
+      captureRowEditState(timeInp.closest('tr'), { commitTimeFormat: true });
+      return;
+    }
+
+    const rowInput = e.target.closest('.ops-rev-code, .ops-rev-meal, .ops-rev-note');
     if (rowInput) {
       captureRowEditState(rowInput.closest('tr'));
     }
   });
 
   staffTbody?.addEventListener('input', e => {
+    const timeInp = e.target.closest('.ops-rev-in, .ops-rev-out');
+    if (timeInp) {
+      const prev = timeInp.value;
+      const formatted = formatTime24Typing(prev);
+      if (formatted !== prev) timeInp.value = formatted;
+      timeInp.classList.remove('is-invalid-time');
+      captureRowEditState(timeInp.closest('tr'));
+      return;
+    }
     const noteInp = e.target.closest('.ops-rev-note');
     if (noteInp) captureRowEditState(noteInp.closest('tr'));
   });
@@ -2425,12 +2631,12 @@ export async function renderStaffManagementView(host, ctx) {
     const rawEv = rawEventByKey.get(`${compactNik(nik)}|${workDate}`);
     const revReset = {
       id: revId,
-      period_key: periodKey,
+      period_key: getStaffPayrollPeriodKeyForDate(workDate, state.settings),
       employee_no: nik,
       work_date: workDate,
       final_code: 'PERLU_PEMERIKSAAN_HR',
-      check_in_time: null,
-      check_out_time: null,
+      check_in_time: '',
+      check_out_time: '',
       reason: '',
       is_confirmed: false,
       confirmed_by: ctx.profile?.username || 'ADMIN',
@@ -2484,7 +2690,7 @@ export async function renderStaffManagementView(host, ctx) {
         if (!staffTbody.querySelector('tr[data-staff-nik]')) {
           staffTbody.innerHTML = '<tr><td colspan="8" class="empty">Tidak ada data karyawan sesuai filter saat ini.</td></tr>';
         }
-      }, 220);
+      }, 150);
     } else {
       const dateOpt = tr?.querySelector(`.ops-rev-date option[value="${workDate}"]`);
       if (dateOpt) {
@@ -2511,9 +2717,8 @@ export async function renderStaffManagementView(host, ctx) {
   host.querySelector('#ops-staff-save-all')?.addEventListener('click', async e => {
     const bulkBtn = e.currentTarget;
     if (!bulkBtn || bulkBtn.disabled) return;
-    // Ensure latest focus values from DOM are captured before saving
-    staffTbody?.querySelectorAll('tr[data-staff-nik]').forEach(tr => {
-      if (tr.classList.contains('is-dirty-row')) captureRowEditState(tr);
+    staffTbody?.querySelectorAll('tr.is-dirty-row').forEach(tr => {
+      captureRowEditState(tr, { commitTimeFormat: true });
     });
     const entries = [...pendingEditsByKey.values()];
     if (!entries.length) {
@@ -2529,8 +2734,18 @@ export async function renderStaffManagementView(host, ctx) {
 
     for (const entry of entries) {
       const empObj = empByNik.get(compactNik(entry.nik));
-      const manualIn = entry.rawIn ? (entry.rawIn.length === 5 ? `${entry.rawIn}:00` : entry.rawIn) : '';
-      const manualOut = entry.rawOut ? (entry.rawOut.length === 5 ? `${entry.rawOut}:00` : entry.rawOut) : '';
+      if (entry.invalidTime) {
+        invalidNames.push(`${empObj?.full_name || entry.nik} (${formatDmyDash(entry.workDate)} — format jam 24j HH:mm)`);
+        continue;
+      }
+      const normIn = entry.rawIn ? normalizeTime24Hm(entry.rawIn) : '';
+      const normOut = entry.rawOut ? normalizeTime24Hm(entry.rawOut) : '';
+      if ((entry.rawIn && !normIn) || (entry.rawOut && !normOut)) {
+        invalidNames.push(`${empObj?.full_name || entry.nik} (${formatDmyDash(entry.workDate)} — format jam 24j HH:mm)`);
+        continue;
+      }
+      const manualIn = normIn ? `${normIn}:00` : '';
+      const manualOut = normOut ? `${normOut}:00` : '';
       let finalCode = normalizeStaffAttendanceCode(entry.code || '');
       if (!STAFF_ATTENDANCE_CODE_ORDER.includes(finalCode) && manualIn && manualOut) {
         finalCode = inferCodeFromTimes(entry.nik, entry.workDate, manualIn, manualOut) || 'H';
@@ -2546,8 +2761,8 @@ export async function renderStaffManagementView(host, ctx) {
         employee_no: entry.nik,
         work_date: entry.workDate,
         final_code: finalCode,
-        check_in_time: manualIn || null,
-        check_out_time: manualOut || null,
+        check_in_time: manualIn || '',
+        check_out_time: manualOut || '',
         reason: entry.note || `Penyesuaian HR (${finalCode})`,
         is_confirmed: true,
         confirmed_by: ctx.profile?.username || 'ADMIN',
@@ -2575,20 +2790,23 @@ export async function renderStaffManagementView(host, ctx) {
     if (invalidNames.length) {
       showInlineBanner(
         host,
-        `Pilih kode kehadiran yang valid (atau lengkapi jam masuk & pulang) untuk: ${invalidNames.slice(0, 3).join(', ')}${invalidNames.length > 3 ? ` (+${invalidNames.length - 3} lainnya)` : ''}.`,
+        `Periksa kode kehadiran / format jam 24j (HH:mm) untuk: ${invalidNames.slice(0, 3).join(', ')}${invalidNames.length > 3 ? ` (+${invalidNames.length - 3} lainnya)` : ''}.`,
         'error'
       );
       return;
     }
 
     bulkBtn.disabled = true;
-    bulkBtn.textContent = `Menyimpan (${reviewsToSave.length})…`;
+    bulkBtn.classList.add('is-loading');
+    bulkBtn.innerHTML = `<span class="ops-btn-spinner" aria-hidden="true"></span>Menyimpan (${reviewsToSave.length})…`;
 
     if (!ctx.isDemoMode) {
       for (let i = 0; i < reviewsToSave.length; i += 100) {
         const chunk = reviewsToSave.slice(i, i + 100);
         const { error } = await ctx.supabase.from('staff_attendance_reviews').upsert(chunk, { onConflict: 'employee_no,work_date' });
         if (error) {
+          bulkBtn.classList.remove('is-loading');
+          lastBulkCount = -1;
           syncBulkSaveButton();
           showInlineBanner(host, `Gagal menyimpan penyesuaian massal: ${formatAppError(error)}`, 'error');
           return;
@@ -2598,6 +2816,8 @@ export async function renderStaffManagementView(host, ctx) {
         const chunk = mealRowsToSave.slice(i, i + 100);
         const { error } = await ctx.supabase.from('staff_meal_overrides').upsert(chunk, { onConflict: 'employee_no,work_date' });
         if (error) {
+          bulkBtn.classList.remove('is-loading');
+          lastBulkCount = -1;
           syncBulkSaveButton();
           showInlineBanner(host, `Absensi tersimpan, namun sebagian uang makan gagal disimpan: ${formatAppError(error)}`, 'error');
           return;
@@ -2640,6 +2860,8 @@ export async function renderStaffManagementView(host, ctx) {
     if (ctx.isDemoMode) saveDemoOpsState(state);
     else syncOpsStateCache(state, ctx);
 
+    bulkBtn.classList.remove('is-loading');
+    lastBulkCount = -1;
     paintStaffRowsOnly();
     showInlineBanner(host, `Berhasil menyimpan ${reviewsToSave.length} penyesuaian absensi staff.`, 'ok');
   });

@@ -132,18 +132,70 @@ export function isTimeAfter(hms, cutoffHms) {
   return normalizeTimeString(hms) > normalizeTimeString(cutoffHms);
 }
 
-export function normalizeStaffAttendanceCode(raw = '') {
+function normalizeSettingsFast(settings = DEFAULT_OPS_SETTINGS) {
+  if (settings && settings._isNormalizedOpsSettings === true) return settings;
+  const norm = normalizeOpsSettings(settings);
+  try {
+    Object.defineProperty(norm, '_isNormalizedOpsSettings', { value: true, enumerable: false });
+  } catch {}
+  return norm;
+}
+
+const REHOLZ_H_CODES = new Set([
+  'H', 'H_LIBUR', 'HADIR', 'M',
+  'DL1', 'DL2', 'DL3', 'DL4', 'DLL',
+  'P', 'P1', 'P2', 'P3', 'P4', 'PL'
+]);
+const REHOLZ_L_CODES = new Set(['L', 'O', 'OFF', 'LIBUR', 'SDL1', 'SDL2', 'SDL3', 'SDL4', 'SDLL']);
+const REHOLZ_S_CODES = new Set(['S', 'SDR', 'STD', 'SDR-DL1', 'SDR-DL2', 'SDR-DL3', 'SDR-DL4', 'SDR-DLL']);
+const REHOLZ_I_CODES = new Set(['I', 'ITB', 'BPJS']);
+const REHOLZ_CT_CODES = new Set(['CT', 'CI']);
+
+export function normalizeReholzAttendanceCode(raw = '') {
+  const code = normKey(raw);
+  if (!code || code === '-' || code === '—') return '';
+  if (REHOLZ_H_CODES.has(code)) return 'H';
+  if (REHOLZ_L_CODES.has(code)) return 'L';
+  if (REHOLZ_S_CODES.has(code)) return 'S';
+  if (REHOLZ_CT_CODES.has(code)) return 'CT';
+  if (REHOLZ_I_CODES.has(code)) return 'I';
+  if (code === 'PC') return 'PA';
+  if (code === 'A' || code === 'T' || code === 'PA' || code === 'DS' || code === 'PERLU_PEMERIKSAAN_HR') {
+    return code;
+  }
+  // Kode izin lain di luar pemetaan di atas = Cuti Istimewa -> masuk ke CT
+  return 'CT';
+}
+
+export function isReholzEmployeeRecord(emp = null, ev = null) {
+  if (emp && (isReholzCompanyEntity(emp.company_entity || '') || /RADIN|REHOLZ/.test(String(emp.department || '').toUpperCase()))) {
+    return true;
+  }
+  if (ev) {
+    if (ev.source_type === 'radin_xlsx') return true;
+    const rawOrg = `${ev.department || ''} ${ev.home_base || ''} ${ev.raw_payload?.org || ''} ${ev.raw_payload?.branch || ''}`.toUpperCase();
+    if (/RADIN|REHOLZ/.test(rawOrg)) return true;
+  }
+  return false;
+}
+
+export function isReholzKetOntime(ev = null) {
+  const ket = String(ev?.raw_payload?.ket ?? ev?.ket ?? '').trim();
+  return /^on\s*[\s_-]*time$/i.test(ket);
+}
+
+export function normalizeStaffAttendanceCode(raw = '', { isReholz = false } = {}) {
   const code = normKey(raw);
   if (!code) return '';
-  if (code === 'M' || code === 'H' || code === 'H_LIBUR' || code === 'HADIR') return 'H';
-  if (code === 'O' || code === 'OFF' || code === 'LIBUR') return 'L';
-  if (code === 'SDR') return 'S';
-  if (code === 'ITB' || code === 'BPJS') return 'I';
-  if (code === 'CI') return 'CT';
+  if (REHOLZ_H_CODES.has(code)) return 'H';
+  if (REHOLZ_L_CODES.has(code)) return 'L';
+  if (REHOLZ_S_CODES.has(code)) return 'S';
+  if (REHOLZ_CT_CODES.has(code)) return 'CT';
+  if (REHOLZ_I_CODES.has(code)) return 'I';
   if (code === 'PC') return 'PA';
   if (STAFF_ATTENDANCE_CODE_ORDER.includes(code)) return code;
-  if (code === 'PERLU_PEMERIKSAAN_HR' || code === '-') return code;
-  return code;
+  if (code === 'PERLU_PEMERIKSAAN_HR' || code === '-' || code === '—') return code;
+  return isReholz ? 'CT' : code;
 }
 
 export function computeSimpleHashHex(input = '') {
@@ -263,6 +315,7 @@ export function parseRadinAttendanceRows(aoa = []) {
   const cOut = idx >= 0 ? col(/^CHECK OUT$/) : 5;
   const cOff = idx >= 0 ? col(/TIME OFF CODE/) : 12;
   const cOrg = idx >= 0 ? col(/ORGANIZATION/) : 17;
+  const cKet = idx >= 0 ? col(/^(KET|KETERANGAN|REMARK|NOTE)$/) : -1;
 
   const parsed = [];
   for (let r = start; r < aoa.length; r++) {
@@ -277,6 +330,8 @@ export function parseRadinAttendanceRows(aoa = []) {
     const checkOut = normalizeTimeString(row[cOut >= 0 ? cOut : 5]);
     const timeOffCode = normKey(row[cOff >= 0 ? cOff : 12]);
     const org = String(row[cOrg >= 0 ? cOrg : 17] ?? '').trim();
+    const ket = cKet >= 0 ? String(row[cKet] ?? '').trim() : '';
+    const mappedCode = normalizeReholzAttendanceCode(timeOffCode || attCode || 'H') || 'H';
     parsed.push({
       source_type: 'radin_xlsx',
       employee_no: nik,
@@ -285,9 +340,9 @@ export function parseRadinAttendanceRows(aoa = []) {
       work_date: workDate,
       check_in: checkIn,
       check_out: checkOut,
-      raw_code: timeOffCode || attCode || 'H',
-      source_status: timeOffCode || (attCode === 'H' ? 'M' : attCode),
-      raw_payload: { attCode, timeOffCode, org }
+      raw_code: mappedCode,
+      source_status: mappedCode === 'H' ? ((checkIn || checkOut) ? 'M' : 'H') : mappedCode,
+      raw_payload: { attCode, timeOffCode, org, ket }
     });
   }
   return parsed;
@@ -355,21 +410,23 @@ export function parseLaporanAbsensiSyncRows(aoa = []) {
     const isDashCode = !codeUpper || codeUpper === '-' || codeUpper === '—';
     const isDashOff = !timeOffUpper || timeOffUpper === '-' || timeOffUpper === '—';
     const isDayOffShift = /DAYOFF|OFF|LIBUR/i.test(shiftRaw) || /DAYOFF/i.test(shiftCode);
+    const isReholzHint = /RADIN|REHOLZ/i.test(`${branch} ${org}`);
 
     let effectiveCode = '';
     let sourceStatus = '';
     if (!isDashOff) {
-      effectiveCode = normalizeStaffAttendanceCode(timeOffUpper);
+      effectiveCode = normalizeReholzAttendanceCode(timeOffUpper);
       sourceStatus = effectiveCode;
-    } else if (checkIn || checkOut) {
-      effectiveCode = !isDashCode && codeUpper !== 'DL1' ? normalizeStaffAttendanceCode(codeUpper) : 'H';
-      sourceStatus = effectiveCode === 'H' ? 'M' : effectiveCode;
-    } else if (codeUpper === 'DL1' || codeUpper === 'H') {
-      effectiveCode = 'H';
-      sourceStatus = 'H';
     } else if (!isDashCode) {
-      effectiveCode = normalizeStaffAttendanceCode(codeUpper);
-      sourceStatus = effectiveCode;
+      effectiveCode = normalizeStaffAttendanceCode(codeUpper, { isReholz: isReholzHint });
+      if (effectiveCode === 'H' && (checkIn || checkOut)) {
+        sourceStatus = 'M';
+      } else {
+        sourceStatus = effectiveCode;
+      }
+    } else if (checkIn || checkOut) {
+      effectiveCode = 'H';
+      sourceStatus = 'M';
     } else if (isDayOffShift) {
       effectiveCode = 'L';
       sourceStatus = 'L';
@@ -493,7 +550,7 @@ export function buildAttendanceBatchResult({
   employees = [],
   settings = DEFAULT_OPS_SETTINGS
 }) {
-  const cfg = normalizeOpsSettings(settings);
+  const cfg = normalizeSettingsFast(settings);
   const priorityList = cfg.attendance.sourcePriority;
   const priorityOf = src => {
     const i = priorityList.indexOf(src);
@@ -518,6 +575,27 @@ export function buildAttendanceBatchResult({
     const empKey = compactNik(row.employee_no || '');
     const emp = empByNik.get(empKey) || null;
     const displayNik = emp ? emp.employee_no : (row.employee_no || row.machine_pin || '');
+    const isReholzEmp = isReholzEmployeeRecord(emp, row);
+    const reholzTimeOff = String(row.raw_payload?.timeOff || '').trim();
+    const reholzRawAtt = String(row.raw_payload?.attCode || row.raw_payload?.rawCode || '').trim();
+    const hasReholzOff = Boolean(reholzTimeOff && reholzTimeOff !== '-' && reholzTimeOff !== '—');
+    const hasReholzAtt = Boolean(reholzRawAtt && reholzRawAtt !== '-' && reholzRawAtt !== '—');
+    let resolvedRawCode = row.raw_code || 'M';
+    let resolvedSourceStatus = row.source_status || row.raw_code || 'M';
+    if (isReholzEmp && (sourceType === 'radin_xlsx' || sourceType === 'laporan_absensi_sync' || hasReholzOff || hasReholzAtt)) {
+      if (hasReholzOff) {
+        resolvedRawCode = normalizeReholzAttendanceCode(reholzTimeOff);
+        resolvedSourceStatus = resolvedRawCode;
+      } else if (hasReholzAtt) {
+        resolvedRawCode = normalizeReholzAttendanceCode(reholzRawAtt);
+        resolvedSourceStatus = resolvedRawCode === 'H' && (row.check_in || row.check_out || row.punch_time) ? 'M' : resolvedRawCode;
+      } else if (row.raw_code && row.raw_code !== '-' && row.raw_code !== '—') {
+        resolvedRawCode = normalizeReholzAttendanceCode(row.raw_code) || row.raw_code;
+        resolvedSourceStatus = resolvedRawCode === 'H' && (row.check_in || row.check_out || row.punch_time)
+          ? 'M'
+          : (row.source_status || resolvedRawCode);
+      }
+    }
     if (!row.work_date) {
       exceptions.push({
         employee_no: displayNik,
@@ -545,8 +623,8 @@ export function buildAttendanceBatchResult({
         _inPunches: [],
         _outPunches: [],
         _allPunches: [],
-        raw_code: row.raw_code || 'M',
-        source_status: row.source_status || row.raw_code || 'M',
+        raw_code: resolvedRawCode,
+        source_status: resolvedSourceStatus,
         is_exception: !hasEmployeeMatch || Boolean(preJoin),
         exception_reason: !hasEmployeeMatch
           ? `NIK/PIN "${displayNik}" belum terdaftar di Employee Directory`
@@ -585,10 +663,14 @@ export function buildAttendanceBatchResult({
   };
 
   const existingFp = new Set();
+  const existingByFp = new Map();
   const existingByKey = new Map();
   for (const ex of existingEvents || []) {
     if (!ex) continue;
-    if (ex.fingerprint) existingFp.add(ex.fingerprint);
+    if (ex.fingerprint) {
+      existingFp.add(ex.fingerprint);
+      existingByFp.set(ex.fingerprint, ex);
+    }
     if (!ex.work_date || !ex.employee_no) continue;
     const k = `${compactNik(ex.employee_no)}|${String(ex.work_date).slice(0, 10)}|${ex.source_type || sourceType}`;
     const prev = existingByKey.get(k);
@@ -646,7 +728,7 @@ export function buildAttendanceBatchResult({
       continue;
     }
 
-    const existingEv = existingByKey.get(key) || null;
+    const existingEv = existingByKey.get(key) || existingByFp.get(buildCanonicalFp(ev)) || null;
     if (existingEv) {
       const oldIn = normalizeTimeString(existingEv.check_in || '');
       const oldOut = normalizeTimeString(existingEv.check_out || '');
@@ -692,15 +774,25 @@ export function buildAttendanceBatchResult({
         mergedStatus = incStatus;
       }
 
+      const oldKet = normKey(existingEv.raw_payload?.ket || '');
+      const incKet = normKey(ev.raw_payload?.ket || '');
+      const oldOrigCode = normKey(existingEv.raw_payload?.rawCode || existingEv.raw_payload?.attCode || '');
+      const incOrigCode = normKey(ev.raw_payload?.rawCode || ev.raw_payload?.attCode || '');
+      const changedPayload = Boolean((incKet && incKet !== oldKet) || (incOrigCode && incOrigCode !== oldOrigCode));
+
       const changedPunches = mergedIn !== oldIn || mergedOut !== oldOut;
       const changedStatus = mergedRaw !== oldRaw || mergedStatus !== oldStatus;
       const changedException = Boolean(existingEv.is_exception) && !ev.is_exception;
 
-      if (!changedPunches && !changedStatus && !changedException) {
+      if (!changedPunches && !changedStatus && !changedException && !changedPayload) {
         duplicateCount++;
         continue;
       }
 
+      const mergedPayload = {
+        ...(existingEv.raw_payload && typeof existingEv.raw_payload === 'object' ? existingEv.raw_payload : {}),
+        ...(ev.raw_payload && typeof ev.raw_payload === 'object' ? ev.raw_payload : {})
+      };
       const mergedEv = {
         ...existingEv,
         ...ev,
@@ -709,6 +801,7 @@ export function buildAttendanceBatchResult({
         check_out: mergedOut,
         raw_code: mergedRaw,
         source_status: mergedStatus,
+        raw_payload: mergedPayload,
         is_exception: ev.is_exception,
         exception_reason: ev.is_exception ? ev.exception_reason : ''
       };
@@ -899,11 +992,14 @@ export function processStaffAttendancePeriod({
   leaveBalances = [],
   existingReviews = [],
   mealOverrides = [],
-  settings = DEFAULT_OPS_SETTINGS
+  settings = DEFAULT_OPS_SETTINGS,
+  dateRange = null
 }) {
-  const cfg = normalizeOpsSettings(settings);
+  const cfg = normalizeSettingsFast(settings);
   const attCfg = cfg.attendance;
   const win = getStaffPayrollPeriodWindow(periodKey, cfg);
+  const rangeStart = dateRange?.startDate ? String(dateRange.startDate).slice(0, 10) : win.startDate;
+  const rangeEnd = dateRange?.endDate ? String(dateRange.endDate).slice(0, 10) : win.endDate;
   const calByDate = new Map(calendarDays.map(c => [c.cal_date, c]));
   const reviewMap = new Map(
     existingReviews
@@ -926,7 +1022,7 @@ export function processStaffAttendancePeriod({
     return idx >= 0 ? idx : 99;
   };
   for (const ev of rawEvents) {
-    if (!ev.work_date || ev.work_date < win.startDate || ev.work_date > win.endDate) continue;
+    if (!ev.work_date || ev.work_date < rangeStart || ev.work_date > rangeEnd) continue;
     const k = `${compactNik(ev.employee_no)}|${ev.work_date}`;
     const prev = eventMap.get(k);
     if (!prev || priorityIndex(ev.source_type) < priorityIndex(prev.source_type)) {
@@ -940,6 +1036,7 @@ export function processStaffAttendancePeriod({
   for (const emp of employees) {
     const nikKey = compactNik(emp.employee_no);
     const isDriver = /SOPIR|DRIVER/i.test(String(emp.position || '')) || /SOPIR|DRIVER/i.test(String(emp.department || ''));
+    const isReholzEmp = isReholzEmployeeRecord(emp, null);
 
     const counts = {
       H: 0,
@@ -960,6 +1057,7 @@ export function processStaffAttendancePeriod({
 
     for (let di = 0; di < win.dates.length; di++) {
       const dateStr = win.dates[di];
+      if (dateStr < rangeStart || dateStr > rangeEnd) continue;
       const meta = win.dayMeta[di];
       if (emp.join_date && dateStr < emp.join_date) {
         empDays.push({
@@ -992,7 +1090,9 @@ export function processStaffAttendancePeriod({
 
       const checkIn = normalizeTimeString(review?.check_in_time || '') || ev?.check_in || '';
       const checkOut = normalizeTimeString(review?.check_out_time || '') || ev?.check_out || '';
-      const arrivalEval = checkIn
+      const reholzOntime = (isReholzEmp || isReholzEmployeeRecord(emp, ev)) && isReholzKetOntime(ev);
+
+      const rawArrivalEval = checkIn
         ? evaluateStaffArrivalStatus({
             checkInTime: checkIn,
             scheduleStart: schedule.startTime,
@@ -1000,7 +1100,16 @@ export function processStaffAttendancePeriod({
             manualMealOverride: mealOverride
           })
         : null;
-      const departureEval = checkOut
+      const arrivalEval = rawArrivalEval && reholzOntime
+        ? {
+            ...rawArrivalEval,
+            isLate: false,
+            code: 'H',
+            getsMealAllowance: mealOverride && typeof mealOverride.eligible === 'boolean' ? mealOverride.eligible : true,
+            mealReason: mealOverride?.reason || 'Ket Reholz: Ontime'
+          }
+        : rawArrivalEval;
+      const rawDepartureEval = checkOut
         ? evaluateStaffDepartureStatus({
             checkOutTime: checkOut,
             scheduleEnd: schedule.endTime,
@@ -1008,11 +1117,19 @@ export function processStaffAttendancePeriod({
             settings: cfg
           })
         : null;
+      const departureEval = rawDepartureEval && reholzOntime
+        ? {
+            ...rawDepartureEval,
+            isEarlyLeave: false,
+            isEarlyMealForfeit: false,
+            code: 'H'
+          }
+        : rawDepartureEval;
 
       const hasIncompletePair = Boolean(checkIn) !== Boolean(checkOut);
       const ruleFlags = [];
-      const isLateByRule = !(isDriver && attCfg.exemptDriverLateFlag) && Boolean(arrivalEval?.isLate);
-      const isEarlyByRule = !(isDriver && attCfg.exemptDriverLateFlag) && Boolean(departureEval?.isEarlyLeave);
+      const isLateByRule = !reholzOntime && !(isDriver && attCfg.exemptDriverLateFlag) && Boolean(arrivalEval?.isLate);
+      const isEarlyByRule = !reholzOntime && !(isDriver && attCfg.exemptDriverLateFlag) && Boolean(departureEval?.isEarlyLeave);
       if (isLateByRule) ruleFlags.push('T');
       if (isEarlyByRule) ruleFlags.push('PA');
       if (hasIncompletePair && attCfg.mealRequireCheckout !== false) {
@@ -1024,18 +1141,19 @@ export function processStaffAttendancePeriod({
       let needsReview = false;
 
       if (attCfg.preserveConfirmedReviews && review?.is_confirmed && review.final_code) {
-        finalCode = normalizeStaffAttendanceCode(review.final_code);
+        finalCode = normalizeStaffAttendanceCode(review.final_code, { isReholz: isReholzEmp });
         isConfirmed = true;
       } else if (review && review.is_confirmed === false && review.final_code === 'PERLU_PEMERIKSAAN_HR') {
         finalCode = 'PERLU_PEMERIKSAAN_HR';
         isConfirmed = false;
         needsReview = true;
       } else if (ev) {
-        const rawNorm = normalizeStaffAttendanceCode(ev.source_status || ev.raw_code);
+        const isReholz = isReholzEmp || isReholzEmployeeRecord(emp, ev);
+        const rawNorm = normalizeStaffAttendanceCode(ev.source_status || ev.raw_code, { isReholz });
         if (['S', 'I', 'A', 'CT', 'L', 'DS'].includes(rawNorm)) {
           finalCode = rawNorm;
         } else if (checkIn && checkOut) {
-          if (isOffDay) {
+          if (isOffDay || reholzOntime) {
             finalCode = 'H';
           } else if (isLateByRule && isEarlyByRule) {
             finalCode = attCfg.lateAndEarlyPriority === 'PA' ? 'PA' : 'T';
@@ -1046,11 +1164,11 @@ export function processStaffAttendancePeriod({
           } else {
             finalCode = 'H';
           }
-        } else if (hasIncompletePair && attCfg.mealRequireCheckout !== false) {
+        } else if (hasIncompletePair && attCfg.mealRequireCheckout !== false && !reholzOntime) {
           finalCode = 'PERLU_PEMERIKSAAN_HR';
           needsReview = true;
         } else if (checkIn || checkOut) {
-          if (isOffDay) {
+          if (isOffDay || reholzOntime) {
             finalCode = 'H';
           } else if (isLateByRule && isEarlyByRule) {
             finalCode = attCfg.lateAndEarlyPriority === 'PA' ? 'PA' : 'T';
@@ -1064,7 +1182,7 @@ export function processStaffAttendancePeriod({
         } else if (rawNorm === 'H') {
           finalCode = 'H';
         } else if (['T', 'PA'].includes(rawNorm)) {
-          finalCode = rawNorm;
+          finalCode = reholzOntime ? 'H' : rawNorm;
         } else {
           finalCode = attCfg.autoMarkNoPunchAs;
           needsReview = finalCode === 'PERLU_PEMERIKSAAN_HR';
@@ -1193,7 +1311,7 @@ export function processStaffMealAllowanceReport({
   mealOverrides = [],
   settings = DEFAULT_OPS_SETTINGS
 } = {}) {
-  const cfg = normalizeOpsSettings(settings);
+  const cfg = normalizeSettingsFast(settings);
   const attCfg = cfg.attendance;
   const win = getWeeklyMealPeriodWindow(anchorDateIso, cfg);
   const dailyAmount = Math.round(Number(attCfg.mealAllowanceAmount || 0));
@@ -1243,6 +1361,7 @@ export function processStaffMealAllowanceReport({
 
   for (const emp of employees) {
     const nikKey = compactNik(emp.employee_no);
+    const isReholzEmp = isReholzEmployeeRecord(emp, null);
     const mealEx = resolveEmployeeMealException(emp, cfg);
     const days = [];
     let empEligibleDays = 0;
@@ -1264,28 +1383,39 @@ export function processStaffMealAllowanceReport({
       const override = mealOvMap.get(`${nikKey}|${dateStr}`) || null;
       const checkIn = normalizeTimeString(review?.check_in_time || '') || ev?.check_in || '';
       const checkOut = normalizeTimeString(review?.check_out_time || '') || ev?.check_out || '';
+      const reholzOntime = (isReholzEmp || isReholzEmployeeRecord(emp, ev)) && isReholzKetOntime(ev);
 
       let attCode = '';
       if (attCfg.preserveConfirmedReviews && review?.is_confirmed && review.final_code) {
-        attCode = normalizeStaffAttendanceCode(review.final_code);
+        attCode = normalizeStaffAttendanceCode(review.final_code, { isReholz: isReholzEmp });
       } else if (ev) {
-        const rawNorm = normalizeStaffAttendanceCode(ev.source_status || ev.raw_code);
+        const isReholz = isReholzEmp || isReholzEmployeeRecord(emp, ev);
+        const rawNorm = normalizeStaffAttendanceCode(ev.source_status || ev.raw_code, { isReholz });
         if (['S', 'I', 'A', 'CT', 'L', 'DS'].includes(rawNorm)) attCode = rawNorm;
         else if (checkIn || checkOut) attCode = 'H';
       } else if (review?.final_code) {
-        attCode = normalizeStaffAttendanceCode(review.final_code);
+        attCode = normalizeStaffAttendanceCode(review.final_code, { isReholz: isReholzEmp });
       } else if (isOffDay) {
         attCode = 'L';
       }
 
-      const arrivalEval = checkIn
+      const rawArrivalEval = checkIn
         ? evaluateStaffArrivalStatus({
             checkInTime: checkIn,
             scheduleStart: schedule.startTime,
             settings: cfg
           })
         : null;
-      const departureEval = checkOut
+      const arrivalEval = rawArrivalEval && reholzOntime
+        ? {
+            ...rawArrivalEval,
+            isLate: false,
+            code: 'H',
+            getsMealAllowance: true,
+            mealReason: 'Ket Reholz: Ontime'
+          }
+        : rawArrivalEval;
+      const rawDepartureEval = checkOut
         ? evaluateStaffDepartureStatus({
             checkOutTime: checkOut,
             scheduleEnd: schedule.endTime,
@@ -1293,6 +1423,14 @@ export function processStaffMealAllowanceReport({
             settings: cfg
           })
         : null;
+      const departureEval = rawDepartureEval && reholzOntime
+        ? {
+            ...rawDepartureEval,
+            isEarlyLeave: false,
+            isEarlyMealForfeit: false,
+            code: 'H'
+          }
+        : rawDepartureEval;
 
       let eligible = false;
       let overridden = false;
@@ -1697,7 +1835,7 @@ export function addMinutesToScheduleCutoff(hhmm = '07:30', thresholdMinutes = 1)
 }
 
 export function resolveStaffWorkSchedule(emp = {}, workDate = '2026-11-02', settings = DEFAULT_OPS_SETTINGS) {
-  const cfg = normalizeOpsSettings(settings);
+  const cfg = normalizeSettingsFast(settings);
   const ws = cfg.attendance.workSchedules;
   const dow = workDate ? new Date(`${workDate}T00:00:00Z`).getUTCDay() : 1;
   const isSaturday = dow === 6;
@@ -1863,7 +2001,7 @@ export function buildDefaultReholzSurabayaMealExceptions(employees = []) {
 export function resolveEmployeeMealException(employee = null, settingsOrAttCfg = DEFAULT_OPS_SETTINGS) {
   if (!employee) return null;
   const att = settingsOrAttCfg?.attendance
-    ? normalizeOpsSettings(settingsOrAttCfg).attendance
+    ? normalizeSettingsFast(settingsOrAttCfg).attendance
     : settingsOrAttCfg;
   const list = Array.isArray(att?.mealExceptions) ? att.mealExceptions : [];
   const nikKey = compactNik(employee.employee_no || '');
@@ -1912,7 +2050,7 @@ export function resolveStaffDayMealEligibility({
   mealOverride = null,
   settings = DEFAULT_OPS_SETTINGS
 } = {}) {
-  const attCfg = normalizeOpsSettings(settings).attendance;
+  const attCfg = normalizeSettingsFast(settings).attendance;
   const resolvedDow = typeof dow === 'number'
     ? dow
     : (workDate ? new Date(`${workDate}T00:00:00Z`).getUTCDay() : 1);
@@ -2092,7 +2230,7 @@ export function evaluateStaffDepartureStatus({
   workDate = '',
   settings = DEFAULT_OPS_SETTINGS
 } = {}) {
-  const cfg = normalizeOpsSettings(settings).attendance;
+  const cfg = normalizeSettingsFast(settings).attendance;
   const normOut = normalizeTimeString(checkOutTime);
   const endSec = timeToSeconds(scheduleEnd);
   if (!normOut || endSec === null) {
@@ -2122,7 +2260,7 @@ export function evaluateStaffArrivalStatus({
   settings = DEFAULT_OPS_SETTINGS,
   manualMealOverride = null // null | { eligible: boolean, reason: string }
 } = {}) {
-  const cfg = normalizeOpsSettings(settings).attendance;
+  const cfg = normalizeSettingsFast(settings).attendance;
   const normIn = normalizeTimeString(checkInTime);
   const lateCutoff = addMinutesToScheduleCutoff(scheduleStart, cfg.lateThresholdMinutes);
   const mealCutoff = addMinutesToScheduleCutoff(scheduleStart, cfg.mealThresholdMinutes);

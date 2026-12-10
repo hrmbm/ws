@@ -343,3 +343,22 @@ test('Phase 17.7: Clean UI check ensures zero telemetry/debug badges were added'
     assert.ok(!adminJs.includes(banned), `admin.js must remain clean without ${banned}`);
   }
 });
+
+test('Phase 22: SQL v17 compact-NIK indexes + full-scope/atomic batch RPCs and UI table filter fast-path', () => {
+  const sqlV17 = readText('database/migrations/20261213_hrga_v17_att_opt.sql');
+  assert.ok(sqlV17.includes('idx_att_raw_nik_compact_date'));
+  assert.ok(sqlV17.includes('idx_staff_rev_nik_compact_date'));
+  assert.ok(sqlV17.includes('idx_employees_nik_compact'));
+  assert.ok(sqlV17.includes('FUNCTION public.get_attendance_events_for_dates'));
+  assert.ok(sqlV17.includes('FUNCTION public.upsert_attendance_batch_rpc'));
+  assert.ok(sqlV17.includes('GRANT EXECUTE ON FUNCTION public.get_attendance_events_for_dates'));
+  assert.ok(sqlV17.includes('GRANT EXECUTE ON FUNCTION public.upsert_attendance_batch_rpc'));
+  const v17AdminChecks = (sqlV17.match(/SELECT public\.is_portal_admin\(\) INTO v_allowed;/g) || []).length;
+  assert.equal(v17AdminChecks, 2, 'Both v17 SECURITY DEFINER RPCs must verify public.is_portal_admin()');
+  assert.ok(sqlV17.includes('AND r.is_confirmed = true'), 'v17 upsert RPC must enforce HR adjustment lock server-side');
+
+  const commonJs = readText('assets/js/common.js');
+  assert.ok(commonJs.includes('data-no-filter'), 'Excel filter engine must skip data-no-filter tables like Staff Attendance');
+  assert.ok(commonJs.includes('normalizeTime24Hm') && commonJs.includes('formatTime24Typing'));
+});
+

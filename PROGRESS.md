@@ -637,3 +637,66 @@
   - Updated `hrga_ops_dash_summary_v2` test check and added `Phase 21` test verifying SQL v16 constraint/RPC parity, deep-header & column-only workbook detection, cutoff `'2027-01'` pending evaluation, and Staff Management bulk-save DOM/CSS contracts (`58/58` passing across `tests/ops-logic.test.mjs` & `tests/perf-arch.test.mjs`).
   - Verified JS syntax (`node --check`), `compile_applet`, `lint_applet`, and live `/healthz` + `/`.
 
+---
+
+## Phase 22 — Extreme Manual UX Optimization, Unified Staff Attendance & Reholz Rules, 24h Format, and Reliable Re-Upload Continuation
+
+### Sub-Segment 0.1: Reading & Live DB Analysis Findings
+- [x] **Req #1 (Remove Redundant Periode Controls in Staff Attendance Management)**:
+  - Audited `renderStaffManagementView` (`assets/js/ops-views.js:1962-1980`, `2200-2249`): the `Periode` (`<input id="ops-staff-period" type="month">` + `< Prev` / `Next >`) block duplicates and conflicts with the `Tanggal` range controls (`#ops-staff-date-from` s/d `#ops-staff-date-to`), creating unnecessary clutter.
+- [x] **Req #2 (Extreme Frontend-to-Backend Performance Optimization)**:
+  - Audited CPU & DOM hotspots across `attendance-logic.js`, `ops-views.js`, `common.js`, and live PostgreSQL indexes/RPCs:
+    1. `processStaffAttendancePeriod` & `processStaffMealAllowanceReport` called `normalizeOpsSettings(settings)` on every day inside employee-day loops (`~170 × 31 = 5,270+` full deep normalizations per render) and computed full 31–62 day windows even when the user views a single `Tanggal` range.
+    2. Switching date range (`#ops-staff-focus-prev`, `#ops-staff-focus-next`, `#ops-staff-date-from`, `#ops-staff-date-to`) rebuilt the entire `host.innerHTML` and re-rendered everything from scratch.
+    3. `common.js:initExcelTableFilters` + `MutationObserver` wiped `rowCellFilterCache` for every existing row and re-scanned column headers on every 15-row progressive chunk append and on every manual keystroke inside inline edit inputs.
+    4. `ops-views.js:syncOpsStateCache` ran unthrottled IndexedDB structured clones synchronously after manual edits, causing noticeable hitches on Save/Unsave.
+    5. Live DB audit (`public.attendance_raw_events`, `staff_attendance_reviews`, `employees`): expressions normalizing whitespace-stripped NIK (`upper(regexp_replace(employee_no, '\s+', '', 'g'))`) lacked dedicated functional B-tree indexes, and batch pre-checks used PostgREST `.limit(10000)` which silently truncates at PostgREST's `max_rows = 1000` cap.
+- [x] **Req #3 (Unified HR Adjustment + T/PA, 24-Hour Time Format, Reholz `Ket = Ontime`, and Reholz Attendance Code Mapping)**:
+  - Audited `ops-views.js:1981-2135`: `Perlu Penyesuaian HR` (`PENDING`) and `Terdeteksi T / PA` (`AUTO_FLAG`) were split across separate filters, forcing HR to switch filters back and forth.
+  - Audited `.ops-rev-in` & `.ops-rev-out` (`ops-views.js:2085-2087`): native `<input type="time">` delegates formatting to browser OS locale (often rendering 12h AM/PM).
+  - Audited `parseLaporanAbsensiSyncRows`, `parseRadinAttendanceRows`, `normalizeStaffAttendanceCode`, and `processStaffAttendancePeriod` (`attendance-logic.js`):
+    1. Reholz `Ket` (`raw_payload.ket`) was stored in sync parser but never inspected during late/early evaluation—so flexible/dinas-luar Reholz employees marked `Ontime` in `Ket` could be wrongly flagged as `T` (Terlambat) or `PA` (Pulang Awal).
+    2. Reholz attendance codes (`H, DL1..DL4, DLL, P, P1..P4, PL -> H`; `SDL1..SDL4, SDLL -> L`; `SDR-DL1..SDR-DL4, SDR-DLL, SDR, STD -> S`; `CT -> CT`; `ITB -> I`; any other non-empty Reholz attendance code = Cuti Istimewa `-> CT`) were only partially handled (`DL1` only).
+- [x] **Req #4 (Attendance Upload `23505` Duplicate Error, Loading Indicator, Re-evaluation & HR Pool Isolation)**:
+  - Root cause of live `23505` (`Batch tersimpan, namun sebagian log baru gagal disimpan: Data duplikat terdeteksi`): `ops-views.js:1115` fetched existing raw events with `.limit(10000)`, which Supabase PostgREST silently capped at **1,000 rows** (while Dec 1–9 already has **1,333** rows in `attendance_raw_events`). The missing ~333 rows escaped deduplication, got classified as brand-new `accepted` rows with identical `id`/`fingerprint`, and `.insert(result.accepted)` crashed with `23505`.
+  - Clicking `#ops-upload-run` (`Proses & Simpan Batch`) gave zero loading visual feedback while parsing `.xls/.xlsx` and saving to Supabase.
+  - Audited continuation logic in `buildAttendanceBatchResult`: re-uploads with updated punches, updated `ket` (`Ontime`/status), or newly approved leave codes must re-evaluate and complete/update unconfirmed raw rows while strictly isolating and never altering HR manually confirmed rows (`staff_attendance_reviews.is_confirmed = true`).
+
+### Sub-Segment 0.2: Implementation Plan
+1. **Backend Indexes & Atomic Attendance Batch RPCs (`database/migrations/20261213_hrga_v17_att_opt.sql` + Live Supabase)**:
+   - Add compact-NIK expression indexes on `attendance_raw_events`, `staff_attendance_reviews`, and `employees`.
+   - Add `public.get_attendance_events_for_dates(p_start_date date, p_end_date date)` RPC returning all existing raw events + confirmed review keys in range without PostgREST's 1,000-row cap.
+   - Add `public.upsert_attendance_batch_rpc(p_batch jsonb, p_events jsonb, p_completed_keys jsonb)` SECURITY DEFINER atomic RPC checking `is_portal_admin()`, enforcing HR-confirmed row protection server-side (`is_confirmed = true`), cleanly upserting new/updated raw events without `23505` `id`/`fingerprint` conflicts, and clearing unconfirmed `PERLU_PEMERIKSAAN_HR` reviews for newly completed keys.
+2. **Reholz Rules, `Ket = Ontime`, Upload Continuation & Compute Speedup (`assets/js/attendance-logic.js`)**:
+   - Memoize normalized settings (`_normalized` guard) once per computation call so employee-day loops eliminate thousands of redundant `normalizeOpsSettings` allocations.
+   - Add optional `dateRange: { startDate, endDate }` narrowing to `processStaffAttendancePeriod` so narrow daily screens skip unviewed dates.
+   - Implement exact Reholz attendance code mapper (`H/DL1..4/DLL/P/P1..4/PL -> H`, `SDL1..4/SDLL -> L`, `SDR-DL1..4/SDR-DLL/SDR/STD -> S`, `CT -> CT`, `ITB -> I`, other non-empty Reholz leave/attendance codes = Cuti Istimewa -> `CT`), store `ket` cleanly in `raw_payload`, and honor `Ket = Ontime` on Reholz staff so flexible/dinas-luar schedules are never inverted into `T`/`PA`.
+   - Strengthen `buildAttendanceBatchResult` re-evaluation (detect updated `check_in`/`check_out`, `raw_code`, `source_status`, `raw_payload.ket`, resolved exceptions without downgrading complete rows to stale incomplete retries) and preserve `confirmedReviewSet` isolation.
+3. **Clean Lightweight UI, Loading Spinner, 24h Format & DOM Optimization (`assets/js/ops-views.js`, `assets/js/common.js`, `assets/css/workspace.css`)**:
+   - Optimize `common.js` table filter observer (skip excluded/bulk-edit tables & avoid full-body cache clears on incremental chunk renders and row input edits).
+   - Remove `Periode` stepper (`#ops-staff-period*`) from Staff Attendance Management, unify `Penyesuaian HR` and `Terlambat / PA` into default `PENDING` queue, replace `<input type="time">` with strict 24-hour `HH:mm` controls (`00:00–23:59`), render via `dateRange` + in-place table/KPI refresh without rebuilding container chrome, and idle-defer IDB cache writes.
+   - Add `#ops-upload-run` loading spinner & busy lock + RPC-backed `handleBatchSave` (with paginated fallback) in Attendance Upload, keeping UI clean without unnecessary helper clutter.
+4. **Tests, Live Verification & Final Documentation (`tests/ops-logic.test.mjs`, `tests/perf-arch.test.mjs`, `PROGRESS.md`)**:
+   - Add Phase 22 tests covering Reholz code mapping, `Ket = Ontime`, >1000-row upload re-evaluation & HR pool lock, Staff Attendance unified queue + 24h inputs + removed Periode, spinner state, and SQL v17 RPC/index checks.
+   - Run `node --check`, `node --test`, `compile_applet` + `lint_applet`, restart dev server, verify HTTP & live RPCs, and log completion in `PROGRESS.md`.
+
+### Segment 1: Implementation & Verification Progress
+- [x] **Sub-Segment 1.1 (Reading, Live DB Root-Cause Audit & Planning Logged)**: Audited >1000-row upload `23505` failure, Staff Management CPU/DOM bottlenecks, Reholz code/`Ket` rules, and logged Phase 22 Plan & Findings in `PROGRESS.md`.
+- [x] **Sub-Segment 1.2 (Backend Schema v17 — `database/migrations/20261213_hrga_v17_att_opt.sql` & Live Supabase)**:
+  - Deployed compact-NIK functional B-tree indexes (`idx_att_raw_nik_compact_date`, `idx_staff_rev_nik_compact_date`, `idx_employees_nik_compact`).
+  - Created & deployed `public.get_attendance_events_for_dates(date, date)` (eliminating PostgREST's 1,000-row silent truncation on large attendance batches) and `public.upsert_attendance_batch_rpc(jsonb, jsonb, jsonb)` (atomic batch upsert, conflict-safe across `id` & `fingerprint`, enforcing server-side isolation against overwriting HR manually confirmed rows).
+- [x] **Sub-Segment 1.3 (Reholz Code Mapping, `Ket = Ontime`, Continuation & Compute Fast-Path — `assets/js/attendance-logic.js`)**:
+  - Added `normalizeSettingsFast` memoization guard (`_isNormalizedOpsSettings`) eliminating thousands of redundant `normalizeOpsSettings` allocations per render.
+  - Added optional `dateRange: { startDate, endDate }` window narrowing to `processStaffAttendancePeriod` so daily Staff Management skips unviewed dates.
+  - Exported `normalizeReholzAttendanceCode`, `isReholzEmployeeRecord`, and `isReholzKetOntime`; implemented strict Reholz mapping (`H/DL1..DL4/DLL/P/P1..P4/PL -> H`, `SDL1..SDL4/SDLL -> L`, `SDR-DL1..SDR-DL4/SDR-DLL/SDR/STD -> S`, `CT -> CT`, `ITB -> I`, other non-empty Reholz leave codes = Cuti Istimewa `-> CT`) across sync/Radin parsers and batch builder, plus protected Reholz `Ket = Ontime` rows from being inverted into `T`/`PA` across both `processStaffAttendancePeriod` and `processStaffMealAllowanceReport`.
+  - Upgraded `buildAttendanceBatchResult` continuation detection to update existing unconfirmed raw events when `check_in`/`check_out`, `raw_code`, `source_status`, or `raw_payload.ket` changes while strictly isolating `is_confirmed = true` HR adjustments (`hrLockedSkipped`).
+- [x] **Sub-Segment 1.4 (DOM/Table Fast-Path, 24h Format & Upload Loading UX — `assets/js/common.js`, `assets/css/workspace.css`, `assets/js/ops-views.js`)**:
+  - Added `normalizeTime24Hm` / `formatTime24Typing` exports and optimized `initExcelTableFilters` (`common.js`) to skip `data-no-filter` tables, isolate `THEAD` vs `TBODY` mutations, and stop wiping filter caches on chunked row appends or manual keystrokes.
+  - Updated `ops-views.js` & `workspace.css` in Staff Attendance Management: removed `Periode` selector (`#ops-staff-period*`), merged `Penyesuaian HR` and `Terlambat / PA` into unified `PENDING` filter/KPIs (`Perlu Penyesuaian HR & T / PA`), replaced `<input type="time">` with strict 24-hour `HH:mm` inputs, fixed `check_in_time`/`check_out_time` NOT NULL defaults (`''`), added `<table data-no-filter="true">`, idle-deferred IDB caching (`scheduleOpsStateIdbPersist`), and in-place date range switching (`recomputeStaffRangeData` + `applyDateRangeInPlace`).
+  - Updated Attendance Upload (`ops-views.js` & `workspace.css`): added `setUploadButtonBusy` loading spinner (`.ops-btn-spinner` with 1-frame pre-paint yield before `XLSX.read`), wired `get_attendance_events_for_dates` full-scope pre-check (with paginated `.range()` fallback) and chunked `upsert_attendance_batch_rpc` atomic save (with conflict-safe fallback) + clean UI free of extraneous guides.
+- [x] **Sub-Segment 1.5 (Live Supabase RPC & Schema Audit Verification)**:
+  - Verified live on `osjikdsebniwnzancsjl`: `v17_rpc_count = 2` (`get_attendance_events_for_dates`, `upsert_attendance_batch_rpc`), `v17_idx_count = 3` (`idx_att_raw_nik_compact_date`, `idx_staff_rev_nik_compact_date`, `idx_employees_nik_compact`), covering all `1,333` Dec 2026 raw events and `101` `Ket = Ontime` rows.
+
+### Segment 2: Automated Verification & Build Health
+- [x] **Sub-Segment 2.1 (`tests/ops-logic.test.mjs`, `tests/perf-arch.test.mjs`, syntax, build, lint & HTTP verification)**:
+  - Added `Phase 22` tests across `tests/ops-logic.test.mjs` and `tests/perf-arch.test.mjs`; all `60/60` tests passed cleanly (`node --test tests/ops-logic.test.mjs tests/perf-arch.test.mjs`), along with `node --check` on every module in `assets/js/*.js`, `compile_applet`, `lint_applet`, and live local HTTP 200 checks.

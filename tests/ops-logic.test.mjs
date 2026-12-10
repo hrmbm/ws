@@ -61,8 +61,13 @@ import {
   groupMealReportByDepartment,
   isEmployeeExcludedFromAttendance,
   isEmployeeExcludedFromMeal,
-  buildDefaultReholzSurabayaMealExceptions
+  buildDefaultReholzSurabayaMealExceptions,
+  normalizeReholzAttendanceCode,
+  isReholzEmployeeRecord,
+  isReholzKetOntime,
+  normalizeStaffAttendanceCode
 } from '../assets/js/attendance-logic.js';
+import { normalizeTime24Hm, formatTime24Typing } from '../assets/js/common.js';
 import { buildDeptPdfSheetHtml, buildSummaryPdfSheetHtml, buildStaffMealDeptPrintBlockHtml, buildStaffMealGlobalPrintSheetHtml } from '../assets/js/driver-reports.js';
 import {
   isEligibleDriver,
@@ -3698,4 +3703,138 @@ test('Phase 21: Attendance batch check constraint + pure column auto-detect, ali
   assert.ok(opsViewsJs.includes('Simpan Penyesuaian'));
   const workspaceCss = fs.readFileSync('assets/css/workspace.css', 'utf8');
   assert.ok(workspaceCss.includes('#ops-staff-tbody tr.is-dirty-row > td'));
+});
+
+test('Phase 22: Reholz code mapping + Ket=Ontime protection, >1000-row upload dedup & loading spinner, unified HR+T/PA queue, and 24h time inputs', () => {
+  // 1. Reholz Attendance Code Mapping: H/DL*/P*->H, SDL*->L, SDR*/STD->S, CT->CT, ITB->I, unknown Cuti Istimewa -> CT
+  for (const c of ['H', 'DL1', 'DL2', 'DL3', 'DL4', 'DLL', 'P', 'P1', 'P2', 'P3', 'P4', 'PL']) {
+    assert.equal(normalizeReholzAttendanceCode(c), 'H', `Reholz code ${c} must map to H`);
+    assert.equal(normalizeStaffAttendanceCode(c, { isReholz: true }), 'H');
+  }
+  for (const c of ['SDL1', 'SDL2', 'SDL3', 'SDL4', 'SDLL']) {
+    assert.equal(normalizeReholzAttendanceCode(c), 'L', `Reholz code ${c} must map to L`);
+  }
+  for (const c of ['SDR-DL1', 'SDR-DL2', 'SDR-DL3', 'SDR-DL4', 'SDR-DLL', 'SDR', 'STD']) {
+    assert.equal(normalizeReholzAttendanceCode(c), 'S', `Reholz code ${c} must map to S`);
+  }
+  assert.equal(normalizeReholzAttendanceCode('CT'), 'CT');
+  assert.equal(normalizeReholzAttendanceCode('ITB'), 'I');
+  for (const c of ['CM', 'CK', 'CS', 'CI', 'CUTI MENIKAH', 'IZIN KHUSUS']) {
+    assert.equal(normalizeReholzAttendanceCode(c), 'CT', `Reholz Cuti Istimewa code "${c}" must map to CT`);
+    assert.equal(normalizeStaffAttendanceCode(c, { isReholz: true }), 'CT');
+  }
+  // Dash / blank must NOT become CT
+  assert.equal(normalizeReholzAttendanceCode(''), '');
+  assert.equal(normalizeReholzAttendanceCode('-'), '');
+  // Mitra must NOT collapse arbitrary unknown strings like CM/IN/OUT into CT
+  assert.equal(normalizeStaffAttendanceCode('CM', { isReholz: false }), 'CM');
+  assert.equal(normalizeStaffAttendanceCode('IN', { isReholz: false }), 'IN');
+  assert.equal(normalizeStaffAttendanceCode('OUT', { isReholz: false }), 'OUT');
+
+  // Reholz employee detection matches directory entity even on generic departments like 'R & D'
+  const empReholzRd = { id: 'r-rd', employee_no: 'ST 240101', full_name: 'STAFF REHOLZ RD', department: 'R & D', home_base: 'PASURUAN', company_entity: 'REHOLZ', employment_status: 'TETAP' };
+  const empMitraRd = { id: 'm-rd', employee_no: 'ST 180101', full_name: 'STAFF MITRA RD', department: 'R & D', home_base: 'PASURUAN', company_entity: 'MITRA', employment_status: 'TETAP' };
+  assert.equal(isReholzEmployeeRecord(empReholzRd), true);
+  assert.equal(isReholzEmployeeRecord(empMitraRd), false);
+
+  // Batch builder applies Cuti Istimewa -> CT for directory-matched REHOLZ on generic R & D dept
+  const cutiIstimewaBatch = buildAttendanceBatchResult({
+    filename: 'reholz_sync.xlsx',
+    sourceType: 'laporan_absensi_sync',
+    rawPunches: [
+      { employee_no: 'ST 240101', employee_name: 'STAFF REHOLZ RD', work_date: '2026-12-08', check_in: '', check_out: '', raw_code: 'CM', source_status: 'CM', raw_payload: { rawCode: 'CM', ket: '' } }
+    ],
+    existingEvents: [],
+    existingReviews: [],
+    employees: [empReholzRd, empMitraRd],
+    settings: DEFAULT_OPS_SETTINGS
+  });
+  assert.equal(cutiIstimewaBatch.accepted[0].raw_code, 'CT');
+  assert.equal(cutiIstimewaBatch.accepted[0].source_status, 'CT');
+
+  // 2. Reholz Ket = 'Ontime' overrides computed Late (T) / Early Leave (PA) in both Attendance & Meal reports
+  assert.equal(isReholzKetOntime({ raw_payload: { ket: 'Ontime' } }), true);
+  assert.equal(isReholzKetOntime({ raw_payload: { ket: 'Late' } }), false);
+  const ketEvents = [
+    // Reholz flexible hours / dinas luar: 09:10 - 15:10 on weekday with Ket = 'Ontime' -> must be H (not T or PA)
+    { employee_no: 'ST 240101', work_date: '2026-12-08', check_in: '09:10:00', check_out: '15:10:00', source_type: 'laporan_absensi_sync', raw_code: 'H', source_status: 'H', raw_payload: { rawCode: 'DL2', ket: 'Ontime' } },
+    // Reholz with Ket = 'Late' at 09:10 - 17:00 -> still flagged T
+    { employee_no: 'ST 240101', work_date: '2026-12-09', check_in: '09:10:00', check_out: '17:00:00', source_type: 'laporan_absensi_sync', raw_code: 'H', source_status: 'H', raw_payload: { rawCode: 'H', ket: 'Late' } },
+    // Mitra employee at 09:10 - 15:10 even if ket says 'Ontime' -> Mitra stays strict T/PA
+    { employee_no: 'ST 180101', work_date: '2026-12-08', check_in: '09:10:00', check_out: '15:10:00', source_type: 'laporan_absensi_sync', raw_code: 'H', source_status: 'H', raw_payload: { rawCode: 'H', ket: 'Ontime' } }
+  ];
+  const ketEval = processStaffAttendancePeriod({
+    periodKey: '2027-01',
+    employees: [empReholzRd, empMitraRd],
+    rawEvents: ketEvents,
+    settings: DEFAULT_OPS_SETTINGS,
+    dateRange: { startDate: '2026-12-08', endDate: '2026-12-09' }
+  });
+  const rhzDec08 = ketEval.summaries.find(s => s.employee_no === 'ST 240101').days.find(d => d.work_date === '2026-12-08');
+  const rhzDec09 = ketEval.summaries.find(s => s.employee_no === 'ST 240101').days.find(d => d.work_date === '2026-12-09');
+  const mtrDec08 = ketEval.summaries.find(s => s.employee_no === 'ST 180101').days.find(d => d.work_date === '2026-12-08');
+  assert.equal(rhzDec08.code, 'H', 'Reholz with Ket=Ontime must resolve to H even with late/early timestamps');
+  assert.deepEqual(rhzDec08.ruleFlags, [], 'Reholz with Ket=Ontime must not carry T or PA flags');
+  assert.equal(rhzDec08.getsMealAllowance, true);
+  assert.equal(rhzDec09.code, 'T', 'Reholz with Ket=Late at 09:10 must still evaluate as T');
+  assert.equal(mtrDec08.code, 'T', 'Mitra must not be exempted by Reholz Ket=Ontime logic');
+
+  const mealKet = processStaffMealAllowanceReport({
+    anchorDateIso: '2026-12-08',
+    employees: [empReholzRd, empMitraRd],
+    rawEvents: ketEvents,
+    settings: DEFAULT_OPS_SETTINGS
+  });
+  const mealRhz08 = mealKet.rows.find(r => r.employee_no === 'ST 240101').days.find(d => d.work_date === '2026-12-08');
+  const mealMtr08 = mealKet.rows.find(r => r.employee_no === 'ST 180101').days.find(d => d.work_date === '2026-12-08');
+  assert.equal(mealRhz08.eligible, true, 'Reholz Ket=Ontime must not lose Uang Makan for Early Leave');
+  assert.equal(mealMtr08.eligible, false, 'Mitra early leave still forfeits Uang Makan');
+
+  // 3. Re-evaluating payload ket/rawCode on overlapping upload without creating duplicates & honoring existingByFp
+  const overlapBatch = buildAttendanceBatchResult({
+    filename: 'sync_updated_ket.xlsx',
+    sourceType: 'laporan_absensi_sync',
+    rawPunches: [
+      { employee_no: 'ST 240101', employee_name: 'STAFF REHOLZ RD', work_date: '2026-12-09', check_in: '09:10:00', check_out: '17:00:00', raw_code: 'DL1', source_status: 'H', raw_payload: { rawCode: 'DL1', ket: 'Ontime' } }
+    ],
+    existingEvents: [
+      { id: 'ev-r1', employee_no: 'ST 240101', employee_name: 'STAFF REHOLZ RD', work_date: '2026-12-09', check_in: '09:10:00', check_out: '17:00:00', raw_code: 'H', source_status: 'H', source_type: 'laporan_absensi_sync', fingerprint: 'old-fp', raw_payload: { rawCode: 'H', ket: 'Late' } }
+    ],
+    existingReviews: [],
+    employees: [empReholzRd],
+    settings: DEFAULT_OPS_SETTINGS
+  });
+  assert.equal(overlapBatch.accepted.length, 0);
+  assert.equal(overlapBatch.continuedCount, 1, 'Changed ket/rawCode in overlapping upload must update existing event rather than skipping as duplicate');
+  assert.equal(overlapBatch.updated[0].id, 'ev-r1');
+  assert.equal(overlapBatch.updated[0].raw_payload.ket, 'Ontime');
+
+  // 4. 24-hour time formatting & normalization helpers
+  assert.equal(normalizeTime24Hm('07:35'), '07:35');
+  assert.equal(normalizeTime24Hm('1730'), '17:30');
+  assert.equal(normalizeTime24Hm('8.05'), '08:05');
+  assert.equal(normalizeTime24Hm('23:59'), '23:59');
+  assert.equal(normalizeTime24Hm('24:00'), '');
+  assert.equal(normalizeTime24Hm('12:75'), '');
+  assert.equal(formatTime24Typing('0830'), '08:30');
+  assert.equal(formatTime24Typing('17:4'), '17:4');
+
+  // 5. Staff Attendance UI & Upload Spinner / RPC contracts in ops-views.js & workspace.css
+  const opsViewsJs = fs.readFileSync('assets/js/ops-views.js', 'utf8');
+  const workspaceCss = fs.readFileSync('assets/css/workspace.css', 'utf8');
+  assert.ok(!opsViewsJs.includes('id="ops-staff-period"'), 'Periode month selector must be removed from Staff Attendance Management');
+  assert.ok(!opsViewsJs.includes('id="ops-staff-period-prev"'), 'Periode < Prev button must be removed');
+  assert.ok(!opsViewsJs.includes('id="ops-staff-period-next"'), 'Periode Next > button must be removed');
+  assert.ok(!opsViewsJs.includes('value="AUTO_FLAG"'), 'Separate AUTO_FLAG filter option must be unified into PENDING');
+  assert.ok(opsViewsJs.includes('Perlu Penyesuaian HR &amp; T / PA'));
+  assert.ok(opsViewsJs.includes('setUploadButtonBusy'));
+  assert.ok(opsViewsJs.includes('ops-btn-spinner'));
+  assert.ok(opsViewsJs.includes('get_attendance_events_for_dates'));
+  assert.ok(opsViewsJs.includes('upsert_attendance_batch_rpc'));
+  assert.ok(opsViewsJs.includes('recomputeStaffRangeData'));
+  assert.ok(opsViewsJs.includes('applyDateRangeInPlace'));
+  assert.ok(opsViewsJs.includes('<table data-no-filter="true">'));
+  assert.ok(!opsViewsJs.match(/type="time"[^>]*ops-rev-(in|out)/), 'Punch inputs must use strict 24h HH:mm text inputs rather than locale <input type="time">');
+  assert.ok(workspaceCss.includes('@keyframes opsBtnSpin'));
+  assert.ok(workspaceCss.includes('.ops-rev-time-pair .input.is-invalid-time'));
 });

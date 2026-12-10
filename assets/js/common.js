@@ -22,6 +22,41 @@ export function formatDmyDash(value = '', fallback = '-') {
   }
   return raw;
 }
+export function normalizeTime24Hm(raw = '') {
+  const s = String(raw ?? '').trim();
+  if (!s) return '';
+  let hh = -1;
+  let mm = -1;
+  const colonMatch = s.match(/^(\d{1,2})\s*[:.]\s*(\d{1,2})(?::\d{1,2})?$/);
+  if (colonMatch) {
+    hh = Number(colonMatch[1]);
+    mm = Number(colonMatch[2]);
+  } else {
+    const digits = s.replace(/\D/g, '');
+    if (digits.length === 4) {
+      hh = Number(digits.slice(0, 2));
+      mm = Number(digits.slice(2, 4));
+    } else if (digits.length === 3) {
+      hh = Number(digits.slice(0, 1));
+      mm = Number(digits.slice(1, 3));
+    }
+  }
+  if (!Number.isInteger(hh) || !Number.isInteger(mm) || hh < 0 || hh > 23 || mm < 0 || mm > 59) {
+    return '';
+  }
+  return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+}
+export function formatTime24Typing(raw = '') {
+  const cleaned = String(raw ?? '').replace(/[^\d:]/g, '');
+  if (!cleaned) return '';
+  if (cleaned.includes(':')) {
+    const [hPart = '', ...rest] = cleaned.split(':');
+    const mPart = rest.join('').slice(0, 2);
+    return `${hPart.slice(0, 2)}:${mPart}`;
+  }
+  if (cleaned.length <= 2) return cleaned;
+  return `${cleaned.slice(0, 2)}:${cleaned.slice(2, 4)}`;
+}
 export const idDate = value => formatDmyDash(value, '—');
 export const ageFrom = value => {
   if (!value) return '';
@@ -1056,6 +1091,7 @@ export function refreshTableColumnFilters(table) {
     }
   }
   syncTableHeaderFilterBadges(table);
+  table.dataset.filtersInitialized = '1';
   const state = tableFilterStateMap.get(table);
   if (state?.filters?.size) applyActiveTableFilters(table);
   return true;
@@ -1313,10 +1349,10 @@ export function initExcelTableFilters(root = typeof document !== 'undefined' ? d
 
     const invalidateRowFromControlEvent = event => {
       const target = event.target;
-      if (!target || target.closest?.('.th-filter-popover')) return;
+      if (!target || target.closest?.('.th-filter-popover') || target.closest?.('[data-no-filter="true"]')) return;
       const tr = target.closest?.('#admin-shell tbody tr, .modal-backdrop tbody tr');
       if (!tr) return;
-      rowCellFilterCache.delete(tr);
+      if (rowCellFilterCache.has(tr)) rowCellFilterCache.delete(tr);
       const tbl = tr.closest('table');
       if (tbl && tableFilterStateMap.get(tbl)?.filters?.size) {
         applyActiveTableFilters(tbl);
@@ -1325,7 +1361,8 @@ export function initExcelTableFilters(root = typeof document !== 'undefined' ? d
     document.addEventListener('change', invalidateRowFromControlEvent, true);
     document.addEventListener('input', invalidateRowFromControlEvent, true);
 
-    const dirtyTables = new Set();
+    const dirtyTheadTables = new Set();
+    const dirtyTbodyTables = new Set();
     let scanQueued = false;
     let fullRescanQueued = false;
 
@@ -1333,22 +1370,29 @@ export function initExcelTableFilters(root = typeof document !== 'undefined' ? d
       scanQueued = false;
       if (fullRescanQueued) {
         fullRescanQueued = false;
-        dirtyTables.clear();
+        dirtyTheadTables.clear();
+        dirtyTbodyTables.clear();
         scanTables();
         return;
       }
-      const list = [...dirtyTables];
-      dirtyTables.clear();
-      for (let i = 0; i < list.length; i++) {
-        const tbl = list[i];
+      const theadList = [...dirtyTheadTables];
+      const tbodyList = [...dirtyTbodyTables];
+      dirtyTheadTables.clear();
+      dirtyTbodyTables.clear();
+      for (let i = 0; i < theadList.length; i++) {
+        const tbl = theadList[i];
         if (!tbl.isConnected) continue;
-        const body = tbl.tBodies?.[0];
-        if (body) {
-          for (let r = 0; r < body.rows.length; r++) {
-            rowCellFilterCache.delete(body.rows[r]);
-          }
-        }
         refreshTableColumnFilters(tbl);
+        dirtyTbodyTables.delete(tbl);
+      }
+      for (let i = 0; i < tbodyList.length; i++) {
+        const tbl = tbodyList[i];
+        if (!tbl.isConnected || !isEligibleDataTable(tbl)) continue;
+        if (tbl.dataset.filtersInitialized !== '1') {
+          refreshTableColumnFilters(tbl);
+        } else if (tableFilterStateMap.get(tbl)?.filters?.size) {
+          applyActiveTableFilters(tbl);
+        }
       }
     };
 
@@ -1375,9 +1419,19 @@ export function initExcelTableFilters(root = typeof document !== 'undefined' ? d
         }
         const tbl = targetEl.closest?.('table');
         if (tbl) {
-          if (targetEl.closest('thead') || targetEl.tagName === 'TBODY') {
-            dirtyTables.add(tbl);
+          if (!isEligibleDataTable(tbl)) continue;
+          if (targetEl.closest('thead')) {
+            dirtyTheadTables.add(tbl);
             scheduleFlush();
+          } else if (targetEl.tagName === 'TBODY') {
+            for (let n = 0; n < m.addedNodes.length; n++) {
+              const node = m.addedNodes[n];
+              if (node?.nodeType === 1 && node.tagName === 'TR') rowCellFilterCache.delete(node);
+            }
+            if (tbl.dataset.filtersInitialized !== '1' || tableFilterStateMap.get(tbl)?.filters?.size) {
+              dirtyTbodyTables.add(tbl);
+              scheduleFlush();
+            }
           }
         } else {
           for (let n = 0; n < m.addedNodes.length; n++) {

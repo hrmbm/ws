@@ -3912,16 +3912,23 @@ table th[data-no-sort="true"]::after {
 
 .ops-rev-time-pair .input.ops-rev-in,
 .ops-rev-time-pair .input.ops-rev-out {
-  width: 96px;
-  min-width: 92px;
-  padding: 5px 7px;
+  width: 68px;
+  min-width: 64px;
+  padding: 5px 6px;
   font-size: 12px;
+  text-align: center;
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
   font-variant-numeric: tabular-nums;
 }
 
 .ops-rev-time-pair .input.is-missing {
   border-color: #d97706;
   background-color: #fffbeb;
+}
+
+.ops-rev-time-pair .input.is-invalid-time {
+  border-color: #dc2626;
+  background-color: #fef2f2;
 }
 
 .ops-rev-time-sep {
@@ -3933,6 +3940,27 @@ table th[data-no-sort="true"]::after {
   background: #059669 !important;
   border-color: #059669 !important;
   color: #ffffff !important;
+}
+
+.btn.is-loading {
+  opacity: 0.9;
+  cursor: wait;
+}
+
+.ops-btn-spinner {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  vertical-align: -2px;
+  margin-right: 7px;
+  animation: opsBtnSpin 0.65s linear infinite;
+}
+
+@keyframes opsBtnSpin {
+  to { transform: rotate(360deg); }
 }
 
 #ops-staff-tbody tr.is-dirty-row > td {

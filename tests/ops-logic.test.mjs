@@ -58,7 +58,10 @@ import {
   parseHolidayImportRows,
   resolveDefaultStaffFocusDate,
   countPendingStaffForSelectedDate,
-  groupMealReportByDepartment
+  groupMealReportByDepartment,
+  isEmployeeExcludedFromAttendance,
+  isEmployeeExcludedFromMeal,
+  buildDefaultReholzSurabayaMealExceptions
 } from '../assets/js/attendance-logic.js';
 import { buildDeptPdfSheetHtml, buildSummaryPdfSheetHtml, buildStaffMealDeptPrintBlockHtml, buildStaffMealGlobalPrintSheetHtml } from '../assets/js/driver-reports.js';
 import {
@@ -233,10 +236,13 @@ test('Attendance deduplication, late cutoff 07:30:59, Driver exemption, and conf
     filename: 'batch1.xls',
     sourceType: 'mitra_transaksi',
     rawPunches: [
-      { employee_no: 'ST 130117', work_date: '2026-11-02', punch_time: '07:30:59', raw_code: 'IN' },
-      { employee_no: 'ST 130117', work_date: '2026-11-03', punch_time: '07:31:00', raw_code: 'IN' },
-      { employee_no: 'KT 190403', work_date: '2026-11-03', punch_time: '08:15:00', raw_code: 'IN' },
-      { employee_no: 'UNKNOWN-99', work_date: '2026-11-03', punch_time: '07:20:00', raw_code: 'IN' }
+      { employee_no: 'ST 130117', work_date: '2026-11-02', punch_time: '07:30:59', raw_code: 'IN', direction: 'IN' },
+      { employee_no: 'ST 130117', work_date: '2026-11-02', punch_time: '17:00:00', raw_code: 'OUT', direction: 'OUT' },
+      { employee_no: 'ST 130117', work_date: '2026-11-03', punch_time: '07:31:00', raw_code: 'IN', direction: 'IN' },
+      { employee_no: 'ST 130117', work_date: '2026-11-03', punch_time: '17:00:00', raw_code: 'OUT', direction: 'OUT' },
+      { employee_no: 'KT 190403', work_date: '2026-11-03', punch_time: '08:15:00', raw_code: 'IN', direction: 'IN' },
+      { employee_no: 'KT 190403', work_date: '2026-11-03', punch_time: '17:00:00', raw_code: 'OUT', direction: 'OUT' },
+      { employee_no: 'UNKNOWN-99', work_date: '2026-11-03', punch_time: '07:20:00', raw_code: 'IN', direction: 'IN' }
     ],
     existingEvents: [],
     employees: emp
@@ -244,20 +250,24 @@ test('Attendance deduplication, late cutoff 07:30:59, Driver exemption, and conf
   assert.equal(firstBatch.accepted.length, 4);
   assert.equal(firstBatch.exceptions.length, 1);
 
-  // Re-upload same punches must yield 0 accepted + 4 duplicates
+  // Re-upload same punches must yield 0 accepted, 0 updated + 4 duplicates
   const dupBatch = buildAttendanceBatchResult({
     filename: 'batch1-retry.xls',
     sourceType: 'mitra_transaksi',
     rawPunches: [
-      { employee_no: 'ST 130117', work_date: '2026-11-02', punch_time: '07:30:59', raw_code: 'IN' },
-      { employee_no: 'ST 130117', work_date: '2026-11-03', punch_time: '07:31:00', raw_code: 'IN' },
-      { employee_no: 'KT 190403', work_date: '2026-11-03', punch_time: '08:15:00', raw_code: 'IN' },
-      { employee_no: 'UNKNOWN-99', work_date: '2026-11-03', punch_time: '07:20:00', raw_code: 'IN' }
+      { employee_no: 'ST 130117', work_date: '2026-11-02', punch_time: '07:30:59', raw_code: 'IN', direction: 'IN' },
+      { employee_no: 'ST 130117', work_date: '2026-11-02', punch_time: '17:00:00', raw_code: 'OUT', direction: 'OUT' },
+      { employee_no: 'ST 130117', work_date: '2026-11-03', punch_time: '07:31:00', raw_code: 'IN', direction: 'IN' },
+      { employee_no: 'ST 130117', work_date: '2026-11-03', punch_time: '17:00:00', raw_code: 'OUT', direction: 'OUT' },
+      { employee_no: 'KT 190403', work_date: '2026-11-03', punch_time: '08:15:00', raw_code: 'IN', direction: 'IN' },
+      { employee_no: 'KT 190403', work_date: '2026-11-03', punch_time: '17:00:00', raw_code: 'OUT', direction: 'OUT' },
+      { employee_no: 'UNKNOWN-99', work_date: '2026-11-03', punch_time: '07:20:00', raw_code: 'IN', direction: 'IN' }
     ],
     existingEvents: firstBatch.accepted,
     employees: emp
   });
   assert.equal(dupBatch.accepted.length, 0);
+  assert.equal(dupBatch.continuedCount, 0);
   assert.equal(dupBatch.duplicateCount, 4);
 
   const win = getStaffPayrollPeriodWindow('2026-11');
@@ -2236,7 +2246,7 @@ test('Extreme performance optimization: lazy bundles, non-blocking Dashboard, st
   }
 
   // 2. Dashboard uses cached summary fallback + async hydration and lazy-loads lower module cards
-  assert.ok(adminJs.includes('hrga_ops_dash_summary_v1'));
+  assert.ok(adminJs.includes('hrga_ops_dash_summary_v2'));
   assert.ok(adminJs.includes('loading="lazy"'));
 
   // 3. Login screen unauthenticated branch does not eagerly preload workspace modules
@@ -3360,7 +3370,332 @@ test('Phase 18.4: Exclude all Reholz Surabaya from Uang Makan & Ekstra Meal + bo
   assert.ok(commonJs.includes('document.body.appendChild(menu)'));
 });
 
+test('Phase 19: Fixed on-screen meal table sizing, incomplete-pair meal forfeit & HR queue, excluded employee hiding, and smart upload continuation with HR lock protection', () => {
+  // 1. Default setting requires checkout
+  assert.equal(DEFAULT_OPS_SETTINGS.attendance.mealRequireCheckout, true);
+  assert.equal(normalizeOpsSettings({}).attendance.mealRequireCheckout, true);
 
+  // 2. Consistent on-screen meal table sizing (not print PDF) & CSS contracts
+  const opsViewsJs = fs.readFileSync('assets/js/ops-views.js', 'utf8');
+  const workspaceCss = fs.readFileSync('assets/css/workspace.css', 'utf8');
+  const driverReportsJs = fs.readFileSync('assets/js/driver-reports.js', 'utf8');
+  assert.ok(opsViewsJs.includes('class="stf-meal-table"'));
+  assert.ok(opsViewsJs.includes('stf-meal-name-wrap'));
+  assert.ok(opsViewsJs.includes('stf-meal-day-cell'));
+  assert.ok(opsViewsJs.includes('<colgroup>'));
+  assert.ok(!opsViewsJs.includes('stf-meal-split-grid'));
+  assert.ok(!opsViewsJs.includes('stf-meal-table-compact'));
+  assert.ok(workspaceCss.includes('.stf-meal-table') && workspaceCss.includes('table-layout: fixed;'));
+  assert.ok(workspaceCss.includes('.stf-meal-name-text'));
+  assert.ok(workspaceCss.includes('.stf-meal-day-cell'));
+  assert.ok(driverReportsJs.includes('stf-print-table-ultra'), 'Print PDF layout preserved intact');
 
+  // 3. Incomplete clockin/clockout forfeits meal & routes unconfirmed rows to PERLU_PEMERIKSAAN_HR
+  const staffA = { id: 's-a', employee_no: 'ST 1001', full_name: 'BUDI STAFF', department: 'HR GA', home_base: 'PASURUAN', company_entity: 'MITRA', employment_status: 'TETAP' };
+  const staffB = { id: 's-b', employee_no: 'ST 1002', full_name: 'CITRA STAFF', department: 'HR GA', home_base: 'PASURUAN', company_entity: 'MITRA', employment_status: 'TETAP' };
+  const periodEval = processStaffAttendancePeriod({
+    periodKey: '2026-12',
+    employees: [staffA, staffB],
+    rawEvents: [
+      { employee_no: 'ST 1001', work_date: '2026-12-04', check_in: '07:20:00', check_out: '', source_type: 'laporan_absensi_sync', source_status: 'H' },
+      { employee_no: 'ST 1002', work_date: '2026-12-04', check_in: '', check_out: '19:30:00', source_type: 'laporan_absensi_sync', source_status: 'H' }
+    ],
+    settings: DEFAULT_OPS_SETTINGS
+  });
+  const dayNoOut = periodEval.summaries.find(s => s.employee_no === 'ST 1001').days.find(d => d.work_date === '2026-12-04');
+  const dayNoIn = periodEval.summaries.find(s => s.employee_no === 'ST 1002').days.find(d => d.work_date === '2026-12-04');
+  assert.equal(dayNoOut.code, 'PERLU_PEMERIKSAAN_HR');
+  assert.equal(dayNoOut.needs_review, true);
+  assert.ok(dayNoOut.ruleFlags.includes('Tanpa Clock Out'));
+  assert.equal(dayNoOut.getsMealAllowance, false);
+  assert.equal(dayNoOut.mealAmount, 0);
+  assert.equal(dayNoOut.ekstraMealAmount, 0);
+  assert.equal(dayNoIn.code, 'PERLU_PEMERIKSAAN_HR');
+  assert.ok(dayNoIn.ruleFlags.includes('Tanpa Clock In'));
+  assert.equal(dayNoIn.getsMealAllowance, false);
+  assert.equal(dayNoIn.mealAmount, 0);
+  assert.equal(dayNoIn.ekstraMealAmount, 0);
+  assert.equal(computeStaffDayOvertimeHours({ checkIn: '', checkOut: '20:00:00', isOffDay: false, isSaturday: false }), 0);
 
+  // Manual HR adjustment restores code & meal override even without checkout
+  const hrOverriddenMeal = resolveStaffDayMealEligibility({
+    employee: staffA,
+    workDate: '2026-12-04',
+    attCode: 'H',
+    checkIn: '07:20:00',
+    checkOut: '',
+    mealOverride: { employee_no: 'ST 1001', work_date: '2026-12-04', eligible: true, reason: 'Lupa tap pulang acc HR' },
+    settings: DEFAULT_OPS_SETTINGS
+  });
+  assert.equal(hrOverriddenMeal.eligible, true);
+  assert.equal(hrOverriddenMeal.amount, 10000);
 
+  // 4. Excluded employees helper checks + Settings UI checkbox wiring
+  const sikus = { employee_no: 'ST 140807', full_name: 'SIKUS', position: 'SOPIR', home_base: 'PASURUAN', company_entity: 'MITRA' };
+  const sbyReholz = { employee_no: 'ST 210202', full_name: 'NATHANIA DEVI KARUNIA', home_base: 'SURABAYA', company_entity: 'REHOLZ' };
+  const dirStaff = { employee_no: 'ST 250001', full_name: 'DIRECTOR X', position: 'DIREKTUR', home_base: 'PASURUAN', company_entity: 'MITRA' };
+  const settingsWithExc = normalizeOpsSettings({
+    attendance: {
+      mealExceptions: [
+        { employee_no: 'ST 250001', full_name: 'DIRECTOR X', mode: 'none', includeEkstraMeal: false, excludeAttendance: true, reason: 'Dikecualikan absen & makan' },
+        { employee_no: 'ST 1001', full_name: 'BUDI STAFF', mode: 'none', includeEkstraMeal: false, excludeAttendance: false, reason: 'Hanya dikecualikan makan' }
+      ]
+    }
+  });
+  assert.equal(isEmployeeExcludedFromAttendance(sikus, settingsWithExc), true);
+  assert.equal(isEmployeeExcludedFromMeal(sikus, settingsWithExc), true);
+  assert.equal(isEmployeeExcludedFromAttendance(dirStaff, settingsWithExc), true);
+  assert.equal(isEmployeeExcludedFromMeal(dirStaff, settingsWithExc), true);
+  assert.equal(isEmployeeExcludedFromAttendance(staffA, settingsWithExc), false);
+  assert.equal(isEmployeeExcludedFromMeal(staffA, settingsWithExc), true);
+  assert.equal(isEmployeeExcludedFromAttendance(sbyReholz, settingsWithExc), false);
+  assert.equal(isEmployeeExcludedFromMeal(sbyReholz, settingsWithExc), true);
+  assert.ok(opsViewsJs.includes('meal-exc-att'));
+  assert.ok(opsViewsJs.includes('isEmployeeExcludedFromAttendance'));
+  assert.ok(opsViewsJs.includes('isEmployeeExcludedFromMeal'));
+
+  // 5. Smart Upload Continuation + Duplicate Filtering + HR Lock Protection
+  const employeesAll = [staffA, staffB];
+  const upload1 = buildAttendanceBatchResult({
+    filename: 'morning_sync.xlsx',
+    sourceType: 'laporan_absensi_sync',
+    rawPunches: [
+      { employee_no: 'ST 1001', employee_name: 'BUDI STAFF', work_date: '2026-12-07', check_in: '07:22:00', check_out: '', raw_code: 'H', source_status: 'H' },
+      { employee_no: 'ST 1002', employee_name: 'CITRA STAFF', work_date: '2026-12-07', check_in: '07:25:00', check_out: '17:05:00', raw_code: 'H', source_status: 'H' }
+    ],
+    existingEvents: [],
+    existingReviews: [],
+    employees: employeesAll,
+    settings: DEFAULT_OPS_SETTINGS
+  });
+  assert.equal(upload1.accepted.length, 2);
+  assert.equal(upload1.continuedCount, 0);
+
+  // Upload 2 arrives later: ST 1001 now has check_out, ST 1002 is identical duplicate
+  const upload2 = buildAttendanceBatchResult({
+    filename: 'evening_sync.xlsx',
+    sourceType: 'laporan_absensi_sync',
+    rawPunches: [
+      { employee_no: 'ST 1001', employee_name: 'BUDI STAFF', work_date: '2026-12-07', check_in: '07:22:00', check_out: '19:30:00', raw_code: 'H', source_status: 'H' },
+      { employee_no: 'ST 1002', employee_name: 'CITRA STAFF', work_date: '2026-12-07', check_in: '07:25:00', check_out: '17:05:00', raw_code: 'H', source_status: 'H' }
+    ],
+    existingEvents: upload1.accepted,
+    existingReviews: [],
+    employees: employeesAll,
+    settings: DEFAULT_OPS_SETTINGS
+  });
+  assert.equal(upload2.accepted.length, 0);
+  assert.equal(upload2.continuedCount, 1);
+  assert.equal(upload2.duplicateCount, 1);
+  assert.equal(upload2.updated[0].id, upload1.accepted.find(e => e.employee_no === 'ST 1001').id);
+  assert.equal(upload2.updated[0].check_in, '07:22:00');
+  assert.equal(upload2.updated[0].check_out, '19:30:00');
+  assert.notEqual(upload2.updated[0].fingerprint, upload1.accepted.find(e => e.employee_no === 'ST 1001').fingerprint);
+
+  // Merge updated event into DB pool; Upload 3 re-sends older incomplete ST 1001 -> must NOT downgrade & counts as duplicate
+  const poolAfterUpload2 = upload1.accepted.map(ev => upload2.updated.find(u => u.id === ev.id) || ev);
+  const upload3 = buildAttendanceBatchResult({
+    filename: 'stale_morning_retry.xlsx',
+    sourceType: 'laporan_absensi_sync',
+    rawPunches: [
+      { employee_no: 'ST 1001', employee_name: 'BUDI STAFF', work_date: '2026-12-07', check_in: '07:22:00', check_out: '', raw_code: 'H', source_status: 'H' }
+    ],
+    existingEvents: poolAfterUpload2,
+    existingReviews: [],
+    employees: employeesAll,
+    settings: DEFAULT_OPS_SETTINGS
+  });
+  assert.equal(upload3.accepted.length, 0);
+  assert.equal(upload3.continuedCount, 0);
+  assert.equal(upload3.duplicateCount, 1);
+
+  // Upload 4 tries to alter a date confirmed manually by HR -> strictly blocked in hrLockedSkipped
+  const upload4 = buildAttendanceBatchResult({
+    filename: 'override_attempt.xlsx',
+    sourceType: 'laporan_absensi_sync',
+    rawPunches: [
+      { employee_no: 'ST 1001', employee_name: 'BUDI STAFF', work_date: '2026-12-07', check_in: '08:00:00', check_out: '17:00:00', raw_code: 'H', source_status: 'H' }
+    ],
+    existingEvents: poolAfterUpload2,
+    existingReviews: [{ employee_no: 'ST 1001', work_date: '2026-12-07', final_code: 'I', is_confirmed: true }],
+    employees: employeesAll,
+    settings: DEFAULT_OPS_SETTINGS
+  });
+  assert.equal(upload4.accepted.length, 0);
+  assert.equal(upload4.continuedCount, 0);
+  assert.equal(upload4.hrLockedSkippedCount, 1);
+  assert.equal(upload4.hrLockedSkipped[0].employee_no, 'ST 1001');
+});
+
+test('Phase 20: Reholz vs Mitra meal dept separation & titles, Staff Attendance date range + punch editing, and visible managed Reholz Surabaya exceptions', () => {
+  // 1. groupMealReportByDepartment separates MITRA vs REHOLZ even for identical department names,
+  // sorts Mitra alphabetically first and Reholz together at the end, and formats titles cleanly.
+  const employeesMixed = [
+    { id: 'r-rd', employee_no: 'ST 000001', full_name: 'BRYAN REHOLZ RD', department: 'R & D', home_base: 'PASURUAN', company_entity: 'REHOLZ', employment_status: 'TETAP' },
+    { id: 'r-ci', employee_no: 'ST 250101', full_name: 'AGUS REHOLZ CI', department: 'CONSTRUCTION INSTALATION', home_base: 'PASURUAN', company_entity: 'REHOLZ', employment_status: 'TETAP' },
+    { id: 'm-rd', employee_no: 'ST 180101', full_name: 'ANDI MITRA RD', department: 'R & D', home_base: 'PASURUAN', company_entity: 'MITRA', employment_status: 'TETAP' },
+    { id: 'm-pur', employee_no: 'ST 170101', full_name: 'DEWI MITRA PURCHASING', department: 'PURCHASING', home_base: 'PASURUAN', company_entity: 'MITRA', employment_status: 'TETAP' }
+  ];
+  const rawMixed = [
+    { employee_no: 'ST 000001', work_date: '2026-12-04', check_in: '07:20:00', check_out: '17:00:00' },
+    { employee_no: 'ST 250101', work_date: '2026-12-04', check_in: '07:20:00', check_out: '17:00:00' },
+    { employee_no: 'ST 180101', work_date: '2026-12-04', check_in: '07:20:00', check_out: '17:00:00' },
+    { employee_no: 'ST 170101', work_date: '2026-12-04', check_in: '07:20:00', check_out: '17:00:00' }
+  ];
+  const mealRepMixed = processStaffMealAllowanceReport({
+    anchorDateIso: '2026-12-04',
+    employees: employeesMixed,
+    rawEvents: rawMixed,
+    settings: DEFAULT_OPS_SETTINGS
+  });
+  const groupedMixed = groupMealReportByDepartment(mealRepMixed);
+  const depts = groupedMixed.departments || [];
+  assert.deepEqual(
+    depts.map(g => g.department),
+    [
+      'PURCHASING',
+      'R & D',
+      'CONSTRUCTION INSTALATION - PT Radin Mitra Lestari',
+      'R & D - PT Radin Mitra Lestari'
+    ]
+  );
+  assert.deepEqual(depts.map(g => g.isReholz), [false, false, true, true]);
+  assert.equal(depts[0].rows[0].employee_no, 'ST 170101');
+  assert.equal(depts[1].rows[0].employee_no, 'ST 180101');
+  assert.equal(depts[2].rows[0].employee_no, 'ST 250101');
+  assert.equal(depts[3].rows[0].employee_no, 'ST 000001');
+
+  const opsViewsJs = fs.readFileSync('assets/js/ops-views.js', 'utf8');
+  assert.ok(opsViewsJs.includes('<h3>${esc(dept.department)}</h3>'), 'On-screen department header must omit DEPARTEMEN: prefix');
+  assert.ok(!opsViewsJs.includes('<h3>DEPARTEMEN: ${esc(dept.department)}</h3>'));
+
+  // 2. Staff Attendance Management: date range default today..today + editable .ops-rev-in/.ops-rev-out
+  // + review.check_in_time / review.check_out_time restoring attendance & meal/OT calculation
+  assert.ok(opsViewsJs.includes('id="ops-staff-date-from"'));
+  assert.ok(opsViewsJs.includes('id="ops-staff-date-to"'));
+  assert.ok(opsViewsJs.includes('ops-rev-in'));
+  assert.ok(opsViewsJs.includes('ops-rev-out'));
+  const workspaceCss = fs.readFileSync('assets/css/workspace.css', 'utf8');
+  assert.ok(workspaceCss.includes('.ops-rev-time-pair'));
+  assert.ok(workspaceCss.includes('.ops-rev-time-pair .input.is-missing'));
+
+  const incompleteEmp = { id: 'emp-inc', employee_no: 'ST 3001', full_name: 'EKO STAFF', department: 'FINANCE', home_base: 'PASURUAN', company_entity: 'MITRA', employment_status: 'TETAP' };
+  const punchReviews = [{
+    employee_no: 'ST 3001',
+    work_date: '2026-12-04',
+    final_code: 'H',
+    check_in_time: '07:20:00',
+    check_out_time: '19:30:00',
+    is_confirmed: true,
+    reason: 'Tap pulang manual HR'
+  }];
+  const periodWithPunchFix = processStaffAttendancePeriod({
+    periodKey: '2026-12',
+    employees: [incompleteEmp],
+    rawEvents: [{ employee_no: 'ST 3001', work_date: '2026-12-04', check_in: '07:20:00', check_out: '', source_type: 'laporan_absensi_sync', source_status: 'H' }],
+    existingReviews: punchReviews,
+    settings: DEFAULT_OPS_SETTINGS
+  });
+  const fixedDay = periodWithPunchFix.summaries[0].days.find(d => d.work_date === '2026-12-04');
+  assert.equal(fixedDay.code, 'H');
+  assert.equal(fixedDay.check_in, '07:20:00');
+  assert.equal(fixedDay.check_out, '19:30:00');
+  assert.equal(fixedDay.mealAmount, 10000);
+  assert.equal(fixedDay.ekstraMealAmount, 6000);
+
+  const mealWithPunchFix = processStaffMealAllowanceReport({
+    anchorDateIso: '2026-12-04',
+    employees: [incompleteEmp],
+    rawEvents: [{ employee_no: 'ST 3001', work_date: '2026-12-04', check_in: '07:20:00', check_out: '', source_type: 'laporan_absensi_sync', source_status: 'H' }],
+    existingReviews: punchReviews,
+    settings: DEFAULT_OPS_SETTINGS
+  });
+  const mealDay = mealWithPunchFix.rows[0].days.find(d => d.work_date === '2026-12-04');
+  assert.equal(mealDay.eligible, true);
+  assert.equal(mealDay.amount, 10000);
+  assert.equal(mealDay.ekstraMealAmount, 6000);
+  assert.equal(mealDay.check_out, '19:30:00');
+
+  // 3. Reholz Surabaya visible managed mealExceptions list allows deleting/editing individuals cleanly
+  const sby1 = { id: 'rs-1', employee_no: 'ST 210202', full_name: 'NATHANIA DEVI KARUNIA', department: 'MARKETING & OPERATION', home_base: 'SURABAYA', company_entity: 'REHOLZ' };
+  const sby2 = { id: 'rs-2', employee_no: 'ST 240504', full_name: 'OMRI GUINNESS SIMANJUNTAK', department: 'MARKETING & OPERATION', home_base: 'SURABAYA', company_entity: 'REHOLZ' };
+  const builtList = buildDefaultReholzSurabayaMealExceptions([sby1, sby2, incompleteEmp]);
+  assert.equal(builtList.length, 2);
+  assert.equal(builtList[0].employee_no, 'ST 210202');
+  assert.equal(builtList[1].employee_no, 'ST 240504');
+
+  // When HR manages list and deletes sby1 while keeping sby2:
+  const managedSettings = normalizeOpsSettings({
+    attendance: {
+      exemptReholzSurabayaFromMeal: true,
+      mealExceptionsManaged: true,
+      mealExceptions: [builtList[1]]
+    }
+  });
+  assert.equal(managedSettings.attendance.mealExceptionsManaged, true);
+  assert.equal(resolveEmployeeMealException(sby1, managedSettings), null, 'Deleted Reholz Surabaya staff must be allowed when managed list removes them');
+  assert.equal(resolveEmployeeMealException(sby2, managedSettings)?.mode, 'none', 'Remaining Reholz Surabaya staff stays excluded');
+});
+
+test('Phase 21: Attendance batch check constraint + pure column auto-detect, aligned Dashboard counts, and Staff Attendance bulk save', () => {
+  // 1. SQL migration v16 allows laporan_absensi_sync and aligns get_workspace_dashboard_bundle RPC
+  const v16Sql = fs.readFileSync('database/migrations/20261212_hrga_v16_fixes.sql', 'utf8');
+  assert.ok(v16Sql.includes('attendance_upload_batches_source_type_check'));
+  assert.ok(v16Sql.includes("'laporan_absensi_sync'"));
+  assert.ok(v16Sql.includes('FUNCTION public.get_workspace_dashboard_bundle'));
+  assert.ok(v16Sql.includes('recruitmentAttentionCount'));
+  assert.ok(v16Sql.includes('SIKUS'));
+
+  // 2. Pure column-based auto-detect: ignores filename/sheet name, scans header rows past row 15, returns aoa, rejects unknown layouts
+  const syncAoaDeep = [
+    ...Array.from({ length: 19 }, (_, idx) => [`Metadata row ${idx + 1}`]),
+    ['NIK Karyawan', 'Nama Karyawan', 'Tanggal', 'Jam Masuk', 'Jam Pulang', 'Kode'],
+    ['ST 230505', 'SIROJUDDIN', '09-12-2026', '07:45', '17:05', 'H']
+  ];
+  const detectedDeep = detectAttendanceWorkbookSource([{ name: 'Sheet1_Sembarang', aoa: syncAoaDeep }]);
+  assert.equal(detectedDeep?.sourceType, 'laporan_absensi_sync');
+  assert.equal(detectedDeep?.headerRowIndex, 19);
+  assert.ok(Array.isArray(detectedDeep?.aoa));
+  const parsedDeep = parseAttendanceRowsBySource(detectedDeep.sourceType, detectedDeep.aoa);
+  assert.equal(parsedDeep.length, 1);
+  assert.equal(parsedDeep[0].employee_no, 'ST 230505');
+  assert.equal(parsedDeep[0].check_in, '07:45:00');
+  assert.equal(parsedDeep[0].check_out, '17:05:00');
+
+  // Unrecognized columns must return null instead of silent fallback
+  const unknownAoa = [
+    ['Kolom A', 'Kolom B', 'Kolom C'],
+    ['Foo', 'Bar', 'Baz']
+  ];
+  assert.equal(detectAttendanceWorkbookSource([{ name: 'Laporan Absensi', aoa: unknownAoa }]), null);
+
+  const opsViewsJs = fs.readFileSync('assets/js/ops-views.js', 'utf8');
+  assert.ok(opsViewsJs.includes('Auto-Detect Kolom File'));
+  assert.ok(!opsViewsJs.includes("sourceType = detected?.sourceType || 'mitra_transaksi'"), 'Must never silently fall back to mitra_transaksi when columns are unrecognized');
+
+  // 3. Dashboard consistency contracts across admin.js + ops-views.js + Dec 6–10 cutoff boundary ('2027-01')
+  const adminJs = fs.readFileSync('assets/js/admin.js', 'utf8');
+  assert.ok(adminJs.includes('bundle.recruitmentAttentionCount'));
+  assert.ok(adminJs.includes('SIKUS'));
+  assert.ok(opsViewsJs.includes('getStaffPayrollPeriodKeyForDate(staffFocusDate, state.settings)'));
+  assert.ok(opsViewsJs.includes("String(d?.status || 'draft').trim().toLowerCase() !== 'posted'"));
+
+  assert.equal(getStaffPayrollPeriodKeyForDate('2026-12-09', DEFAULT_OPS_SETTINGS), '2027-01');
+  assert.equal(getStaffPayrollPeriodKeyForDate('2026-12-10', DEFAULT_OPS_SETTINGS), '2027-01');
+  const cutoffStaff = { id: 'e-dec', employee_no: 'ST 9101', full_name: 'STAFF DESEMBER', department: 'HR GA', home_base: 'PASURUAN', company_entity: 'MITRA', employment_status: 'TETAP' };
+  const cutoffPeriodEval = processStaffAttendancePeriod({
+    periodKey: getStaffPayrollPeriodKeyForDate('2026-12-10', DEFAULT_OPS_SETTINGS),
+    employees: [cutoffStaff],
+    rawEvents: [],
+    settings: DEFAULT_OPS_SETTINGS
+  });
+  assert.equal(countPendingStaffForSelectedDate({ summaries: cutoffPeriodEval.summaries, focusDate: '2026-12-10' }), 1);
+
+  // 4. Staff Attendance Management bulk save UI/CSS/state contracts
+  assert.ok(opsViewsJs.includes('id="ops-staff-save-all"'));
+  assert.ok(!opsViewsJs.includes('ops-rev-confirm'), 'Per-row Simpan button class must be removed in favor of bulk save');
+  assert.ok(opsViewsJs.includes('pendingEditsByKey'));
+  assert.ok(opsViewsJs.includes('Simpan Penyesuaian'));
+  const workspaceCss = fs.readFileSync('assets/css/workspace.css', 'utf8');
+  assert.ok(workspaceCss.includes('#ops-staff-tbody tr.is-dirty-row > td'));
+});

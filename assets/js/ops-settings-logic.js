@@ -287,7 +287,7 @@ export const DEFAULT_OPS_SETTINGS = {
     saturdayMealAllowanceAmount: 7500, // Rp 7.500 jika Sabtu pulang >= 15:00
     holidayMealEnabled: false, // uang makan saat masuk di hari libur/off-day terjadwal
     holidayMealAmount: 10000,
-    mealRequireCheckout: false, // wajib memiliki tap pulang untuk mendapat uang makan
+    mealRequireCheckout: true, // wajib memiliki tap masuk & tap pulang lengkap untuk mendapat uang makan
     ekstraMealEnabled: true, // master aktif/nonaktif ekstra meal lembur
     ekstraMealMinHours: 2, // minimal jam lembur untuk blok ekstra meal ke-1
     ekstraMealFirst2hAmount: 6000, // 2 jam lembur pertama
@@ -297,6 +297,7 @@ export const DEFAULT_OPS_SETTINGS = {
     mealPeriodLengthDays: 7, // 7 hari -> Jumat s/d Kamis
     mealAutoOnManualHadir: false, // jika false, manual H tanpa jam masuk butuh override uang makan atau jam masuk <= batas
     mealExceptions: [], // pengecualian permanen per karyawan: tidak dapat (none) atau tarif nominal khusus (custom_amount)
+    mealExceptionsManaged: false, // true setelah daftar pengecualian dikelola/disimpan eksplisit dari tabel Settings
     exemptReholzSurabayaFromMeal: true, // kecualikan seluruh karyawan PT Radin Mitra Lestari (ReHolz) Surabaya dari uang makan
     exemptDriverLateFlag: true,
     workingDaysBasis: 26,
@@ -495,7 +496,9 @@ export function normalizeMealExceptions(raw = []) {
       weekdayAmount: Math.round(sanitizeNum(x.weekdayAmount, 0, 0, 1000000)),
       saturdayAmount: Math.round(sanitizeNum(x.saturdayAmount, 0, 0, 1000000)),
       includeEkstraMeal: Boolean(x.includeEkstraMeal),
-      reason: String(x.reason || '').trim()
+      excludeAttendance: Boolean(x.excludeAttendance ?? x.excludeFromAttendance),
+      reason: String(x.reason || '').trim(),
+      ...(x.autoRule ? { autoRule: String(x.autoRule).trim() } : {})
     }));
 }
 
@@ -606,7 +609,7 @@ export function normalizeOpsSettings(raw = {}) {
       saturdayMealAllowanceAmount: Math.round(sanitizeNum(att.saturdayMealAllowanceAmount, defAtt.saturdayMealAllowanceAmount, 0, 1000000)),
       holidayMealEnabled: Boolean(att.holidayMealEnabled),
       holidayMealAmount: Math.round(sanitizeNum(att.holidayMealAmount, defAtt.holidayMealAmount, 0, 1000000)),
-      mealRequireCheckout: Boolean(att.mealRequireCheckout),
+      mealRequireCheckout: att.mealRequireCheckout !== false,
       ekstraMealEnabled: att.ekstraMealEnabled !== false,
       ekstraMealMinHours: sanitizeNum(att.ekstraMealMinHours, defAtt.ekstraMealMinHours, 0.5, 12),
       ekstraMealFirst2hAmount: Math.round(sanitizeNum(att.ekstraMealFirst2hAmount, defAtt.ekstraMealFirst2hAmount, 0, 1000000)),
@@ -616,6 +619,7 @@ export function normalizeOpsSettings(raw = {}) {
       mealPeriodLengthDays: Math.round(sanitizeNum(att.mealPeriodLengthDays, defAtt.mealPeriodLengthDays, 1, 14)),
       mealAutoOnManualHadir: Boolean(att.mealAutoOnManualHadir),
       mealExceptions: normalizeMealExceptions(att.mealExceptions),
+      mealExceptionsManaged: Boolean(att.mealExceptionsManaged),
       exemptReholzSurabayaFromMeal: att.exemptReholzSurabayaFromMeal !== false,
       exemptDriverLateFlag: att.exemptDriverLateFlag !== false,
       workingDaysBasis: sanitizeNum(att.workingDaysBasis, defAtt.workingDaysBasis, 1, 31),

@@ -1981,7 +1981,8 @@ async function refreshData(force = false, options = {}) {
   }
 }
 
-const DASHBOARD_SUMMARY_CACHE_KEY = 'hrga_ops_dash_summary_v1';
+const DASHBOARD_SUMMARY_CACHE_KEY = 'hrga_ops_dash_summary_v2';
+try { localStorage.removeItem('hrga_ops_dash_summary_v1'); } catch {}
 
 function readCachedDashboardSummary() {
   try {
@@ -2103,15 +2104,21 @@ async function renderDashboard(opsCtx = null) {
       });
 
   const cachedOps = (useBundleOnly && bundle?.opsSummary) ? bundle.opsSummary : readCachedDashboardSummary();
+  const activeNonDriverStaffCount = employees.filter(e =>
+    !/SOPIR|DRIVER/i.test(String(e.position || '')) &&
+    !/SOPIR|DRIVER/i.test(String(e.department || '')) &&
+    !/ADMIN/i.test(String(e.employee_no || '')) &&
+    !/\bSIKUS\b/i.test(String(e.full_name || ''))
+  ).length;
+  const activeDriverCount = employees.filter(e =>
+    (/SOPIR|DRIVER/i.test(String(e.position || '')) || /SOPIR|DRIVER/i.test(String(e.department || ''))) &&
+    !/\bSIKUS\b/i.test(String(e.full_name || ''))
+  ).length;
   const baseOpsSummary = {
-    staffCount: useBundleOnly
-      ? Number(cachedOps?.staffCount || 0)
-      : employees.filter(e => !/SOPIR/i.test(String(e.position || '')) && !/ADMIN/i.test(String(e.employee_no || ''))).length,
+    staffCount: useBundleOnly ? Number(cachedOps?.staffCount || 0) : activeNonDriverStaffCount,
     staffPendingSelectedDate: Number(cachedOps?.staffPendingSelectedDate || 0),
     staffFocusDate: String(cachedOps?.staffFocusDate || ''),
-    driverCount: useBundleOnly
-      ? Number(cachedOps?.driverCount || 0)
-      : employees.filter(e => /SOPIR/i.test(String(e.position || '')) && !/SIKUS/i.test(String(e.full_name || ''))).length,
+    driverCount: useBundleOnly ? Number(cachedOps?.driverCount || 0) : activeDriverCount,
     driverAnomalyCount: Number(cachedOps?.driverAnomalyCount || 0),
     vehicleCount: Number(cachedOps?.vehicleCount || 0),
     vehicleScheduleCount: Number(cachedOps?.vehicleScheduleCount || 0),
@@ -2119,10 +2126,10 @@ async function renderDashboard(opsCtx = null) {
     atkNeedBuyCount: Number(cachedOps?.atkNeedBuyCount || 0),
     atkDraftCount: Number(cachedOps?.atkDraftCount || 0)
   };
-  const opsSummary = cachedOps ? { ...baseOpsSummary, ...cachedOps, staffCount: baseOpsSummary.staffCount, driverCount: baseOpsSummary.driverCount } : baseOpsSummary;
+  const opsSummary = cachedOps ? { ...baseOpsSummary, ...cachedOps } : baseOpsSummary;
 
   const recruitmentAttentionCount = useBundleOnly
-    ? Number(bundle.leadsRecommended || 0)
+    ? Number(bundle.recruitmentAttentionCount ?? bundle.leadsRecommended ?? 0)
     : baseAttention
         .filter(it => ['leads-recommended', 'candidates-awaiting-disc', 'candidates-awaiting-interview', 'invited-sync'].includes(it.id))
         .reduce((sum, it) => sum + it.count, 0);

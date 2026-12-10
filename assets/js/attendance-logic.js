@@ -160,10 +160,12 @@ export function computeSimpleHashHex(input = '') {
   return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
 }
 
-function findHeaderRowIndex(rows, requiredPatterns) {
-  for (let i = 0; i < Math.min(rows.length, 15); i++) {
-    const line = (Array.isArray(rows[i]) ? rows[i] : []).map(c => normKey(c)).join('|');
-    if (requiredPatterns.every(rx => rx.test(line))) return i;
+function findHeaderRowIndex(rows, requiredPatterns, maxScan = 40) {
+  for (let i = 0; i < Math.min(rows.length, maxScan); i++) {
+    const cells = Array.isArray(rows[i]) ? rows[i].map(c => normKey(c)).filter(Boolean) : [];
+    if (!cells.length) continue;
+    const line = cells.join('|');
+    if (requiredPatterns.every(rx => cells.some(c => rx.test(c)) || rx.test(line))) return i;
   }
   return -1;
 }
@@ -298,7 +300,11 @@ function cleanSyncPunchTime(raw) {
 }
 
 export function parseLaporanAbsensiSyncRows(aoa = []) {
-  const idx = findHeaderRowIndex(aoa, [/ID KARYAWAN/, /TANGGAL/, /CLOCK IN|KODE PRESENSI|NAMA LENGKAP/]);
+  const idx = findHeaderRowIndex(aoa, [
+    /^(ID KARYAWAN|NIK KARYAWAN|NIK|EMPLOYEE ID)$/,
+    /^(TANGGAL|TGL|DATE)$/,
+    /^(CLOCK IN|CLOCK OUT|JAM MASUK|JAM PULANG|JAM KELUAR|KODE PRESENSI|JADWAL CLOCK IN|NAMA LENGKAP|NAMA KARYAWAN)$/
+  ]);
   const start = idx >= 0 ? idx + 1 : 0;
   const header = idx >= 0
     ? aoa[idx].map(normKey)
@@ -310,19 +316,19 @@ export function parseLaporanAbsensiSyncRows(aoa = []) {
         'KET', 'KODE JABATAN', 'AREA'
       ];
   const col = rx => header.findIndex(h => rx.test(h));
-  const cId = col(/^ID KARYAWAN$/);
-  const cName = col(/^NAMA LENGKAP$/);
-  const cBranch = col(/^CABANG$/);
-  const cOrg = col(/^ORGANISASI$/);
-  const cPos = col(/^JABATAN$/);
-  const cDate = col(/^TANGGAL$/);
+  const cId = col(/^(ID KARYAWAN|NIK KARYAWAN|NIK|EMPLOYEE ID)$/);
+  const cName = col(/^(NAMA LENGKAP|NAMA KARYAWAN|NAMA|FULL NAME)$/);
+  const cBranch = col(/^(CABANG|BRANCH|HOME BASE)$/);
+  const cOrg = col(/^(ORGANISASI|DEPARTEMEN|DEPARTMENT|ORG)$/);
+  const cPos = col(/^(JABATAN|POSITION)$/);
+  const cDate = col(/^(TANGGAL|TGL|DATE)$/);
   const cShift = col(/^SHIFT$/);
   const cShiftCode = col(/^KODE SHIFT$/);
-  const cCode = col(/^KODE PRESENSI$/);
-  const cTimeOff = col(/^KODE TIME OFF$/);
-  const cIn = col(/^CLOCK IN$/);
-  const cOut = col(/^CLOCK OUT$/);
-  const cKet = col(/^KET$/);
+  const cCode = col(/^(KODE PRESENSI|ATTENDANCE CODE)$/);
+  const cTimeOff = col(/^(KODE TIME OFF|TIME OFF CODE)$/);
+  const cIn = col(/^(CLOCK IN|CHECK IN|JAM MASUK)$/);
+  const cOut = col(/^(CLOCK OUT|CHECK OUT|JAM PULANG|JAM KELUAR)$/);
+  const cKet = col(/^(KET|KETERANGAN)$/);
 
   const parsed = [];
   for (let r = start; r < aoa.length; r++) {
@@ -397,31 +403,73 @@ export function detectAttendanceWorkbookSource(sheets = []) {
     const aoa = Array.isArray(item?.aoa) ? item.aoa : [];
     if (!aoa.length) continue;
 
-    if (findHeaderRowIndex(aoa, [/ID KARYAWAN/, /TANGGAL/, /CLOCK IN|KODE PRESENSI|NAMA LENGKAP/]) >= 0) {
-      return {
-        sourceType: 'laporan_absensi_sync',
-        sheetName,
-        label: 'Laporan Absensi Sync (Radin & Karyawan MBM)'
-      };
-    }
-    if (findHeaderRowIndex(aoa, [/EMPLOYEE ID/, /DATE/, /FULL NAME/]) >= 0) {
+    const matchCells = (rxList) => {
+      for (let i = 0; i < Math.min(aoa.length, 40); i++) {
+        const rawRow = Array.isArray(aoa[i]) ? aoa[i] : [];
+        const cols = rawRow.map(c => normKey(c)).filter(Boolean);
+        if (cols.length < 2) continue;
+        if (rxList.every(rx => cols.some(col => rx.test(col)))) {
+          return i;
+        }
+      }
+      return -1;
+    };
+
+    const radinHdr = matchCells([
+      /^EMPLOYEE ID$/,
+      /^DATE/,
+      /^FULL NAME$/
+    ]);
+    if (radinHdr >= 0) {
       return {
         sourceType: 'radin_xlsx',
         sheetName,
+        headerRowIndex: radinHdr,
+        aoa,
         label: 'Karyawan Radin Export (.xlsx)'
       };
     }
-    if (findHeaderRowIndex(aoa, [/NIK/, /NAMA/, /WAKTU/]) >= 0) {
+
+    const syncHdr = matchCells([
+      /^(ID KARYAWAN|NIK KARYAWAN|NIK|EMPLOYEE ID)$/,
+      /^(TANGGAL|TGL|DATE)$/,
+      /^(CLOCK IN|CLOCK OUT|JAM MASUK|JAM PULANG|JAM KELUAR|KODE PRESENSI|JADWAL CLOCK IN|NAMA LENGKAP|NAMA KARYAWAN)$/
+    ]);
+    if (syncHdr >= 0) {
+      return {
+        sourceType: 'laporan_absensi_sync',
+        sheetName,
+        headerRowIndex: syncHdr,
+        aoa,
+        label: 'Laporan Absensi Sync (Kolom ID Karyawan / Tanggal / Clock In-Out)'
+      };
+    }
+
+    const transaksiHdr = matchCells([
+      /^(NIK|NO\.?\s*ID)$/,
+      /^NAMA$/,
+      /^WAKTU$/
+    ]);
+    if (transaksiHdr >= 0) {
       return {
         sourceType: 'mitra_transaksi',
         sheetName,
+        headerRowIndex: transaksiHdr,
+        aoa,
         label: 'Laporan Transaksi (.xls / .xlsx)'
       };
     }
-    if (findHeaderRowIndex(aoa, [/NAMA/, /TGL\/WAKTU|NO\.?PIN|NO\.?ID/]) >= 0) {
+
+    const presensiHdr = matchCells([
+      /^NAMA$/,
+      /^(TGL\s*\/\s*WAKTU|NO\.?\s*PIN|NO\.?\s*ID)$/
+    ]);
+    if (presensiHdr >= 0) {
       return {
         sourceType: 'mitra_presensi',
         sheetName,
+        headerRowIndex: presensiHdr,
+        aoa,
         label: 'Data Presensi Mesin (.xls / .xlsx)'
       };
     }
@@ -441,6 +489,7 @@ export function buildAttendanceBatchResult({
   sourceType = 'mitra_transaksi',
   rawPunches = [],
   existingEvents = [],
+  existingReviews = [],
   employees = [],
   settings = DEFAULT_OPS_SETTINGS
 }) {
@@ -455,7 +504,13 @@ export function buildAttendanceBatchResult({
     if (e?.employee_no) empByNik.set(compactNik(e.employee_no), e);
   });
 
-  // Group raw punches by (employee_no + work_date)
+  const confirmedReviewSet = new Set(
+    (existingReviews || [])
+      .filter(r => r && r.is_confirmed === true && r.employee_no && r.work_date)
+      .map(r => `${compactNik(r.employee_no)}|${String(r.work_date).slice(0, 10)}`)
+  );
+
+  // Group raw punches by (employee_no + work_date + sourceType)
   const dailyMap = new Map();
   const exceptions = [];
 
@@ -485,9 +540,11 @@ export function buildAttendanceBatchResult({
         employee_no: displayNik,
         employee_name: emp?.full_name || row.employee_name || '',
         work_date: row.work_date,
-        check_in: row.check_in || '',
-        check_out: row.check_out || '',
-        punches: [],
+        check_in: normalizeTimeString(row.check_in || ''),
+        check_out: normalizeTimeString(row.check_out || ''),
+        _inPunches: [],
+        _outPunches: [],
+        _allPunches: [],
         raw_code: row.raw_code || 'M',
         source_status: row.source_status || row.raw_code || 'M',
         is_exception: !hasEmployeeMatch || Boolean(preJoin),
@@ -499,27 +556,192 @@ export function buildAttendanceBatchResult({
       dailyMap.set(key, entry);
     }
 
-    const t = row.punch_time || row.check_in || '';
-    if (t) entry.punches.push(t);
-    if (row.check_out) entry.punches.push(row.check_out);
+    const rowIn = normalizeTimeString(row.check_in || '');
+    const rowOut = normalizeTimeString(row.check_out || '');
+    const punchT = normalizeTimeString(row.punch_time || '');
+    if (rowIn) {
+      entry._inPunches.push(rowIn);
+      entry._allPunches.push(rowIn);
+      if (!entry.check_in) entry.check_in = rowIn;
+    }
+    if (rowOut) {
+      entry._outPunches.push(rowOut);
+      entry._allPunches.push(rowOut);
+      if (!entry.check_out) entry.check_out = rowOut;
+    }
+    if (punchT) {
+      entry._allPunches.push(punchT);
+      if (row.direction === 'OUT') entry._outPunches.push(punchT);
+      else if (row.direction === 'IN') entry._inPunches.push(punchT);
+    }
   }
 
-  const existingFp = new Set(existingEvents.map(ev => ev.fingerprint).filter(Boolean));
+  const scoreRawEventCompleteness = ev => {
+    const hasIn = normalizeTimeString(ev?.check_in || '') ? 2 : 0;
+    const hasOut = normalizeTimeString(ev?.check_out || '') ? 2 : 0;
+    const stat = String(ev?.source_status || '').trim().toUpperCase();
+    const hasStatus = stat && stat !== '-' && stat !== 'PERLU_PEMERIKSAAN_HR' ? 1 : 0;
+    return hasIn + hasOut + hasStatus;
+  };
+
+  const existingFp = new Set();
+  const existingByKey = new Map();
+  for (const ex of existingEvents || []) {
+    if (!ex) continue;
+    if (ex.fingerprint) existingFp.add(ex.fingerprint);
+    if (!ex.work_date || !ex.employee_no) continue;
+    const k = `${compactNik(ex.employee_no)}|${String(ex.work_date).slice(0, 10)}|${ex.source_type || sourceType}`;
+    const prev = existingByKey.get(k);
+    if (!prev || scoreRawEventCompleteness(ex) > scoreRawEventCompleteness(prev)) {
+      existingByKey.set(k, ex);
+    }
+  }
+
+  const buildCanonicalFp = ev =>
+    `${compactNik(ev.employee_no)}|${ev.work_date}|${ev.source_type}|${ev.check_in || ''}|${ev.check_out || ''}|${ev.raw_code || ''}`;
+  const isWeakStatus = val => {
+    const s = String(val || '').trim().toUpperCase();
+    return !s || s === '-' || s === '—' || s === 'PERLU_PEMERIKSAAN_HR';
+  };
+
   const accepted = [];
+  const updated = [];
+  const hrLockedSkipped = [];
   let duplicateCount = 0;
 
-  for (const ev of dailyMap.values()) {
-    const times = [...new Set(ev.punches.filter(Boolean))].sort();
-    if (!ev.check_in && times.length) ev.check_in = times[0];
-    if (!ev.check_out && times.length > 1) ev.check_out = times[times.length - 1];
-    delete ev.punches;
+  for (const [key, ev] of dailyMap.entries()) {
+    const inList = [...new Set(ev._inPunches.filter(Boolean))].sort();
+    const outList = [...new Set(ev._outPunches.filter(Boolean))].sort();
+    const allList = [...new Set(ev._allPunches.filter(Boolean))].sort();
 
-    ev.fingerprint = `${compactNik(ev.employee_no)}|${ev.work_date}|${ev.check_in || ev.raw_code || ''}`;
-    if (existingFp.has(ev.fingerprint)) {
+    if (!ev.check_in && !ev.check_out) {
+      if (inList.length && outList.length) {
+        ev.check_in = inList[0];
+        ev.check_out = outList[outList.length - 1];
+      } else if (allList.length > 1) {
+        ev.check_in = allList[0];
+        ev.check_out = allList[allList.length - 1];
+      } else if (outList.length === 1 && !inList.length) {
+        ev.check_out = outList[0];
+      } else if (allList.length === 1) {
+        ev.check_in = allList[0];
+      }
+    } else {
+      if (!ev.check_in && inList.length) ev.check_in = inList[0];
+      if (!ev.check_out && outList.length) ev.check_out = outList[outList.length - 1];
+    }
+    delete ev._inPunches;
+    delete ev._outPunches;
+    delete ev._allPunches;
+
+    // Protect HR manually confirmed rows from being overwritten by any new upload
+    const empDateKey = `${compactNik(ev.employee_no)}|${ev.work_date}`;
+    if (confirmedReviewSet.has(empDateKey)) {
+      hrLockedSkipped.push({
+        employee_no: ev.employee_no,
+        employee_name: ev.employee_name,
+        work_date: ev.work_date,
+        reason: 'Sudah disesuaikan manual HR'
+      });
+      continue;
+    }
+
+    const existingEv = existingByKey.get(key) || null;
+    if (existingEv) {
+      const oldIn = normalizeTimeString(existingEv.check_in || '');
+      const oldOut = normalizeTimeString(existingEv.check_out || '');
+      const incIn = normalizeTimeString(ev.check_in || '');
+      const incOut = normalizeTimeString(ev.check_out || '');
+
+      let mergedIn = oldIn;
+      let mergedOut = oldOut;
+      if (incIn && incOut) {
+        mergedIn = incIn;
+        mergedOut = incOut;
+      } else if (oldIn && !oldOut && incIn && !incOut) {
+        if (incIn === oldIn) {
+          mergedIn = oldIn;
+          mergedOut = '';
+        } else if (incIn > oldIn) {
+          mergedIn = oldIn;
+          mergedOut = incIn;
+        } else {
+          mergedIn = incIn;
+          mergedOut = oldIn;
+        }
+      } else {
+        mergedIn = incIn || oldIn;
+        mergedOut = incOut || oldOut;
+      }
+
+      const oldRaw = String(existingEv.raw_code || '');
+      const oldStatus = String(existingEv.source_status || '');
+      const incRaw = String(ev.raw_code || '');
+      const incStatus = String(ev.source_status || '');
+
+      let mergedRaw = oldRaw;
+      let mergedStatus = oldStatus;
+      if (!isWeakStatus(incStatus)) {
+        mergedRaw = incRaw || oldRaw;
+        mergedStatus = incStatus;
+      } else if ((mergedIn || mergedOut) && isWeakStatus(oldStatus)) {
+        mergedRaw = !isWeakStatus(incRaw) ? incRaw : 'H';
+        mergedStatus = mergedRaw === 'H' ? 'M' : mergedRaw;
+      } else if (!oldStatus) {
+        mergedRaw = incRaw;
+        mergedStatus = incStatus;
+      }
+
+      const changedPunches = mergedIn !== oldIn || mergedOut !== oldOut;
+      const changedStatus = mergedRaw !== oldRaw || mergedStatus !== oldStatus;
+      const changedException = Boolean(existingEv.is_exception) && !ev.is_exception;
+
+      if (!changedPunches && !changedStatus && !changedException) {
+        duplicateCount++;
+        continue;
+      }
+
+      const mergedEv = {
+        ...existingEv,
+        ...ev,
+        id: existingEv.id,
+        check_in: mergedIn,
+        check_out: mergedOut,
+        raw_code: mergedRaw,
+        source_status: mergedStatus,
+        is_exception: ev.is_exception,
+        exception_reason: ev.is_exception ? ev.exception_reason : ''
+      };
+      let nextFp = buildCanonicalFp(mergedEv);
+      if (existingFp.has(nextFp) && nextFp !== existingEv.fingerprint) {
+        nextFp = `${nextFp}|${existingEv.id}`;
+      }
+      if (existingEv.fingerprint) existingFp.delete(existingEv.fingerprint);
+      mergedEv.fingerprint = nextFp;
+      existingFp.add(nextFp);
+      existingByKey.set(key, mergedEv);
+
+      if (mergedEv.is_exception) {
+        exceptions.push({
+          employee_no: mergedEv.employee_no,
+          employee_name: mergedEv.employee_name,
+          work_date: mergedEv.work_date,
+          reason: mergedEv.exception_reason
+        });
+      }
+      updated.push(mergedEv);
+      continue;
+    }
+
+    let fp = buildCanonicalFp(ev);
+    if (existingFp.has(fp)) {
       duplicateCount++;
       continue;
     }
-    existingFp.add(ev.fingerprint);
+    ev.fingerprint = fp;
+    existingFp.add(fp);
+    existingByKey.set(key, ev);
+
     if (ev.is_exception) {
       exceptions.push({
         employee_no: ev.employee_no,
@@ -531,23 +753,33 @@ export function buildAttendanceBatchResult({
     accepted.push(ev);
   }
 
-  const dates = accepted.map(a => a.work_date).filter(Boolean).sort();
+  const allTouched = [...accepted, ...updated];
+  const dates = allTouched.map(a => a.work_date).filter(Boolean).sort();
   const batch = {
-    id: `batch-${computeSimpleHashHex(`${filename}|${Date.now()}|${accepted.length}`)}`,
+    id: `batch-${computeSimpleHashHex(`${filename}|${Date.now()}|${allTouched.length}`)}`,
     source_type: sourceType,
     filename,
     file_hash: computeSimpleHashHex(JSON.stringify(rawPunches.slice(0, 200)) + filename),
     period_start: dates[0] || null,
     period_end: dates[dates.length - 1] || null,
     row_count: rawPunches.length,
-    inserted_count: accepted.length,
+    inserted_count: accepted.length + updated.length,
     duplicate_count: duplicateCount,
     exception_count: exceptions.length,
     status: exceptions.length ? 'partial_exceptions' : 'completed',
     created_at: new Date().toISOString()
   };
 
-  return { batch, accepted, duplicateCount, exceptions };
+  return {
+    batch,
+    accepted,
+    updated,
+    continuedCount: updated.length,
+    duplicateCount,
+    hrLockedSkipped,
+    hrLockedSkippedCount: hrLockedSkipped.length,
+    exceptions
+  };
 }
 
 export function shiftIsoDate(isoDate = '2026-11-06', deltaDays = 0) {
@@ -758,8 +990,8 @@ export function processStaffAttendancePeriod({
       const review = reviewMap.get(`${nikKey}|${dateStr}`);
       const mealOverride = mealOvMap.get(`${nikKey}|${dateStr}`) || null;
 
-      const checkIn = ev?.check_in || '';
-      const checkOut = ev?.check_out || '';
+      const checkIn = normalizeTimeString(review?.check_in_time || '') || ev?.check_in || '';
+      const checkOut = normalizeTimeString(review?.check_out_time || '') || ev?.check_out || '';
       const arrivalEval = checkIn
         ? evaluateStaffArrivalStatus({
             checkInTime: checkIn,
@@ -777,11 +1009,15 @@ export function processStaffAttendancePeriod({
           })
         : null;
 
+      const hasIncompletePair = Boolean(checkIn) !== Boolean(checkOut);
       const ruleFlags = [];
       const isLateByRule = !(isDriver && attCfg.exemptDriverLateFlag) && Boolean(arrivalEval?.isLate);
       const isEarlyByRule = !(isDriver && attCfg.exemptDriverLateFlag) && Boolean(departureEval?.isEarlyLeave);
       if (isLateByRule) ruleFlags.push('T');
       if (isEarlyByRule) ruleFlags.push('PA');
+      if (hasIncompletePair && attCfg.mealRequireCheckout !== false) {
+        ruleFlags.push(checkIn ? 'Tanpa Clock Out' : 'Tanpa Clock In');
+      }
 
       let finalCode = '';
       let isConfirmed = false;
@@ -798,6 +1034,21 @@ export function processStaffAttendancePeriod({
         const rawNorm = normalizeStaffAttendanceCode(ev.source_status || ev.raw_code);
         if (['S', 'I', 'A', 'CT', 'L', 'DS'].includes(rawNorm)) {
           finalCode = rawNorm;
+        } else if (checkIn && checkOut) {
+          if (isOffDay) {
+            finalCode = 'H';
+          } else if (isLateByRule && isEarlyByRule) {
+            finalCode = attCfg.lateAndEarlyPriority === 'PA' ? 'PA' : 'T';
+          } else if (isLateByRule) {
+            finalCode = 'T';
+          } else if (isEarlyByRule) {
+            finalCode = 'PA';
+          } else {
+            finalCode = 'H';
+          }
+        } else if (hasIncompletePair && attCfg.mealRequireCheckout !== false) {
+          finalCode = 'PERLU_PEMERIKSAAN_HR';
+          needsReview = true;
         } else if (checkIn || checkOut) {
           if (isOffDay) {
             finalCode = 'H';
@@ -857,7 +1108,8 @@ export function processStaffAttendancePeriod({
         scheduleEnd: schedule.endTime
       });
       const exBlocksEkstra = mealEx?.mode === 'none' && !mealEx.includeEkstraMeal;
-      const ekstraMealAmount = !exBlocksEkstra && (['H', 'T', 'PA'].includes(finalCode) || (isOffDay && checkIn && checkOut))
+      const hasCompletePunchForOt = attCfg.mealRequireCheckout === false || Boolean(checkIn && checkOut);
+      const ekstraMealAmount = !exBlocksEkstra && hasCompletePunchForOt && (['H', 'T', 'PA'].includes(finalCode) || (isOffDay && checkIn && checkOut))
         ? calculateEkstraMeal(staffOtHours, cfg)
         : 0;
 
@@ -1010,8 +1262,8 @@ export function processStaffMealAllowanceReport({
       const ev = eventMap.get(`${nikKey}|${dateStr}`);
       const review = reviewMap.get(`${nikKey}|${dateStr}`);
       const override = mealOvMap.get(`${nikKey}|${dateStr}`) || null;
-      const checkIn = ev?.check_in || '';
-      const checkOut = ev?.check_out || '';
+      const checkIn = normalizeTimeString(review?.check_in_time || '') || ev?.check_in || '';
+      const checkOut = normalizeTimeString(review?.check_out_time || '') || ev?.check_out || '';
 
       let attCode = '';
       if (attCfg.preserveConfirmedReviews && review?.is_confirmed && review.final_code) {
@@ -1080,7 +1332,9 @@ export function processStaffMealAllowanceReport({
             scheduleEnd: schedule.endTime
           });
       const exBlocksEkstra = mealEx?.mode === 'none' && !mealEx.includeEkstraMeal;
+      const hasCompletePunchForOt = attCfg.mealRequireCheckout === false || Boolean(checkIn && checkOut);
       const canGetOtMeal = !exBlocksEkstra &&
+        hasCompletePunchForOt &&
         !(emp.join_date && dateStr < emp.join_date) &&
         !['S', 'I', 'A', 'CT', 'DS'].includes(attCode);
       const ekstraMealAmount = canGetOtMeal ? calculateEkstraMeal(staffOtHours, cfg) : 0;
@@ -1171,10 +1425,19 @@ export function groupMealReportByDepartment(mealReport = null) {
   const groupsMap = new Map();
 
   for (const row of base.rows || []) {
-    const deptName = String(row?.department || '').trim().toUpperCase() || 'TANPA DEPARTEMEN';
-    if (!groupsMap.has(deptName)) {
-      groupsMap.set(deptName, {
-        department: deptName,
+    const rawDept = String(row?.department || '').trim().toUpperCase() || 'TANPA DEPARTEMEN';
+    const isReholz = isReholzCompanyEntity(row?.company_entity || '') || /RADIN|REHOLZ/.test(rawDept);
+    const displayDept = isReholz
+      ? (rawDept.includes('PT RADIN MITRA LESTARI') ? rawDept : `${rawDept} - PT Radin Mitra Lestari`)
+      : rawDept;
+    const groupKey = `${isReholz ? 'REHOLZ' : 'MITRA'}|${rawDept}`;
+
+    if (!groupsMap.has(groupKey)) {
+      groupsMap.set(groupKey, {
+        department: displayDept,
+        rawDepartment: rawDept,
+        company_entity: isReholz ? 'REHOLZ' : 'MITRA',
+        isReholz,
         rows: [],
         dailyTotals: Array.from({ length: dayCount }, (_, i) => ({
           work_date: base.window?.dayMeta?.[i]?.dateStr || '',
@@ -1190,7 +1453,7 @@ export function groupMealReportByDepartment(mealReport = null) {
         totalCombinedAmount: 0
       });
     }
-    const g = groupsMap.get(deptName);
+    const g = groupsMap.get(groupKey);
     g.rows.push(row);
     g.totalEligibleDays += Number(row.totalEligibleDays || 0);
     g.totalAmount += Number(row.totalAmount || 0);
@@ -1213,9 +1476,10 @@ export function groupMealReportByDepartment(mealReport = null) {
   }
 
   const departments = [...groupsMap.values()].sort((a, b) => {
-    if (a.department === 'TANPA DEPARTEMEN') return 1;
-    if (b.department === 'TANPA DEPARTEMEN') return -1;
-    return a.department.localeCompare(b.department, 'id');
+    if (a.isReholz !== b.isReholz) return a.isReholz ? 1 : -1;
+    if (a.rawDepartment === 'TANPA DEPARTEMEN' && b.rawDepartment !== 'TANPA DEPARTEMEN') return 1;
+    if (b.rawDepartment === 'TANPA DEPARTEMEN' && a.rawDepartment !== 'TANPA DEPARTEMEN') return -1;
+    return a.rawDepartment.localeCompare(b.rawDepartment, 'id');
   });
 
   return {
@@ -1515,13 +1779,13 @@ export function computeStaffDayOvertimeHours({
   ekstraAnchorEnd = ''
 } = {}) {
   let outSec = timeToSeconds(checkOut);
-  if (outSec === null) return 0;
   const inSec = timeToSeconds(checkIn);
-  if (outSec < 6 * 3600 && (inSec === null || inSec >= 6 * 3600)) {
+  if (inSec === null || outSec === null) return 0;
+  if (outSec < 6 * 3600 && inSec >= 6 * 3600) {
     outSec += 86400;
   }
   if (isOffDay) {
-    if (inSec === null || outSec <= inSec) return 0;
+    if (outSec <= inSec) return 0;
     return Math.round(((outSec - inSec) / 3600) * 100) / 100;
   }
   // Hari Sabtu maupun Senin-Jumat Ekstra Meal dihitung mulai anchor 17:00
@@ -1543,6 +1807,59 @@ export function isReholzSurabayaEmployee(employee = null) {
   return normalizeHomeBase(rawHb) === 'SURABAYA';
 }
 
+export function isEmployeeExcludedFromAttendance(employee = null, settingsOrAttCfg = DEFAULT_OPS_SETTINGS) {
+  if (!employee) return false;
+  if (/ADMIN/i.test(String(employee.employee_no || ''))) return true;
+  const cfg = settingsOrAttCfg?.attendance ? normalizeOpsSettings(settingsOrAttCfg) : null;
+  const att = cfg ? cfg.attendance : settingsOrAttCfg;
+  const drv = cfg ? cfg.driver : settingsOrAttCfg?.driver;
+
+  const excludedNames = Array.isArray(drv?.excludedDriverNames) ? drv.excludedDriverNames : [];
+  const nameKey = normKey(employee.full_name || employee.employee_name || '');
+  if (nameKey && excludedNames.some(ex => {
+    const x = normKey(ex);
+    return x && (nameKey === x || nameKey.split(/\s+/).includes(x));
+  })) {
+    return true;
+  }
+
+  const list = Array.isArray(att?.mealExceptions) ? att.mealExceptions : [];
+  const nikKey = compactNik(employee.employee_no || '');
+  const exRow = list.find(ex =>
+    (nikKey && ex.employee_no && compactNik(ex.employee_no) === nikKey) ||
+    (nameKey && ex.full_name && normKey(ex.full_name) === nameKey)
+  );
+  return Boolean(exRow?.excludeAttendance);
+}
+
+export function buildDefaultReholzSurabayaMealExceptions(employees = []) {
+  const seen = new Set();
+  const rows = [];
+  const sorted = [...(employees || [])].sort((a, b) =>
+    String(a?.full_name || a?.employee_name || '').localeCompare(String(b?.full_name || b?.employee_name || ''), 'id')
+  );
+  for (const emp of sorted) {
+    if (!emp || /ADMIN/i.test(String(emp.employee_no || ''))) continue;
+    if (!isReholzSurabayaEmployee(emp)) continue;
+    const nikKey = compactNik(emp.employee_no || '');
+    if (!nikKey || seen.has(nikKey)) continue;
+    seen.add(nikKey);
+    rows.push({
+      id: `mexc-rhz-${nikKey}`,
+      employee_no: String(emp.employee_no || '').trim(),
+      full_name: String(emp.full_name || emp.employee_name || '').trim(),
+      mode: 'none',
+      weekdayAmount: 0,
+      saturdayAmount: 0,
+      includeEkstraMeal: false,
+      excludeAttendance: false,
+      reason: 'Reholz Surabaya (Dikecualikan Uang Makan)',
+      autoRule: 'reholz_surabaya'
+    });
+  }
+  return rows;
+}
+
 export function resolveEmployeeMealException(employee = null, settingsOrAttCfg = DEFAULT_OPS_SETTINGS) {
   if (!employee) return null;
   const att = settingsOrAttCfg?.attendance
@@ -1558,7 +1875,7 @@ export function resolveEmployeeMealException(employee = null, settingsOrAttCfg =
       ) || null)
     : null;
   if (manualMatch) return manualMatch;
-  if (att?.exemptReholzSurabayaFromMeal !== false && isReholzSurabayaEmployee(employee)) {
+  if (!att?.mealExceptionsManaged && att?.exemptReholzSurabayaFromMeal !== false && isReholzSurabayaEmployee(employee)) {
     return {
       employee_no: employee.employee_no || '',
       full_name: employee.full_name || employee.employee_name || '',
@@ -1566,11 +1883,20 @@ export function resolveEmployeeMealException(employee = null, settingsOrAttCfg =
       weekdayAmount: 0,
       saturdayAmount: 0,
       includeEkstraMeal: false,
+      excludeAttendance: false,
       reason: 'Reholz Surabaya (Dikecualikan Uang Makan)',
       autoRule: 'reholz_surabaya'
     };
   }
   return null;
+}
+
+export function isEmployeeExcludedFromMeal(employee = null, settingsOrAttCfg = DEFAULT_OPS_SETTINGS) {
+  if (!employee) return false;
+  if (isEmployeeExcludedFromAttendance(employee, settingsOrAttCfg)) return true;
+  const ex = resolveEmployeeMealException(employee, settingsOrAttCfg);
+  if (!ex) return false;
+  return ex.mode === 'none' && !ex.includeEkstraMeal;
 }
 
 export function resolveStaffDayMealEligibility({
@@ -1643,7 +1969,8 @@ export function resolveStaffDayMealEligibility({
   }
 
   if ((attCode === 'L' && !checkIn && !checkOut) || isOffDay) {
-    if (attCfg.holidayMealEnabled && (checkIn || checkOut) && (!attCfg.mealRequireCheckout || checkOut)) {
+    const completeHolPair = attCfg.mealRequireCheckout === false ? Boolean(checkIn || checkOut) : Boolean(checkIn && checkOut);
+    if (attCfg.holidayMealEnabled && completeHolPair) {
       if (holidayAmount <= 0) {
         return { eligible: false, overridden: false, amount: 0, reason: customHint || 'Tarif Libur Rp 0' };
       }
@@ -1657,12 +1984,21 @@ export function resolveStaffDayMealEligibility({
     return { eligible: false, overridden: false, amount: 0, reason: 'Libur' };
   }
 
-  if (attCfg.mealRequireCheckout && !checkOut) {
+  if (attCode === 'H' && attCfg.mealAutoOnManualHadir && !checkIn && !checkOut) {
+    if (weekdayAmount <= 0) {
+      return { eligible: false, overridden: false, amount: 0, reason: customHint || 'Tarif Khusus Rp 0' };
+    }
+    return { eligible: true, overridden: false, amount: weekdayAmount, reason: customHint || 'Hadir Manual (H)' };
+  }
+
+  if (attCfg.mealRequireCheckout !== false && (!checkIn || !checkOut)) {
     return {
       eligible: false,
       overridden: false,
       amount: 0,
-      reason: 'Tidak ada jam pulang (Wajib Tap Pulang)'
+      reason: !checkIn
+        ? (!checkOut ? 'Belum ada jam masuk & pulang' : 'Tanpa Clock In (Uang Makan Hangus)')
+        : 'Tanpa Clock Out (Uang Makan Hangus)'
     };
   }
 

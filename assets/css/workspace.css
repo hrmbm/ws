@@ -3711,6 +3711,18 @@ table th[data-no-sort="true"]::after {
   vertical-align: middle;
 }
 
+.stf-meal-table th.num,
+.stf-meal-table td.num {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.stf-meal-table small {
+  font-size: 10.5px;
+  font-weight: 400;
+  color: var(--muted);
+}
+
 .stf-meal-table thead th {
   background: var(--canvas);
   font-weight: 700;
@@ -3822,79 +3834,19 @@ table th[data-no-sort="true"]::after {
   color: #ffffff !important;
 }
 
-.stf-meal-split-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
-  align-items: start;
-}
-
-.stf-meal-table-compact {
-  width: 100%;
-  border-collapse: separate;
-  border-spacing: 0;
-  font-size: 10.5px;
-  font-variant-numeric: tabular-nums;
-}
-
-.stf-meal-table-compact th,
-.stf-meal-table-compact td {
-  border-bottom: 1px solid var(--line);
-  padding: 3px 4px;
-  text-align: center;
-  vertical-align: middle;
-  line-height: 1.18;
-}
-
-.stf-meal-table-compact thead th {
-  background: var(--canvas);
-  font-weight: 700;
-  color: var(--ink);
-  white-space: nowrap;
-}
-
-.stf-meal-table-compact th.l,
-.stf-meal-table-compact td.l {
-  text-align: left;
-  padding: 3px 5px;
-  max-width: 132px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.stf-meal-table-compact tfoot th {
-  background: var(--canvas);
-  font-weight: 700;
-  border-top: 1.5px solid var(--line-strong);
-}
-
-.stf-meal-dept-subbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px 12px;
-  padding: 5px 10px;
-  margin-top: 6px;
-  background: #f8fafc;
-  border: 1px solid var(--line);
-  border-radius: 7px;
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-}
-
 .stf-print-split-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px;
+  gap: 4mm;
   align-items: start;
+  width: 100%;
 }
 
 .stf-print-table-ultra {
   width: 100%;
   border-collapse: collapse;
-  font-size: 6.3px;
+  table-layout: fixed;
+  font-size: 6px;
   line-height: 1.12;
   font-variant-numeric: tabular-nums;
   background: #ffffff;
@@ -3903,39 +3855,68 @@ table th[data-no-sort="true"]::after {
 .stf-print-table-ultra th,
 .stf-print-table-ultra td {
   border: 0.75px solid #000000;
-  padding: 1.5px 2px;
+  padding: 1.5px 1.5px;
   text-align: center;
   vertical-align: middle;
   color: #000000;
   background: #ffffff;
+  overflow: hidden;
 }
 
 .stf-print-table-ultra thead th {
   font-weight: 700;
+  line-height: 1.15;
+  padding: 2px 1.5px;
 }
 
 .stf-print-table-ultra th.l,
 .stf-print-table-ultra td.l {
   text-align: left;
   padding: 1.5px 3px;
-  max-width: 82px;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  word-break: break-word;
+  line-height: 1.1;
+}
+
+.stf-print-table-ultra td.nik {
   white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 5.5px;
 }
 
 .stf-print-table-ultra td.num,
 .stf-print-table-ultra th.num {
   text-align: right;
   white-space: nowrap;
+  padding: 1.5px 2.5px;
 }
 
 .stf-print-table-ultra small {
-  font-size: 5.4px;
+  font-size: 5px;
+}
+
+.stf-p-tap {
+  font-size: 4.7px;
+  line-height: 1.05;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+  color: #1e293b;
+}
+
+.stf-p-eks {
+  font-size: 4.9px;
+  line-height: 1.05;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.stf-print-empty-row td {
+  height: 16px;
+  color: transparent;
 }
 
 .stf-print-dept-block {
-  margin-bottom: 5px;
+  margin-bottom: 4px;
   page-break-inside: avoid;
   break-inside: avoid;
 }
@@ -3944,8 +3925,11 @@ table th[data-no-sort="true"]::after {
   background: #f1f5f9;
   border: 0.75px solid #000000;
   border-bottom: 0;
-  padding: 2px 5px;
-  font-size: 7.3px;
+  padding: 2.5px 6px;
+  font-size: 7.4px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
 }
 
 .stf-print-dept-gap-block {
@@ -3957,18 +3941,16 @@ table th[data-no-sort="true"]::after {
   height: 1px;
 }
 
-.stf-print-grand-bar {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  border: 1px solid #000000;
-  background: #f8fafc;
+.stf-print-grand-table {
+  margin-top: 6px;
+  font-size: 7px;
+}
+
+.stf-print-grand-table th {
+  background: #f1f5f9;
+  font-weight: 700;
   padding: 3px 6px;
-  margin-top: 5px;
-  font-size: 7.4px;
-  font-variant-numeric: tabular-nums;
+  border: 0.75px solid #000000;
 }
 
 .stf-pdf-sheet-compact .drv-pdf-header {
@@ -3983,13 +3965,7 @@ table th[data-no-sort="true"]::after {
 }
 
 .stf-pdf-sheet-compact .drv-pdf-sig-space {
-  height: 48px;
-}
-
-@media (max-width: 1180px) {
-  .stf-meal-split-grid {
-    grid-template-columns: 1fr;
-  }
+  height: 46px;
 }
 
 @media (max-width: 760px) {

@@ -72,6 +72,7 @@ import {
   renderDriverReportsView as renderDriverReportsModule,
   openDomPrintPreview,
   renderTwoSignatoriesHtml,
+  buildStaffMealDeptPrintBlockHtml,
   buildStaffMealGlobalPrintSheetHtml
 } from './driver-reports.js?v=20261124-hrga-workspace-22';
 import {
@@ -2588,22 +2589,19 @@ export async function renderStaffReportsView(host, ctx) {
           : groupedMeal.departments.filter(d => d.department === selectedMealDept))
       : [];
 
-    const fmtCompactAmount = v => Math.round(Number(v || 0)).toLocaleString('id-ID');
-
-    const buildMealRowHtml = (r, displayNo, includeDepartmentCol = false, forPrint = false) => {
+    const buildMealRowHtml = (r, displayNo) => {
       const exBadge = r.mealException
         ? (r.mealException.mode === 'custom_amount'
-            ? ` <small>(${fmtCompactAmount(r.mealException.weekdayAmount)}/${fmtCompactAmount(r.mealException.saturdayAmount)})</small>`
-            : ' <small>(Rp 0)</small>')
+            ? ` <span class="badge warn" title="${esc(r.mealException.note || 'Tarif khusus')}">Khusus ${fmtIdr(r.mealException.weekdayAmount)}/${fmtIdr(r.mealException.saturdayAmount)}</span>`
+            : ' <span class="badge neutral">Pengecualian Rp 0</span>')
         : '';
       return `
       <tr>
         <td>${displayNo}</td>
-        <td class="l" title="${esc(r.employee_name)}"><b>${esc(r.employee_name)}</b>${exBadge}</td>
+        <td class="l"><b>${esc(r.employee_name)}</b>${exBadge}</td>
         <td class="nowrap"><code>${esc(r.employee_no)}</code></td>
-        ${includeDepartmentCol ? `<td class="l nowrap">${esc(r.department || '-')}</td>` : ''}
         ${r.days.map(d => {
-          const bgCls = d.isOffDay ? (forPrint ? 'stf-print-sun' : 'stf-col-sun') : '';
+          const bgCls = d.isOffDay ? 'stf-col-sun' : '';
           const tapHint = d.check_in || d.check_out
             ? `<br><small>${esc((d.check_in || '--:--').slice(0, 5))}${d.check_out ? `–${esc(d.check_out.slice(0, 5))}` : ''}</small>`
             : '';
@@ -2615,60 +2613,52 @@ export async function renderStaffReportsView(host, ctx) {
           return `<td class="${bgCls} ${d.eligible || d.ekstraMealAmount > 0 ? 'stf-meal-yes' : 'stf-meal-no'}" title="${esc(titleTip)}">${mainText}</td>`;
         }).join('')}
         <td class="num"><b>${r.totalEligibleDays}</b></td>
-        <td class="num nowrap">${fmtCompactAmount(r.totalAmount)}</td>
-        <td class="num nowrap">${fmtCompactAmount(r.totalEkstraMealAmount || 0)}</td>
-        <td class="num nowrap"><b>${fmtCompactAmount(r.totalCombinedAmount ?? r.totalAmount)}</b></td>
+        <td class="num nowrap">${fmtIdr(r.totalAmount)}</td>
+        <td class="num nowrap">${fmtIdr(r.totalEkstraMealAmount || 0)}</td>
+        <td class="num nowrap"><b>${fmtIdr(r.totalCombinedAmount ?? r.totalAmount)}</b></td>
       </tr>`;
     };
 
     const buildMealTableHtml = ({
+      deptObj = null,
       rows = mealRep?.rows || [],
-      startNumber = 1,
-      includeDepartmentCol = false,
-      forPrint = false
+      startNumber = 1
     } = {}) => {
       const mData = mealRep || getComputedMeal().mealRep;
-      const cls = forPrint ? 'stf-print-table stf-print-table-ultra' : 'stf-meal-table-compact';
-      const fixedCols = includeDepartmentCol ? 4 : 3;
-      const tbodyHtml = `<tbody>${rows.length ? rows.map((r, idx) => buildMealRowHtml(r, startNumber + idx, includeDepartmentCol, forPrint)).join('') : `<tr><td colspan="${fixedCols + 4 + mData.window.dayMeta.length}" class="empty">Tidak ada data staff.</td></tr>`}</tbody>`;
+      const tbodyHtml = `<tbody>${rows.length ? rows.map((r, idx) => buildMealRowHtml(r, startNumber + idx)).join('') : `<tr><td colspan="${7 + mData.window.dayMeta.length}" class="empty">Tidak ada data staff.</td></tr>`}</tbody>`;
+      const tfootHtml = deptObj ? `
+        <tfoot>
+          <tr>
+            <th colspan="3" class="l">SUBTOTAL ${esc(deptObj.department)}</th>
+            ${(deptObj.dailyTotals || []).map(dt => `<th>${dt.eligibleCount || 0}</th>`).join('')}
+            <th class="num">${deptObj.totalEligibleDays || 0}</th>
+            <th class="num nowrap">${fmtIdr(deptObj.totalAmount)}</th>
+            <th class="num nowrap">${fmtIdr(deptObj.totalEkstraMealAmount || 0)}</th>
+            <th class="num nowrap">${fmtIdr(deptObj.totalCombinedAmount ?? deptObj.totalAmount)}</th>
+          </tr>
+        </tfoot>
+      ` : '';
       return `
-        <table class="${cls}">
+        <table class="stf-meal-table">
           <thead>
             <tr>
-              <th style="width:24px">No</th>
+              <th style="width:42px">No</th>
               <th class="l">Nama</th>
               <th>NIK</th>
-              ${includeDepartmentCol ? '<th class="l">Departemen</th>' : ''}
               ${mData.window.dayMeta.map(m => `
-                <th class="${m.isSunday ? (forPrint ? 'stf-print-sun' : 'stf-col-sun') : ''}">
+                <th class="${m.isSunday ? 'stf-col-sun' : ''}">
                   ${esc(m.dayShort)}<br><small>${String(m.dayNum).padStart(2, '0')}/${String(m.monthNum).padStart(2, '0')}</small>
                 </th>
               `).join('')}
-              <th class="num">Hr</th>
-              <th class="num">Mkn</th>
-              <th class="num">Eks</th>
-              <th class="num">Tot</th>
+              <th class="num">Total Hari</th>
+              <th class="num">Uang Makan</th>
+              <th class="num">Ekstra Meal OT</th>
+              <th class="num">Total Terima</th>
             </tr>
           </thead>
           ${tbodyHtml}
+          ${tfootHtml}
         </table>
-      `;
-    };
-
-    const buildMealDepartmentSplitHtml = (dept, { forPrint = false } = {}) => {
-      const rows = dept.rows || [];
-      const mid = Math.ceil(rows.length / 2);
-      const leftRows = rows.slice(0, mid);
-      const rightRows = rows.slice(mid);
-      const gridCls = forPrint ? 'stf-print-split-grid' : 'stf-meal-split-grid';
-      if (!rightRows.length) {
-        return `<div class="${forPrint ? '' : 'table-wrap'}">${buildMealTableHtml({ rows: leftRows, startNumber: 1, forPrint })}</div>`;
-      }
-      return `
-        <div class="${gridCls}">
-          <div class="${forPrint ? '' : 'table-wrap'}">${buildMealTableHtml({ rows: leftRows, startNumber: 1, forPrint })}</div>
-          <div class="${forPrint ? '' : 'table-wrap'}">${buildMealTableHtml({ rows: rightRows, startNumber: mid + 1, forPrint })}</div>
-        </div>
       `;
     };
 
@@ -2691,15 +2681,11 @@ export async function renderStaffReportsView(host, ctx) {
         <div class="stf-pdf-sheet pkwt-print-sheet stf-pdf-sheet-compact">
           <div class="drv-pdf-header">
             <div>${esc(companyLabel)}</div>
-            <div>REPORT UANG MAKAN &amp; EKSTRA MEAL STAFF — ${esc(deptObj.department)}</div>
+            <div>REPORT UANG MAKAN &amp; EKSTRA MEAL STAFF</div>
             <div class="drv-pdf-header-line"><span class="drv-pdf-header-lbl">PERIODE</span>: ${esc(mCtx.mealRep.window.label)}</div>
-            <div class="drv-pdf-header-line"><span class="drv-pdf-header-lbl">DEPARTEMEN</span>: ${esc(deptObj.department)} (${deptObj.rows.length} STAFF)</div>
+            <div class="drv-pdf-header-line"><span class="drv-pdf-header-lbl">DEPARTEMEN</span>: ${esc(deptObj.department)}</div>
           </div>
-          ${buildMealDepartmentSplitHtml(deptObj, { forPrint: true })}
-          <div class="stf-print-grand-bar">
-            <span><b>SUBTOTAL ${esc(deptObj.department)}</b> · ${deptObj.rows.length} Staff · ${deptObj.totalEligibleDays || 0} Hari Layak</span>
-            <span>Uang Makan: <b>${fmtIdr(deptObj.totalAmount)}</b> · Ekstra Meal: <b>${fmtIdr(deptObj.totalEkstraMealAmount || 0)}</b> · Total: <b>${fmtIdr(deptObj.totalCombinedAmount ?? deptObj.totalAmount)}</b></span>
-          </div>
+          ${buildStaffMealDeptPrintBlockHtml(deptObj, mCtx.mealRep.window.dayMeta, { showDeptHeader: false })}
           ${renderTwoSignatoriesHtml(stfSig, loc, mCtx.mealRep.window.endDate)}
         </div>
       `;
@@ -2726,9 +2712,7 @@ export async function renderStaffReportsView(host, ctx) {
     if (absMeta) absMeta.textContent = `Periode ${formatDmyDash(absWin.startDate)} s/d ${formatDmyDash(absWin.endDate)} · Kode H, S, I, A, T, PA, CT, L, DS`;
     const mealMeta = host.querySelector('#ops-srep-meta-meal');
     if (mealMeta) {
-      mealMeta.textContent = groupedMeal
-        ? `${mealWin.label} · ${groupedMeal.departments.length} Departemen`
-        : mealWin.label;
+      mealMeta.textContent = mealWin.label;
     }
 
     const printSlot = host.querySelector('#ops-srep-print-slot');
@@ -2746,16 +2730,13 @@ export async function renderStaffReportsView(host, ctx) {
                 <div class="drv-upah-toolbar" style="margin-bottom:8px">
                   <div>
                     <h3>DEPARTEMEN: ${esc(dept.department)}</h3>
-                    <p class="ops-sub">${dept.rows.length} karyawan · ${dept.totalEligibleDays} hari layak · Mkn: ${fmtIdr(dept.totalAmount)} · Eks: ${fmtIdr(dept.totalEkstraMealAmount)} · <b>Total: ${fmtIdr(dept.totalCombinedAmount)}</b></p>
                   </div>
                   <div class="ops-actions">
                     <button type="button" class="btn btn-sm btn-secondary ops-meal-print-one-dept" data-dept="${esc(dept.department)}">Print Dept Ini</button>
                   </div>
                 </div>
-                ${buildMealDepartmentSplitHtml(dept, { forPrint: false })}
-                <div class="stf-meal-dept-subbar">
-                  <span><b>SUBTOTAL ${esc(dept.department)}</b> (${dept.rows.length} Staff · ${dept.totalEligibleDays} Hari)</span>
-                  <span>Uang Makan: <b>${fmtIdr(dept.totalAmount)}</b> · Ekstra Meal: <b>${fmtIdr(dept.totalEkstraMealAmount || 0)}</b> · Total Terima: <b>${fmtIdr(dept.totalCombinedAmount ?? dept.totalAmount)}</b></span>
+                <div class="table-wrap">
+                  ${buildMealTableHtml({ deptObj: dept, rows: dept.rows, startNumber: 1 })}
                 </div>
               </div>
             `).join('')
@@ -2803,7 +2784,7 @@ export async function renderStaffReportsView(host, ctx) {
           </div>
 
           <div class="kpi-grid ops-kpi-4" style="margin-top:12px">
-            <div class="card kpi-card"><div class="kpi-label">Karyawan Staff (${mealRep.grandTotalEligibleDays} Hari Layak)</div><div class="kpi-val">${mealRep.rows.length}</div></div>
+            <div class="card kpi-card"><div class="kpi-label">Karyawan Staff</div><div class="kpi-val">${mealRep.rows.length}</div></div>
             <div class="card kpi-card"><div class="kpi-label">Total Uang Makan Reguler</div><div class="kpi-val">${fmtIdr(mealRep.grandTotalAmount)}</div></div>
             <div class="card kpi-card"><div class="kpi-label">Total Ekstra Meal OT</div><div class="kpi-val">${fmtIdr(mealRep.grandTotalEkstraMealAmount || 0)}</div></div>
             <div class="card kpi-card"><div class="kpi-label">Grand Total Terima</div><div class="kpi-val">${fmtIdr(mealRep.grandTotalCombinedAmount ?? mealRep.grandTotalAmount)}</div></div>

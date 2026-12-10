@@ -60,7 +60,7 @@ import {
   countPendingStaffForSelectedDate,
   groupMealReportByDepartment
 } from '../assets/js/attendance-logic.js';
-import { buildDeptPdfSheetHtml, buildSummaryPdfSheetHtml, buildStaffMealGlobalPrintSheetHtml } from '../assets/js/driver-reports.js';
+import { buildDeptPdfSheetHtml, buildSummaryPdfSheetHtml, buildStaffMealDeptPrintBlockHtml, buildStaffMealGlobalPrintSheetHtml } from '../assets/js/driver-reports.js';
 import {
   isEligibleDriver,
   getEligibleDrivers,
@@ -3212,10 +3212,38 @@ test('Phase 18.2: Audited Mon-Fri & Saturday Ekstra Meal intervals (19:00/21:00/
   }), '2026-12-09');
 });
 
-test('Phase 18.3: Side-by-side 2-table meal layout for >=2-row departments & version.json polling helper', async () => {
+test('Phase 18.3: Fixed-column 2-table-per-dept Print/PDF (including 1-row depts), clean headers, 1-column normal screen table, & version.json polling helper', async () => {
   const { fetchStaticDeployVersion } = await import('../assets/js/cache.js');
 
-  // Split 2-column grid activates when a department has >= 2 rows
+  // 1-row department in Print/PDF must STILL render 2 balanced tables inside .stf-print-split-grid with fixed <colgroup>
+  const mealRepOneRow = processStaffMealAllowanceReport({
+    anchorDateIso: '2026-12-04',
+    employees: [
+      { id: 'e1', employee_no: 'ST 1', full_name: 'ALICE', department: 'FINANCE', home_base: 'PASURUAN', employment_status: 'TETAP' }
+    ],
+    rawEvents: [
+      { employee_no: 'ST 1', work_date: '2026-12-04', check_in: '07:20:00', check_out: '19:00:00' }
+    ],
+    settings: DEFAULT_OPS_SETTINGS
+  });
+  const groupedOne = groupMealReportByDepartment(mealRepOneRow);
+  const oneDeptPrintHtml = buildStaffMealDeptPrintBlockHtml(groupedOne.departments[0], mealRepOneRow.window.dayMeta, { showDeptHeader: true });
+  assert.ok(oneDeptPrintHtml.includes('stf-print-split-grid'), 'Even 1-row department printout must use 2-column side-by-side split grid');
+  assert.equal(oneDeptPrintHtml.match(/class="stf-print-table stf-print-table-global stf-print-table-ultra"/g)?.length, 2);
+  assert.equal(oneDeptPrintHtml.match(/<colgroup>/g)?.length, 2, 'Both left and right print tables must share fixed colgroup widths');
+  assert.ok(oneDeptPrintHtml.includes('stf-print-empty-row'), 'Right table must pad matching blank rows for visual symmetry');
+  assert.ok(oneDeptPrintHtml.includes('SUBTOTAL FINANCE'));
+
+  const globalHtmlOne = buildStaffMealGlobalPrintSheetHtml({
+    mealRep: mealRepOneRow,
+    groupedMeal: groupedOne,
+    settings: DEFAULT_OPS_SETTINGS
+  });
+  assert.ok(globalHtmlOne.includes('stf-print-split-grid'));
+  assert.ok(!globalHtmlOne.includes('hari layak · Mkn:'), 'Global printout must omit middot summary clutter');
+  assert.ok(!globalHtmlOne.includes('karyawan ·'), 'Global printout must omit middot staff summary clutter');
+
+  // Multi-row department also renders 2 tables with fixed colgroups and zero middot clutter
   const mealRepTwoRows = processStaffMealAllowanceReport({
     anchorDateIso: '2026-12-04',
     employees: [
@@ -3234,8 +3262,22 @@ test('Phase 18.3: Side-by-side 2-table meal layout for >=2-row departments & ver
     groupedMeal: groupedMealTwoRows,
     settings: DEFAULT_OPS_SETTINGS
   });
-  assert.ok(html.includes('stf-print-split-grid'), 'Multi-row department printout must use 2-column side-by-side split grid');
-  assert.ok(html.includes('stf-print-table-ultra'), 'Meal printout must use ultra-compact table formatting');
+  assert.ok(html.includes('stf-print-split-grid'));
+  assert.ok(html.includes('stf-print-table-ultra'));
+  assert.equal(html.match(/<colgroup>/g)?.length, 2);
+  assert.ok(!html.includes('hari layak · Mkn:'));
+
+  // STANDALONE_PRINT_CSS must ship split-grid + table-layout:fixed ultra rules for popup print tab
+  const driverReportsJs = fs.readFileSync('assets/js/driver-reports.js', 'utf8');
+  assert.ok(driverReportsJs.includes('.stf-print-split-grid'));
+  assert.ok(driverReportsJs.includes('table-layout: fixed;'));
+
+  // On-screen Uang Makan table in ops-views.js is restored to normal 1-column .stf-meal-table without middot clutter
+  const opsViewsJs = fs.readFileSync('assets/js/ops-views.js', 'utf8');
+  assert.ok(opsViewsJs.includes('class="stf-meal-table"'));
+  assert.ok(!opsViewsJs.includes('stf-meal-split-grid'), 'On-screen table must remain 1-column normal layout');
+  assert.ok(!opsViewsJs.includes('stf-meal-table-compact'), 'On-screen table must remain normal readable size');
+  assert.ok(!opsViewsJs.includes('hari layak · Mkn:'), 'On-screen dept header must omit middot summary stats');
 
   // fetchStaticDeployVersion reads JSON deploy stamp and skips non-JSON HTML fallbacks
   const okVer = await fetchStaticDeployVersion({

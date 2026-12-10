@@ -266,7 +266,7 @@ export function sortTableByColumn(header, forcedDirection = null) {
     if (!cell) return '';
     const rawVal = cell.dataset.sortValue !== undefined
       ? cell.dataset.sortValue
-      : (cell.textContent ?? '');
+      : (cell.querySelector('select, input, textarea') ? readCleanNodeText(cell) : (cell.textContent ?? ''));
     const raw = String(rawVal).trim().replace(/\s+/g, ' ');
     return raw === '—' || raw === '-' ? '' : raw;
   };
@@ -487,6 +487,39 @@ export function enhanceSearchableSelect(selectEl, {
       : '');
   };
 
+  const syncFloatingMenuPosition = () => {
+    const inTable = Boolean(wrapper.closest?.('.table-wrap, td'));
+    if (!inTable) {
+      menu.classList.remove('is-floating');
+      menu.style.position = '';
+      menu.style.top = '';
+      menu.style.left = '';
+      menu.style.width = '';
+      menu.style.right = '';
+      return;
+    }
+    const rect = control.getBoundingClientRect();
+    const vh = window.innerHeight || 720;
+    const vw = window.innerWidth || 1280;
+    const width = Math.max(220, Math.min(vw - 16, Math.round(rect.width)));
+    const left = Math.max(8, Math.min(vw - width - 8, Math.round(rect.left)));
+    const spaceBelow = vh - rect.bottom - 10;
+    const estH = 240;
+    menu.classList.add('is-floating');
+    menu.style.position = 'fixed';
+    menu.style.left = `${left}px`;
+    menu.style.width = `${width}px`;
+    menu.style.right = 'auto';
+    if (spaceBelow < 140 && rect.top > spaceBelow) {
+      const top = Math.max(8, Math.round(rect.top - Math.min(estH, rect.top - 12) - 4));
+      menu.style.top = `${top}px`;
+      menu.style.maxHeight = `${Math.max(120, Math.round(rect.top - 16))}px`;
+    } else {
+      menu.style.top = `${Math.round(rect.bottom + 4)}px`;
+      menu.style.maxHeight = `${Math.max(120, Math.min(250, spaceBelow))}px`;
+    }
+  };
+
   const openMenu = (filterText = '') => {
     if (selectEl.disabled) return;
     if (activeSearchableSelect && activeSearchableSelect !== api) {
@@ -497,6 +530,7 @@ export function enhanceSearchableSelect(selectEl, {
     input.setAttribute('aria-expanded', 'true');
     renderMenu(filterText);
     menu.classList.remove('hidden');
+    syncFloatingMenuPosition();
   };
 
   const closeMenu = ({ restore = true } = {}) => {
@@ -507,6 +541,7 @@ export function enhanceSearchableSelect(selectEl, {
     }
     input.setAttribute('aria-expanded', 'false');
     menu.classList.add('hidden');
+    menu.classList.remove('is-floating');
     if (restore) syncDisplay();
   };
 
@@ -772,6 +807,25 @@ function readCleanNodeText(node) {
   if (node.nodeType !== 1) return '';
   const tag = node.tagName;
   if (tag === 'SVG' || tag === 'STYLE' || tag === 'SCRIPT' || tag === 'BUTTON') return '';
+  if (node.classList?.contains('searchable-select-menu') ||
+      node.classList?.contains('searchable-select-clear') ||
+      node.classList?.contains('searchable-select-toggle') ||
+      node.classList?.contains('searchable-select-input')) {
+    return '';
+  }
+  if (tag === 'SELECT') {
+    const selOpt = node.selectedOptions?.[0];
+    if (!selOpt || !selOpt.value) return '';
+    return String(selOpt.textContent || selOpt.value || '').trim();
+  }
+  if (tag === 'INPUT') {
+    const t = String(node.type || '').toLowerCase();
+    if (t === 'checkbox' || t === 'radio') return node.checked ? 'Ya' : 'Tidak';
+    return String(node.value || '').trim();
+  }
+  if (tag === 'TEXTAREA') {
+    return String(node.value || '').trim();
+  }
   if (tag === 'BR') return ' ';
   let out = '';
   for (let child = node.firstChild; child; child = child.nextSibling) {
@@ -842,10 +896,7 @@ function isEligibleDataTable(table) {
   if (!table || table.nodeType !== 1 || table.tagName !== 'TABLE') return false;
   if (!table.tHead?.rows?.length || !table.tBodies?.length) return false;
   if (typeof table.matches === 'function' && table.matches(EXCLUDED_FILTER_TABLE_SELECTOR)) return false;
-  if (table.closest('[data-panel="schedules"], [data-panel="driver"], [data-panel="cuti"], #print-area')) return false;
-  const body = table.tBodies[0];
-  const firstDataRow = body ? [...body.rows].find(r => !r.querySelector('.empty, .table-empty')) : null;
-  if (firstDataRow && firstDataRow.querySelector('input:not([type="checkbox"]), select, textarea')) return false;
+  if (table.closest('#print-area, #pkwt-print-stage, .ops-print-preview-canvas')) return false;
   return true;
 }
 
@@ -1224,6 +1275,20 @@ export function initExcelTableFilters(root = typeof document !== 'undefined' ? d
       if (!th || !table) return;
       openExcelFilterPopover(table, th, btn);
     });
+
+    const invalidateRowFromControlEvent = event => {
+      const target = event.target;
+      if (!target || target.closest?.('.th-filter-popover')) return;
+      const tr = target.closest?.('#admin-shell tbody tr, .modal-backdrop tbody tr');
+      if (!tr) return;
+      rowCellFilterCache.delete(tr);
+      const tbl = tr.closest('table');
+      if (tbl && tableFilterStateMap.get(tbl)?.filters?.size) {
+        applyActiveTableFilters(tbl);
+      }
+    };
+    document.addEventListener('change', invalidateRowFromControlEvent, true);
+    document.addEventListener('input', invalidateRowFromControlEvent, true);
 
     const dirtyTables = new Set();
     let scanQueued = false;

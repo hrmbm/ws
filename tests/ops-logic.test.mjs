@@ -34,11 +34,17 @@ import {
   parseLaporanTransaksiRows,
   parseDataPresensiRows,
   parseRadinAttendanceRows,
+  parseLaporanAbsensiSyncRows,
+  detectAttendanceWorkbookSource,
+  parseAttendanceRowsBySource,
   buildAttendanceBatchResult,
   getStaffPayrollPeriodWindow,
   getWeeklyMealPeriodWindow,
+  shiftMonthKey,
+  getStaffPayrollPeriodKeyForDate,
   processStaffAttendancePeriod,
   processStaffMealAllowanceReport,
+  computeStaffDayOvertimeHours,
   computeEmployeeDirectoryDelta,
   parseCutiSpreadsheetRows,
   evaluateCutiConfirmationGate,
@@ -1124,8 +1130,8 @@ test('Flexible Uang Makan rules and per-person standing exceptions work accurate
     anchorDateIso: '2026-11-06',
     employees: [excludedStaff, customStaff],
     rawEvents: [
-      { employee_no: 'ST 9001', work_date: '2026-11-06', check_in: '07:20:00', check_out: '19:30:00' },
-      { employee_no: 'ST 9002', work_date: '2026-11-06', check_in: '07:20:00', check_out: '19:30:00' },
+      { employee_no: 'ST 9001', work_date: '2026-11-06', check_in: '07:20:00', check_out: '20:30:00' },
+      { employee_no: 'ST 9002', work_date: '2026-11-06', check_in: '07:20:00', check_out: '20:30:00' },
       { employee_no: 'ST 9002', work_date: '2026-11-07', check_in: '07:20:00', check_out: '15:30:00' }
     ],
     settings: flexSettings
@@ -1138,7 +1144,10 @@ test('Flexible Uang Makan rules and per-person standing exceptions work accurate
   assert.equal(rowExcluded.totalEkstraMealAmount, 0);
   assert.equal(rowCustom.totalEligibleDays, 2);
   assert.equal(rowCustom.totalAmount, 45000); // 25,000 Friday + 20,000 Saturday
-  assert.equal(rowCustom.totalEkstraMealAmount, 6000); // 16:00 -> 19:30 = 3.5h >= min 3h (default 6,000 / block)
+  // Friday 17:00 -> 20:30 = 3.5h >= min 3h => 6,000; Saturday 15:30 < 17:00 Ekstra Meal anchor => 0
+  assert.equal(rowCustom.totalEkstraMealAmount, 6000);
+  const satRowCustom = rowCustom.days.find(d => d.work_date === '2026-11-07');
+  assert.equal(satRowCustom?.ekstraMealAmount, 0);
 
   // Ekstra Meal threshold configurable
   assert.equal(calculateEkstraMeal(2.5, { ekstraMealMinHours: 3 }), 0);
@@ -3096,6 +3105,156 @@ test('PR Print Page 1 uses 5 columns without Current Stock, exports XLSX, and ma
   const s1WithApp = xlsxWithApproved.sheets[0].aoa;
   assert.ok(s1WithApp.some(row => row.includes('Dibuat oleh,') && row.includes('Menyetujui,')), 'Enabled setting must include both Dibuat oleh and Menyetujui in XLSX');
 });
+
+test('Phase 18.1: Auto-detect and parse real Laporan_Absensi_Sync_2026-12-06_sampai_2026-12-07.xlsx (Radin + PT MBM)', () => {
+  const wbPath = 'Laporan_Absensi_Sync_2026-12-06_sampai_2026-12-07.xlsx';
+  assert.ok(fs.existsSync(wbPath), 'Laporan_Absensi_Sync sample workbook must exist in repo root');
+  const wb = read(fs.readFileSync(wbPath), { type: 'buffer' });
+  const sheets = wb.SheetNames.map(name => ({
+    name,
+    aoa: utils.sheet_to_json(wb.Sheets[name], { header: 1, defval: '' })
+  }));
+
+  const detected = detectAttendanceWorkbookSource(sheets);
+  assert.equal(detected.sourceType, 'laporan_absensi_sync');
+  assert.equal(detected.sheetName, 'Laporan Absensi');
+
+  const matchedSheet = sheets.find(s => s.name === detected.sheetName);
+  assert.ok(matchedSheet, 'Matched sheet must exist in workbook');
+  const parsed = parseAttendanceRowsBySource(detected.sourceType, matchedSheet.aoa);
+  assert.equal(parsed.length, 73, `Expected all 73 data rows from ${wbPath}, got ${parsed.length}`);
+
+  const siroj = parsed.find(r => r.employee_no === 'ST 230505' && r.work_date === '2026-12-07');
+  assert.ok(siroj, 'ST 230505 on 2026-12-07 must be parsed');
+  assert.equal(siroj.check_in, '07:43:00');
+  assert.equal(siroj.check_out, '16:01:00');
+  assert.equal(siroj.raw_payload?.rawCode, 'DL1');
+  assert.equal(siroj.raw_code, 'H');
+
+  const dayOffRow = parsed.find(r => r.employee_no === 'ST 130116' && r.work_date === '2026-12-06');
+  assert.ok(dayOffRow, 'Day Off row for ST 130116 must be parsed');
+  assert.equal(dayOffRow.check_in, '');
+  assert.equal(dayOffRow.check_out, '');
+  assert.equal(dayOffRow.raw_code, 'L');
+
+  const needHrRow = parsed.find(r => r.employee_no === 'SFRD2345' && r.work_date === '2026-12-07');
+  assert.ok(needHrRow);
+  assert.equal(needHrRow.source_status, 'PERLU_PEMERIKSAAN_HR');
+  assert.ok(!parsed.some(r => String(r.check_in || '').includes('Belum') || String(r.check_out || '').includes('Belum')));
+
+  // Verify same Sync format also parses Radin employees (RN ...) cleanly
+  const radinSyncAoa = [
+    matchedSheet.aoa[0],
+    ['RN 20013', 'HERU RADIN', 'RADIN', 'RADIN', 'STAFF', '07-12-2026', 'Weekday', '0800-1700', '08:00-17:00', '08:00', '17:00', 'H', '', '', '08:01', 'Belum Clock Out', 'Ontime', '', '']
+  ];
+  assert.equal(detectAttendanceWorkbookSource([{ name: 'Laporan Absensi', aoa: radinSyncAoa }])?.sourceType, 'laporan_absensi_sync');
+  const [rnRow] = parseLaporanAbsensiSyncRows(radinSyncAoa);
+  assert.equal(rnRow.employee_no, 'RN 20013');
+  assert.equal(rnRow.home_base, 'RADIN');
+  assert.equal(rnRow.check_in, '08:01:00');
+  assert.equal(rnRow.check_out, '');
+});
+
+test('Phase 18.2: Audited Mon-Fri & Saturday Ekstra Meal intervals (19:00/21:00/23:00/overnight) + payroll helpers', () => {
+  const settings = DEFAULT_OPS_SETTINGS;
+  const emp = { id: 'e-me', employee_no: 'ST 7777', full_name: 'STAFF AUDITED MEAL', department: 'HR GA', home_base: 'PASURUAN', employment_status: 'TETAP' };
+
+  // Mon-Fri and Saturday must share identical 17:00 Ekstra Meal anchor and brackets
+  for (const [dateStr, label] of [['2026-12-04', 'Jumat'], ['2026-12-05', 'Sabtu']]) {
+    const cases = [
+      ['15:00:00', 0],
+      ['17:00:00', 0],
+      ['18:59:00', 0],
+      ['19:00:00', 6000],
+      ['21:00:00', 14000],
+      ['23:00:00', 24000],
+      ['01:00:00', 34000],
+      ['03:00:00', 44000]
+    ];
+    for (const [checkOut, expectedEkstra] of cases) {
+      const ot = computeStaffDayOvertimeHours({
+        isOffDay: false,
+        isSaturday: dateStr === '2026-12-05',
+        checkIn: '07:25:00',
+        checkOut,
+        scheduleEnd: '17:00'
+      });
+      const got = calculateEkstraMeal(ot, settings);
+      assert.equal(got, expectedEkstra, `${label} checkout ${checkOut} (OT=${ot}h) expected ${expectedEkstra}, got ${got}`);
+    }
+  }
+
+  // Full report check: Saturday >= 15:00 => 7,500 regular + 0 ekstra; Saturday 21:00 => 7,500 + 14,000 ekstra
+  const mealRep = processStaffMealAllowanceReport({
+    anchorDateIso: '2026-12-04',
+    employees: [emp],
+    rawEvents: [
+      { employee_no: 'ST 7777', work_date: '2026-12-04', check_in: '07:25:00', check_out: '19:00:00' }, // Fri: 10k + 6k
+      { employee_no: 'ST 7777', work_date: '2026-12-05', check_in: '07:25:00', check_out: '15:00:00' }  // Sat: 7.5k + 0
+    ],
+    settings
+  });
+  assert.equal(mealRep.rows[0].totalAmount, 17500);
+  assert.equal(mealRep.rows[0].totalEkstraMealAmount, 6000);
+
+  // Cutoff period resolver & focus date priority
+  assert.equal(getStaffPayrollPeriodKeyForDate('2026-12-09', settings), '2027-01');
+  assert.equal(getStaffPayrollPeriodKeyForDate('2026-12-05', settings), '2026-12');
+  assert.equal(shiftMonthKey('2027-01', -1), '2026-12');
+  assert.equal(shiftMonthKey('2026-12', 1), '2027-01');
+  assert.equal(resolveDefaultStaffFocusDate({
+    windowDates: ['2026-12-07', '2026-12-08', '2026-12-09'],
+    dayMeta: [],
+    rawEvents: [],
+    todayIso: '2026-12-09'
+  }), '2026-12-09');
+});
+
+test('Phase 18.3: Side-by-side 2-table meal layout for >=2-row departments & version.json polling helper', async () => {
+  const { fetchStaticDeployVersion } = await import('../assets/js/cache.js');
+
+  // Split 2-column grid activates when a department has >= 2 rows
+  const mealRepTwoRows = processStaffMealAllowanceReport({
+    anchorDateIso: '2026-12-04',
+    employees: [
+      { id: 'e1', employee_no: 'ST 1', full_name: 'ALICE', department: 'HR GA', home_base: 'PASURUAN', employment_status: 'TETAP' },
+      { id: 'e2', employee_no: 'ST 2', full_name: 'BOB', department: 'HR GA', home_base: 'PASURUAN', employment_status: 'TETAP' }
+    ],
+    rawEvents: [
+      { employee_no: 'ST 1', work_date: '2026-12-04', check_in: '07:20:00', check_out: '19:00:00' },
+      { employee_no: 'ST 2', work_date: '2026-12-04', check_in: '07:20:00', check_out: '17:00:00' }
+    ],
+    settings: DEFAULT_OPS_SETTINGS
+  });
+  const groupedMealTwoRows = groupMealReportByDepartment(mealRepTwoRows);
+  const html = buildStaffMealGlobalPrintSheetHtml({
+    mealRep: mealRepTwoRows,
+    groupedMeal: groupedMealTwoRows,
+    settings: DEFAULT_OPS_SETTINGS
+  });
+  assert.ok(html.includes('stf-print-split-grid'), 'Multi-row department printout must use 2-column side-by-side split grid');
+  assert.ok(html.includes('stf-print-table-ultra'), 'Meal printout must use ultra-compact table formatting');
+
+  // fetchStaticDeployVersion reads JSON deploy stamp and skips non-JSON HTML fallbacks
+  const okVer = await fetchStaticDeployVersion({
+    fetchImpl: async () => ({
+      ok: true,
+      headers: { get: () => 'application/json' },
+      json: async () => ({ build: '20261124-hrga-workspace-22', assetVersion: '20261124-hrga-workspace-22-abc1234567' })
+    })
+  });
+  assert.equal(okVer?.assetVersion, '20261124-hrga-workspace-22-abc1234567');
+
+  const htmlFallback = await fetchStaticDeployVersion({
+    fetchImpl: async () => ({
+      ok: true,
+      headers: { get: () => 'text/html; charset=utf-8' },
+      json: async () => { throw new Error('unexpected json call'); }
+    })
+  });
+  assert.equal(htmlFallback, null);
+});
+
 
 
 

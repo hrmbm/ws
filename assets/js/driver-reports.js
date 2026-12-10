@@ -3,6 +3,7 @@
 import {
   formatAppError,
   savePortalSettingsBatch,
+  enhanceSearchableSelect,
   renderChunkedRows
 } from './common.js?v=20261124-hrga-workspace-22';
 import {
@@ -1223,10 +1224,12 @@ export async function renderDriverReportsView(host, ctx, helpers) {
     host.dataset.drvRepHalf = e.target.value || getCurrentDriverHalfPeriod();
     renderDriverReportsView(host, ctx, helpers);
   });
-  host.querySelector('#drv-cs-filter')?.addEventListener('change', e => {
+  const csFilterSel = host.querySelector('#drv-cs-filter');
+  csFilterSel?.addEventListener('change', e => {
     host.dataset.drvCsFilter = e.target.value || 'ALL';
     renderDriverReportsView(host, ctx, helpers);
   });
+  if (csFilterSel) enhanceSearchableSelect(csFilterSel, { placeholder: 'Cari / pilih sopir…' });
 
   host.querySelectorAll('.drv-report-card').forEach(btn => {
     btn.addEventListener('click', () => {
@@ -1343,7 +1346,7 @@ export function buildStaffMealGlobalPrintSheetHtml({
   companyLabel = 'PT. MITRA BINAMANDIRI MAKMUR'
 } = {}) {
   const fmtIdrLocal = val => `Rp ${Math.round(Number(val || 0)).toLocaleString('id-ID')}`;
-  const attCfg = settings?.attendance || {};
+  const fmtCompactNum = val => Math.round(Number(val || 0)).toLocaleString('id-ID');
   const drvCfg = settings?.driver || {};
   const stfSig = drvCfg.signatories?.staffReport || drvCfg.signatories?.summary || {
     leftLabel: 'Dibuat oleh,',
@@ -1358,15 +1361,15 @@ export function buildStaffMealGlobalPrintSheetHtml({
   const departments = Array.isArray(groupedMeal?.departments) ? groupedMeal.departments : [];
   const totalColsCount = 7 + dayMeta.length;
 
-  const renderStaffRow = (r, idx) => {
+  const renderStaffRow = (r, displayNo) => {
     const exBadge = r.mealException
       ? (r.mealException.mode === 'custom_amount'
-          ? `<br><small>Tarif Khusus (${fmtIdrLocal(r.mealException.weekdayAmount)}/${fmtIdrLocal(r.mealException.saturdayAmount)})</small>`
-          : '<br><small>Dikecualikan (Rp 0)</small>')
+          ? ` <small>(Khusus ${fmtCompactNum(r.mealException.weekdayAmount)}/${fmtCompactNum(r.mealException.saturdayAmount)})</small>`
+          : ' <small>(Rp 0)</small>')
       : '';
     return `
       <tr>
-        <td>${idx + 1}</td>
+        <td>${displayNo}</td>
         <td class="l"><b>${esc(r.employee_name)}</b>${exBadge}</td>
         <td class="nowrap"><code>${esc(r.employee_no)}</code></td>
         ${(r.days || []).map(d => {
@@ -1374,79 +1377,136 @@ export function buildStaffMealGlobalPrintSheetHtml({
           const tapHint = d.check_in || d.check_out
             ? `<br><small>${esc((d.check_in || '--:--').slice(0, 5))}${d.check_out ? `–${esc(d.check_out.slice(0, 5))}` : ''}</small>`
             : '';
-          const emHint = d.ekstraMealAmount > 0 ? `<br><small>+EM ${Number(d.ekstraMealAmount).toLocaleString('id-ID')}</small>` : '';
+          const emHint = d.ekstraMealAmount > 0 ? `<br><small>+${Number(d.ekstraMealAmount).toLocaleString('id-ID')}</small>` : '';
           const mainText = d.eligible
             ? `${Number(d.amount || 0).toLocaleString('id-ID')}${tapHint}${emHint}`
             : (d.check_in || d.check_out ? `0${tapHint}${emHint}` : `${esc(d.attCode || '-')}${emHint}`);
           return `<td class="${bgCls}">${mainText}</td>`;
         }).join('')}
         <td class="num"><b>${r.totalEligibleDays || 0}</b></td>
-        <td class="num nowrap">${fmtIdrLocal(r.totalAmount)}</td>
-        <td class="num nowrap">${fmtIdrLocal(r.totalEkstraMealAmount || 0)}</td>
-        <td class="num nowrap"><b>${fmtIdrLocal(r.totalCombinedAmount ?? r.totalAmount)}</b></td>
+        <td class="num nowrap">${fmtCompactNum(r.totalAmount)}</td>
+        <td class="num nowrap">${fmtCompactNum(r.totalEkstraMealAmount || 0)}</td>
+        <td class="num nowrap"><b>${fmtCompactNum(r.totalCombinedAmount ?? r.totalAmount)}</b></td>
       </tr>
     `;
   };
 
-  const bodySectionsHtml = departments.length
-    ? departments.map((dept, deptIdx) => `
-        ${deptIdx > 0 ? `<tr class="stf-print-dept-gap"><td colspan="${totalColsCount}"></td></tr>` : ''}
-        <tr class="stf-print-dept-sep">
-          <th colspan="${totalColsCount}" class="l">
-            DEPARTEMEN: ${esc(dept.department)}
-            <span class="stf-print-dept-meta">(${dept.rows.length} staff · ${dept.totalEligibleDays} hari layak)</span>
+  const renderCompactThead = () => `
+    <thead>
+      <tr>
+        <th style="width:22px">No</th>
+        <th class="l">Nama</th>
+        <th>NIK</th>
+        ${dayMeta.map(m => `
+          <th class="${m.isSunday ? 'stf-print-sun' : ''}">
+            ${esc(m.dayShort)}<br><small>${String(m.dayNum).padStart(2, '0')}/${String(m.monthNum).padStart(2, '0')}</small>
           </th>
-        </tr>
-        ${dept.rows.map((r, idx) => renderStaffRow(r, idx)).join('')}
-        <tr class="stf-print-dept-sub">
-          <th colspan="3" class="l">SUBTOTAL ${esc(dept.department)}</th>
-          ${(dept.dailyTotals || []).map(dt => `<th>${dt.eligibleCount || 0}</th>`).join('')}
-          <th class="num">${dept.totalEligibleDays || 0}</th>
-          <th class="num nowrap">${fmtIdrLocal(dept.totalAmount)}</th>
-          <th class="num nowrap">${fmtIdrLocal(dept.totalEkstraMealAmount || 0)}</th>
-          <th class="num nowrap">${fmtIdrLocal(dept.totalCombinedAmount ?? dept.totalAmount)}</th>
-        </tr>
-      `).join('')
-    : `<tr><td colspan="${totalColsCount}" class="empty">Tidak ada data staff.</td></tr>`;
+        `).join('')}
+        <th class="num">Hr</th>
+        <th class="num">Mkn</th>
+        <th class="num">Eks</th>
+        <th class="num">Tot</th>
+      </tr>
+    </thead>
+  `;
+
+  const hasSplitDept = departments.some(d => (d.rows?.length || 0) >= 2);
+
+  let mainBodyHtml = '';
+  if (!departments.length) {
+    mainBodyHtml = `
+      <table class="stf-print-table stf-print-table-global stf-print-table-ultra">
+        ${renderCompactThead()}
+        <tbody><tr><td colspan="${totalColsCount}" class="empty">Tidak ada data staff.</td></tr></tbody>
+      </table>
+    `;
+  } else if (!hasSplitDept) {
+    const bodySectionsHtml = departments.map((dept, deptIdx) => `
+      ${deptIdx > 0 ? `<tr class="stf-print-dept-gap"><td colspan="${totalColsCount}"></td></tr>` : ''}
+      <tr class="stf-print-dept-sep">
+        <th colspan="${totalColsCount}" class="l">
+          DEPARTEMEN: ${esc(dept.department)}
+          <span class="stf-print-dept-meta">(${dept.rows.length} staff · ${dept.totalEligibleDays} hari layak)</span>
+        </th>
+      </tr>
+      ${dept.rows.map((r, idx) => renderStaffRow(r, idx + 1)).join('')}
+      <tr class="stf-print-dept-sub">
+        <th colspan="3" class="l">SUBTOTAL ${esc(dept.department)}</th>
+        ${(dept.dailyTotals || []).map(dt => `<th>${dt.eligibleCount || 0}</th>`).join('')}
+        <th class="num">${dept.totalEligibleDays || 0}</th>
+        <th class="num nowrap">${fmtIdrLocal(dept.totalAmount)}</th>
+        <th class="num nowrap">${fmtIdrLocal(dept.totalEkstraMealAmount || 0)}</th>
+        <th class="num nowrap">${fmtIdrLocal(dept.totalCombinedAmount ?? dept.totalAmount)}</th>
+      </tr>
+    `).join('');
+
+    mainBodyHtml = `
+      <table class="stf-print-table stf-print-table-global stf-print-table-ultra">
+        ${renderCompactThead()}
+        <tbody>${bodySectionsHtml}</tbody>
+        <tfoot>
+          <tr>
+            <th colspan="3" class="l">GRAND TOTAL (GLOBAL)</th>
+            ${(mealRep?.dailyTotals || []).map(dt => `<th>${dt.eligibleCount || 0}</th>`).join('')}
+            <th class="num">${mealRep?.grandTotalEligibleDays || 0}</th>
+            <th class="num nowrap">${fmtIdrLocal(mealRep?.grandTotalAmount)}</th>
+            <th class="num nowrap">${fmtIdrLocal(mealRep?.grandTotalEkstraMealAmount || 0)}</th>
+            <th class="num nowrap">${fmtIdrLocal(mealRep?.grandTotalCombinedAmount ?? mealRep?.grandTotalAmount)}</th>
+          </tr>
+        </tfoot>
+      </table>
+    `;
+  } else {
+    const deptBlocksHtml = departments.map((dept, deptIdx) => {
+      const rows = dept.rows || [];
+      const mid = Math.ceil(rows.length / 2);
+      const leftRows = rows.slice(0, mid);
+      const rightRows = rows.slice(mid);
+      return `
+        ${deptIdx > 0 ? '<div class="stf-print-dept-gap-block"><div class="stf-print-dept-gap"></div></div>' : ''}
+        <div class="stf-print-dept-block">
+          <div class="stf-print-dept-sep">
+            <b>DEPARTEMEN: ${esc(dept.department)}</b>
+            <span class="stf-print-dept-meta">(${rows.length} staff · ${dept.totalEligibleDays || 0} hari · Mkn: ${fmtIdrLocal(dept.totalAmount)} · Eks: ${fmtIdrLocal(dept.totalEkstraMealAmount || 0)} · <b>Total: ${fmtIdrLocal(dept.totalCombinedAmount ?? dept.totalAmount)}</b>)</span>
+          </div>
+          ${rightRows.length ? `
+            <div class="stf-print-split-grid">
+              <table class="stf-print-table stf-print-table-global stf-print-table-ultra">
+                ${renderCompactThead()}
+                <tbody>${leftRows.map((r, i) => renderStaffRow(r, i + 1)).join('')}</tbody>
+              </table>
+              <table class="stf-print-table stf-print-table-global stf-print-table-ultra">
+                ${renderCompactThead()}
+                <tbody>${rightRows.map((r, i) => renderStaffRow(r, mid + i + 1)).join('')}</tbody>
+              </table>
+            </div>
+          ` : `
+            <table class="stf-print-table stf-print-table-global stf-print-table-ultra">
+              ${renderCompactThead()}
+              <tbody>${leftRows.map((r, i) => renderStaffRow(r, i + 1)).join('')}</tbody>
+            </table>
+          `}
+        </div>
+      `;
+    }).join('');
+
+    mainBodyHtml = `
+      ${deptBlocksHtml}
+      <div class="stf-print-grand-bar">
+        <span><b>GRAND TOTAL (GLOBAL)</b> · ${mealRep?.rows?.length || 0} Staff · ${mealRep?.grandTotalEligibleDays || 0} Hari Layak</span>
+        <span>Uang Makan: <b>${fmtIdrLocal(mealRep?.grandTotalAmount)}</b> · Ekstra Meal: <b>${fmtIdrLocal(mealRep?.grandTotalEkstraMealAmount || 0)}</b> · Total Terima: <b>${fmtIdrLocal(mealRep?.grandTotalCombinedAmount ?? mealRep?.grandTotalAmount)}</b></span>
+      </div>
+    `;
+  }
 
   return `
-    <div class="stf-pdf-sheet pkwt-print-sheet">
+    <div class="stf-pdf-sheet pkwt-print-sheet stf-pdf-sheet-compact">
       <div class="drv-pdf-header">
         <div>${esc(companyLabel)}</div>
         <div>REPORT UANG MAKAN &amp; EKSTRA MEAL STAFF (GLOBAL)</div>
         <div class="drv-pdf-header-line"><span class="drv-pdf-header-lbl">PERIODE</span>: ${esc(mealRep?.window?.label || '')}</div>
       </div>
-      <table class="stf-print-table stf-print-table-global">
-        <thead>
-          <tr>
-            <th style="width:34px">No</th>
-            <th class="l">Nama</th>
-            <th>NIK</th>
-            ${dayMeta.map(m => `
-              <th class="${m.isSunday ? 'stf-print-sun' : ''}">
-                ${esc(m.dayShort)}<br><small>${String(m.dayNum).padStart(2, '0')}/${String(m.monthNum).padStart(2, '0')}</small>
-              </th>
-            `).join('')}
-            <th class="num">Total Hari</th>
-            <th class="num">Uang Makan</th>
-            <th class="num">Ekstra Meal</th>
-            <th class="num">Total Terima</th>
-          </tr>
-        </thead>
-        <tbody>${bodySectionsHtml}</tbody>
-        ${departments.length ? `
-          <tfoot>
-            <tr>
-              <th colspan="3" class="l">GRAND TOTAL (GLOBAL)</th>
-              ${(mealRep?.dailyTotals || []).map(dt => `<th>${dt.eligibleCount || 0}</th>`).join('')}
-              <th class="num">${mealRep?.grandTotalEligibleDays || 0}</th>
-              <th class="num nowrap">${fmtIdrLocal(mealRep?.grandTotalAmount)}</th>
-              <th class="num nowrap">${fmtIdrLocal(mealRep?.grandTotalEkstraMealAmount || 0)}</th>
-              <th class="num nowrap">${fmtIdrLocal(mealRep?.grandTotalCombinedAmount ?? mealRep?.grandTotalAmount)}</th>
-            </tr>
-          </tfoot>
-        ` : ''}
-      </table>
+      ${mainBodyHtml}
       ${renderTwoSignatoriesHtml(stfSig, loc, mealRep?.window?.endDate || '')}
     </div>
   `;

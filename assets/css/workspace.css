@@ -3779,6 +3779,219 @@ table th[data-no-sort="true"]::after {
   font-size: 7.8px;
 }
 
+.ops-period-stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: nowrap;
+}
+
+.ops-period-stepper .input {
+  width: auto;
+  min-width: 132px;
+}
+
+.ops-staff-controls-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px 12px;
+  margin-top: 10px;
+}
+
+.ops-staff-controls-row .ops-field {
+  margin: 0;
+  min-width: 145px;
+  flex: 1 1 160px;
+}
+
+.ops-staff-controls-row .ops-field-stepper {
+  flex: 0 0 auto;
+}
+
+.ops-rev-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.btn.is-saved {
+  background: #059669 !important;
+  border-color: #059669 !important;
+  color: #ffffff !important;
+}
+
+.stf-meal-split-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  align-items: start;
+}
+
+.stf-meal-table-compact {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.stf-meal-table-compact th,
+.stf-meal-table-compact td {
+  border-bottom: 1px solid var(--line);
+  padding: 3px 4px;
+  text-align: center;
+  vertical-align: middle;
+  line-height: 1.18;
+}
+
+.stf-meal-table-compact thead th {
+  background: var(--canvas);
+  font-weight: 700;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.stf-meal-table-compact th.l,
+.stf-meal-table-compact td.l {
+  text-align: left;
+  padding: 3px 5px;
+  max-width: 132px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stf-meal-table-compact tfoot th {
+  background: var(--canvas);
+  font-weight: 700;
+  border-top: 1.5px solid var(--line-strong);
+}
+
+.stf-meal-dept-subbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding: 5px 10px;
+  margin-top: 6px;
+  background: #f8fafc;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.stf-print-split-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  align-items: start;
+}
+
+.stf-print-table-ultra {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 6.3px;
+  line-height: 1.12;
+  font-variant-numeric: tabular-nums;
+  background: #ffffff;
+}
+
+.stf-print-table-ultra th,
+.stf-print-table-ultra td {
+  border: 0.75px solid #000000;
+  padding: 1.5px 2px;
+  text-align: center;
+  vertical-align: middle;
+  color: #000000;
+  background: #ffffff;
+}
+
+.stf-print-table-ultra thead th {
+  font-weight: 700;
+}
+
+.stf-print-table-ultra th.l,
+.stf-print-table-ultra td.l {
+  text-align: left;
+  padding: 1.5px 3px;
+  max-width: 82px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stf-print-table-ultra td.num,
+.stf-print-table-ultra th.num {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.stf-print-table-ultra small {
+  font-size: 5.4px;
+}
+
+.stf-print-dept-block {
+  margin-bottom: 5px;
+  page-break-inside: avoid;
+  break-inside: avoid;
+}
+
+.stf-print-dept-block .stf-print-dept-sep {
+  background: #f1f5f9;
+  border: 0.75px solid #000000;
+  border-bottom: 0;
+  padding: 2px 5px;
+  font-size: 7.3px;
+}
+
+.stf-print-dept-gap-block {
+  margin: 4px 0 3px;
+}
+
+.stf-print-dept-gap-block .stf-print-dept-gap {
+  border-top: 1px solid #000000;
+  height: 1px;
+}
+
+.stf-print-grand-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  border: 1px solid #000000;
+  background: #f8fafc;
+  padding: 3px 6px;
+  margin-top: 5px;
+  font-size: 7.4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.stf-pdf-sheet-compact .drv-pdf-header {
+  margin-bottom: 5px;
+  font-size: 9px;
+  line-height: 1.3;
+}
+
+.stf-pdf-sheet-compact .drv-pdf-footer {
+  margin-top: 10px;
+  font-size: 8.5px;
+}
+
+.stf-pdf-sheet-compact .drv-pdf-sig-space {
+  height: 48px;
+}
+
+@media (max-width: 1180px) {
+  .stf-meal-split-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 @media (max-width: 760px) {
   .stf-sticky-name,
   .stf-sticky-nik {
@@ -6096,8 +6309,17 @@ tr.is-row-saved td {
 }
 
 label > .searchable-select:first-child,
-.ops-field > .searchable-select {
+.ops-field > .searchable-select,
+td > .searchable-select {
   margin-top: 0;
+}
+
+td > .searchable-select {
+  min-width: 195px;
+}
+
+.searchable-select-menu.is-floating {
+  z-index: 2200;
 }
 
 .searchable-select-native {

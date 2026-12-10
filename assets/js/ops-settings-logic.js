@@ -307,7 +307,7 @@ export const DEFAULT_OPS_SETTINGS = {
     preserveConfirmedReviews: true,
     includeHInReportTotals: false,
     staffReportTotalColumns: [...DEFAULT_STAFF_REPORT_TOTAL_COLUMNS],
-    sourcePriority: ['mitra_transaksi', 'mitra_presensi', 'radin_xlsx'],
+    sourcePriority: ['mitra_transaksi', 'laporan_absensi_sync', 'mitra_presensi', 'radin_xlsx'],
     workSchedules: structuredClone(DEFAULT_WORK_SCHEDULES),
     codebook: { ...DEFAULT_STAFF_CODEBOOK }
   },

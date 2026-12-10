@@ -12,6 +12,7 @@ import {
   buildFreshReloadUrl,
   resetAllBrowserCachesAndStorage,
   fetchServerAssetVersion,
+  fetchStaticDeployVersion,
   hasBuildMismatch,
   performLoopSafeReload
 } from './cache.js?v=20261124-hrga-workspace-22';
@@ -11772,6 +11773,20 @@ $('#toggle-pin-visibility')?.addEventListener('click', () => {
     : '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>';
 });
 
+let adminLoginPrewarmed = false;
+function prewarmAdminLoginFunction() {
+  if (adminLoginPrewarmed || isDemoMode || !isConfigured || !SUPABASE_URL) return;
+  adminLoginPrewarmed = true;
+  try {
+    fetch(`${SUPABASE_URL.replace(/\/$/, '')}/functions/v1/admin-login`, {
+      method: 'OPTIONS',
+      keepalive: true
+    }).catch(() => {});
+  } catch {}
+}
+$('#login-user')?.addEventListener('focus', prewarmAdminLoginFunction, { once: true });
+$('#login-pin')?.addEventListener('focus', prewarmAdminLoginFunction, { once: true });
+
 $('#login-form').addEventListener('submit', async event => {
   event.preventDefault();
   const rawUser = $('#login-user').value.trim();
@@ -11903,7 +11918,17 @@ function setupPwaInstallAndAutoUpdate() {
     });
   });
 
-  const currentBuild = document.querySelector('meta[name="pk-build"]')?.content || '';
+  const baseBuild = document.querySelector('meta[name="pk-build"]')?.content || '';
+  const metaAssetVer = document.querySelector('meta[name="pk-asset-version"]')?.content?.trim() || '';
+  const ASSET_VER_KEY = 'hrga-deployed-asset-version';
+  const currentBuild = (() => {
+    if (metaAssetVer && metaAssetVer !== baseBuild) return metaAssetVer;
+    try {
+      return localStorage.getItem(ASSET_VER_KEY) || metaAssetVer || baseBuild;
+    } catch {
+      return metaAssetVer || baseBuild;
+    }
+  })();
   let updateTriggered = false;
   let updateChannel = null;
   try {
@@ -11923,6 +11948,7 @@ function setupPwaInstallAndAutoUpdate() {
     const targetVer = String(nextVersion || '').trim();
     if (!targetVer || !hasBuildMismatch(currentBuild, targetVer)) return;
     updateTriggered = true;
+    try { localStorage.setItem(ASSET_VER_KEY, targetVer); } catch {}
     if (broadcast && updateChannel) {
       try { updateChannel.postMessage({ type: 'NEW_VERSION', version: targetVer }); } catch {}
     }
@@ -11941,7 +11967,9 @@ function setupPwaInstallAndAutoUpdate() {
 
   const pollRemoteVersion = async () => {
     try {
-      const remote = await fetchServerAssetVersion({ versionUrl: './api/version' });
+      const remote =
+        (await fetchServerAssetVersion({ versionUrl: './api/version' })) ||
+        (await fetchStaticDeployVersion({ versionUrl: './version.json' }));
       if (remote && hasBuildMismatch(currentBuild, remote)) {
         await triggerClientAppUpdate(remote.assetVersion, true);
       }

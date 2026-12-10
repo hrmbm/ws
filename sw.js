@@ -79,21 +79,20 @@ self.addEventListener('fetch', event => {
   if (!url.pathname.includes('/assets/') || !/\.(?:js|mjs|css)$/i.test(url.pathname)) return;
   const isStaticPagesHost = /\.github\.io$/i.test(self.location.hostname || '');
   if (isStaticPagesHost) {
-    // On static GitHub Pages CDN, serve cached version immediately and revalidate in background.
+    // On static GitHub Pages hosts, always fetch latest network copy first and only fall back to cache offline.
     event.respondWith((async () => {
       const cache = await caches.open(APP_ASSET_CACHE);
-      const cached = await cache.match(request);
-      const networkPromise = fetch(request).then(response => {
+      try {
+        const response = await fetch(new Request(request, { cache: 'no-cache' }));
         if (response.ok && response.type !== 'opaque') {
           cache.put(request, response.clone()).catch(() => {});
         }
         return response;
-      });
-      if (cached) {
-        event.waitUntil(networkPromise.catch(() => {}));
-        return cached;
+      } catch (err) {
+        const cached = await cache.match(request);
+        if (cached) return cached;
+        throw err;
       }
-      return networkPromise;
     })());
     return;
   }

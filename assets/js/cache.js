@@ -331,6 +331,33 @@ export async function fetchServerAssetVersion({
   }
 }
 
+export async function fetchStaticDeployVersion({
+  fetchImpl = typeof fetch === 'function' ? fetch : null,
+  versionUrl = './version.json'
+} = {}) {
+  if (typeof fetchImpl !== 'function') return null;
+  try {
+    const sep = String(versionUrl).includes('?') ? '&' : '?';
+    const res = await fetchImpl(`${versionUrl}${sep}_t=${Date.now()}`, {
+      cache: 'no-store',
+      headers: { 'Cache-Control': 'no-cache' }
+    });
+    if (!res || !res.ok) return null;
+    const ct = String(res.headers?.get?.('content-type') || '').toLowerCase();
+    if (ct && !ct.includes('json')) return null;
+    const data = await res.json();
+    if (!data || typeof data !== 'object') return null;
+    const assetVersion = String(data.assetVersion || data.build || '').trim();
+    if (!assetVersion) return null;
+    return {
+      build: String(data.build || assetVersion).trim(),
+      assetVersion
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function hasBuildMismatch(currentBuild = '', remoteVersion = null) {
   const cur = String(currentBuild || '').trim();
   const next = typeof remoteVersion === 'string'

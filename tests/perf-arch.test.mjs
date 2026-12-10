@@ -167,6 +167,20 @@ test('Phase 17.3: PostgreSQL v14 RPC SQL migration includes covering indexes, SE
   assert.ok(sql.includes('(SELECT public.is_portal_admin())'), 'SQL migration must optimize admin RLS policies via InitPlan');
   assert.ok(sql.includes("application_data - 'ktp_foto'") && sql.includes("NULLIF(TRIM(COALESCE(ktp_path, '')), '') IS NOT NULL"), 'Legacy ktp_foto cleanup must only run when ktp_path exists');
   assert.ok(sql.includes('ANALYZE public.applicants;'), 'SQL migration must refresh planner statistics');
+
+  const sqlV15 = readText('database/migrations/20261211_hrga_v15_backend_compute.sql');
+  const v15Rpcs = [
+    'get_staff_attendance_summary_rpc',
+    'get_stationery_periodik_bundle',
+    'get_recruitment_tracking_summary'
+  ];
+  for (const fn of v15Rpcs) {
+    assert.ok(sqlV15.includes(`FUNCTION public.${fn}`), `v15 SQL migration missing ${fn}`);
+    assert.ok(sqlV15.includes(`GRANT EXECUTE ON FUNCTION public.${fn}`), `v15 SQL migration missing GRANT EXECUTE for ${fn}`);
+  }
+  const v15AdminChecks = (sqlV15.match(/SELECT public\.is_portal_admin\(\) INTO v_allowed;/g) || []).length;
+  assert.equal(v15AdminChecks, 3, 'Every v15 SECURITY DEFINER RPC must check public.is_portal_admin()');
+  assert.ok((sqlV15.match(/CREATE INDEX IF NOT EXISTS /g) || []).length >= 3, 'v15 SQL migration must create composite indexes');
 });
 
 test('Phase 17.4: ops-views uses single-RPC fast path and strict domain isolation on fallback', async () => {
@@ -290,11 +304,12 @@ test('Phase 17.5: admin.js implements view-partitioned slice loader, watermarks,
   assert.ok(adminJs.includes('prewarmDashboard'), 'Manual login must pre-fetch Dashboard RPC in parallel with admin profile checks');
 });
 
-test('Phase 17.6: sw.js uses Stale-While-Revalidate only on *.github.io and server.js starts fast with lazy heavy compression', async () => {
+test('Phase 17.6 & 18: sw.js uses Network-First for static assets on *.github.io and server.js starts fast with lazy heavy compression', async () => {
   const swJs = readText('sw.js');
   assert.ok(swJs.includes('\\.github\\.io$'), 'sw.js must scope static asset caching to *.github.io');
   assert.ok(!swJs.includes('isImmutableVersioned'), 'sw.js must preserve existing test contract');
   assert.ok(swJs.includes("cache: 'no-store'"), 'sw.js must retain no-store for local dev hosts');
+  assert.ok(swJs.includes("cache: 'no-cache'"), 'sw.js must use Network-First (no-cache) on *.github.io static assets so new commits arrive immediately');
 
   const { createApp } = await import('../server.js');
   const t0 = performance.now();

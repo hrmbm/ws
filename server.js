@@ -229,10 +229,17 @@ export function createAssetCache() {
     const contentType = MIME_TYPES[ext] || 'application/octet-stream';
     let raw = fs.readFileSync(filePath);
     if (appliedVersion) {
-      const text = raw.toString('utf8');
+      let text = raw.toString('utf8');
       if (text.includes(BASE_BUILD)) {
-        raw = Buffer.from(text.replaceAll(BASE_BUILD, appliedVersion), 'utf8');
+        text = text.replaceAll(BASE_BUILD, appliedVersion);
       }
+      if (text.includes('name="pk-asset-version"')) {
+        text = text.replace(
+          /<meta name="pk-asset-version" content="[^"]*">/,
+          `<meta name="pk-asset-version" content="${appliedVersion}">`
+        );
+      }
+      raw = Buffer.from(text, 'utf8');
     }
     const verSuffix = appliedVersion ? `-${appliedVersion.slice(-10)}` : '';
     const etag = `W/"${stat.size.toString(16)}-${Math.trunc(stat.mtimeMs).toString(16)}${verSuffix}"`;

@@ -425,4 +425,74 @@
     - `get_workspace_dashboard_bundle`: verified live counts (`91` candidates, `262` leads, `179` employees, `117` ATK items / `52` restock / `1` PR draft) in 1 roundtrip.
     - All admin RLS `pg_policies` confirmed using `(SELECT public.is_portal_admin())` InitPlan with duplicate `stage1_admin_read`/`stage1_admin_update` removed and `portal_settings` anon policies untouched.
 
+---
+
+## Phase 18 — Deep Performance Audit, Backend Compute Migration, Attendance/Meal Overhaul & Auto-Sync Cache Zeroing
+
+### Sub-Segment 0.1: Frontend & Backend Architecture Audit Findings
+- [x] **Edge Function Cold-Start Audit (`admin-login`, `admin.js`)**:
+  - Identified that manual NIK/PIN login hits Deno Edge Function `/functions/v1/admin-login` cold on submit; session restore already bypasses Edge Functions cleanly.
+  - Plan: Fire a single non-blocking `OPTIONS` pre-warm ping to `/functions/v1/admin-login` once when the login screen receives focus/input, waking the isolate before the user clicks Sign In.
+- [x] **PostgreSQL Backend Offload Audit (`database/migrations/20261210_hrga_v14_perf_rpcs.sql`)**:
+  - `list_ops_domain_bundle` currently pulls `180` days of `rawEvents` (~635 KB JSON). Tightening default windowing (`p_days_back`) and adding dedicated PostgreSQL aggregation RPCs (`get_staff_attendance_summary_rpc`, `get_stationery_periodik_bundle`, `get_recruitment_tracking_summary`) reduces client JS computation across Staff Attendance Management, Stationery Stock Periodik/Purchase Plan, and Recruitment Tracking.
+- [x] **Attendance Upload & `Laporan_Absensi_Sync` Format Audit (`Laporan_Absensi_Sync_2026-12-06_sampai_2026-12-07.xlsx`, `attendance-logic.js`)**:
+  - Verified exact 19-column `Laporan Absensi` worksheet (`ID Karyawan`, `Nama Lengkap`, `Cabang`, `Organisasi`, `Jabatan`, `Tanggal` `DD-MM-YYYY`, `Shift`, `Kode Shift`, `Label Shift`, `Jadwal Clock In`, `Jadwal Clock Out`, `Kode Presensi`, `Kode Time Off`, `Rincian Time Off per Jam`, `Clock In` incl. `Belum Clock In`, `Clock Out` incl. `Belum Clock Out`, `Ket`, `Kode Jabatan`, `Area`) across 740 rows covering both PT MBM (`PASURUAN`, `KILN DRY`, `SURABAYA`) and PT Radin Mitra Lestari (`RADIN`).
+  - Current `ops-upload-source` dropdown requires manual source choice, only inspects `wb.SheetNames[0]`, and lacks a dedicated `Laporan Absensi Sync` parser.
+- [x] **Dropdown Searchability & Universal Table Filter/Sort Audit (`common.js`, `ops-views.js`, `driver-reports.js`)**:
+  - `common.js:845` excluded tables inside `[data-panel="schedules"], [data-panel="driver"], [data-panel="cuti"]`, and `common.js:848` skipped every table whose first row contains `<select>`, `<input>`, or `<textarea>`, leaving `Staff Attendance Management`, `Calendar Settings`, `Meal Exceptions`, `Driver Reconciliation`, etc. without column filter/sort controls.
+  - Multiple employee `<select>` pickers (`#ops-ch-nik`, `.ops-map-emp`, `#ops-ds-driver`, `.ops-sig-emp-pick`, `.ws-kiln-emp`, `.ws-exc-emp`, `.meal-exc-emp`, `#meal-ov-emp`, `#drv-cs-filter`) lacked `enhanceSearchableSelect()`.
+- [x] **Staff Attendance Management & Staff Reports Audit (`ops-views.js`, `attendance-logic.js`)**:
+  - Current default `periodKey` uses calendar month (`getLocalCurrentMonthKey()`) instead of payroll cutoff period (`2026-12-06..2027-01-05` -> `2027-01`), default status is `ALL` instead of `PENDING` (`Perlu Penyesuaian HR`), table shows `Nama & Jadwal` and `Ringkasan Periode`, period and date lacked `< Prev` / `Next >` buttons on the same row, `CONFIRMED` lacked `superAdmin` Edit/Unsave, and clicking `Simpan` triggered a full re-render without immediate row completion transition.
+- [x] **Meal Allowance & Ekstra Meal Audit (`attendance-logic.js`, `ops-settings-logic.js`)**:
+  - Weekday (`Rp 10.000`) and Saturday `>= 15:00` (`Rp 7.500`) regular meal rules match spec, **but** Saturday Ekstra Meal previously measured overtime against Saturday's `12:00` schedule end (making `15:00` wrongly count as `3h` OT -> `Rp 6.000`), and overnight punches (`00:00`–`05:59` past `23:00`) undercounted. Mon–Fri AND Saturday Ekstra Meal must anchor at `17:00` (`19:00 = 6.000`, `21:00 = +8.000`, `23:00 = +10.000`, every `2h` past `23:00 = +10.000`).
+- [x] **Compact Side-by-Side Meal Report & Cache Busting Audit (`workspace.css`, `sw.js`, `cache.js`, `index.html`, `admin.js`)**:
+  - Meal department tables currently render as single wide vertical tables; splitting departments into 2 ultra-compact side-by-side tables (Left/Right) makes every department concise on screen and print/PDF.
+  - On `*.github.io`, SW previously served Stale-While-Revalidate (showing old build on first visit after commit) and `index.html` polled `./api/version` (404 on static hosts). Moving static CDN assets on `*.github.io` to Network-First + auto-stamped `version.json` polling ensures immediate propagation on every GitHub commit without violating `BUILD` test invariants.
+
+### Sub-Segment 0.2: Master Implementation Plan
+1. **Backend Compute & Cold-Start Elimination (`20261211_hrga_v15_backend_compute.sql`, live Supabase deploy, `admin.js`)**: Deploy new RPCs (`get_staff_attendance_summary_rpc`, `get_stationery_periodik_bundle`, `get_recruitment_tracking_summary`) + indexes, tune domain payload windowing, and add non-blocking `admin-login` pre-warm.
+2. **Attendance Upload Auto-Detect & `Laporan_Absensi_Sync` (`attendance-logic.js`, `ops-settings-logic.js`, `ops-views.js`)**: Add multi-sheet auto-detection + full Indonesian `Laporan Absensi` 19-column parser supporting MBM & Radin.
+3. **Ekstra Meal Mon–Sat & Overnight Audit (`attendance-logic.js`, `ops-settings-logic.js`)**: Anchor Saturday Ekstra Meal to `17:00` (`19:00` / `21:00` / `23:00` / `01:00`+ intervals) + overnight rollover handling while preserving all custom setting overrides and Driver tests.
+4. **Searchable Employee Selects & Universal Filter/Sort (`common.js`, `ops-views.js`, `driver-reports.js`, `workspace.css`)**: Enable Excel filter & sort on interactive input/select tables & Settings tabs, and apply `enhanceSearchableSelect` to every employee selector.
+5. **Staff Attendance Management Overhaul (`attendance-logic.js`, `ops-views.js`)**: Exact 8 columns (no Jadwal subline, no Ringkasan Periode), default `PENDING` + active payroll period + today's focus date, same-row `< Prev`/`Next >` Period & Date buttons, optimistic Save transition (`PENDING` -> `CONFIRMED`), and `superAdmin`-only Edit + `Unsave` in `CONFIRMED`.
+6. **Staff Reports Prev/Next & Side-by-Side 2-Table Meal Layout (`ops-views.js`, `driver-reports.js`, `workspace.css`)**: Add Period/Week `< Prev`/`Next >` defaulting to current active period, and render department meal reports in ultra-compact 2-column side-by-side tables.
+7. **Zero Stubborn Cache on GitHub Commit (`version.json`, `scripts/stamp-version.mjs`, `.github/workflows/stamp-version.yml`, `sw.js`, `cache.js`, `index.html`, `admin.js`)**: Add commit-stamped `version.json`, Network-First static JS/CSS revalidation, and automatic cache purge + loop-safe reload on commit updates.
+8. **Automated Tests, Clean UI Check & Production Verification**: Extend `tests/ops-logic.test.mjs` & `tests/perf-arch.test.mjs`, verify with `node --test`, `compile_applet`, `lint_applet`, and live server checks.
+
+### Segment 1: Backend Compute Offload & Login Cold-Start Elimination
+- [x] **Sub-Segment 1.1 (SQL Migration `database/migrations/20261211_hrga_v15_backend_compute.sql`)**: Created 3 covering composite indexes (`idx_att_raw_source_date`, `idx_att_raw_emp_date`, `idx_stk_mov_item_txdate`) and 3 `is_portal_admin()`-guarded `SECURITY DEFINER` PostgreSQL RPCs (`get_staff_attendance_summary_rpc`, `get_stationery_periodik_bundle`, `get_recruitment_tracking_summary`).
+- [x] **Sub-Segment 1.2 (Live Supabase Execution & Schema Verification)**: Executed migration directly against live project `osjikdsebniwnzancsjl`, reloaded PostgREST schema (`NOTIFY pgrst`), and verified all 3 new RPC signatures in `pg_proc`.
+- [x] **Sub-Segment 1.3 (`admin-login` Pre-Warm in `assets/js/admin.js`)**: Added non-blocking `OPTIONS` pre-warm on `#login-user`/`#login-pin` focus once per load to wake the Edge Function before login submit.
+
+### Segment 2: Attendance Upload Auto-Detect & `Laporan_Absensi_Sync` Parser
+- [x] **Sub-Segment 2.1 (`attendance-logic.js`, `ops-settings-logic.js`)**: Added `parseLaporanAbsensiSyncRows(aoa)` supporting the full 19-column `Laporan Absensi` export (`Belum Clock In`/`Belum Clock Out`, `Kode Presensi` incl. `DL1`/`H`/`—`, `Kode Time Off`, `DAYOFF`), `detectAttendanceWorkbookSource(sheets)` scanning all sheets in `.xls/.xlsx` workbooks, `parseAttendanceRowsBySource()`, and `'laporan_absensi_sync'` priority in `sourcePriority`.
+
+### Segment 3: Meal Allowance & Ekstra Meal Audit
+- [x] **Sub-Segment 3.1 (`attendance-logic.js`)**: Fixed Saturday Ekstra Meal anchor to `17:00` (eliminating false OT payouts on Saturday `<= 15:00` departures while preserving regular Saturday `>= 15:00 = Rp 7.500`), added overnight clock-out rollover (`00:00`–`05:59` adds `+24h` when shift started daytime), ensuring Mon–Fri & Saturday intervals award `19:00 = 6.000`, `21:00 = +8.000`, `23:00 = +10.000`, and `+10.000` every 2h thereafter. Also added `shiftMonthKey`, `getStaffPayrollPeriodKeyForDate`, and `todayIso` priority inside `resolveDefaultStaffFocusDate`.
+
+### Segment 4: Searchable Employee Dropdowns & Universal Table Filters/Sorting
+- [x] **Sub-Segment 4.1 (`common.js`, `workspace.css`)**: Added `syncFloatingMenuPosition()` inside `enhanceSearchableSelect` (`position: fixed` whenever inside `.table-wrap` or `<td>`) so searchable dropdown menus never clip inside horizontal scroll tables; enhanced `readCleanNodeText()` and `sortTableByColumn()` to read selected `<select>` labels and `<input>`/`<textarea>` values (ignoring `.searchable-select-menu` chrome); enabled `initExcelTableFilters` on interactive/Settings tables with delegated `change`/`input` cache invalidation.
+- [x] **Sub-Segment 4.2 (`ops-views.js`, `driver-reports.js`)**: Wired `enhanceSearchableSelect()` across all employee pickers: Attendance Exception Queue (`.ops-map-emp`), Calendar Holiday (`#ops-ch-nik`), Driver Schedule Modal (`#ops-ds-driver`), Driver Time Checksheet Filter (`#drv-cs-filter`), Stationery Signatory Pickers (`.ops-sig-emp-pick`), Kiln Dry Work Schedules (`.ws-kiln-emp`), Manual Work Schedule Exceptions (`.ws-exc-emp`), Standing Meal Exceptions (`.meal-exc-emp`), and Meal Allowance Override Modal (`#meal-ov-emp`).
+
+### Segment 5: Staff Attendance Management Overhaul (`ops-views.js`, `attendance-logic.js`, `workspace.css`)
+- [x] **Sub-Segment 5.1 (Controls & Default State)**: Default period initialized via `getStaffPayrollPeriodKeyForDate()` (e.g. `2026-12-09` -> `2027-01`), default status set to `PENDING` (`Perlu Penyesuaian HR`), default focus date set to today (`todayIso`), and `< Prev` / `Next >` steppers added to both `Periode` and `Tanggal` on the same `.ops-staff-controls-row` bar.
+- [x] **Sub-Segment 5.2 (Clean 8-Column Review Table & Fast Optimistic Save)**: Streamlined table columns to exact 8 headers (`NIK`, `Nama` without jadwal subline and without `Ringkasan Periode`, `Tanggal`, `Jam Masuk / Pulang`, `Penyesuaian Kehadiran`, `Uang Makan`, `Catatan`, `Aksi`). Saving shows immediate non-hanging button feedback (`Menyimpan…` -> `✓ Tersimpan`), updates `staff_attendance_reviews` + `staff_meal_overrides` in parallel without blocking full view reload, and smoothly removes saved rows from `Perlu Penyesuaian HR` into `Sudah Disesuaikan Manual`.
+- [x] **Sub-Segment 5.3 (`superAdmin` Edit & Unsave in `Sudah Disesuaikan Manual`)**: Unlocked editing + added `Unsave` (`ops-rev-unsave`) exclusively for `superAdmin` (`isRootAdminAccount` / `Superadmin`) on `CONFIRMED` rows, reverting `staff_attendance_reviews` (`is_confirmed: false, final_code: 'PERLU_PEMERIKSAAN_HR'`) and deleting stale `staff_meal_overrides` so rows return cleanly to `Perlu Penyesuaian HR`.
+
+### Segment 6: Staff Reports & Ultra-Compact Side-by-Side Meal Tables (`ops-views.js`, `driver-reports.js`, `workspace.css`)
+- [x] **Sub-Segment 6.1 (Prev/Next Period Steppers)**: Added `< Prev` / `Next >` navigation to `Report Absensi Staff` (`Periode`, defaulting to active payroll period) and `Report Uang Makan` (`Minggu`, defaulting to active week).
+- [x] **Sub-Segment 6.2 (Ultra-Compact 2-Table Split per Department)**: Shrunk table padding/typography (`.stf-meal-table-compact`, `.stf-print-table-ultra`) and rendered each department with `>= 2` employees across two side-by-side tables (Left + Right in `.stf-meal-split-grid` on screen and `.stf-print-split-grid` in Print/PDF) with `.stf-meal-dept-subbar` and `.stf-print-grand-bar`.
+
+### Segment 7: Zero Stubborn Cache on GitHub Commit (`scripts/stamp-version.mjs`, `.github/workflows/stamp-version.yml`, `sw.js`, `cache.js`, `index.html`, `admin.js`)
+- [x] **Sub-Segment 7.1 (Auto Commit Stamp)**: Created idempotent SHA-1 asset stamper `scripts/stamp-version.mjs` writing `/version.json` + `<meta name="pk-asset-version">` in `index.html`, paired with `.github/workflows/stamp-version.yml` so every push to `main` automatically stamps `version.json` (`github-actions[bot]` `[skip ci]`).
+- [x] **Sub-Segment 7.2 (Network-First SW & `version.json` Revalidation)**: Switched `sw.js` `*.github.io` static JS/CSS strategy from cache-first Stale-While-Revalidate to Network-First (`cache: 'no-cache'` with offline cache fallback), added `fetchStaticDeployVersion({ versionUrl: './version.json' })` in `cache.js`, and wired loop-safe `hrga-deployed-asset-version` polling + cache clear + reload in `admin.js` (`setupPwaInstallAndAutoUpdate`).
+
+### Segment 8: Verification, Build Health & Operational Notes
+- [x] **Sub-Segment 8.1 (Unit & Architecture Tests)**: Extended `tests/ops-logic.test.mjs` & `tests/perf-arch.test.mjs` covering `Laporan_Absensi_Sync_2026-12-06_sampai_2026-12-07.xlsx` auto-detect & parsing (PT MBM + Radin), Mon–Fri/Saturday `17:00` Ekstra Meal brackets + overnight rollover, `20261211_hrga_v15_backend_compute.sql` RPC checks, 2-column split print layout, and `version.json` polling.
+- [x] **Sub-Segment 8.2 (Manual GitHub Action Permission Note)**: Documented in final user instructions that GitHub repository `hrmbm/ws` needs `Settings -> Actions -> General -> Workflow permissions -> Read and write permissions` enabled so `.github/workflows/stamp-version.yml` can auto-commit `version.json` on future pushes (live DB migration `20261211_hrga_v15_backend_compute.sql` is already deployed on Supabase `osjikdsebniwnzancsjl`).
+
+
+
+
+
 

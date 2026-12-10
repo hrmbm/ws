@@ -291,6 +291,151 @@ export function parseRadinAttendanceRows(aoa = []) {
   return parsed;
 }
 
+function cleanSyncPunchTime(raw) {
+  const txt = String(raw ?? '').trim();
+  if (!txt || /^belum\s+clock\s*(in|out)$/i.test(txt) || txt === '-' || txt === '—') return '';
+  return normalizeTimeString(txt);
+}
+
+export function parseLaporanAbsensiSyncRows(aoa = []) {
+  const idx = findHeaderRowIndex(aoa, [/ID KARYAWAN/, /TANGGAL/, /CLOCK IN|KODE PRESENSI|NAMA LENGKAP/]);
+  const start = idx >= 0 ? idx + 1 : 0;
+  const header = idx >= 0
+    ? aoa[idx].map(normKey)
+    : [
+        'ID KARYAWAN', 'NAMA LENGKAP', 'CABANG', 'ORGANISASI', 'JABATAN',
+        'TANGGAL', 'SHIFT', 'KODE SHIFT', 'LABEL SHIFT',
+        'JADWAL CLOCK IN', 'JADWAL CLOCK OUT', 'KODE PRESENSI',
+        'KODE TIME OFF', 'RINCIAN TIME OFF PER JAM', 'CLOCK IN', 'CLOCK OUT',
+        'KET', 'KODE JABATAN', 'AREA'
+      ];
+  const col = rx => header.findIndex(h => rx.test(h));
+  const cId = col(/^ID KARYAWAN$/);
+  const cName = col(/^NAMA LENGKAP$/);
+  const cBranch = col(/^CABANG$/);
+  const cOrg = col(/^ORGANISASI$/);
+  const cPos = col(/^JABATAN$/);
+  const cDate = col(/^TANGGAL$/);
+  const cShift = col(/^SHIFT$/);
+  const cShiftCode = col(/^KODE SHIFT$/);
+  const cCode = col(/^KODE PRESENSI$/);
+  const cTimeOff = col(/^KODE TIME OFF$/);
+  const cIn = col(/^CLOCK IN$/);
+  const cOut = col(/^CLOCK OUT$/);
+  const cKet = col(/^KET$/);
+
+  const parsed = [];
+  for (let r = start; r < aoa.length; r++) {
+    const row = aoa[r];
+    if (!Array.isArray(row) || !row.some(v => String(v ?? '').trim() !== '')) continue;
+    const workDate = parseExcelOrTextDate(row[cDate >= 0 ? cDate : 5]);
+    if (!workDate) continue;
+    const nik = String(row[cId >= 0 ? cId : 0] ?? '').trim();
+    const name = String(row[cName >= 0 ? cName : 1] ?? '').trim();
+    if (!nik && !name) continue;
+    const branch = String(row[cBranch >= 0 ? cBranch : 2] ?? '').trim();
+    const org = String(row[cOrg >= 0 ? cOrg : 3] ?? '').trim();
+    const pos = String(row[cPos >= 0 ? cPos : 4] ?? '').trim();
+    const shiftRaw = String(row[cShift >= 0 ? cShift : 6] ?? '').trim();
+    const shiftCode = String(row[cShiftCode >= 0 ? cShiftCode : 7] ?? '').trim();
+    const rawCodeVal = String(row[cCode >= 0 ? cCode : 11] ?? '').trim();
+    const rawTimeOffVal = String(row[cTimeOff >= 0 ? cTimeOff : 12] ?? '').trim();
+    const checkIn = cleanSyncPunchTime(row[cIn >= 0 ? cIn : 14]);
+    const checkOut = cleanSyncPunchTime(row[cOut >= 0 ? cOut : 15]);
+    const ket = String(row[cKet >= 0 ? cKet : 16] ?? '').trim();
+
+    const codeUpper = normKey(rawCodeVal);
+    const timeOffUpper = normKey(rawTimeOffVal);
+    const isDashCode = !codeUpper || codeUpper === '-' || codeUpper === '—';
+    const isDashOff = !timeOffUpper || timeOffUpper === '-' || timeOffUpper === '—';
+    const isDayOffShift = /DAYOFF|OFF|LIBUR/i.test(shiftRaw) || /DAYOFF/i.test(shiftCode);
+
+    let effectiveCode = '';
+    let sourceStatus = '';
+    if (!isDashOff) {
+      effectiveCode = normalizeStaffAttendanceCode(timeOffUpper);
+      sourceStatus = effectiveCode;
+    } else if (checkIn || checkOut) {
+      effectiveCode = !isDashCode && codeUpper !== 'DL1' ? normalizeStaffAttendanceCode(codeUpper) : 'H';
+      sourceStatus = effectiveCode === 'H' ? 'M' : effectiveCode;
+    } else if (codeUpper === 'DL1' || codeUpper === 'H') {
+      effectiveCode = 'H';
+      sourceStatus = 'H';
+    } else if (!isDashCode) {
+      effectiveCode = normalizeStaffAttendanceCode(codeUpper);
+      sourceStatus = effectiveCode;
+    } else if (isDayOffShift) {
+      effectiveCode = 'L';
+      sourceStatus = 'L';
+    } else {
+      effectiveCode = '-';
+      sourceStatus = 'PERLU_PEMERIKSAAN_HR';
+    }
+
+    parsed.push({
+      source_type: 'laporan_absensi_sync',
+      employee_no: nik,
+      employee_name: name,
+      department: org,
+      home_base: branch,
+      position: pos,
+      work_date: workDate,
+      check_in: checkIn,
+      check_out: checkOut,
+      raw_code: effectiveCode,
+      source_status: sourceStatus,
+      raw_payload: { branch, org, pos, shift: shiftRaw, shiftCode, rawCode: rawCodeVal, timeOff: rawTimeOffVal, ket }
+    });
+  }
+  return parsed;
+}
+
+export function detectAttendanceWorkbookSource(sheets = []) {
+  const list = Array.isArray(sheets) ? sheets : [];
+  for (const item of list) {
+    const sheetName = String(item?.sheetName || item?.name || '').trim();
+    const aoa = Array.isArray(item?.aoa) ? item.aoa : [];
+    if (!aoa.length) continue;
+
+    if (findHeaderRowIndex(aoa, [/ID KARYAWAN/, /TANGGAL/, /CLOCK IN|KODE PRESENSI|NAMA LENGKAP/]) >= 0) {
+      return {
+        sourceType: 'laporan_absensi_sync',
+        sheetName,
+        label: 'Laporan Absensi Sync (Radin & Karyawan MBM)'
+      };
+    }
+    if (findHeaderRowIndex(aoa, [/EMPLOYEE ID/, /DATE/, /FULL NAME/]) >= 0) {
+      return {
+        sourceType: 'radin_xlsx',
+        sheetName,
+        label: 'Karyawan Radin Export (.xlsx)'
+      };
+    }
+    if (findHeaderRowIndex(aoa, [/NIK/, /NAMA/, /WAKTU/]) >= 0) {
+      return {
+        sourceType: 'mitra_transaksi',
+        sheetName,
+        label: 'Laporan Transaksi (.xls / .xlsx)'
+      };
+    }
+    if (findHeaderRowIndex(aoa, [/NAMA/, /TGL\/WAKTU|NO\.?PIN|NO\.?ID/]) >= 0) {
+      return {
+        sourceType: 'mitra_presensi',
+        sheetName,
+        label: 'Data Presensi Mesin (.xls / .xlsx)'
+      };
+    }
+  }
+  return null;
+}
+
+export function parseAttendanceRowsBySource(sourceType = 'mitra_transaksi', aoa = []) {
+  if (sourceType === 'laporan_absensi_sync') return parseLaporanAbsensiSyncRows(aoa);
+  if (sourceType === 'mitra_presensi') return parseDataPresensiRows(aoa);
+  if (sourceType === 'radin_xlsx') return parseRadinAttendanceRows(aoa);
+  return parseLaporanTransaksiRows(aoa);
+}
+
 export function buildAttendanceBatchResult({
   filename = 'upload.xlsx',
   sourceType = 'mitra_transaksi',
@@ -490,6 +635,29 @@ export function getStaffPayrollPeriodWindow(periodKey = '2026-11', settings = DE
   return { periodKey: `${year}-${pad2(month)}`, startDate, endDate, dates, dayMeta };
 }
 
+export function shiftMonthKey(periodKey = '2026-12', deltaMonths = 0) {
+  const m = String(periodKey || '').match(/^(\d{4})-(\d{2})$/);
+  const baseY = m ? Number(m[1]) : 2026;
+  const baseM = m ? Number(m[2]) - 1 : 11;
+  const d = new Date(Date.UTC(baseY, baseM + Math.trunc(Number(deltaMonths) || 0), 1));
+  return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}`;
+}
+
+export function getStaffPayrollPeriodKeyForDate(isoDate = '2026-12-09', settings = DEFAULT_OPS_SETTINGS) {
+  const cfg = normalizeOpsSettings(settings).attendance;
+  const clean = String(isoDate || '').trim().slice(0, 10);
+  const m = clean.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return shiftMonthKey('2026-12', 0);
+  const baseKey = `${m[1]}-${m[2]}`;
+  const day = Number(m[3]);
+  const startDay = Number(cfg.cutoffStartDay || 6);
+  const endDay = Number(cfg.cutoffEndDay || 5);
+  if (startDay > endDay && day >= startDay) {
+    return shiftMonthKey(baseKey, 1);
+  }
+  return baseKey;
+}
+
 export function processStaffAttendancePeriod({
   periodKey = '2026-11',
   employees = [],
@@ -622,6 +790,10 @@ export function processStaffAttendancePeriod({
       if (attCfg.preserveConfirmedReviews && review?.is_confirmed && review.final_code) {
         finalCode = normalizeStaffAttendanceCode(review.final_code);
         isConfirmed = true;
+      } else if (review && review.is_confirmed === false && review.final_code === 'PERLU_PEMERIKSAAN_HR') {
+        finalCode = 'PERLU_PEMERIKSAAN_HR';
+        isConfirmed = false;
+        needsReview = true;
       } else if (ev) {
         const rawNorm = normalizeStaffAttendanceCode(ev.source_status || ev.raw_code);
         if (['S', 'I', 'A', 'CT', 'L', 'DS'].includes(rawNorm)) {
@@ -679,6 +851,7 @@ export function processStaffAttendancePeriod({
       });
       const staffOtHours = computeStaffDayOvertimeHours({
         isOffDay,
+        isSaturday: schedule.isSaturday,
         checkIn,
         checkOut,
         scheduleEnd: schedule.endTime
@@ -901,6 +1074,7 @@ export function processStaffMealAllowanceReport({
         ? 0
         : computeStaffDayOvertimeHours({
             isOffDay,
+            isSaturday: schedule.isSaturday,
             checkIn,
             checkOut,
             scheduleEnd: schedule.endTime
@@ -1334,18 +1508,26 @@ export function resolveStaffWorkSchedule(emp = {}, workDate = '2026-11-02', sett
 
 export function computeStaffDayOvertimeHours({
   isOffDay = false,
+  isSaturday = false,
   checkIn = '',
   checkOut = '',
-  scheduleEnd = '17:00'
+  scheduleEnd = '17:00',
+  ekstraAnchorEnd = ''
 } = {}) {
-  const outSec = timeToSeconds(checkOut);
+  let outSec = timeToSeconds(checkOut);
   if (outSec === null) return 0;
+  const inSec = timeToSeconds(checkIn);
+  if (outSec < 6 * 3600 && (inSec === null || inSec >= 6 * 3600)) {
+    outSec += 86400;
+  }
   if (isOffDay) {
-    const inSec = timeToSeconds(checkIn);
     if (inSec === null || outSec <= inSec) return 0;
     return Math.round(((outSec - inSec) / 3600) * 100) / 100;
   }
-  const endSec = timeToSeconds(scheduleEnd);
+  // Hari Sabtu maupun Senin-Jumat Ekstra Meal dihitung mulai anchor 17:00
+  // (19:00 = 2j -> 6rb, 21:00 = 4j -> +8rb, 23:00 = 6j -> +10rb, +2j stlh 23:00 = +10rb)
+  const effectiveAnchor = ekstraAnchorEnd || (isSaturday ? '17:00' : scheduleEnd);
+  const endSec = timeToSeconds(effectiveAnchor);
   if (endSec === null || outSec <= endSec) return 0;
   return Math.round(((outSec - endSec) / 3600) * 100) / 100;
 }
@@ -1684,9 +1866,14 @@ export function parseHolidayImportRows(aoa = []) {
 export function resolveDefaultStaffFocusDate({
   windowDates = [],
   dayMeta = [],
-  rawEvents = []
+  rawEvents = [],
+  todayIso = ''
 } = {}) {
   const validDates = new Set(windowDates || []);
+  const cleanToday = String(todayIso || '').trim().slice(0, 10);
+  if (cleanToday && validDates.has(cleanToday)) {
+    return cleanToday;
+  }
   const eventDates = (rawEvents || [])
     .map(ev => String(ev?.work_date || '').slice(0, 10))
     .filter(d => d && validDates.has(d))

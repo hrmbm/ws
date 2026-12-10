@@ -1532,19 +1532,45 @@ export function computeStaffDayOvertimeHours({
   return Math.round(((outSec - endSec) / 3600) * 100) / 100;
 }
 
+export function isReholzSurabayaEmployee(employee = null) {
+  if (!employee) return false;
+  const entity = normalizeCompanyEntity(employee.company_entity || '');
+  const deptUpper = String(employee.department || '').toUpperCase();
+  const isReholz = entity === 'REHOLZ' || /RADIN|REHOLZ/.test(deptUpper);
+  if (!isReholz) return false;
+  const rawHb = String(employee.home_base || employee.branch || employee.cabang || '').trim();
+  if (!rawHb) return false;
+  return normalizeHomeBase(rawHb) === 'SURABAYA';
+}
+
 export function resolveEmployeeMealException(employee = null, settingsOrAttCfg = DEFAULT_OPS_SETTINGS) {
   if (!employee) return null;
   const att = settingsOrAttCfg?.attendance
     ? normalizeOpsSettings(settingsOrAttCfg).attendance
     : settingsOrAttCfg;
   const list = Array.isArray(att?.mealExceptions) ? att.mealExceptions : [];
-  if (!list.length) return null;
   const nikKey = compactNik(employee.employee_no || '');
   const nameKey = normKey(employee.full_name || employee.employee_name || '');
-  return list.find(ex =>
-    (nikKey && ex.employee_no && compactNik(ex.employee_no) === nikKey) ||
-    (nameKey && ex.full_name && normKey(ex.full_name) === nameKey)
-  ) || null;
+  const manualMatch = list.length
+    ? (list.find(ex =>
+        (nikKey && ex.employee_no && compactNik(ex.employee_no) === nikKey) ||
+        (nameKey && ex.full_name && normKey(ex.full_name) === nameKey)
+      ) || null)
+    : null;
+  if (manualMatch) return manualMatch;
+  if (att?.exemptReholzSurabayaFromMeal !== false && isReholzSurabayaEmployee(employee)) {
+    return {
+      employee_no: employee.employee_no || '',
+      full_name: employee.full_name || employee.employee_name || '',
+      mode: 'none',
+      weekdayAmount: 0,
+      saturdayAmount: 0,
+      includeEkstraMeal: false,
+      reason: 'Reholz Surabaya (Dikecualikan Uang Makan)',
+      autoRule: 'reholz_surabaya'
+    };
+  }
+  return null;
 }
 
 export function resolveStaffDayMealEligibility({

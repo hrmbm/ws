@@ -490,6 +490,8 @@
 ### Segment 8: Verification, Build Health & Operational Notes
 - [x] **Sub-Segment 8.1 (Unit & Architecture Tests)**: Extended `tests/ops-logic.test.mjs` & `tests/perf-arch.test.mjs` covering `Laporan_Absensi_Sync_2026-12-06_sampai_2026-12-07.xlsx` auto-detect & parsing (PT MBM + Radin), Mon–Fri/Saturday `17:00` Ekstra Meal brackets + overnight rollover, `20261211_hrga_v15_backend_compute.sql` RPC checks, 2-column split print layout, and `version.json` polling.
 - [x] **Sub-Segment 8.2 (Manual GitHub Action Permission Note)**: Documented in final user instructions that GitHub repository `hrmbm/ws` needs `Settings -> Actions -> General -> Workflow permissions -> Read and write permissions` enabled so `.github/workflows/stamp-version.yml` can auto-commit `version.json` on future pushes (live DB migration `20261211_hrga_v15_backend_compute.sql` is already deployed on Supabase `osjikdsebniwnzancsjl`).
+- [x] **Sub-Segment 8.3 (Filter-Style Dropdown Portal & Reholz Surabaya Meal Exclusion)**: Fixed `.table-wrap { contain: layout style }` clipping by upgrading `enhanceSearchableSelect` (`common.js`, `workspace.css`) to render a visible `<button class="searchable-select-trigger">` dropdown box that opens a `document.body`-mounted floating popover containing a top `<input type="search" class="searchable-select-search">` + option list (matching `.th-filter-popover` UX), and added automatic `exemptReholzSurabayaFromMeal: true` rule (`ops-settings-logic.js`, `attendance-logic.js`, `ops-views.js`) excluding all Reholz/Radin Surabaya (`SURABAYA`/`SBY`) staff from regular Uang Makan and Ekstra Meal OT while keeping Reholz Pasuruan and Mitra staff unaffected.
+
 
 
 

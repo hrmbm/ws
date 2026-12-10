@@ -324,10 +324,17 @@ let searchableSelectUid = 0;
 if (typeof document !== 'undefined' && typeof window !== 'undefined' && !window.__portalSearchableSelectDocBound) {
   window.__portalSearchableSelectDocBound = true;
   document.addEventListener('pointerdown', event => {
-    if (activeSearchableSelect && !activeSearchableSelect.wrapper.contains(event.target)) {
-      activeSearchableSelect.close();
-    }
+    if (!activeSearchableSelect) return;
+    const { wrapper, menu } = activeSearchableSelect;
+    if (wrapper?.contains(event.target) || menu?.contains(event.target)) return;
+    activeSearchableSelect.close();
   });
+  window.addEventListener('resize', () => {
+    activeSearchableSelect?.reposition?.();
+  }, { passive: true });
+  document.addEventListener('scroll', () => {
+    activeSearchableSelect?.reposition?.();
+  }, { capture: true, passive: true });
 }
 
 export function enhanceSearchableSelect(selectEl, {
@@ -353,17 +360,23 @@ export function enhanceSearchableSelect(selectEl, {
 
   const control = document.createElement('div');
   control.className = 'searchable-select-control';
-  const input = document.createElement('input');
-  input.type = 'text';
-  input.id = `searchable-input-${++searchableSelectUid}`;
-  input.className = 'input searchable-select-input';
-  input.autocomplete = 'off';
-  input.spellcheck = false;
-  input.setAttribute('role', 'combobox');
-  input.setAttribute('aria-autocomplete', 'list');
-  input.setAttribute('aria-expanded', 'false');
+
+  const triggerBtn = document.createElement('button');
+  triggerBtn.type = 'button';
+  triggerBtn.id = `searchable-input-${++searchableSelectUid}`;
+  triggerBtn.className = 'input searchable-select-trigger';
+  triggerBtn.setAttribute('role', 'combobox');
+  triggerBtn.setAttribute('aria-haspopup', 'listbox');
+  triggerBtn.setAttribute('aria-expanded', 'false');
+  const triggerText = document.createElement('span');
+  triggerText.className = 'searchable-select-value';
+  const caretSpan = document.createElement('span');
+  caretSpan.className = 'searchable-select-caret';
+  caretSpan.setAttribute('aria-hidden', 'true');
+  caretSpan.textContent = '▾';
+  triggerBtn.append(triggerText, caretSpan);
   if (parentLabel && !parentLabel.htmlFor) {
-    parentLabel.htmlFor = input.id;
+    parentLabel.htmlFor = triggerBtn.id;
   }
 
   const clearBtn = document.createElement('button');
@@ -373,23 +386,31 @@ export function enhanceSearchableSelect(selectEl, {
   clearBtn.setAttribute('aria-label', 'Reset pilihan');
   clearBtn.textContent = '×';
 
-  const toggleBtn = document.createElement('button');
-  toggleBtn.type = 'button';
-  toggleBtn.className = 'searchable-select-toggle';
-  toggleBtn.tabIndex = -1;
-  toggleBtn.setAttribute('aria-label', 'Buka daftar pilihan');
-  toggleBtn.innerHTML = '▾';
+  control.append(triggerBtn, clearBtn);
 
-  control.append(input, clearBtn, toggleBtn);
   const menu = document.createElement('div');
-  menu.className = 'searchable-select-menu hidden';
+  menu.className = 'searchable-select-menu is-floating hidden';
   menu.setAttribute('role', 'listbox');
-  wrapper.append(control, menu);
+
+  const searchWrap = document.createElement('div');
+  searchWrap.className = 'searchable-select-search-wrap';
+  const searchInput = document.createElement('input');
+  searchInput.type = 'search';
+  searchInput.className = 'input searchable-select-search';
+  searchInput.autocomplete = 'off';
+  searchInput.spellcheck = false;
+  searchInput.placeholder = currentPlaceholder;
+  searchWrap.append(searchInput);
+
+  const listEl = document.createElement('div');
+  listEl.className = 'searchable-select-list';
+
+  menu.append(searchWrap, listEl);
+  wrapper.append(control);
 
   let isOpen = false;
   let activeIdx = -1;
   let currentMatches = [];
-  let isTyping = false;
   let cachedOptions = [];
   let cachedOptionMap = new Map();
   let emptyOptionLabel = '';
@@ -430,20 +451,19 @@ export function enhanceSearchableSelect(selectEl, {
   const syncDisplay = () => {
     rebuildOptionIndex();
     const label = selectedLabel();
-    if (!isTyping) {
-      input.value = label;
-    }
+    const fallbackLabel = emptyOptionLabel || '-- Pilih --';
+    const hasValue = Boolean(selectEl.value && label);
+    triggerText.textContent = hasValue ? label : fallbackLabel;
+    triggerBtn.classList.toggle('is-placeholder', !hasValue);
+    triggerBtn.title = hasValue ? label : fallbackLabel;
     const disabled = Boolean(selectEl.disabled);
-    input.disabled = disabled;
-    toggleBtn.disabled = disabled;
+    triggerBtn.disabled = disabled;
     clearBtn.classList.toggle('hidden', disabled || !selectEl.value);
-    input.placeholder = disabled
-      ? (emptyOptionLabel || currentPlaceholder)
-      : currentPlaceholder;
+    searchInput.placeholder = currentPlaceholder;
   };
 
   const highlightActive = () => {
-    const items = menu.querySelectorAll('.searchable-select-opt');
+    const items = listEl.querySelectorAll('.searchable-select-opt');
     items.forEach((btn, idx) => {
       const active = idx === activeIdx;
       btn.classList.toggle('is-active', active);
@@ -469,11 +489,11 @@ export function enhanceSearchableSelect(selectEl, {
       activeIdx = currentMatches.findIndex(o => !o.disabled);
     }
     if (!currentMatches.length) {
-      menu.innerHTML = `<div class="searchable-select-empty">${esc(emptyText)}</div>`;
+      listEl.innerHTML = `<div class="searchable-select-empty">${esc(emptyText)}</div>`;
       return;
     }
     const rendered = currentMatches.slice(0, 120);
-    menu.innerHTML = rendered.map((opt, idx) => {
+    listEl.innerHTML = rendered.map((opt, idx) => {
       const isSelected = opt.value === selectEl.value && opt.value !== '';
       const cls = [
         'searchable-select-opt',
@@ -488,97 +508,122 @@ export function enhanceSearchableSelect(selectEl, {
   };
 
   const syncFloatingMenuPosition = () => {
-    const inTable = Boolean(wrapper.closest?.('.table-wrap, td'));
-    if (!inTable) {
-      menu.classList.remove('is-floating');
-      menu.style.position = '';
-      menu.style.top = '';
-      menu.style.left = '';
-      menu.style.width = '';
-      menu.style.right = '';
+    if (!isOpen) return;
+    if (!wrapper.isConnected) {
+      closeMenu({ restoreFocus: false });
       return;
     }
     const rect = control.getBoundingClientRect();
     const vh = window.innerHeight || 720;
     const vw = window.innerWidth || 1280;
-    const width = Math.max(220, Math.min(vw - 16, Math.round(rect.width)));
+    const width = Math.max(250, Math.min(vw - 16, Math.max(280, Math.round(rect.width))));
     const left = Math.max(8, Math.min(vw - width - 8, Math.round(rect.left)));
     const spaceBelow = vh - rect.bottom - 10;
-    const estH = 240;
-    menu.classList.add('is-floating');
+    const spaceAbove = rect.top - 10;
+    const estH = 290;
     menu.style.position = 'fixed';
     menu.style.left = `${left}px`;
     menu.style.width = `${width}px`;
     menu.style.right = 'auto';
-    if (spaceBelow < 140 && rect.top > spaceBelow) {
-      const top = Math.max(8, Math.round(rect.top - Math.min(estH, rect.top - 12) - 4));
-      menu.style.top = `${top}px`;
-      menu.style.maxHeight = `${Math.max(120, Math.round(rect.top - 16))}px`;
+    if (spaceBelow < 180 && spaceAbove > spaceBelow) {
+      const panelH = Math.min(estH, Math.max(150, Math.round(spaceAbove - 4)));
+      listEl.style.maxHeight = `${Math.max(100, panelH - 54)}px`;
+      const actualH = Math.min(panelH, menu.scrollHeight || panelH);
+      menu.style.top = `${Math.max(8, Math.round(rect.top - actualH - 4))}px`;
     } else {
+      const panelH = Math.min(estH, Math.max(150, Math.round(spaceBelow)));
+      listEl.style.maxHeight = `${Math.max(100, panelH - 54)}px`;
       menu.style.top = `${Math.round(rect.bottom + 4)}px`;
-      menu.style.maxHeight = `${Math.max(120, Math.min(250, spaceBelow))}px`;
     }
   };
 
-  const openMenu = (filterText = '') => {
+  const openMenu = (initialQuery = '') => {
     if (selectEl.disabled) return;
     if (activeSearchableSelect && activeSearchableSelect !== api) {
       activeSearchableSelect.close();
     }
+    rebuildOptionIndex();
     isOpen = true;
     activeSearchableSelect = api;
-    input.setAttribute('aria-expanded', 'true');
-    renderMenu(filterText);
+    triggerBtn.setAttribute('aria-expanded', 'true');
+    wrapper.classList.add('is-open');
+    searchInput.value = initialQuery;
+    renderMenu(initialQuery);
     menu.classList.remove('hidden');
+    if (menu.parentNode !== document.body) {
+      document.body.appendChild(menu);
+    }
     syncFloatingMenuPosition();
+    requestAnimationFrame(() => {
+      if (!isOpen) return;
+      searchInput.focus({ preventScroll: true });
+      const endPos = searchInput.value.length;
+      try { searchInput.setSelectionRange(endPos, endPos); } catch {}
+    });
   };
 
-  const closeMenu = ({ restore = true } = {}) => {
+  const closeMenu = ({ restoreFocus = false } = {}) => {
     isOpen = false;
-    isTyping = false;
     if (activeSearchableSelect === api) {
       activeSearchableSelect = null;
     }
-    input.setAttribute('aria-expanded', 'false');
+    triggerBtn.setAttribute('aria-expanded', 'false');
+    wrapper.classList.remove('is-open');
     menu.classList.add('hidden');
-    menu.classList.remove('is-floating');
-    if (restore) syncDisplay();
+    if (menu.parentNode === document.body) {
+      menu.remove();
+    }
+    syncDisplay();
+    if (restoreFocus && triggerBtn.isConnected) {
+      triggerBtn.focus({ preventScroll: true });
+    }
   };
 
   const commitValue = value => {
     const prev = selectEl.value;
     selectEl.value = value;
-    closeMenu({ restore: true });
+    closeMenu({ restoreFocus: true });
     if (selectEl.value !== prev) {
       selectEl.dispatchEvent(new Event('change', { bubbles: true }));
     }
   };
 
-  input.addEventListener('focus', () => {
+  triggerBtn.addEventListener('click', event => {
+    event.preventDefault();
     if (selectEl.disabled) return;
-    isTyping = true;
-    if (selectEl.value) {
-      input.select();
-    }
-    openMenu('');
-  });
-
-  input.addEventListener('click', () => {
-    if (!isOpen && !selectEl.disabled) {
-      isTyping = true;
+    if (isOpen) {
+      closeMenu({ restoreFocus: false });
+    } else {
       openMenu('');
     }
   });
 
-  input.addEventListener('input', () => {
-    isTyping = true;
-    openMenu(input.value);
+  triggerBtn.addEventListener('keydown', event => {
+    if (selectEl.disabled) return;
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      if (!isOpen) openMenu('');
+      return;
+    }
+    if (event.key === 'Escape' && isOpen) {
+      event.preventDefault();
+      closeMenu({ restoreFocus: true });
+      return;
+    }
+    if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      event.preventDefault();
+      openMenu(event.key);
+    }
   });
 
-  input.addEventListener('keydown', event => {
+  searchInput.addEventListener('input', () => {
+    renderMenu(searchInput.value);
+    syncFloatingMenuPosition();
+  });
+
+  searchInput.addEventListener('keydown', event => {
     if (event.key === 'ArrowDown') {
       event.preventDefault();
-      if (!isOpen) { openMenu(isTyping ? input.value : ''); return; }
       const max = Math.min(currentMatches.length, 120);
       for (let step = 1; step <= max; step++) {
         const next = (activeIdx + step + max) % max;
@@ -587,7 +632,6 @@ export function enhanceSearchableSelect(selectEl, {
       highlightActive();
     } else if (event.key === 'ArrowUp') {
       event.preventDefault();
-      if (!isOpen) { openMenu(isTyping ? input.value : ''); return; }
       const max = Math.min(currentMatches.length, 120);
       for (let step = 1; step <= max; step++) {
         const next = (activeIdx - step + max) % max;
@@ -595,58 +639,44 @@ export function enhanceSearchableSelect(selectEl, {
       }
       highlightActive();
     } else if (event.key === 'Enter') {
-      if (isOpen) {
-        event.preventDefault();
-        const chosen = currentMatches[activeIdx];
-        if (chosen && !chosen.disabled) {
-          commitValue(chosen.value);
-        } else if (currentMatches.length === 1 && !currentMatches[0].disabled) {
-          commitValue(currentMatches[0].value);
-        }
+      event.preventDefault();
+      const chosen = currentMatches[activeIdx];
+      if (chosen && !chosen.disabled) {
+        commitValue(chosen.value);
+      } else if (currentMatches.length === 1 && !currentMatches[0].disabled) {
+        commitValue(currentMatches[0].value);
       }
     } else if (event.key === 'Escape') {
-      if (isOpen) {
-        event.preventDefault();
-        event.stopPropagation();
-        closeMenu({ restore: true });
-      }
+      event.preventDefault();
+      event.stopPropagation();
+      closeMenu({ restoreFocus: true });
     } else if (event.key === 'Tab') {
-      closeMenu({ restore: true });
+      closeMenu({ restoreFocus: false });
     }
   });
 
-  menu.addEventListener('pointerdown', event => {
+  listEl.addEventListener('pointerdown', event => {
     event.preventDefault();
   });
 
-  menu.addEventListener('click', event => {
+  listEl.addEventListener('click', event => {
     const btn = event.target.closest('.searchable-select-opt');
     if (!btn || btn.disabled) return;
     commitValue(btn.dataset.optValue ?? '');
-    input.focus();
   });
 
   clearBtn.addEventListener('pointerdown', event => event.preventDefault());
   clearBtn.addEventListener('click', event => {
     event.preventDefault();
+    event.stopPropagation();
     if (selectEl.disabled) return;
-    commitValue('');
-    isTyping = true;
-    input.focus();
-    openMenu('');
-  });
-
-  toggleBtn.addEventListener('pointerdown', event => event.preventDefault());
-  toggleBtn.addEventListener('click', event => {
-    event.preventDefault();
-    if (selectEl.disabled) return;
-    if (isOpen) {
-      closeMenu({ restore: true });
-    } else {
-      isTyping = true;
-      input.focus();
-      openMenu('');
+    const prev = selectEl.value;
+    selectEl.value = '';
+    syncDisplay();
+    if (selectEl.value !== prev) {
+      selectEl.dispatchEvent(new Event('change', { bubbles: true }));
     }
+    openMenu('');
   });
 
   selectEl.addEventListener('change', () => {
@@ -654,19 +684,22 @@ export function enhanceSearchableSelect(selectEl, {
   });
 
   selectEl.focus = () => {
-    input.focus();
+    triggerBtn.focus();
   };
 
   const api = {
-    input,
+    input: searchInput,
+    trigger: triggerBtn,
     wrapper,
+    menu,
     sync: syncDisplay,
+    reposition: syncFloatingMenuPosition,
     setPlaceholder: next => {
       if (next) currentPlaceholder = next;
       syncDisplay();
     },
     open: () => openMenu(''),
-    close: () => closeMenu({ restore: true })
+    close: () => closeMenu({ restoreFocus: false })
   };
   selectEl._searchable = api;
   syncDisplay();
@@ -810,6 +843,8 @@ function readCleanNodeText(node) {
   if (node.classList?.contains('searchable-select-menu') ||
       node.classList?.contains('searchable-select-clear') ||
       node.classList?.contains('searchable-select-toggle') ||
+      node.classList?.contains('searchable-select-trigger') ||
+      node.classList?.contains('searchable-select-search') ||
       node.classList?.contains('searchable-select-input')) {
     return '';
   }

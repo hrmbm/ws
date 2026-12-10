@@ -7460,6 +7460,7 @@ export async function renderOpsSettingsView(host, ctx) {
             <label class="ops-check"><input id="set-att-hol-meal-enabled" type="checkbox" ${s.attendance.holidayMealEnabled ? 'checked' : ''}> <span>Dapat Uang Makan saat masuk Hari Libur</span></label>
             <label class="ops-check"><input id="set-att-meal-req-out" type="checkbox" ${s.attendance.mealRequireCheckout ? 'checked' : ''}> <span>Wajib memiliki tap pulang untuk Uang Makan</span></label>
             <label class="ops-check"><input id="set-att-em-enabled" type="checkbox" ${s.attendance.ekstraMealEnabled !== false ? 'checked' : ''}> <span>Aktifkan Ekstra Meal Lembur (OT)</span></label>
+            <label class="ops-check"><input id="set-att-exempt-reholz-sby" type="checkbox" ${s.attendance.exemptReholzSurabayaFromMeal !== false ? 'checked' : ''}> <span>Kecualikan Semua Reholz Surabaya dari Uang Makan</span></label>
             <label class="ops-check"><input id="set-att-exempt-drv" type="checkbox" ${s.attendance.exemptDriverLateFlag ? 'checked' : ''}> <span>Kecualikan Driver dari flag Terlambat (T)</span></label>
             <label class="ops-check"><input id="set-att-lock-rev" type="checkbox" ${s.attendance.preserveConfirmedReviews ? 'checked' : ''}> <span>Kunci penyesuaian HR terkonfirmasi</span></label>
             <label class="ops-check"><input id="set-att-meal-manual-h" type="checkbox" ${s.attendance.mealAutoOnManualHadir ? 'checked' : ''}> <span>Otomatis Uang Makan saat manual H tanpa tap</span></label>
@@ -8198,6 +8199,7 @@ export async function renderOpsSettingsView(host, ctx) {
           mealPeriodLengthDays: host.querySelector('#set-att-meal-len').value,
           mealAutoOnManualHadir: Boolean(host.querySelector('#set-att-meal-manual-h')?.checked),
           mealExceptions,
+          exemptReholzSurabayaFromMeal: Boolean(host.querySelector('#set-att-exempt-reholz-sby')?.checked),
           includeHInReportTotals,
           staffReportTotalColumns,
           codebook,

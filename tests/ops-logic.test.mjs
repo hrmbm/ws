@@ -52,6 +52,8 @@ import {
   evaluateStaffArrivalStatus,
   evaluateStaffDepartureStatus,
   resolveStaffDayMealEligibility,
+  isReholzSurabayaEmployee,
+  resolveEmployeeMealException,
   getIndonesianNationalHolidaysPreset,
   parseHolidayImportRows,
   resolveDefaultStaffFocusDate,
@@ -3254,6 +3256,68 @@ test('Phase 18.3: Side-by-side 2-table meal layout for >=2-row departments & ver
   });
   assert.equal(htmlFallback, null);
 });
+
+test('Phase 18.4: Exclude all Reholz Surabaya from Uang Makan & Ekstra Meal + body-portaled filter-style searchable dropdown', () => {
+  const sbyReholz = { id: 'e-rhz-sby', employee_no: 'ST 210202', full_name: 'NATHANIA DEVI KARUNIA', department: 'MARKETING & OPERATION', home_base: 'SURABAYA', company_entity: 'REHOLZ', employment_status: 'KONTRAK' };
+  const sbyRadinAlias = { id: 'e-rad-sby', employee_no: 'RN 9901', full_name: 'STAFF RADIN SBY', department: 'RADIN', home_base: 'SBY', company_entity: 'PT RADIN MITRA LESTARI', employment_status: 'KONTRAK' };
+  const pasReholz = { id: 'e-rhz-pas', employee_no: 'ST 000001', full_name: 'BRYAN SOENNARDI', department: 'R & D', home_base: 'PASURUAN', company_entity: 'REHOLZ', employment_status: 'TETAP' };
+  const sbyMitra = { id: 'e-mit-sby', employee_no: 'ST 8801', full_name: 'STAFF MITRA SBY', department: 'SALES', home_base: 'SURABAYA', company_entity: 'MITRA', employment_status: 'TETAP' };
+
+  assert.equal(isReholzSurabayaEmployee(sbyReholz), true);
+  assert.equal(isReholzSurabayaEmployee(sbyRadinAlias), true);
+  assert.equal(isReholzSurabayaEmployee(pasReholz), false);
+  assert.equal(isReholzSurabayaEmployee(sbyMitra), false);
+
+  const autoEx = resolveEmployeeMealException(sbyReholz, DEFAULT_OPS_SETTINGS);
+  assert.equal(autoEx?.mode, 'none');
+  assert.equal(autoEx?.includeEkstraMeal, false);
+
+  const report = processStaffMealAllowanceReport({
+    anchorDateIso: '2026-12-04',
+    employees: [sbyReholz, sbyRadinAlias, pasReholz, sbyMitra],
+    rawEvents: [
+      { employee_no: 'ST 210202', work_date: '2026-12-04', check_in: '07:20:00', check_out: '21:00:00' },
+      { employee_no: 'RN 9901', work_date: '2026-12-04', check_in: '07:20:00', check_out: '19:30:00' },
+      { employee_no: 'ST 000001', work_date: '2026-12-04', check_in: '07:20:00', check_out: '19:30:00' },
+      { employee_no: 'ST 8801', work_date: '2026-12-04', check_in: '07:20:00', check_out: '19:30:00' }
+    ],
+    settings: DEFAULT_OPS_SETTINGS
+  });
+
+  const rowSbyReholz = report.rows.find(r => r.employee_no === 'ST 210202');
+  const rowSbyRadin = report.rows.find(r => r.employee_no === 'RN 9901');
+  const rowPasReholz = report.rows.find(r => r.employee_no === 'ST 000001');
+  const rowSbyMitra = report.rows.find(r => r.employee_no === 'ST 8801');
+
+  assert.equal(rowSbyReholz.totalEligibleDays, 0);
+  assert.equal(rowSbyReholz.totalAmount, 0);
+  assert.equal(rowSbyReholz.totalEkstraMealAmount, 0);
+  assert.equal(rowSbyRadin.totalEligibleDays, 0);
+  assert.equal(rowSbyRadin.totalAmount, 0);
+  assert.equal(rowSbyRadin.totalEkstraMealAmount, 0);
+  assert.equal(rowPasReholz.totalAmount, 10000);
+  assert.equal(rowPasReholz.totalEkstraMealAmount, 6000);
+  assert.equal(rowSbyMitra.totalAmount, 10000);
+
+  // When rule is explicitly turned off in Settings, Reholz Surabaya becomes eligible like before
+  const disabledRule = normalizeOpsSettings({ attendance: { exemptReholzSurabayaFromMeal: false } });
+  const dayResOff = resolveStaffDayMealEligibility({
+    employee: sbyReholz,
+    workDate: '2026-12-04',
+    checkIn: '07:20:00',
+    checkOut: '17:00:00',
+    settings: disabledRule
+  });
+  assert.equal(dayResOff.eligible, true);
+  assert.equal(dayResOff.amount, 10000);
+
+  // Body-portaled filter-style searchable dropdown contracts
+  const commonJs = fs.readFileSync('assets/js/common.js', 'utf8');
+  assert.ok(commonJs.includes('searchable-select-trigger'));
+  assert.ok(commonJs.includes('searchable-select-search'));
+  assert.ok(commonJs.includes('document.body.appendChild(menu)'));
+});
+
 
 
 

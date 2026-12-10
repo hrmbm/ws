@@ -297,6 +297,7 @@ export const DEFAULT_OPS_SETTINGS = {
     mealPeriodLengthDays: 7, // 7 hari -> Jumat s/d Kamis
     mealAutoOnManualHadir: false, // jika false, manual H tanpa jam masuk butuh override uang makan atau jam masuk <= batas
     mealExceptions: [], // pengecualian permanen per karyawan: tidak dapat (none) atau tarif nominal khusus (custom_amount)
+    exemptReholzSurabayaFromMeal: true, // kecualikan seluruh karyawan PT Radin Mitra Lestari (ReHolz) Surabaya dari uang makan
     exemptDriverLateFlag: true,
     workingDaysBasis: 26,
     maxPaidDaysCap: 25,
@@ -615,6 +616,7 @@ export function normalizeOpsSettings(raw = {}) {
       mealPeriodLengthDays: Math.round(sanitizeNum(att.mealPeriodLengthDays, defAtt.mealPeriodLengthDays, 1, 14)),
       mealAutoOnManualHadir: Boolean(att.mealAutoOnManualHadir),
       mealExceptions: normalizeMealExceptions(att.mealExceptions),
+      exemptReholzSurabayaFromMeal: att.exemptReholzSurabayaFromMeal !== false,
       exemptDriverLateFlag: att.exemptDriverLateFlag !== false,
       workingDaysBasis: sanitizeNum(att.workingDaysBasis, defAtt.workingDaysBasis, 1, 31),
       maxPaidDaysCap: sanitizeNum(att.maxPaidDaysCap, defAtt.maxPaidDaysCap, 1, 31),

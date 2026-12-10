@@ -1811,7 +1811,7 @@ export function resolveInterviewCandidateIdentity(item = {}) {
   const nik = String(item.candidate_nik || item.nik || '').replace(/\D/g, '');
   if (nik) return `nik:${nik}`;
   const name = normalizePersonName(item.candidate_name || item.full_name || '');
-  const phone = normalizePhone(item.candidate_whatsapp || item.whatsapp || item.telepon || '');
+  const phone = normalizePhoneDigits(item.candidate_whatsapp || item.whatsapp || item.telepon || '');
   return name ? `name:${name}|${phone}` : '';
 }
 
@@ -1819,24 +1819,70 @@ function normalizeAppliedPositionKey(pos = '') {
   return String(pos || '').trim().toLowerCase().replace(/\s+/g, ' ');
 }
 
+function extractInterviewMatchFields(item = {}) {
+  return {
+    appId: item.applicant_id ? String(item.applicant_id).trim() : '',
+    s1Id: item.stage1_id ? String(item.stage1_id).trim() : '',
+    nik: String(item.candidate_nik || item.nik || '').replace(/\D/g, ''),
+    name: normalizePersonName(item.candidate_name || item.full_name || ''),
+    phone: normalizePhoneDigits(item.candidate_whatsapp || item.whatsapp || item.telepon || '')
+  };
+}
+
+function matchExtractedCandidates(a, b) {
+  if (!a || !b) return false;
+  if (a.appId && b.appId) return a.appId === b.appId;
+  if (a.s1Id && b.s1Id) return a.s1Id === b.s1Id;
+  if (a.nik && b.nik && a.nik === b.nik) return true;
+  if (!a.name || !b.name || a.name !== b.name) return false;
+  if (a.phone && b.phone) return a.phone === b.phone;
+  return true;
+}
+
 export function doInterviewCandidatesMatch(a = {}, b = {}) {
   if (!a || !b) return false;
-  if (a.applicant_id && b.applicant_id) {
-    return String(a.applicant_id).trim() === String(b.applicant_id).trim();
+  return matchExtractedCandidates(extractInterviewMatchFields(a), extractInterviewMatchFields(b));
+}
+
+function buildInterviewDuplicateBucketIndex(interviews = [], excludeId = null) {
+  const buckets = new Map();
+  const excludeStr = excludeId !== null && excludeId !== undefined && excludeId !== '' ? String(excludeId) : '';
+  for (let i = 0; i < (interviews || []).length; i += 1) {
+    const row = interviews[i];
+    if (!row) continue;
+    if (excludeStr && String(row.id ?? '') === excludeStr) continue;
+    const stage = String(row.interview_stage || '').trim();
+    if (!stage) continue;
+    const pos = normalizeAppliedPositionKey(row.applied_position || '');
+    const key = `${stage}\0${pos}`;
+    let bucket = buckets.get(key);
+    if (!bucket) {
+      bucket = {
+        appIds: new Set(),
+        s1Ids: new Set(),
+        rows: []
+      };
+      buckets.set(key, bucket);
+    }
+    const fields = extractInterviewMatchFields(row);
+    if (fields.appId) bucket.appIds.add(fields.appId);
+    if (fields.s1Id) bucket.s1Ids.add(fields.s1Id);
+    bucket.rows.push(fields);
   }
-  if (a.stage1_id && b.stage1_id) {
-    return String(a.stage1_id).trim() === String(b.stage1_id).trim();
+  return buckets;
+}
+
+function checkCandidateDuplicateInIndex(buckets, stage, candFields, appliedPosition) {
+  if (!buckets.size || !stage || !candFields) return false;
+  const key = `${String(stage).trim()}\0${normalizeAppliedPositionKey(appliedPosition ?? '')}`;
+  const bucket = buckets.get(key);
+  if (!bucket) return false;
+  if (candFields.appId && bucket.appIds.has(candFields.appId)) return true;
+  if (candFields.s1Id && bucket.s1Ids.has(candFields.s1Id)) return true;
+  for (let i = 0; i < bucket.rows.length; i += 1) {
+    if (matchExtractedCandidates(bucket.rows[i], candFields)) return true;
   }
-  const nikA = String(a.candidate_nik || a.nik || '').replace(/\D/g, '');
-  const nikB = String(b.candidate_nik || b.nik || '').replace(/\D/g, '');
-  if (nikA && nikB && nikA === nikB) return true;
-  const nameA = normalizePersonName(a.candidate_name || a.full_name || '');
-  const nameB = normalizePersonName(b.candidate_name || b.full_name || '');
-  if (!nameA || !nameB || nameA !== nameB) return false;
-  const phoneA = normalizePhone(a.candidate_whatsapp || a.whatsapp || a.telepon || '');
-  const phoneB = normalizePhone(b.candidate_whatsapp || b.whatsapp || b.telepon || '');
-  if (phoneA && phoneB) return phoneA === phoneB;
-  return true;
+  return false;
 }
 
 export function hasDuplicateInterviewForStage({
@@ -1848,14 +1894,15 @@ export function hasDuplicateInterviewForStage({
 } = {}) {
   const targetStage = String(stage || '').trim();
   if (!targetStage || !candidate) return false;
+  const excludeStr = excludeId !== null && excludeId !== undefined && excludeId !== '' ? String(excludeId) : '';
   const targetPos = normalizeAppliedPositionKey(appliedPosition ?? candidate?.applied_position ?? '');
+  const candFields = extractInterviewMatchFields(candidate);
   return (interviews || []).some(row => {
     if (!row) return false;
-    if (excludeId && row.id === excludeId) return false;
+    if (excludeStr && String(row.id ?? '') === excludeStr) return false;
     if (String(row.interview_stage || '').trim() !== targetStage) return false;
-    if (!doInterviewCandidatesMatch(row, candidate)) return false;
-    const rowPos = normalizeAppliedPositionKey(row.applied_position || '');
-    return rowPos === targetPos;
+    if (normalizeAppliedPositionKey(row.applied_position || '') !== targetPos) return false;
+    return matchExtractedCandidates(extractInterviewMatchFields(row), candFields);
   });
 }
 
@@ -1870,17 +1917,16 @@ export function filterAvailableInterviewCandidates({
     .filter(Boolean);
   if (!stageList.length) return Array.isArray(candidates) ? candidates : [];
   const existingKey = existing
-    ? (existing.source_type === 'stage1' ? `stage1:${existing.stage1_id}` : `applicant:${existing.applicant_id}`)
+    ? ((existing.source_type === 'stage1' || (!existing.applicant_id && existing.stage1_id))
+      ? `stage1:${existing.stage1_id}`
+      : `applicant:${existing.applicant_id}`)
     : '';
+  const dupIndex = buildInterviewDuplicateBucketIndex(interviews, existing?.id || null);
   return (candidates || []).filter(cand => {
+    if (!cand) return false;
     if (existingKey && cand.key === existingKey) return true;
-    return stageList.some(st => !hasDuplicateInterviewForStage({
-      interviews,
-      stage: st,
-      candidate: cand,
-      appliedPosition: cand.applied_position,
-      excludeId: existing?.id || null
-    }));
+    const candFields = extractInterviewMatchFields(cand);
+    return stageList.some(st => !checkCandidateDuplicateInIndex(dupIndex, st, candFields, cand.applied_position));
   });
 }
 

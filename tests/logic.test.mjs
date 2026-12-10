@@ -3166,6 +3166,154 @@ test('Phase 15: Interview multi-interviewer modal, stage+position deduplication,
   assert.ok(adminText.includes(".from('candidate_interviews').delete().eq('id', targetRow.id)"));
 });
 
+test('Phase 16: Interview POSITION column, Add/Edit matching fix (no normalizePhone ReferenceError), numeric IDs & optimizations', async () => {
+  const {
+    resolveInterviewCandidateIdentity,
+    doInterviewCandidatesMatch,
+    hasDuplicateInterviewForStage,
+    filterAvailableInterviewCandidates
+  } = await import('../assets/js/workspace-logic.js');
+
+  // Reproduces exact crash scenario: Applicant & Lead Register with matching names, no shared IDs/NIK
+  const candApplicantNoNik = {
+    key: 'applicant:a-nonik',
+    source_type: 'applicant',
+    applicant_id: 'a-nonik',
+    stage1_id: null,
+    candidate_name: 'Rizky Ramadhan',
+    candidate_nik: '',
+    candidate_whatsapp: '0812-3456-7890',
+    applied_position: 'Driver'
+  };
+  const candLeadSameNameSamePhone = {
+    key: 'stage1:s-1',
+    source_type: 'stage1',
+    applicant_id: null,
+    stage1_id: 's-1',
+    candidate_name: 'Rizky Ramadhan',
+    candidate_nik: '',
+    candidate_whatsapp: '+62 812 3456 7890',
+    applied_position: 'Driver'
+  };
+  const candLeadSameNameDiffPhone = {
+    key: 'stage1:s-2',
+    source_type: 'stage1',
+    applicant_id: null,
+    stage1_id: 's-2',
+    candidate_name: 'Rizky Ramadhan',
+    candidate_nik: '',
+    candidate_whatsapp: '085700001111',
+    applied_position: 'Driver'
+  };
+
+  assert.equal(resolveInterviewCandidateIdentity(candApplicantNoNik), 'applicant:a-nonik');
+  assert.equal(resolveInterviewCandidateIdentity({ candidate_name: 'Rizky Ramadhan', candidate_whatsapp: '+62 812-3456-7890' }), 'name:rizky ramadhan|234567890');
+  assert.equal(doInterviewCandidatesMatch(candApplicantNoNik, candLeadSameNameSamePhone), true);
+  assert.equal(doInterviewCandidatesMatch(candApplicantNoNik, candLeadSameNameDiffPhone), false);
+
+  // Numeric DB ID vs string dataset/excludeId handling
+  const interviewsMixedIds = [
+    {
+      id: 101,
+      source_type: 'applicant',
+      applicant_id: 'a-nonik',
+      stage1_id: null,
+      candidate_name: 'Rizky Ramadhan',
+      candidate_nik: '',
+      candidate_whatsapp: '081234567890',
+      applied_position: 'Driver',
+      interview_stage: 'HR 1'
+    }
+  ];
+
+  // Should not throw ReferenceError and should recognize match across Applicant <-> Lead Register
+  const availableHr1 = filterAvailableInterviewCandidates({
+    candidates: [candApplicantNoNik, candLeadSameNameSamePhone, candLeadSameNameDiffPhone],
+    interviews: interviewsMixedIds,
+    stages: ['HR 1']
+  });
+  assert.deepEqual(availableHr1.map(c => c.key), ['stage1:s-2']);
+
+  assert.equal(hasDuplicateInterviewForStage({
+    interviews: interviewsMixedIds,
+    stage: 'HR 1',
+    candidate: candLeadSameNameSamePhone,
+    appliedPosition: 'Driver'
+  }), true);
+
+  assert.equal(hasDuplicateInterviewForStage({
+    interviews: interviewsMixedIds,
+    stage: 'HR 1',
+    candidate: candApplicantNoNik,
+    appliedPosition: 'Driver',
+    excludeId: '101'
+  }), false);
+
+  const editAvailable = filterAvailableInterviewCandidates({
+    candidates: [candApplicantNoNik, candLeadSameNameSamePhone, candLeadSameNameDiffPhone],
+    interviews: interviewsMixedIds,
+    stages: ['HR 1'],
+    existing: { id: 101, source_type: null, applicant_id: 'a-nonik', stage1_id: null }
+  });
+  assert.equal(editAvailable.length, 3);
+
+  // Scale check for O(N + M) indexed filterAvailableInterviewCandidates
+  const bulkCandidates = Array.from({ length: 600 }, (_, i) => ({
+    key: `applicant:bulk-${i}`,
+    source_type: 'applicant',
+    applicant_id: `bulk-${i}`,
+    candidate_name: `Kandidat ${i}`,
+    candidate_nik: `3514000${i}`,
+    candidate_whatsapp: `0812${String(i).padStart(8, '0')}`,
+    applied_position: i % 2 === 0 ? 'Operator' : 'Staff'
+  }));
+  const bulkInterviews = Array.from({ length: 250 }, (_, i) => ({
+    id: i + 1,
+    source_type: 'applicant',
+    applicant_id: `bulk-${i}`,
+    candidate_name: `Kandidat ${i}`,
+    candidate_nik: `3514000${i}`,
+    applied_position: i % 2 === 0 ? 'Operator' : 'Staff',
+    interview_stage: 'HR 1'
+  }));
+  const t0 = performance.now();
+  const bulkFiltered = filterAvailableInterviewCandidates({
+    candidates: bulkCandidates,
+    interviews: bulkInterviews,
+    stages: ['HR 1']
+  });
+  const elapsedMs = performance.now() - t0;
+  assert.equal(bulkFiltered.length, 350);
+  assert.ok(elapsedMs < 200, `Expected indexed interview filtering < 200ms, got ${elapsedMs.toFixed(2)}ms`);
+
+  // No stale undefined normalizePhone( calls in codebase
+  const workspaceLogicText = fs.readFileSync('assets/js/workspace-logic.js', 'utf8');
+  assert.equal(/\bnormalizePhone\(/.test(workspaceLogicText), false, 'workspace-logic.js must use normalizePhoneDigits, never undefined normalizePhone(');
+
+  // Admin UI & handler contracts
+  const adminText = fs.readFileSync('assets/js/admin.js', 'utf8');
+  assert.ok(adminText.includes('<thead><tr><th>CANDIDATE</th><th>POSITION</th><th>DATE</th><th>PIC</th><th>DECISION</th><th>NOTES</th><th>ACTION</th></tr></thead>'));
+  const rowFnSlice = adminText.slice(adminText.indexOf('function interviewStageRowHtml('), adminText.indexOf('function renderInterviewView('));
+  assert.match(rowFnSlice, /<td><b>\$\{esc\(row\.candidate_name\)\}<\/b><\/td>\s*<td>\$\{esc\(row\.applied_position \|\| '-'\)\}<\/td>/);
+  assert.ok(!rowFnSlice.includes('table-subline'), 'Interview row must not render subline under candidate name');
+  assert.ok(adminText.includes('emptyHtml: emptyRow(7,'));
+  assert.ok(adminText.includes('adminModalsPromise = null;'), 'Failed admin-modals dynamic import must clear cached promise');
+  assert.ok(adminText.includes('unifiedInterviewCandidatesMemo'));
+  assert.ok(adminText.includes('function getInterviewByIdMap()'));
+  assert.ok(adminText.includes("say(formatAppError(err, 'Gagal membuka form interview.'), true);"));
+
+  // Admin modal & searchable-select optimization contracts
+  const modalsText = fs.readFileSync('assets/js/admin-modals.js', 'utf8');
+  assert.ok(modalsText.includes('<form id="int-modal-form" novalidate>'));
+  assert.ok(modalsText.includes('const picBaseOptionsHtml ='));
+  assert.ok(modalsText.includes('const candidateByKey = new Map();'));
+
+  const commonText = fs.readFileSync('assets/js/common.js', 'utf8');
+  assert.ok(commonText.includes('__portalSearchableSelectDocBound'), 'Searchable selects must share a single document pointerdown handler');
+  assert.ok(commonText.includes('rebuildOptionIndex'));
+});
+
+
 
 
 

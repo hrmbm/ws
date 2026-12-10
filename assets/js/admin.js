@@ -206,7 +206,15 @@ function writeSavedContractSettings(settings = {}) {
 }
 
 let adminModalsPromise = null;
-const loadAdminModalsModule = () => (adminModalsPromise ??= import('./admin-modals.js?v=20261124-hrga-workspace-22'));
+const loadAdminModalsModule = () => {
+  if (!adminModalsPromise) {
+    adminModalsPromise = import('./admin-modals.js?v=20261124-hrga-workspace-22').catch(err => {
+      adminModalsPromise = null;
+      throw err;
+    });
+  }
+  return adminModalsPromise;
+};
 
 let opsSeedDataPromise = null;
 const loadOpsSeedDataModule = () => (opsSeedDataPromise ??= import('./ops-seed-data.js?v=20261124-hrga-workspace-22'));
@@ -367,6 +375,7 @@ let stage2PeriodMonth = INITIAL_PERIOD_MONTH;
 let stage3PeriodMonth = INITIAL_PERIOD_MONTH;
 let interviewPeriodMonth = INITIAL_PERIOD_MONTH;
 let interviewActiveStage = INTERVIEW_STAGES[0];
+let interviewSearchQuery = '';
 let trackingPeriodMonth = INITIAL_PERIOD_MONTH;
 let printPeriodMonth = INITIAL_PERIOD_MONTH;
 let cvScreeningDateRange = getMonthDateBounds(INITIAL_PERIOD_MONTH);
@@ -849,7 +858,7 @@ async function seedDemoWorkspaceData() {
 }
 
 
-function say(message) {
+function say(message, isError = false) {
   let element = $('#admin-toast');
   if (!element) {
     element = document.createElement('div');
@@ -858,9 +867,10 @@ function say(message) {
     document.body.append(element);
   }
   element.textContent = message;
+  element.classList.toggle('is-error', Boolean(isError));
   element.classList.remove('hidden');
   clearTimeout(element._hideTimer);
-  element._hideTimer = setTimeout(() => element.classList.add('hidden'), 3600);
+  element._hideTimer = setTimeout(() => element.classList.add('hidden'), isError ? 5200 : 3600);
 }
 
 const WORKSPACE_SLICE_KEYS = {
@@ -947,6 +957,8 @@ function bumpDataRevision() {
   invitedRowsMemo = null;
   trackingRowsMemo = null;
   stage2FieldKeysMemo = null;
+  unifiedInterviewCandidatesMemo = null;
+  interviewByIdMapMemo = null;
 }
 
 async function syncWorkspaceSliceCache(targetSlices = null) {
@@ -1025,6 +1037,8 @@ let workspaceIndexesCache = null;
 let invitedRowsMemo = null;
 let trackingRowsMemo = null;
 let stage2FieldKeysMemo = null;
+let unifiedInterviewCandidatesMemo = null;
+let interviewByIdMapMemo = null;
 
 function getWorkspaceIndexes() {
   if (!workspaceIndexesCache) {
@@ -4237,29 +4251,70 @@ function renderInvitedView() {
  * INTERVIEW PIPELINE (5-Card Switcher: HR 1, HR 2, User 1, User 2, Final Interview)
  * ============================================================================ */
 function buildUnifiedInterviewCandidates() {
-  const fromApplicants = applicants.map(a => ({
-    key: `applicant:${a.id}`,
-    source_type: 'applicant',
-    applicant_id: a.id,
-    stage1_id: null,
-    candidate_name: a.full_name,
-    candidate_nik: a.nik || '',
-    candidate_whatsapp: a.application_data?.telepon || '',
-    applied_position: a.position || a.application_data?.posisi || '',
-    applicantRef: a
-  }));
-  const fromLead = stage1Leads.map(s => ({
-    key: `stage1:${s.id}`,
-    source_type: 'stage1',
-    applicant_id: null,
-    stage1_id: s.id,
-    candidate_name: s.full_name,
-    candidate_nik: '',
-    candidate_whatsapp: s.whatsapp || '',
-    applied_position: s.position || '',
-    applicantRef: null
-  }));
-  return [...fromApplicants, ...fromLead];
+  if (unifiedInterviewCandidatesMemo && unifiedInterviewCandidatesMemo.rev === dataRevision) {
+    return unifiedInterviewCandidatesMemo.list;
+  }
+  const fromApplicants = [];
+  for (let i = 0; i < applicants.length; i += 1) {
+    const a = applicants[i];
+    if (!a) continue;
+    fromApplicants.push({
+      key: `applicant:${a.id}`,
+      source_type: 'applicant',
+      applicant_id: a.id,
+      stage1_id: null,
+      candidate_name: a.full_name,
+      candidate_nik: a.nik || '',
+      candidate_whatsapp: a.application_data?.telepon || '',
+      applied_position: a.position || a.application_data?.posisi || '',
+      applicantRef: a
+    });
+  }
+  const fromLead = [];
+  for (let i = 0; i < stage1Leads.length; i += 1) {
+    const s = stage1Leads[i];
+    if (!s) continue;
+    fromLead.push({
+      key: `stage1:${s.id}`,
+      source_type: 'stage1',
+      applicant_id: null,
+      stage1_id: s.id,
+      candidate_name: s.full_name,
+      candidate_nik: '',
+      candidate_whatsapp: s.whatsapp || '',
+      applied_position: s.position || '',
+      applicantRef: null
+    });
+  }
+  const list = [...fromApplicants, ...fromLead];
+  unifiedInterviewCandidatesMemo = { rev: dataRevision, list };
+  return list;
+}
+
+function getInterviewByIdMap() {
+  if (interviewByIdMapMemo && interviewByIdMapMemo.rev === dataRevision) {
+    return interviewByIdMapMemo.map;
+  }
+  const map = new Map();
+  for (let i = 0; i < interviews.length; i += 1) {
+    const row = interviews[i];
+    if (row && row.id !== undefined && row.id !== null) {
+      map.set(String(row.id), row);
+    }
+  }
+  interviewByIdMapMemo = { rev: dataRevision, map };
+  return map;
+}
+
+const interviewRowSearchCache = new WeakMap();
+
+function getInterviewRowSearchText(r) {
+  if (!r || typeof r !== 'object') return '';
+  const cached = interviewRowSearchCache.get(r);
+  if (cached && cached.rev === dataRevision) return cached.text;
+  const text = `${r.candidate_name || ''} ${r.applied_position || ''} ${r.pic_name || ''} ${r.decision || ''} ${r.notes || ''} ${r.official_department || ''} ${r.assigned_nik || ''}`.toLowerCase();
+  interviewRowSearchCache.set(r, { rev: dataRevision, text });
+  return text;
 }
 
 function interviewStageRowHtml(row, isFinal) {
@@ -4293,7 +4348,8 @@ function interviewStageRowHtml(row, isFinal) {
   actionButtons.push(`<button type="button" class="icon-btn danger" data-interview-delete="${esc(row.id)}">Delete</button>`);
   const actionHtml = `<div class="row-actions">${actionButtons.join('')}</div>`;
   return `<tr>
-    <td><b>${esc(row.candidate_name)}</b><small class="table-subline">${esc(row.applied_position || '-')}</small></td>
+    <td><b>${esc(row.candidate_name)}</b></td>
+    <td>${esc(row.applied_position || '-')}</td>
     <td style="white-space:nowrap" data-sort-value="${esc(dateRaw)}"><span class="interview-date-meta">${esc(dateLabel)}</span></td>
     <td>${esc(row.pic_name || '-')}</td>
     <td><span class="status-pill ${tone}">${esc(dec)}</span></td>
@@ -4303,6 +4359,7 @@ function interviewStageRowHtml(row, isFinal) {
 }
 
 function renderInterviewView() {
+  void loadAdminModalsModule().catch(() => {});
   const banner = interviewsTableMissing
     ? `<div class="upload-preview-box" style="margin-bottom:14px;border-color:#fca5a5;background:#fef2f2;color:#991b1b">Table <code>candidate_interviews</code> is not available in Supabase yet. Run <code>database/migrations/20261121_hrga_workspace_v3.sql</code> in Supabase SQL Editor.</div>`
     : '';
@@ -4357,18 +4414,19 @@ function renderInterviewView() {
   });
 
   const openForStage = async (stage, existing = null) => {
-    const { openInterviewModal } = await loadAdminModalsModule();
-    const candidates = buildUnifiedInterviewCandidates();
-    openInterviewModal({
-      stage,
-      existing,
-      candidates,
-      employees,
-      interviews,
-      currUmkAmount: getActiveUmkThreshold(),
-      onPrintPkwt: (draftRow, cand) => {
-        openPkwtForRecord(buildContractRecordFromInterview(draftRow, cand));
-      },
+    try {
+      const { openInterviewModal } = await loadAdminModalsModule();
+      const candidates = buildUnifiedInterviewCandidates();
+      openInterviewModal({
+        stage,
+        existing,
+        candidates,
+        employees,
+        interviews,
+        currUmkAmount: getActiveUmkThreshold(),
+        onPrintPkwt: (draftRow, cand) => {
+          openPkwtForRecord(buildContractRecordFromInterview(draftRow, cand));
+        },
       onSave: async (payloadOrEntries, selectedCand) => {
         const entries = (Array.isArray(payloadOrEntries) ? payloadOrEntries : [payloadOrEntries]).filter(Boolean);
         if (!entries.length) return;
@@ -4594,9 +4652,12 @@ function renderInterviewView() {
         renderInterviewView();
       }
     });
+    } catch (err) {
+      console.error('Failed to open interview modal:', err);
+      say(formatAppError(err, 'Gagal membuka form interview.'), true);
+    }
   };
 
-  let interviewQuery = '';
   let interviewPage = 1;
   let interviewPageSize = 'all';
 
@@ -4611,56 +4672,58 @@ function renderInterviewView() {
     const stage = interviewActiveStage;
     const isFinal = stage === 'Final Interview';
     const stageRows = stageRowsMap.get(stage) || [];
-    const indexedStageRows = stageRows.map(r => ({
-      row: r,
-      searchText: `${r.candidate_name || ''} ${r.applied_position || ''} ${r.pic_name || ''} ${r.decision || ''} ${r.notes || ''} ${r.official_department || ''} ${r.assigned_nik || ''}`.toLowerCase()
-    }));
+    const byId = getInterviewByIdMap();
 
     const addBtnHtml = `<button type="button" class="btn btn-primary btn-xs" data-interview-add="${esc(stage)}">+ Add Candidate</button>`;
     host.innerHTML = `<section class="panel table-panel ${isFinal ? 'is-final' : ''}">
       ${tableToolbar('Search candidate / position / PIC / decision / notes…', INTERVIEW_STAGE_LABELS[stage], addBtnHtml)}
       <div class="table-wrap recruitment-data-scroll">
         <table class="data-table">
-          <thead><tr><th>CANDIDATE</th><th>DATE</th><th>PIC</th><th>DECISION</th><th>NOTES</th><th>ACTION</th></tr></thead>
+          <thead><tr><th>CANDIDATE</th><th>POSITION</th><th>DATE</th><th>PIC</th><th>DECISION</th><th>NOTES</th><th>ACTION</th></tr></thead>
           <tbody id="interview-rows"></tbody>
         </table>
       </div>
       <div id="interview-pager"></div>
     </section>`;
-    if ($('#table-search') && interviewQuery) $('#table-search').value = interviewQuery;
+    if ($('#table-search') && interviewSearchQuery) $('#table-search').value = interviewSearchQuery;
 
     host.querySelector('[data-interview-add]')?.addEventListener('click', ev => {
-      openForStage(ev.currentTarget.dataset.interviewAdd, null);
+      const btn = ev.currentTarget;
+      void openForStage(btn.dataset.interviewAdd || stage, null);
     });
     $('#interview-rows')?.addEventListener('click', async event => {
       const editBtn = event.target.closest('[data-interview-edit]');
       if (editBtn) {
-        const existing = interviews.find(item => item.id === editBtn.dataset.interviewEdit);
-        if (existing) openForStage(existing.interview_stage, existing);
+        const existing = byId.get(String(editBtn.dataset.interviewEdit || ''));
+        if (existing) {
+          void openForStage(existing.interview_stage || stage, existing);
+        } else {
+          say('Data interview tidak ditemukan untuk diedit.', true);
+        }
         return;
       }
       const pkwtBtn = event.target.closest('[data-interview-pkwt]');
       if (pkwtBtn) {
-        const existing = interviews.find(item => item.id === pkwtBtn.dataset.interviewPkwt);
+        const existing = byId.get(String(pkwtBtn.dataset.interviewPkwt || ''));
         if (existing) openPkwtForRecord(buildContractRecordFromInterview(existing));
         return;
       }
       const delBtn = event.target.closest('[data-interview-delete]');
       if (delBtn) {
-        const targetRow = interviews.find(item => item.id === delBtn.dataset.interviewDelete);
+        const targetRow = byId.get(String(delBtn.dataset.interviewDelete || ''));
         if (!targetRow) return;
-        const { openConfirmDialog } = await loadAdminModalsModule();
-        const stageLabel = INTERVIEW_STAGE_LABELS[targetRow.interview_stage] || targetRow.interview_stage || 'Interview';
-        const confirmed = await openConfirmDialog({
-          title: `Hapus ${stageLabel}`,
-          message: `Hapus data ${targetRow.candidate_name || 'kandidat'} (${targetRow.applied_position || 'Unspecified'}) dari ${stageLabel}? Kandidat akan kembali tersedia di dropdown tahap ini.`,
-          confirmLabel: 'Hapus',
-          danger: true
-        });
-        if (!confirmed) return;
         try {
+          const { openConfirmDialog } = await loadAdminModalsModule();
+          const stageLabel = INTERVIEW_STAGE_LABELS[targetRow.interview_stage] || targetRow.interview_stage || 'Interview';
+          const confirmed = await openConfirmDialog({
+            title: `Hapus ${stageLabel}`,
+            message: `Hapus data ${targetRow.candidate_name || 'kandidat'} (${targetRow.applied_position || 'Unspecified'}) dari ${stageLabel}? Kandidat akan kembali tersedia di dropdown tahap ini.`,
+            confirmLabel: 'Hapus',
+            danger: true
+          });
+          if (!confirmed) return;
           if (isDemoMode || !supabase) {
-            interviews = interviews.filter(item => item.id !== targetRow.id);
+            interviews = interviews.filter(item => String(item.id) !== String(targetRow.id));
             bumpDataRevision();
           } else {
             const { error } = await supabase.from('candidate_interviews').delete().eq('id', targetRow.id);
@@ -4670,21 +4733,22 @@ function renderInterviewView() {
           renderInterviewView();
           say(`${targetRow.candidate_name || 'Candidate'} removed from ${stageLabel}.`);
         } catch (err) {
-          say(err?.message || 'Failed to delete interview record.', true);
+          say(formatAppError(err, 'Failed to delete interview record.'), true);
         }
       }
     });
 
     const paintStage = () => {
-      const filtered = interviewQuery
-        ? indexedStageRows.filter(item => item.searchText.includes(interviewQuery)).map(item => item.row)
+      const q = interviewSearchQuery;
+      const filtered = q
+        ? stageRows.filter(row => getInterviewRowSearchText(row).includes(q))
         : stageRows;
       const paged = paginateRows(filtered, interviewPage, interviewPageSize);
       interviewPage = paged.page;
       renderChunkedRows($('#interview-rows'), paged.items, row => interviewStageRowHtml(row, isFinal), {
         initialCount: 25,
         chunkSize: 35,
-        emptyHtml: emptyRow(6, interviewPeriodMonth === 'all' ? 'No candidates recorded' : 'No candidates recorded in this month')
+        emptyHtml: emptyRow(7, interviewPeriodMonth === 'all' ? 'No candidates recorded' : 'No candidates recorded in this month')
       });
       renderPaginationFooter($('#interview-pager'), paged, (nextPage, nextSize) => {
         interviewPage = nextPage;
@@ -4695,7 +4759,7 @@ function renderInterviewView() {
 
     paintStage();
     bindSearch('#table-search', query => {
-      interviewQuery = query;
+      interviewSearchQuery = query;
       interviewPage = 1;
       paintStage();
     });

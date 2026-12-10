@@ -20,6 +20,7 @@ import {
   buildEmployeeUserOptionLabel,
   normalizeInterviewDecision,
   normalizeEmployeeRecordUppercase,
+  parseExternalDateToIso,
   verifyPinRevealPassword,
   maskPin,
   buildLeadRegisterQaItems,
@@ -181,7 +182,7 @@ export function openInterviewModal({
         </div>
         <button type="button" class="modal-close" id="int-modal-close" aria-label="Close">×</button>
       </div>
-      <form id="int-modal-form">
+      <form id="int-modal-form" novalidate>
         <div class="employee-form-grid">
           <label class="employee-notes">Select Candidate (Candidate List &amp; Lead Register)
             <select class="select" name="candidate_key" required></select>
@@ -219,36 +220,71 @@ export function openInterviewModal({
   const addInterviewerBtn = $('#int-add-interviewer-btn', modal);
   const slotsList = $('#int-slots-list', modal);
   const printPkwtBtn = $('#int-modal-print-pkwt', modal);
+  const saveBtnEl = $('#int-modal-save', modal);
   const resolvedUmkAmount = parseNumericCurrency(currUmkAmount) || DEFAULT_CONTRACT_SETTINGS.currUmkAmount;
+  const toInputIsoDate = rawVal => parseExternalDateToIso(rawVal, { allowExcelSerial: true }) || '';
 
   $('#int-modal-kicker', modal).textContent = 'INTERVIEW PIPELINE';
   $('#int-modal-title', modal).textContent = `${existing ? 'Edit' : 'Add Candidate'} · ${INTERVIEW_STAGE_LABELS[stage] || stage}`;
   errorBox.textContent = '';
+  if (saveBtnEl) {
+    saveBtnEl.disabled = false;
+    saveBtnEl.textContent = 'Save';
+  }
 
-  dateInput.value = existing?.interview_date ||
-    (existing?.created_at ? String(existing.created_at).slice(0, 10) : new Date().toISOString().slice(0, 10));
+  const todayIso = new Date().toISOString().slice(0, 10);
+  dateInput.value = toInputIsoDate(existing?.interview_date) ||
+    toInputIsoDate(existing?.created_at) ||
+    todayIso;
 
   if (addInterviewerBtn) {
     addInterviewerBtn.classList.toggle('hidden', Boolean(existing));
   }
 
-  const picOptions = (employees || []).map(emp => ({
-    value: `emp:${emp.id}`,
-    label: `${emp.full_name || emp.employee_no} — ${emp.employee_no}${emp.position ? ` (${emp.position})` : ''}`,
-    empId: emp.id,
-    nik: emp.employee_no || '',
-    name: emp.full_name || emp.employee_no || ''
-  }));
+  const safeCandidates = (candidates || []).filter(Boolean);
+  const candidateByKey = new Map();
+  for (let i = 0; i < safeCandidates.length; i += 1) {
+    const c = safeCandidates[i];
+    if (c.key) candidateByKey.set(c.key, c);
+  }
+
+  const picEmpIdSet = new Set();
+  const picValueByLowerName = new Map();
+  const picOptionHtmlChunks = [];
+  for (let i = 0; i < (employees || []).length; i += 1) {
+    const emp = employees[i];
+    if (!emp || emp.id === undefined || emp.id === null) continue;
+    const value = `emp:${emp.id}`;
+    const empName = emp.full_name || emp.employee_no || '';
+    const empNik = emp.employee_no || '';
+    const label = `${empName} — ${empNik}${emp.position ? ` (${emp.position})` : ''}`;
+    picEmpIdSet.add(String(emp.id));
+    if (empName) {
+      const lower = String(empName).trim().toLowerCase();
+      if (!picValueByLowerName.has(lower)) picValueByLowerName.set(lower, value);
+    }
+    picOptionHtmlChunks.push(
+      `<option value="${esc(value)}" data-emp-id="${esc(emp.id)}" data-nik="${esc(empNik)}" data-name="${esc(empName)}">${esc(label)}</option>`
+    );
+  }
+  const picBaseOptionsHtml = `<option value="">${picOptionHtmlChunks.length ? 'Select PIC Interviewer (Employee Directory)…' : 'Employee Directory is empty…'}</option>${picOptionHtmlChunks.join('')}`;
+
+  const resolveExistingCandidateKey = row => {
+    if (!row) return '';
+    return (row.source_type === 'stage1' || (!row.applicant_id && row.stage1_id))
+      ? `stage1:${row.stage1_id}`
+      : `applicant:${row.applicant_id}`;
+  };
 
   const getSelectedCandidate = () => {
     const val = candSelect.value;
     if (!val) return null;
-    const found = candidates.find(c => c.key === val);
+    const found = candidateByKey.get(val);
     if (found) return found;
     if (existing) {
       return {
-        key: existing.source_type === 'stage1' ? `stage1:${existing.stage1_id}` : `applicant:${existing.applicant_id}`,
-        source_type: existing.source_type,
+        key: resolveExistingCandidateKey(existing),
+        source_type: existing.source_type || (existing.stage1_id && !existing.applicant_id ? 'stage1' : 'applicant'),
         applicant_id: existing.applicant_id,
         stage1_id: existing.stage1_id,
         candidate_name: existing.candidate_name,
@@ -269,30 +305,36 @@ export function openInterviewModal({
   const refreshCandidateDropdown = (preserveValue = '') => {
     const activeStages = existing ? [stage] : [getActiveStages()[0] || stage];
     const eligible = filterAvailableInterviewCandidates({
-      candidates,
+      candidates: safeCandidates,
       interviews,
       stages: activeStages,
       existing
     });
+    const eligibleKeySet = new Set();
     const placeholder = eligible.length
       ? 'Select candidate…'
       : 'Semua kandidat pada tahap & posisi ini sudah terjadwal';
-    candSelect.innerHTML = `<option value="">${placeholder}</option>` +
-      eligible.map(c => {
-        const sourceBadge = c.source_type === 'stage1' ? 'Lead Register' : 'Candidate List';
-        return `<option value="${esc(c.key)}">[${sourceBadge}] ${esc(c.candidate_name)} — ${esc(c.applied_position || 'Unspecified')}${c.candidate_nik ? ` (${esc(c.candidate_nik)})` : ''}</option>`;
-      }).join('');
+    const optionsHtml = [`<option value="">${placeholder}</option>`];
+    for (let i = 0; i < eligible.length; i += 1) {
+      const c = eligible[i];
+      eligibleKeySet.add(c.key);
+      const sourceBadge = c.source_type === 'stage1' ? 'Lead Register' : 'Candidate List';
+      optionsHtml.push(
+        `<option value="${esc(c.key)}">[${sourceBadge}] ${esc(c.candidate_name)} — ${esc(c.applied_position || 'Unspecified')}${c.candidate_nik ? ` (${esc(c.candidate_nik)})` : ''}</option>`
+      );
+    }
+    candSelect.innerHTML = optionsHtml.join('');
 
     if (existing) {
-      const existingKey = existing.source_type === 'stage1' ? `stage1:${existing.stage1_id}` : `applicant:${existing.applicant_id}`;
-      if (![...candSelect.options].some(o => o.value === existingKey)) {
+      const existingKey = resolveExistingCandidateKey(existing);
+      if (!eligibleKeySet.has(existingKey)) {
         const opt = document.createElement('option');
         opt.value = existingKey;
-        opt.textContent = `${existing.candidate_name} — ${existing.applied_position || '—'}`;
+        opt.textContent = `${existing.candidate_name || 'Candidate'} — ${existing.applied_position || '—'}`;
         candSelect.append(opt);
       }
       candSelect.value = existingKey;
-    } else if (preserveValue && [...candSelect.options].some(o => o.value === preserveValue)) {
+    } else if (preserveValue && eligibleKeySet.has(preserveValue)) {
       candSelect.value = preserveValue;
     } else {
       candSelect.value = '';
@@ -301,15 +343,14 @@ export function openInterviewModal({
   };
 
   const applyPicValueForStage = (picSelect, slotStage, existingRow = null) => {
-    picSelect.innerHTML = `<option value="">${picOptions.length ? 'Select PIC Interviewer (Employee Directory)…' : 'Employee Directory is empty…'}</option>` +
-      picOptions.map(o => `<option value="${esc(o.value)}" data-emp-id="${esc(o.empId)}" data-nik="${esc(o.nik)}" data-name="${esc(o.name)}">${esc(o.label)}</option>`).join('');
+    picSelect.innerHTML = picBaseOptionsHtml;
     const defaultPic = findDefaultInterviewer(slotStage, employees);
-    if (existingRow?.pic_employee_id && [...picSelect.options].some(o => o.value === `emp:${existingRow.pic_employee_id}`)) {
+    if (existingRow?.pic_employee_id && picEmpIdSet.has(String(existingRow.pic_employee_id))) {
       picSelect.value = `emp:${existingRow.pic_employee_id}`;
     } else if (existingRow?.pic_name) {
-      const matchOpt = [...picSelect.options].find(o => o.dataset.name?.toLowerCase() === existingRow.pic_name.toLowerCase());
-      if (matchOpt) {
-        picSelect.value = matchOpt.value;
+      const matchVal = picValueByLowerName.get(String(existingRow.pic_name).trim().toLowerCase());
+      if (matchVal) {
+        picSelect.value = matchVal;
       } else {
         const opt = document.createElement('option');
         opt.value = `custom:${existingRow.pic_name}`;
@@ -319,7 +360,7 @@ export function openInterviewModal({
         picSelect.append(opt);
         picSelect.value = opt.value;
       }
-    } else if (defaultPic?.employeeId) {
+    } else if (defaultPic?.employeeId && picEmpIdSet.has(String(defaultPic.employeeId))) {
       picSelect.value = `emp:${defaultPic.employeeId}`;
     } else if (slotStage === 'Final Interview') {
       const opt = document.createElement('option');
@@ -505,7 +546,7 @@ export function openInterviewModal({
     notesEl.value = existingRow?.notes || '';
     rejCatSel.value = existingRow?.rejection_reason_category || '';
     rejDetailEl.value = existingRow?.rejection_reason_detail || '';
-    workStartEl.value = existingRow?.work_start_date || dateInput.value || new Date().toISOString().slice(0, 10);
+    workStartEl.value = toInputIsoDate(existingRow?.work_start_date) || dateInput.value || todayIso;
     salaryTierSel.value = initialSalaryTier;
     salaryEl.value = initialSalaryVal;
     durationSel.value = existingRow?.contract_duration_months ? String(existingRow.contract_duration_months) : '12';
@@ -576,7 +617,7 @@ export function openInterviewModal({
 
   slotsList.innerHTML = '';
   slotsList.append(createSlotCard(stage, existing, true));
-  refreshCandidateDropdown(existing ? (existing.source_type === 'stage1' ? `stage1:${existing.stage1_id}` : `applicant:${existing.applicant_id}`) : '');
+  refreshCandidateDropdown(existing ? resolveExistingCandidateKey(existing) : '');
   syncAllSlotsState();
 
   const pickNextUnusedStage = () => {
@@ -808,7 +849,9 @@ export function openInterviewModal({
   };
 
   modal.classList.remove('hidden');
-  candSelect.focus();
+  try {
+    candSelect.focus();
+  } catch {}
 }
 
 export function openInvitedCandidateModal({

@@ -337,3 +337,92 @@
 
 
 
+## Phase 17: Total Optimization for Supabase + GitHub Pages Architecture
+### Segment 0: Deep Codebase Audit & Total Optimization Plan (Reading & Analysis)
+#### Sub-Segment 0.1: Reading, Architecture Audit & Baseline Discovery Log
+- [x] **Project Topology & Deployment Check**: Inspected root directory (`/`), `package.json`, `.gitignore`, `server.js`, `sw.js`, `index.html`, `apply/index.html`, `form/index.html`, `disc/index.html`, and `reholz/*/index.html`.
+  - Confirmed GitHub Pages deploys directly as static files under subpath `/ws/` without `node_modules/` and without Node/Express runtime (`/api/version`, `/vendor/*`, `/api/hrms/*` are unavailable on `*.github.io`), while AI Studio / local dev runs `node server.js` on port `3000`.
+- [x] **Bundle & Network Waterfall Audit (`assets/js/`, `assets/css/`, `assets/vendor/`)**:
+  - Measured raw JS/CSS footprint (`~2.3 MB` total across 29 JS + 4 CSS files, notably `admin.js` `515 KB`, `ops-views.js` `378 KB`, `workspace-logic.js` `134 KB`, `workspace.css` `131 KB`, `admin-modals.js` `116 KB`, `applicant.js` `96 KB`, `disc-engine.js` `79 KB`).
+  - Found `assets/js/supabase.js` imports `https://esm.sh/@supabase/supabase-js@2` over external internet at runtime, causing DNS + TLS + 15–30 ESM sub-module requests on cold start across every entrypoint.
+  - Found `index.html` boot script sequentially awaits `import('./assets/js/cache.js')` AND deletes entire `IndexedDB` (`hrga-workspace-cache-db`) on any `BUILD` change before even beginning `import('./assets/js/admin.js')`.
+  - Found `assets/js/admin.js` statically imports `disc-engine.js` (`79 KB`) even on Login and Dashboard where DISC UI is not rendered.
+- [x] **Supabase Query & CPU Bottleneck Audit (`admin.js`, `ops-views.js`)**:
+  - Audited `fetchAndCacheFreshSnapshot()` (`admin.js:1602`): fetches **all 7 full tables** (`applicants` with full `application_data` + `disc_submissions(id,answers,completed_at)`, `employees`, `candidate_stage1_applications`, `candidate_interviews`, `invited_candidates`, `cv_screenings`, `portal_settings`) via `fetchAllPagedRows` with **zero view scoping**.
+  - Audited `renderDashboard()` (`admin.js:1785`) & `getDashboardModuleSummary()` (`ops-views.js:6648`): every Dashboard mount unconditionally dynamically imports `ops-views.js` (`378 KB`) and calls `fetchFreshLiveOpsState()` firing **12 more full-table queries** (`attendance_raw_events` limit 2500, `stationery_movements` limit 5000, `driver_daily_schedules`, etc.) even when viewing summary cards only.
+  - Audited `loadOpsState()` (`ops-views.js:737`): opening any single Ops menu (e.g., Stationery or Driver) fetches all 12 Ops tables across Attendance, Driver, Vehicle, and ATK domains.
+  - Audited `computeListSignature()` & `cache.js`: full-table re-fetches run without a server watermark check, and `IndexedDB` cache is wiped whenever `APP_BUILD` differs.
+- [x] **Caching & Server Startup Audit (`sw.js`, `cache.js`, `server.js`)**:
+  - Found `sw.js:79-87` forces `fetch(..., { cache: 'no-store' })` on every JS/CSS file even on static GitHub Pages hosts (`*.github.io`), preventing instant repeat-visit loads under GitHub Pages CDN.
+  - Found `server.js` `warmCoreAssets()` synchronously gzip+brotli compresses every asset including `node_modules/xlsx/xlsx.mjs` (`896 KB`) before `app.listen()` starts.
+- [x] **Baseline Hygiene & Syntax Check (`node --check` & CSS/Docs Inspection)**:
+  - Audited existing tests (`tests/logic.test.mjs`, `tests/ops-logic.test.mjs`) to preserve all contracts (`BUILD`, `no-stale` Express headers on local dev, `!swText.includes('isImmutableVersioned')`, `hrga_ops_dash_summary_v1`, `fetchServerAssetVersion` GitHub Pages guard).
+  - Discovered duplicate `let interviewSearchQuery`, duplicate `let unifiedInterviewCandidatesMemo` / `let interviewByIdMapMemo` in `assets/js/admin.js` (causing `node --check assets/js/admin.js` failure!), duplicate `.admin-toast.is-error` in `assets/css/app.css`, and duplicate Phase 16 section in `PROGRESS.md`; also noted `package.json` `"build"`/`"lint"` only checked `server.js`.
+
+#### Sub-Segment 0.2: Total Optimization Architecture Plan (Supabase + GitHub Pages)
+1. **Fix Baseline Bugs & Tighten Verification Pipeline**:
+   - Remove duplicate declarations in `assets/js/admin.js`, duplicate CSS rule in `assets/css/app.css`, and duplicate block in `PROGRESS.md`; upgrade `package.json` scripts so `lint` / `build` syntax-check core runtime scripts cleanly.
+2. **Eliminate External Boot CDN & Parallelize Boot Waterfall**:
+   - Install `@supabase/supabase-js` + `esbuild` as devDependencies and emit a single self-hosted minified ESM bundle `/assets/vendor/supabase-js.esm.js`, rewiring `assets/js/supabase.js` (zero `esm.sh` runtime cascade on GitHub Pages or localhost; remove `esm.sh` preconnect).
+   - Update `index.html`, `form/index.html`, `reholz/form/index.html`: parallelize critical ES module imports (`Promise.all`), keep boot non-blocking, preserve compatible IndexedDB Supabase data caches across non-breaking builds (`DATA_CACHE_SCHEMA_REV`), and lazy-load `disc-engine.js` on demand out of `admin.js`.
+3. **Full PostgreSQL RPC Layer + View-Partitioned Data Engine**:
+   - Author SQL migration `/database/migrations/20261210_hrga_v14_perf_rpcs.sql` with covering indexes and full PostgreSQL RPCs (`get_workspace_dashboard_bundle`, upgraded slim `list_applicants_lean`, `get_applicant_detail`, `get_workspace_watermarks`, `get_ops_summary_bundle`, `list_ops_domain_bundle`).
+   - Refactor `assets/js/admin.js` to **RPC-first + view-partitioned slice loading (`ensureViewSlicesReady` + slim/full applicant hydration + watermark delta checks)**: Dashboard renders via single-shot `get_workspace_dashboard_bundle` RPC (or lightweight non-blocking summary without forcing `378 KB` `ops-views.js` + 12 full tables whenever summary cache is valid or RPC succeeds), and opening Attendance/ATK/Employees/Stage1 only fetches required domain slices.
+   - Refactor `assets/js/ops-views.js` to **domain-partitioned loading (`loadOpsState` scoped by domain `'attendance' | 'driver' | 'stationery' | 'settings' | 'all'`)** + `get_ops_summary_bundle` RPC fallback so opening ATK or Driver never pulls unrelated tables.
+4. **GitHub Pages SW Caching & Express Cold-Start Tuning**:
+   - Upgrade `sw.js` with static-host-aware (`*.github.io`) **Stale-While-Revalidate** for versioned `/assets/*/*.js|mjs|css` (instant cached load + background refresh on GitHub Pages, zero `isImmutableVersioned` trap) while preserving strict `no-store` dev mode on local Express server.
+   - Optimize `server.js` `warmCoreAssets()` by keeping fast sync prep while deferring heavy vendor compression (`xlsx.mjs`) lazily on first demand / `setImmediate` so local server starts near-instantly.
+5. **Independent Verification & Clean UI Audit**:
+   - Keep UI completely clean (no debug/telemetry/latency widgets).
+   - Add standalone verifiable automated tests (`node --test`) proving: zero `esm.sh` dependency & working bundled local Supabase client, relative GitHub Pages `/ws/` path resolution, partitioned RPC-first & query-count reduction on Dashboard vs domain views, `ops-views` domain isolation, SW static-host SWR behavior, IDB cross-build preservation, lazy `disc-engine.js` decoupling, and fast `server.js` startup benchmark.
+
+### Segment 1: Baseline Hygiene & Self-Hosted Supabase ESM Bundle
+- [x] **Sub-Segment 1.1 (Syntax & CSS Hygiene)**: Removed duplicate Phase 16 entry in `PROGRESS.md`, removed duplicate `.admin-toast.is-error` block in `assets/css/app.css`, and removed duplicate `interviewSearchQuery`, `unifiedInterviewCandidatesMemo`, and `interviewByIdMapMemo` declarations in `assets/js/admin.js`; upgraded `package.json` `build` & `lint` scripts to verify `server.js`, `sw.js`, `assets/js/admin.js`, `assets/js/ops-views.js`, `assets/js/workspace-logic.js`, and `assets/js/common.js`.
+- [x] **Sub-Segment 1.2 (Self-Hosted Supabase Bundle)**: Installed `@supabase/supabase-js` & `esbuild` as devDependencies, added `scripts/build-vendor.mjs`, built `/assets/vendor/supabase-js.esm.js` (`226.9 KB` minified browser ESM), and rewired `assets/js/supabase.js` (zero external `esm.sh` requests).
+- [x] **Sub-Segment 1.3 (GitHub Pages `/ws/` Subpath Safety & Parallel Boot)**: Converted `manifest.webmanifest`, `index.html`, and candidate entrypoints (`apply/`, `form/`, `disc/`, `reholz/*`) to subpath-relative asset/manifest URLs, preloaded `assets/vendor/supabase-js.esm.js`, removed `esm.sh` / `cdn.jsdelivr` preconnects, parallelized `cache.js` + `admin.js`/`applicant.js` boot via `Promise.all`, and preserved compatible IndexedDB data across non-breaking UI builds via `CACHE_SCHEMA_VERSION = '20261210-ghp-rpc-v1'` (`assets/js/cache.js`).
+
+### Segment 2: PostgreSQL RPC Layer & View/Domain-Partitioned Data Engine
+- [x] **Sub-Segment 2.1 (SQL Migration `database/migrations/20261210_hrga_v14_perf_rpcs.sql`)**: Authored 10 covering B-tree indexes (`applicants`, `disc_submissions`, `candidate_stage1_applications`, `candidate_interviews`, `invited_candidates`, `employees`, `cv_screenings`, `attendance_raw_events`, `driver_daily_schedules`, `stationery_movements`) plus 5 `is_portal_admin()`-guarded `SECURITY DEFINER` RPCs (`get_workspace_watermarks`, upgraded `list_applicants_lean`, `get_applicant_detail`, `get_workspace_dashboard_bundle`, `list_ops_domain_bundle`).
+- [x] **Sub-Segment 2.2 (Domain-Scoped Ops Engine — `assets/js/ops-views.js`)**: Implemented RPC-first `list_ops_domain_bundle` + partitioned REST fallback (`loadOpsState(ctx, force, { domain })`), domain tracking (`opsStateLoadedDomains`), date-windowed queries (`180` days), and 1-RPC `getDashboardModuleSummary` fast path (Dashboard ops summary drops from 12 table scans to `0` on RPC; Stationery fallback drops to 3 tables; Vehicle fallback drops to 2 tables).
+- [x] **Sub-Segment 2.3 (View-Partitioned Recruitment & Lazy Detail Hydration — `assets/js/admin.js`)**: Removed static `disc-engine.js` top-level import, added `fetchDashboardBundleRpc` (renders Dashboard in 1 RPC without loading `ops-views.js` `378 KB`), `getRequiredSlicesForView` (scoping views so Employees & Ops menus only fetch `['employees']`), slim/full/DISC hydration levels on `fetchApplicantsLean`, lazy `hydrateSingleApplicantDetail` (`get_applicant_detail` RPC/single-row fallback on Edit/Print), and `probeAndSyncChangedSlices` (`get_workspace_watermarks` probe before revalidating).
+
+### Segment 3: GitHub Pages SW Stale-While-Revalidate & Fast Server Cold Start
+- [x] **Sub-Segment 3.1 (`sw.js`)**: Enabled Stale-While-Revalidate via `APP_ASSET_CACHE` for versioned `/assets/*/*.js|mjs|css` on `*.github.io` static hosts while keeping strict `no-store` network-first on localhost Express dev (preserving all existing SW cache contracts).
+- [x] **Sub-Segment 3.2 (`server.js`)**: Added lazy on-demand `gzip`/`brotli` compression (`ensureEntryEncoding`) for files `> 140 KB` during `warmCoreAssets()` (benchmark: `60` assets pre-warmed in `185.6 ms`).
+
+### Segment 4: Independent Verification & Clean UI Confirmation
+- [x] **Sub-Segment 4.1 (Tests)**: Created `tests/perf-arch.test.mjs` (`7/7` passed) covering zero `esm.sh` references, bundled Supabase ESM client creation, `/ws/` subpath safety, SQL RPC & `is_portal_admin()` security contracts, mocked Supabase RPC/query isolation (`0` table hits on Dashboard RPC, `3` tables on Stationery fallback, `2` tables on Vehicle fallback), `admin.js` partitioned slice contracts, SW/Express startup benchmark, and Clean UI verification.
+- [x] **Sub-Segment 4.2 (Full Check)**: `node --check` passed across `server.js`, `sw.js`, `assets/js/*.js`, `scripts/*.mjs`, `tests/*.mjs`; `node --test tests/perf-arch.test.mjs` passed `7/7`; full `node --test` passed `110/116` (remaining `6` are pre-existing gitignored local `.xlsx`/`.sql` `ENOENT` fixture checks); `compile_applet`, `lint_applet`, and live HTTP checks verified.
+
+### Segment 5: Read-Only Live Supabase Audit & Alignment (Zero Backend Mutations)
+- [x] **Sub-Segment 5.1 (Read-Only Database & Edge Function Audit)**:
+  - Audited live Supabase project `osjikdsebniwnzancsjl` (`ap-southeast-2`, Sydney, zero writes/DDL executed): inspected all `33` public tables, TOAST/payload sizes, indexes, `25` PostgreSQL functions, `44` RLS `pg_policies`, `portal_settings` keys, and Edge Functions (`admin-login`, `ktp-ocr`).
+  - **Root Causes Uncovered**:
+    1. **Physical RTT**: Every sequential REST/RPC waterfall costs ~110–150 ms RTT to Sydney (`ap-southeast-2`), plus Deno Edge Function cold start on manual `admin-login` only (session restore skips Edge Functions).
+    2. **Legacy `ktp_foto` Payload Bloat**: `applicants` (`91` rows, `3.05 MB`) stores `2.08 MB` (`88.8%` of `application_data`) inside `20` rows carrying legacy base64 `ktp_foto` despite `20/20` already having `ktp_path` in Storage. (`candidate_stage1_applications` holds `262` rows / `~264 KB` JSONB.)
+    3. **Stale `portal_settings` Keys in Draft SQL**: Live `portal_settings` uses `hrga_atk_pr_drafts_v1`, `hrga_atk_departments_v1`, `hrga_atk_purchase_plan_manual_v1`, `hrga_atk_stock_drafts_v1`, `hrga_atk_material_meta_v1`, `hrms_connector_config_v1` (rather than `stationery_*` / `hrms_connector_settings_v1`).
+    4. **Function Overload Risk (`PGRST203`)**: Live DB already has 0-argument `public.list_applicants_lean()`, which would collide with a 4-argument `CREATE OR REPLACE FUNCTION` unless dropped first.
+    5. **RLS Per-Row Re-evaluation**: `public.is_portal_admin()` uses PL/pgSQL + `to_regclass(...)`, and admin `pg_policies` invoke bare `is_portal_admin()` without PostgreSQL InitPlan `(SELECT public.is_portal_admin())`; `candidate_stage1_applications` also carries duplicate `stage1_admin_read` / `stage1_admin_update` policies.
+    6. **ATK Threshold Alignment**: Live `stationery_items` showed `52` items below `min_stock` (`<= COALESCE(min_stock, 2)`) vs `77` with hardcoded `<= 5`.
+- [x] **Sub-Segment 5.2 (Migration SQL & Client Boot Fixes)**:
+  - Updated `database/migrations/20261210_hrga_v14_perf_rpcs.sql` with:
+    - Exact live `portal_settings` keys (`hrga_atk_*` & `hrms_connector_config_v1`).
+    - Explicit `DROP FUNCTION IF EXISTS public.list_applicants_lean();` preventing `PGRST203`.
+    - `COALESCE(current_stock, 0) <= COALESCE(min_stock, 2)` ATK restock check.
+    - Pure-SQL `STABLE` `public.is_portal_admin()`, safe `ALTER POLICY` RLS InitPlan rewrite (`(SELECT public.is_portal_admin())` — preserving all `portal_settings` anon candidate portal policies untouched), and duplicate `stage1_admin_read`/`stage1_admin_update` cleanup.
+    - Idempotent `ktp_foto` cleanup (`WHERE application_data ? 'ktp_foto' AND NULLIF(TRIM(COALESCE(ktp_path, '')), '') IS NOT NULL`, freeing ~`2.08 MB`) + `ANALYZE` across core tables.
+  - Updated `assets/js/admin.js`: added `PGRST203` safe overload fallback in `isMissingRpcFunctionError`, non-blocking `localStorage` menu-permission hydration on session restore (`backgroundRefresh: true`), and parallel `fetchDashboardBundleRpc()` prewarm inside `openAdmin` on manual login.
+  - Extended `tests/perf-arch.test.mjs` covering all live-DB alignment contracts.
+- [x] **Sub-Segment 5.3 (Live Backend Execution & Verified Benchmarks — Permission Granted)**:
+  - Fixed `column au.is_active does not exist` (`42703`) by inspecting exact live `admin_users` (`user_id, display_name, role, created_at`) and `admin_login_credentials` (`auth_user_id, username`) schemas and rewriting `public.is_portal_admin()` cleanly in SQL (`LANGUAGE sql STABLE SECURITY DEFINER`).
+  - Added covering indexes for `admin_login_credentials (lower(username))`, `staff_attendance_reviews`, `staff_meal_overrides`, and `driver_attendance_reconciliations` (`14` total B-Tree indexes).
+  - Executed `database/migrations/20261210_hrga_v14_perf_rpcs.sql` directly against live Supabase (`osjikdsebniwnzancsjl`), ran `VACUUM ANALYZE public.applicants`, and triggered `NOTIFY pgrst, 'reload schema'`.
+  - **Verified Live Results**:
+    - All `6` functions active with zero overload collisions (`is_portal_admin` SQL STABLE + 5 `SECURITY DEFINER` RPCs).
+    - Legacy `ktp_foto` base64 rows remaining in `applicants`: **`0`** (`application_data` across all 91 candidates dropped from `2,342,136 B` to **`452,176 B`**).
+    - `list_applicants_lean(false, false)` payload for 91 candidates: **`80,831 B`** (raw JSON, >30x reduction).
+    - `list_ops_domain_bundle`: `'settings'` `26.2 KB`, `'vehicle'` `26.3 KB`, `'stationery'` `268.0 KB`, `'attendance'` `634.6 KB`, `'driver'` `632.8 KB`.
+    - `get_workspace_dashboard_bundle`: verified live counts (`91` candidates, `262` leads, `179` employees, `117` ATK items / `52` restock / `1` PR draft) in 1 roundtrip.
+    - All admin RLS `pg_policies` confirmed using `(SELECT public.is_portal_admin())` InitPlan with duplicate `stage1_admin_read`/`stage1_admin_update` removed and `portal_settings` anon policies untouched.
+
+

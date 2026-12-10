@@ -1,0 +1,330 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import http from 'node:http';
+import { performance } from 'node:perf_hooks';
+
+const ROOT = process.cwd();
+
+function readText(relPath) {
+  return fs.readFileSync(path.join(ROOT, relPath), 'utf8');
+}
+
+function makeMockSupabase({ rpcImpl = null } = {}) {
+  const fromCalls = [];
+  const rpcCalls = [];
+
+  const makeQueryChain = table => {
+    const chain = {
+      select() { return chain; },
+      in() { return chain; },
+      eq() { return chain; },
+      gte() { return chain; },
+      order() { return chain; },
+      limit() { return chain; },
+      range() { return chain; },
+      maybeSingle() {
+        return Promise.resolve({ data: null, error: null });
+      },
+      then(onFulfilled, onRejected) {
+        return Promise.resolve({ data: [], error: null }).then(onFulfilled, onRejected);
+      }
+    };
+    fromCalls.push(table);
+    return chain;
+  };
+
+  return {
+    fromCalls,
+    rpcCalls,
+    client: {
+      from(table) {
+        return makeQueryChain(table);
+      },
+      async rpc(fn, params = {}) {
+        rpcCalls.push({ fn, params });
+        if (typeof rpcImpl === 'function') {
+          return rpcImpl(fn, params);
+        }
+        return { data: null, error: { code: '42883', message: `function ${fn} does not exist` } };
+      }
+    }
+  };
+}
+
+function makeMockHost() {
+  const listeners = new Map();
+  return {
+    innerHTML: '',
+    dataset: {},
+    style: {},
+    querySelector() {
+      return {
+        value: '',
+        innerHTML: '',
+        dataset: {},
+        style: {},
+        addEventListener() {},
+        querySelector() { return null; },
+        querySelectorAll() { return []; },
+        closest() { return null; }
+      };
+    },
+    querySelectorAll() {
+      return [];
+    },
+    addEventListener(type, fn) {
+      listeners.set(type, fn);
+    }
+  };
+}
+
+test('Phase 17.1: Self-hosted Supabase ESM bundle loads cleanly with zero esm.sh references across HTML/JS', async () => {
+  const htmlFiles = [
+    'index.html',
+    'apply/index.html',
+    'form/index.html',
+    'disc/index.html',
+    'reholz/apply/index.html',
+    'reholz/form/index.html',
+    'reholz/disc/index.html'
+  ];
+  for (const rel of htmlFiles) {
+    const text = readText(rel);
+    assert.ok(!text.includes('esm.sh'), `${rel} must not reference esm.sh`);
+    assert.ok(text.includes('supabase-js.esm.js'), `${rel} must preload local supabase-js.esm.js`);
+  }
+
+  for (const file of fs.readdirSync(path.join(ROOT, 'assets/js')).filter(f => f.endsWith('.js'))) {
+    const text = readText(`assets/js/${file}`);
+    assert.ok(!text.includes('esm.sh'), `assets/js/${file} must not reference esm.sh`);
+  }
+
+  const mod = await import('../assets/vendor/supabase-js.esm.js');
+  assert.equal(typeof mod.createClient, 'function');
+  const client = mod.createClient('https://example.supabase.co', 'anon-test-key', {
+    auth: { persistSession: false, autoRefreshToken: false }
+  });
+  assert.equal(typeof client.from, 'function');
+  assert.equal(typeof client.rpc, 'function');
+});
+
+test('Phase 17.2: GitHub Pages /ws/ subpath relativity & non-blocking parallel index boot', () => {
+  const manifest = JSON.parse(readText('manifest.webmanifest'));
+  assert.equal(manifest.start_url, './');
+  assert.equal(manifest.scope, './');
+  for (const icon of manifest.icons || []) {
+    assert.ok(!icon.src.startsWith('/'), `Manifest icon src must be relative: ${icon.src}`);
+  }
+
+  const indexHtml = readText('index.html');
+  assert.ok(indexHtml.includes('href="manifest.webmanifest"'), 'index.html manifest must be relative for GitHub Pages /ws/');
+  assert.ok(indexHtml.includes('Promise.all([') && indexHtml.includes('import(cacheModUrl)') && indexHtml.includes('import(adminUrl)'), 'index.html must boot cache.js and admin.js in parallel');
+  assert.ok(!indexHtml.includes("deleteDatabase('hrga-workspace-cache-db')"), 'index.html must not blindly delete IndexedDB on every BUILD bump');
+
+  const cacheJs = readText('assets/js/cache.js');
+  assert.ok(cacheJs.includes('CACHE_SCHEMA_VERSION'), 'cache.js must guard IDB freshness by schema version rather than UI BUILD');
+});
+
+test('Phase 17.3: PostgreSQL v14 RPC SQL migration includes covering indexes, SECURITY DEFINER guards & live DB schema alignment', () => {
+  const sql = readText('database/migrations/20261210_hrga_v14_perf_rpcs.sql');
+  const requiredRpcs = [
+    'is_portal_admin',
+    'get_workspace_watermarks',
+    'list_applicants_lean',
+    'get_applicant_detail',
+    'get_workspace_dashboard_bundle',
+    'list_ops_domain_bundle'
+  ];
+  for (const fn of requiredRpcs) {
+    assert.ok(sql.includes(`FUNCTION public.${fn}`), `SQL migration missing ${fn}`);
+  }
+  for (const rpc of requiredRpcs.filter(name => name !== 'is_portal_admin')) {
+    assert.ok(sql.includes(`GRANT EXECUTE ON FUNCTION public.${rpc}`), `SQL migration missing GRANT EXECUTE for ${rpc}`);
+  }
+  const adminChecks = (sql.match(/SELECT public\.is_portal_admin\(\) INTO v_allowed;/g) || []).length;
+  assert.equal(adminChecks, 5, 'Every SECURITY DEFINER RPC must check public.is_portal_admin()');
+  assert.ok((sql.match(/CREATE INDEX IF NOT EXISTS /g) || []).length >= 10, 'SQL migration must create all 10 covering B-tree indexes');
+
+  // Live DB audit fixes
+  assert.ok(sql.includes('DROP FUNCTION IF EXISTS public.list_applicants_lean();'), 'Must drop legacy 0-arg list_applicants_lean() to prevent PGRST203 overload collision');
+  for (const key of [
+    'hrga_ops_settings_v1',
+    'hrga_driver_adjustments_v1',
+    'hrga_atk_departments_v1',
+    'hrga_atk_purchase_plan_manual_v1',
+    'hrga_atk_pr_drafts_v1',
+    'hrga_atk_stock_drafts_v1',
+    'hrga_atk_material_meta_v1',
+    'hrms_connector_config_v1'
+  ]) {
+    assert.ok(sql.includes(`'${key}'`), `SQL migration must reference live portal_settings key '${key}'`);
+  }
+  assert.ok(!sql.includes("'stationery_pr_drafts_v1'"), 'Must not reference stale placeholder stationery_pr_drafts_v1 key');
+  assert.ok(!sql.includes("'hrms_connector_settings_v1'"), 'Must not reference stale placeholder hrms_connector_settings_v1 key');
+  assert.ok(sql.includes('COALESCE(current_stock, 0) <= COALESCE(min_stock, 2)'), 'Dashboard restock count must match stationery min_stock threshold');
+  assert.ok(sql.includes('(SELECT public.is_portal_admin())'), 'SQL migration must optimize admin RLS policies via InitPlan');
+  assert.ok(sql.includes("application_data - 'ktp_foto'") && sql.includes("NULLIF(TRIM(COALESCE(ktp_path, '')), '') IS NOT NULL"), 'Legacy ktp_foto cleanup must only run when ktp_path exists');
+  assert.ok(sql.includes('ANALYZE public.applicants;'), 'SQL migration must refresh planner statistics');
+});
+
+test('Phase 17.4: ops-views uses single-RPC fast path and strict domain isolation on fallback', async () => {
+  const ops = await import('../assets/js/ops-views.js');
+
+  // A. RPC fast path for Dashboard summary = 1 RPC, 0 table scans
+  ops.invalidateOpsStateCache();
+  const rpcMock = makeMockSupabase({
+    rpcImpl: async (fn, params) => {
+      if (fn === 'get_workspace_dashboard_bundle') {
+        return {
+          data: {
+            opsSummary: {
+              staffCount: 14,
+              staffPendingSelectedDate: 2,
+              staffFocusDate: '2026-12-09',
+              driverCount: 5,
+              driverAnomalyCount: 0,
+              vehicleCount: 4,
+              vehicleScheduleCount: 12,
+              atkItemCount: 30,
+              atkNeedBuyCount: 3,
+              atkDraftCount: 1
+            }
+          },
+          error: null
+        };
+      }
+      if (fn === 'list_ops_domain_bundle') {
+        assert.equal(params.p_domain, 'stationery');
+        return {
+          data: {
+            settingsRows: [],
+            stationeryItems: [{ id: 'i-1', item_code: '1001', item_name: 'KERTAS A4', unit: 'RIM', current_stock: 10, min_stock: 5 }],
+            stationeryMovements: []
+          },
+          error: null
+        };
+      }
+      return { data: null, error: { code: '42883', message: 'missing' } };
+    }
+  });
+
+  const summary = await ops.getDashboardModuleSummary({
+    isDemoMode: false,
+    supabase: rpcMock.client,
+    getEmployees: () => []
+  });
+  assert.equal(summary.staffCount, 14);
+  assert.equal(summary.atkNeedBuyCount, 3);
+  assert.equal(rpcMock.fromCalls.length, 0, 'Dashboard RPC path must perform 0 fallback table queries');
+  assert.equal(rpcMock.rpcCalls.length, 1);
+
+  // B. Stationery view with RPC hits only 1 RPC with p_domain = 'stationery'
+  ops.invalidateOpsStateCache();
+  rpcMock.fromCalls.length = 0;
+  rpcMock.rpcCalls.length = 0;
+  await ops.renderStationeryStockView(makeMockHost(), {
+    isDemoMode: false,
+    supabase: rpcMock.client,
+    profile: { isRootAdmin: true },
+    getEmployees: () => []
+  });
+  assert.equal(rpcMock.rpcCalls.length, 1);
+  assert.equal(rpcMock.rpcCalls[0].fn, 'list_ops_domain_bundle');
+  assert.equal(rpcMock.fromCalls.length, 0);
+
+  // C. Fallback when RPCs are missing: Stationery must query ONLY portal_settings + stationery_* (never attendance/driver)
+  ops.invalidateOpsStateCache();
+  const restMock = makeMockSupabase();
+  await ops.renderStationeryStockView(makeMockHost(), {
+    isDemoMode: false,
+    supabase: restMock.client,
+    profile: { isRootAdmin: true },
+    getEmployees: () => []
+  });
+  assert.deepEqual(
+    restMock.fromCalls.sort(),
+    ['portal_settings', 'stationery_items', 'stationery_movements'].sort(),
+    'Stationery fallback must NOT query attendance or driver tables'
+  );
+
+  // D. Fallback for Vehicle Reports queries ONLY portal_settings + driver_daily_schedules (2 tables, not 12)
+  ops.invalidateOpsStateCache();
+  const vehMock = makeMockSupabase();
+  await ops.renderVehicleReportsView(makeMockHost(), {
+    isDemoMode: false,
+    supabase: vehMock.client,
+    profile: { isRootAdmin: true },
+    getEmployees: () => []
+  });
+  assert.deepEqual(
+    vehMock.fromCalls.sort(),
+    ['driver_daily_schedules', 'portal_settings'].sort(),
+    'Vehicle fallback must NOT query attendance or stationery tables'
+  );
+});
+
+test('Phase 17.5: admin.js implements view-partitioned slice loader, watermarks, lazy detail hydration & schema sync', () => {
+  const adminJs = readText('assets/js/admin.js');
+  const cacheJs = readText('assets/js/cache.js');
+
+  const cacheRevMatch = cacheJs.match(/CACHE_SCHEMA_VERSION\s*=\s*'([^']+)'/);
+  const adminRevMatch = adminJs.match(/WORKSPACE_CACHE_SCHEMA_REV\s*=\s*'([^']+)'/);
+  assert.ok(cacheRevMatch && adminRevMatch);
+  assert.equal(adminRevMatch[1], cacheRevMatch[1], 'admin.js and cache.js schema revisions must match');
+
+  const topHead = adminJs.slice(0, adminJs.indexOf('const CONTRACT_SETTINGS_STORAGE_KEY'));
+  assert.ok(!topHead.includes('disc-engine.js'), 'admin.js top imports must not eagerly pull disc-engine.js');
+
+  assert.ok(adminJs.includes('function getRequiredSlicesForView('));
+  assert.ok(adminJs.includes("if (v === 'employees') return ['employees'];"));
+  assert.ok(adminJs.includes("v.startsWith('attendance') || v.startsWith('stationery')"));
+  assert.ok(adminJs.includes('function probeAndSyncChangedSlices('));
+  assert.ok(adminJs.includes("supabase.rpc('get_workspace_watermarks')"));
+  assert.ok(adminJs.includes("supabase.rpc('get_workspace_dashboard_bundle'"));
+  assert.ok(adminJs.includes('async function hydrateSingleApplicantDetail('));
+  assert.ok(adminJs.includes("supabase.rpc('get_applicant_detail'"));
+  assert.ok(adminJs.includes("code === 'PGRST203'"), 'admin.js must safely degrade on pre-migration PGRST203 overload ambiguity');
+  assert.ok(adminJs.includes('backgroundRefresh = false') && adminJs.includes('backgroundRefresh: true'), 'Session restore must hydrate menu permissions from cache without blocking RTT');
+  assert.ok(adminJs.includes('prewarmDashboard'), 'Manual login must pre-fetch Dashboard RPC in parallel with admin profile checks');
+});
+
+test('Phase 17.6: sw.js uses Stale-While-Revalidate only on *.github.io and server.js starts fast with lazy heavy compression', async () => {
+  const swJs = readText('sw.js');
+  assert.ok(swJs.includes('\\.github\\.io$'), 'sw.js must scope static asset caching to *.github.io');
+  assert.ok(!swJs.includes('isImmutableVersioned'), 'sw.js must preserve existing test contract');
+  assert.ok(swJs.includes("cache: 'no-store'"), 'sw.js must retain no-store for local dev hosts');
+
+  const { createApp } = await import('../server.js');
+  const t0 = performance.now();
+  const { app, assetCache } = createApp({ warmOnStart: true });
+  const elapsedMs = performance.now() - t0;
+
+  assert.ok(assetCache.cache.size >= 20, 'server must pre-warm at least 20 core entries');
+  assert.ok(elapsedMs < 600, `server cold startup must stay fast (took ${elapsedMs.toFixed(1)}ms)`);
+
+  const server = http.createServer(app);
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  try {
+    const vendorRes = await fetch(`http://127.0.0.1:${port}/assets/vendor/supabase-js.esm.js`, {
+      headers: { 'Accept-Encoding': 'gzip' }
+    });
+    assert.equal(vendorRes.status, 200);
+    assert.match(vendorRes.headers.get('cache-control') || '', /max-age=604800/);
+    const body = await vendorRes.text();
+    assert.ok(body.includes('createClient'));
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
+test('Phase 17.7: Clean UI check ensures zero telemetry/debug badges were added', () => {
+  const indexHtml = readText('index.html');
+  const adminJs = readText('assets/js/admin.js');
+  for (const banned of ['latency-badge', 'debug-telemetry', 'perf-overlay', 'fps-counter']) {
+    assert.ok(!indexHtml.includes(banned), `index.html must remain clean without ${banned}`);
+    assert.ok(!adminJs.includes(banned), `admin.js must remain clean without ${banned}`);
+  }
+});

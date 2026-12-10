@@ -1,7 +1,6 @@
 import { supabase, isConfigured } from './supabase.js?v=20261124-hrga-workspace-22';
 import { SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, TEMPLATE_URL, DEFAULT_MASTER_REVISION } from './config.js?v=20261124-hrga-workspace-22';
 import { $, $$, esc, idDate, formatAppError, savePortalSettingsBatch, parseSortableDateMs, renderChunkedRows } from './common.js?v=20261124-hrga-workspace-22';
-import { computeDisc } from './disc-engine.js?v=20261124-hrga-workspace-22';
 import {
   cacheGet,
   cacheSet,
@@ -363,6 +362,11 @@ let lastDataFetchedAt = 0;
 let dataRevision = 0;
 let recruitConfigRevision = 0;
 let lastSavedSliceSigs = {};
+let loadedSlices = new Set();
+let applicantsHydrationLevel = 'none';
+let lastWatermarks = null;
+let dashboardBundleSnapshot = null;
+let dashboardBundleFetchedAt = 0;
 let inflightRefreshPromise = null;
 let bgRevalidatePromise = null;
 
@@ -883,7 +887,34 @@ const WORKSPACE_SLICE_KEYS = {
   screenings: 'ws_v2_screenings'
 };
 
-const WORKSPACE_CACHE_SCHEMA_REV = '20261208-sync-v1';
+const WORKSPACE_CACHE_SCHEMA_REV = '20261210-ghp-rpc-v1';
+
+const ALL_RECRUIT_SLICES = ['applicants', 'employees', 'stage1', 'interviews', 'invited', 'screenings', 'dismissed'];
+
+function getRequiredSlicesForView(view = 'dashboard') {
+  const v = String(view || 'dashboard');
+  if (v === 'employees') return ['employees'];
+  if (v === 'stage1') return ['stage1', 'invited', 'applicants', 'interviews', 'employees'];
+  if (v === 'invited') return ['invited', 'screenings', 'stage1', 'applicants'];
+  if (v === 'stage2') return ['applicants', 'employees', 'interviews', 'invited', 'stage1'];
+  if (v === 'stage3') return ['applicants', 'employees', 'interviews', 'stage1', 'invited'];
+  if (v === 'interview') return ['interviews', 'applicants', 'stage1', 'employees'];
+  if (v === 'tracking') return ['applicants', 'stage1', 'interviews', 'employees', 'invited'];
+  if (v === 'contracts' || v === 'contractSettings') return ['employees', 'interviews', 'applicants'];
+  if (v === 'print') return ['applicants', 'employees', 'interviews', 'stage1', 'invited'];
+  if (v === 'systemImport') return [...ALL_RECRUIT_SLICES];
+  if (v.startsWith('attendance') || v.startsWith('stationery') || v === 'opsSettings' || v === 'vehicleReports') {
+    return ['employees'];
+  }
+  return ['employees', 'applicants', 'stage1', 'interviews', 'invited'];
+}
+
+function getSliceHydrationNeedsForView(view = 'dashboard') {
+  return {
+    includeAnswers: view === 'stage3' || view === 'systemImport',
+    includeFullForm: view === 'stage2' || view === 'systemImport'
+  };
+}
 
 function computeListSignature(list, mode = 'default') {
   if (!Array.isArray(list) || !list.length) return '0';
@@ -923,6 +954,11 @@ function computeListSignature(list, mode = 'default') {
 function getSliceStateMap() {
   const metaValue = {
     schemaRev: WORKSPACE_CACHE_SCHEMA_REV,
+    loadedSlices: [...loadedSlices],
+    applicantsHydrationLevel,
+    watermarks: lastWatermarks,
+    dashboardBundleSnapshot,
+    dashboardBundleFetchedAt,
     dismissedInvitedKeys,
     interviewsTableMissing,
     invitedTableMissing,
@@ -932,6 +968,8 @@ function getSliceStateMap() {
   };
   const metaSig = [
     WORKSPACE_CACHE_SCHEMA_REV,
+    applicantsHydrationLevel,
+    [...loadedSlices].sort().join(','),
     dismissedInvitedKeys.length,
     dismissedInvitedKeys[0] || '',
     interviewsTableMissing ? 1 : 0,
@@ -987,6 +1025,11 @@ async function syncWorkspaceSliceCache(targetSlices = null) {
 function invalidateDataCache() {
   lastDataFetchedAt = 0;
   lastSavedSliceSigs = {};
+  loadedSlices = new Set();
+  applicantsHydrationLevel = 'none';
+  lastWatermarks = null;
+  dashboardBundleSnapshot = null;
+  dashboardBundleFetchedAt = 0;
   bumpDataRevision();
   contractWorkspaceLoaded = false;
   return cacheDeleteMany([...Object.values(WORKSPACE_SLICE_KEYS), 'workspace_snapshot']).catch(() => {});
@@ -1248,7 +1291,7 @@ function applicantRowHtml(applicant, action = 'print', idx = getWorkspaceIndexes
   let graph = '<span class="status-pill gray">No graph yet</span>';
   let personality = '—';
   if (disc?.answers) {
-    const result = getMemoizedDiscResult(disc, computeDisc);
+    const result = getMemoizedDiscResult(disc);
     if (result) {
       const natural = result.pola[2];
       graph = discGraphSvg(result);
@@ -1461,29 +1504,123 @@ function stripEmbeddedKtpPhoto(rows = []) {
   });
 }
 
-async function fetchApplicantsLean() {
+function mergeHydrationLevel(currentLevel, includeAnswers, includeFullForm) {
+  if (currentLevel === 'all') return 'all';
+  if (includeAnswers && includeFullForm) return 'all';
+  if (currentLevel === 'disc' && includeFullForm) return 'all';
+  if (currentLevel === 'full_form' && includeAnswers) return 'all';
+  if (includeAnswers) return 'disc';
+  if (includeFullForm) return 'full_form';
+  return currentLevel === 'none' ? 'slim' : currentLevel;
+}
+
+function hasSufficientApplicantHydration(view = 'dashboard') {
+  const { includeAnswers, includeFullForm } = getSliceHydrationNeedsForView(view);
+  if (applicantsHydrationLevel === 'all') return true;
+  if (includeAnswers && applicantsHydrationLevel !== 'disc') return false;
+  if (includeFullForm && applicantsHydrationLevel !== 'full_form') return false;
+  return applicantsHydrationLevel !== 'none';
+}
+
+function isMissingRpcFunctionError(err) {
+  if (!err) return false;
+  const code = String(err.code || '').toUpperCase();
+  const msg = String(err.message || '').toLowerCase();
+  return code === '42883' || code === 'PGRST202' || code === 'PGRST203' || code === '404' ||
+    msg.includes('could not find the function') ||
+    msg.includes('does not exist') ||
+    msg.includes('list_applicants_lean');
+}
+
+async function fetchApplicantsLean({ includeAnswers = false, includeFullForm = false } = {}) {
   try {
-    const { data, error } = await supabase.rpc('list_applicants_lean');
-    if (!error && Array.isArray(data) && data.length < 1000) {
-      return stripEmbeddedKtpPhoto(data);
+    let rpcRes = await supabase.rpc('list_applicants_lean', {
+      p_include_answers: Boolean(includeAnswers),
+      p_include_full_form: Boolean(includeFullForm),
+      p_limit: 2000,
+      p_offset: 0
+    });
+    if (rpcRes?.error && isMissingRpcFunctionError(rpcRes.error)) {
+      rpcRes = await supabase.rpc('list_applicants_lean');
     }
-    if (error && !isMissingSchemaError(error) && !String(error.message || '').includes('list_applicants_lean')) {
+    const { data, error } = rpcRes || {};
+    if (!error && Array.isArray(data) && data.length < 2000) {
+      applicantsHydrationLevel = mergeHydrationLevel(applicantsHydrationLevel, includeAnswers, includeFullForm);
+      return stripEmbeddedKtpPhoto(data).map(row => (
+        includeFullForm && row?.application_data
+          ? { ...row, application_data: { ...row.application_data, _fullFormHydrated: true } }
+          : row
+      ));
+    }
+    if (error && !isMissingSchemaError(error) && !isMissingRpcFunctionError(error)) {
       throw error;
     }
   } catch (err) {
-    if (!isMissingSchemaError(err) && !String(err?.message || '').includes('list_applicants_lean')) {
+    if (!isMissingSchemaError(err) && !isMissingRpcFunctionError(err)) {
       throw err;
     }
   }
+  const discSelect = includeAnswers
+    ? 'disc_submissions(id,answers,completed_at)'
+    : 'disc_submissions(id,completed_at)';
+  const selectCols = `id,full_name,nik,position,stage,application_data,cv_path,ktp_path,created_at,updated_at,${discSelect},employees(id)`;
   const candidateResult = await fetchAllPagedRows((from, to) =>
     supabase.from('applicants')
-      .select('id,full_name,nik,position,stage,application_data,cv_path,ktp_path,created_at,updated_at,disc_submissions(id,answers,completed_at),employees(id)')
+      .select(selectCols)
       .order('created_at', { ascending: false })
       .order('id', { ascending: true })
       .range(from, to)
   );
   if (candidateResult.error) throw candidateResult.error;
-  return stripEmbeddedKtpPhoto(candidateResult.data || []);
+  applicantsHydrationLevel = mergeHydrationLevel(applicantsHydrationLevel, includeAnswers, true);
+  return stripEmbeddedKtpPhoto(candidateResult.data || []).map(row => (
+    row?.application_data
+      ? { ...row, application_data: { ...row.application_data, _fullFormHydrated: true } }
+      : row
+  ));
+}
+
+async function hydrateSingleApplicantDetail(applicantId, { requireAnswers = false, requireFullForm = true } = {}) {
+  const existing = applicants.find(a => a.id === applicantId);
+  if (!applicantId || isDemoMode || !supabase) return existing || null;
+  const hasFull = Boolean(existing?.application_data?._fullFormHydrated);
+  const existingDisc = Array.isArray(existing?.disc_submissions) ? existing.disc_submissions[0] : existing?.disc_submissions;
+  const hasAnswers = !existingDisc || Boolean(existingDisc.answers);
+  if ((!requireFullForm || hasFull) && (!requireAnswers || hasAnswers)) {
+    return existing || null;
+  }
+
+  let detailed = null;
+  try {
+    const { data, error } = await supabase.rpc('get_applicant_detail', { p_applicant_id: applicantId });
+    if (!error && data && typeof data === 'object') {
+      detailed = data;
+    }
+  } catch {}
+
+  if (!detailed) {
+    const { data, error } = await supabase.from('applicants')
+      .select('id,full_name,nik,position,stage,application_data,cv_path,ktp_path,created_at,updated_at,disc_submissions(id,answers,completed_at),employees(id)')
+      .eq('id', applicantId)
+      .maybeSingle();
+    if (!error && data) detailed = data;
+  }
+
+  if (detailed) {
+    const cleanRow = stripEmbeddedKtpPhoto([detailed])[0];
+    if (cleanRow?.application_data) {
+      cleanRow.application_data = { ...cleanRow.application_data, _fullFormHydrated: true };
+    }
+    const idx = applicants.findIndex(a => a.id === applicantId);
+    if (idx >= 0) {
+      applicants[idx] = { ...applicants[idx], ...cleanRow };
+    } else {
+      applicants.unshift(cleanRow);
+    }
+    bumpDataRevision();
+    return idx >= 0 ? applicants[idx] : cleanRow;
+  }
+  return existing || null;
 }
 
 function computeSnapshotSignature() {
@@ -1492,18 +1629,33 @@ function computeSnapshotSignature() {
 
 function hydrateSnapshotIntoMemory(snapshot, savedAt) {
   if (!snapshot) return false;
-  applicants = Array.isArray(snapshot.applicants) ? snapshot.applicants : [];
-  employees = Array.isArray(snapshot.employees) ? snapshot.employees : [];
-  stage1Leads = Array.isArray(snapshot.stage1Leads) ? snapshot.stage1Leads : [];
-  interviews = Array.isArray(snapshot.interviews) ? snapshot.interviews : [];
-  invitedCandidates = Array.isArray(snapshot.invitedCandidates) ? snapshot.invitedCandidates : [];
-  dismissedInvitedKeys = Array.isArray(snapshot.dismissedInvitedKeys) ? snapshot.dismissedInvitedKeys : [];
-  cvScreenings = Array.isArray(snapshot.cvScreenings) ? snapshot.cvScreenings : [];
+  if (Array.isArray(snapshot.applicants)) applicants = snapshot.applicants;
+  if (Array.isArray(snapshot.employees)) employees = snapshot.employees;
+  if (Array.isArray(snapshot.stage1Leads)) stage1Leads = snapshot.stage1Leads;
+  if (Array.isArray(snapshot.interviews)) interviews = snapshot.interviews;
+  if (Array.isArray(snapshot.invitedCandidates)) invitedCandidates = snapshot.invitedCandidates;
+  if (Array.isArray(snapshot.dismissedInvitedKeys)) dismissedInvitedKeys = snapshot.dismissedInvitedKeys;
+  if (Array.isArray(snapshot.cvScreenings)) cvScreenings = snapshot.cvScreenings;
   interviewsTableMissing = Boolean(snapshot.interviewsTableMissing);
   invitedTableMissing = Boolean(snapshot.invitedTableMissing);
   cvScreeningsTableMissing = Boolean(snapshot.cvScreeningsTableMissing);
   stage1HasRecommendationCol = snapshot.stage1HasRecommendationCol !== false;
   employeesExtendedMissing = Boolean(snapshot.employeesExtendedMissing);
+  if (Array.isArray(snapshot.loadedSlices) && snapshot.loadedSlices.length) {
+    loadedSlices = new Set(snapshot.loadedSlices);
+  } else {
+    loadedSlices = new Set(ALL_RECRUIT_SLICES);
+  }
+  if (snapshot.applicantsHydrationLevel) {
+    applicantsHydrationLevel = snapshot.applicantsHydrationLevel;
+  } else if (applicants.length) {
+    applicantsHydrationLevel = 'all';
+  }
+  if (snapshot.watermarks) lastWatermarks = snapshot.watermarks;
+  if (snapshot.dashboardBundleSnapshot) {
+    dashboardBundleSnapshot = snapshot.dashboardBundleSnapshot;
+    dashboardBundleFetchedAt = snapshot.dashboardBundleFetchedAt || savedAt || Date.now();
+  }
   const sigMap = getSliceStateMap();
   lastSavedSliceSigs = Object.fromEntries(Object.entries(sigMap).map(([k, v]) => [k, v.sig]));
   bumpDataRevision();
@@ -1511,14 +1663,18 @@ function hydrateSnapshotIntoMemory(snapshot, savedAt) {
   return true;
 }
 
-async function loadCachedWorkspaceSnapshot() {
+async function loadCachedWorkspaceSnapshot(targetView = null) {
   const sliceEntries = await cacheGetMany(Object.values(WORKSPACE_SLICE_KEYS), { maxAgeMs: SNAPSHOT_MAX_AGE_MS });
   const metaEntry = sliceEntries?.[WORKSPACE_SLICE_KEYS.meta];
-  if (metaEntry?.value && sliceEntries[WORKSPACE_SLICE_KEYS.applicants]?.value) {
+  if (metaEntry?.value) {
     const meta = metaEntry.value || {};
     if (meta.schemaRev !== WORKSPACE_CACHE_SCHEMA_REV) {
       return { hit: false, stale: true, savedAt: 0 };
     }
+    const storedSlices = Array.isArray(meta.loadedSlices) && meta.loadedSlices.length
+      ? meta.loadedSlices
+      : ALL_RECRUIT_SLICES;
+    const storedSet = new Set(storedSlices);
     const snapshot = {
       applicants: sliceEntries[WORKSPACE_SLICE_KEYS.applicants]?.value || [],
       employees: sliceEntries[WORKSPACE_SLICE_KEYS.employees]?.value || [],
@@ -1526,6 +1682,11 @@ async function loadCachedWorkspaceSnapshot() {
       interviews: sliceEntries[WORKSPACE_SLICE_KEYS.interviews]?.value || [],
       invitedCandidates: sliceEntries[WORKSPACE_SLICE_KEYS.invited]?.value || [],
       cvScreenings: sliceEntries[WORKSPACE_SLICE_KEYS.screenings]?.value || [],
+      loadedSlices: storedSlices,
+      applicantsHydrationLevel: meta.applicantsHydrationLevel || (sliceEntries[WORKSPACE_SLICE_KEYS.applicants]?.value ? 'slim' : 'none'),
+      watermarks: meta.watermarks || null,
+      dashboardBundleSnapshot: meta.dashboardBundleSnapshot || null,
+      dashboardBundleFetchedAt: meta.dashboardBundleFetchedAt || 0,
       dismissedInvitedKeys: meta.dismissedInvitedKeys || [],
       interviewsTableMissing: meta.interviewsTableMissing,
       invitedTableMissing: meta.invitedTableMissing,
@@ -1537,7 +1698,14 @@ async function loadCachedWorkspaceSnapshot() {
     const savedAt = entriesList.reduce((min, e) => Math.min(min, e.savedAt || Date.now()), Date.now());
     const stale = entriesList.some(e => e.stale);
     hydrateSnapshotIntoMemory(snapshot, savedAt);
-    return { hit: true, stale, savedAt };
+
+    if (targetView === 'dashboard' && dashboardBundleSnapshot) {
+      return { hit: true, stale, savedAt };
+    }
+    const required = targetView ? getRequiredSlicesForView(targetView) : ['applicants'];
+    const coversView = required.every(s => s === 'dismissed' || storedSet.has(s))
+      && (!required.includes('applicants') || hasSufficientApplicantHydration(targetView || 'stage2'));
+    return { hit: coversView, stale, savedAt };
   }
   const legacyCached = await cacheGet('workspace_snapshot', { maxAgeMs: SNAPSHOT_MAX_AGE_MS });
   if (legacyCached?.value && hydrateSnapshotIntoMemory(legacyCached.value, legacyCached.savedAt)) {
@@ -1548,7 +1716,7 @@ async function loadCachedWorkspaceSnapshot() {
   return { hit: false, stale: true, savedAt: 0 };
 }
 
-async function refreshWorkspaceSlices(sliceNames = []) {
+async function refreshWorkspaceSlices(sliceNames = [], options = {}) {
   if (isDemoMode || !supabase) {
     bumpDataRevision();
     return { changed: true };
@@ -1557,34 +1725,58 @@ async function refreshWorkspaceSlices(sliceNames = []) {
   if (!targets.size) return { changed: false };
   const prevSig = computeSnapshotSignature();
   const tasks = [];
-  const sliceMapForCache = [];
+  const sliceMapForCache = ['meta'];
   if (targets.has('applicants')) {
     sliceMapForCache.push('applicants');
-    tasks.push(fetchApplicantsLean().then(rows => { applicants = rows; }));
+    tasks.push(fetchApplicantsLean(options).then(rows => {
+      applicants = rows;
+      loadedSlices.add('applicants');
+    }));
   }
   if (targets.has('employees')) {
-    sliceMapForCache.push('employees', 'meta');
-    tasks.push(fetchEmployeesSafe().then(rows => { employees = rows; }));
+    sliceMapForCache.push('employees');
+    tasks.push(fetchEmployeesSafe().then(rows => {
+      employees = rows;
+      loadedSlices.add('employees');
+    }));
   }
   if (targets.has('stage1')) {
-    sliceMapForCache.push('stage1', 'meta');
-    tasks.push(fetchStage1Safe().then(rows => { stage1Leads = rows; }));
+    sliceMapForCache.push('stage1');
+    tasks.push(fetchStage1Safe().then(rows => {
+      stage1Leads = rows;
+      loadedSlices.add('stage1');
+    }));
   }
   if (targets.has('interviews')) {
-    sliceMapForCache.push('interviews', 'meta');
-    tasks.push(fetchInterviewsSafe().then(rows => { interviews = rows; }));
+    sliceMapForCache.push('interviews');
+    tasks.push(fetchInterviewsSafe().then(rows => {
+      interviews = rows;
+      loadedSlices.add('interviews');
+    }));
   }
   if (targets.has('invited')) {
-    sliceMapForCache.push('invited', 'meta');
-    tasks.push(fetchInvitedSafe().then(rows => { invitedCandidates = rows; }));
+    sliceMapForCache.push('invited', 'dismissed');
+    tasks.push(fetchInvitedSafe().then(rows => {
+      invitedCandidates = rows;
+      loadedSlices.add('invited');
+    }));
+    tasks.push(fetchDismissedInvitedSafe().then(keys => {
+      dismissedInvitedKeys = keys;
+      loadedSlices.add('dismissed');
+    }));
   }
   if (targets.has('screenings')) {
-    sliceMapForCache.push('screenings', 'meta');
-    tasks.push(fetchCvScreeningsSafe().then(rows => { cvScreenings = rows; }));
+    sliceMapForCache.push('screenings');
+    tasks.push(fetchCvScreeningsSafe().then(rows => {
+      cvScreenings = rows;
+      loadedSlices.add('screenings');
+    }));
   }
-  if (targets.has('dismissed')) {
-    sliceMapForCache.push('meta');
-    tasks.push(fetchDismissedInvitedSafe().then(keys => { dismissedInvitedKeys = keys; }));
+  if (targets.has('dismissed') && !targets.has('invited')) {
+    tasks.push(fetchDismissedInvitedSafe().then(keys => {
+      dismissedInvitedKeys = keys;
+      loadedSlices.add('dismissed');
+    }));
   }
   await Promise.all(tasks);
   bumpDataRevision();
@@ -1596,12 +1788,32 @@ async function refreshWorkspaceSlices(sliceNames = []) {
   return { changed };
 }
 
-async function fetchAndCacheFreshSnapshot() {
+async function fetchDashboardBundleRpc() {
+  if (isDemoMode || !supabase || typeof supabase.rpc !== 'function') return null;
+  try {
+    const { data, error } = await supabase.rpc('get_workspace_dashboard_bundle', {
+      p_month: getLocalCurrentMonthKey()
+    });
+    if (error || !data || typeof data !== 'object') return null;
+    dashboardBundleSnapshot = data;
+    dashboardBundleFetchedAt = Date.now();
+    if (data.opsSummary && typeof data.opsSummary === 'object') {
+      writeCachedDashboardSummary(data.opsSummary);
+    }
+    lastDataFetchedAt = dashboardBundleFetchedAt;
+    void syncWorkspaceSliceCache(['meta']);
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchAndCacheFreshSnapshot(options = {}) {
   if (inflightRefreshPromise) return inflightRefreshPromise;
   const prevSignature = computeSnapshotSignature();
   inflightRefreshPromise = (async () => {
     const [appRows, empRows, leadRows, intRows, invRows, scrRows, dismissedKeys] = await Promise.all([
-      fetchApplicantsLean(),
+      fetchApplicantsLean({ includeAnswers: Boolean(options.includeAnswers), includeFullForm: true }),
       fetchEmployeesSafe(),
       fetchStage1Safe(),
       fetchInterviewsSafe(),
@@ -1616,6 +1828,7 @@ async function fetchAndCacheFreshSnapshot() {
     invitedCandidates = invRows;
     dismissedInvitedKeys = dismissedKeys;
     cvScreenings = scrRows;
+    loadedSlices = new Set(ALL_RECRUIT_SLICES);
     bumpDataRevision();
     lastDataFetchedAt = Date.now();
     const changed = computeSnapshotSignature() !== prevSignature;
@@ -1627,9 +1840,54 @@ async function fetchAndCacheFreshSnapshot() {
   return inflightRefreshPromise;
 }
 
+async function probeAndSyncChangedSlices() {
+  let changed = false;
+  if (!isDemoMode && supabase && typeof supabase.rpc === 'function') {
+    try {
+      const { data, error } = await supabase.rpc('get_workspace_watermarks');
+      if (!error && data && typeof data === 'object') {
+        const wmEq = (a, b) => a && b && Number(a.count) === Number(b.count) && String(a.max_ts || '') === String(b.max_ts || '') && Number(a.total || 0) === Number(b.total || 0);
+        const dirty = [];
+        if (loadedSlices.has('applicants') && (!wmEq(data.applicants, lastWatermarks?.applicants) || !wmEq(data.disc, lastWatermarks?.disc))) {
+          dirty.push('applicants');
+        }
+        if (loadedSlices.has('employees') && !wmEq(data.employees, lastWatermarks?.employees)) dirty.push('employees');
+        if (loadedSlices.has('stage1') && !wmEq(data.stage1, lastWatermarks?.stage1)) dirty.push('stage1');
+        if (loadedSlices.has('interviews') && !wmEq(data.interviews, lastWatermarks?.interviews)) dirty.push('interviews');
+        if (loadedSlices.has('invited') && !wmEq(data.invited, lastWatermarks?.invited)) dirty.push('invited');
+        if (loadedSlices.has('screenings') && !wmEq(data.screenings, lastWatermarks?.screenings)) dirty.push('screenings');
+        lastWatermarks = data;
+
+        if (activeView === 'dashboard' && !loadedSlices.has('applicants')) {
+          const prevDash = JSON.stringify(dashboardBundleSnapshot || {});
+          const nextDash = await fetchDashboardBundleRpc();
+          return { changed: Boolean(nextDash && JSON.stringify(nextDash) !== prevDash) };
+        }
+        if (!dirty.length) {
+          lastDataFetchedAt = Date.now();
+          void syncWorkspaceSliceCache(['meta']);
+          return { changed: false };
+        }
+        const hydration = getSliceHydrationNeedsForView(activeView);
+        const res = await refreshWorkspaceSlices(dirty, hydration);
+        return { changed: Boolean(res?.changed) };
+      }
+    } catch {}
+  }
+
+  if (activeView === 'dashboard' && !loadedSlices.has('applicants')) {
+    const bundle = await fetchDashboardBundleRpc();
+    if (bundle) return { changed: true };
+  }
+  const activeSlices = loadedSlices.size ? [...loadedSlices] : getRequiredSlicesForView(activeView);
+  const res = await refreshWorkspaceSlices(activeSlices, getSliceHydrationNeedsForView(activeView));
+  changed = Boolean(res?.changed);
+  return { changed };
+}
+
 function triggerBackgroundRevalidate() {
   if (bgRevalidatePromise || inflightRefreshPromise) return;
-  bgRevalidatePromise = fetchAndCacheFreshSnapshot()
+  bgRevalidatePromise = probeAndSyncChangedSlices()
     .then(async result => {
       if (result && !result.changed) return;
       const activeTag = document.activeElement?.tagName;
@@ -1668,16 +1926,20 @@ function triggerBackgroundRevalidate() {
     .finally(() => { bgRevalidatePromise = null; });
 }
 
-async function refreshData(force = false) {
+async function refreshData(force = false, options = {}) {
+  const targetView = options?.view || activeView || 'dashboard';
   if (isDemoMode) {
     if (!lastDataFetchedAt || force) await seedDemoWorkspaceData();
+    loadedSlices = new Set(ALL_RECRUIT_SLICES);
+    applicantsHydrationLevel = 'all';
     return;
   }
-  if (!force && lastDataFetchedAt && (Date.now() - lastDataFetchedAt) < DATA_CACHE_TTL_MS) {
-    return;
-  }
+
+  const required = getRequiredSlicesForView(targetView);
+  const hydration = getSliceHydrationNeedsForView(targetView);
+
   if (!force && !lastDataFetchedAt) {
-    const cached = await loadCachedWorkspaceSnapshot();
+    const cached = await loadCachedWorkspaceSnapshot(targetView);
     if (cached.hit) {
       if (cached.stale || (Date.now() - cached.savedAt) >= DATA_CACHE_TTL_MS) {
         triggerBackgroundRevalidate();
@@ -1685,11 +1947,37 @@ async function refreshData(force = false) {
       return;
     }
   }
-  if (!force && lastDataFetchedAt) {
-    triggerBackgroundRevalidate();
+
+  // Dashboard fast path: try single-roundtrip summary RPC when full recruitment slices aren't loaded yet.
+  if (targetView === 'dashboard' && (!loadedSlices.has('applicants') || force)) {
+    if (!force && dashboardBundleSnapshot && dashboardBundleFetchedAt && (Date.now() - dashboardBundleFetchedAt) < DATA_CACHE_TTL_MS) {
+      return;
+    }
+    const bundle = await fetchDashboardBundleRpc();
+    if (bundle) {
+      if (force) {
+        void renderDashboard().catch(() => {});
+      }
+      return;
+    }
+  }
+
+  const missingSlices = force
+    ? required
+    : required.filter(slice => {
+        if (!loadedSlices.has(slice)) return true;
+        if (slice === 'applicants' && !hasSufficientApplicantHydration(targetView)) return true;
+        return false;
+      });
+
+  if (missingSlices.length) {
+    await refreshWorkspaceSlices(missingSlices, hydration);
     return;
   }
-  await fetchAndCacheFreshSnapshot();
+
+  if ((Date.now() - lastDataFetchedAt) >= DATA_CACHE_TTL_MS) {
+    triggerBackgroundRevalidate();
+  }
 }
 
 const DASHBOARD_SUMMARY_CACHE_KEY = 'hrga_ops_dash_summary_v1';
@@ -1780,33 +2068,49 @@ function applyDashboardOpsSummaryToDom(summary, attWarnIcon) {
 }
 
 async function renderDashboard(opsCtx = null) {
-  const total = applicants.length;
-  const stage1 = stage1Leads.length;
-  const hired = employees.length;
-  const submitted = applicants.filter(a => ['application_submitted', 'disc_completed', 'stage4_pending', 'os_sent', 'hired'].includes(a.stage)).length;
+  const useBundleOnly = !loadedSlices.has('applicants') && Boolean(dashboardBundleSnapshot);
+  const bundle = useBundleOnly ? dashboardBundleSnapshot : null;
+  const total = useBundleOnly ? Number(bundle.totalCandidates || 0) : applicants.length;
+  const stage1 = useBundleOnly ? Number(bundle.totalLeads || 0) : stage1Leads.length;
+  const hired = useBundleOnly ? Number(bundle.totalEmployees || 0) : employees.length;
+  const submitted = useBundleOnly
+    ? Number(bundle.submittedForms || 0)
+    : applicants.filter(a => ['application_submitted', 'disc_completed', 'stage4_pending', 'os_sent', 'hired'].includes(a.stage)).length;
 
-  const baseAttention = buildDashboardAttentionItems({
-    employees,
-    interviews,
-    applicants,
-    stage1Leads,
-    invitedCandidates,
-    contractRequests: [],
-    isRootAdmin: isRootAdminAccount(currentAdminProfile)
-  });
+  const baseAttention = useBundleOnly
+    ? []
+    : buildDashboardAttentionItems({
+        employees,
+        interviews,
+        applicants,
+        stage1Leads,
+        invitedCandidates,
+        contractRequests: [],
+        isRootAdmin: isRootAdminAccount(currentAdminProfile)
+      });
 
-  const contractQueue = buildContractWorkspaceQueue({
-    employees,
-    interviews,
-    applicants
-  });
+  const contractQueue = useBundleOnly
+    ? {
+        expiringCount: Number(bundle.expiringContracts || 0),
+        finalInterviewCount: Number(bundle.passFinalInterview || 0),
+        rows: new Array(Number(bundle.expiringContracts || 0) + Number(bundle.passFinalInterview || 0))
+      }
+    : buildContractWorkspaceQueue({
+        employees,
+        interviews,
+        applicants
+      });
 
-  const cachedOps = readCachedDashboardSummary();
+  const cachedOps = (useBundleOnly && bundle?.opsSummary) ? bundle.opsSummary : readCachedDashboardSummary();
   const baseOpsSummary = {
-    staffCount: employees.filter(e => !/SOPIR/i.test(String(e.position || '')) && !/ADMIN/i.test(String(e.employee_no || ''))).length,
+    staffCount: useBundleOnly
+      ? Number(cachedOps?.staffCount || 0)
+      : employees.filter(e => !/SOPIR/i.test(String(e.position || '')) && !/ADMIN/i.test(String(e.employee_no || ''))).length,
     staffPendingSelectedDate: Number(cachedOps?.staffPendingSelectedDate || 0),
     staffFocusDate: String(cachedOps?.staffFocusDate || ''),
-    driverCount: employees.filter(e => /SOPIR/i.test(String(e.position || '')) && !/SIKUS/i.test(String(e.full_name || ''))).length,
+    driverCount: useBundleOnly
+      ? Number(cachedOps?.driverCount || 0)
+      : employees.filter(e => /SOPIR/i.test(String(e.position || '')) && !/SIKUS/i.test(String(e.full_name || ''))).length,
     driverAnomalyCount: Number(cachedOps?.driverAnomalyCount || 0),
     vehicleCount: Number(cachedOps?.vehicleCount || 0),
     vehicleScheduleCount: Number(cachedOps?.vehicleScheduleCount || 0),
@@ -1816,9 +2120,11 @@ async function renderDashboard(opsCtx = null) {
   };
   const opsSummary = cachedOps ? { ...baseOpsSummary, ...cachedOps, staffCount: baseOpsSummary.staffCount, driverCount: baseOpsSummary.driverCount } : baseOpsSummary;
 
-  const recruitmentAttentionCount = baseAttention
-    .filter(it => ['leads-recommended', 'candidates-awaiting-disc', 'candidates-awaiting-interview', 'invited-sync'].includes(it.id))
-    .reduce((sum, it) => sum + it.count, 0);
+  const recruitmentAttentionCount = useBundleOnly
+    ? Number(bundle.leadsRecommended || 0)
+    : baseAttention
+        .filter(it => ['leads-recommended', 'candidates-awaiting-disc', 'candidates-awaiting-interview', 'invited-sync'].includes(it.id))
+        .reduce((sum, it) => sum + it.count, 0);
 
   const pkwtAttentionCount = contractQueue.rows.length;
 
@@ -2015,22 +2321,24 @@ async function renderDashboard(opsCtx = null) {
     }
   });
 
-  // Hydrate live operational badges asynchronously without blocking initial Dashboard render.
-  const resolvedOpsCtx = opsCtx || {
-    isDemoMode,
-    supabase,
-    profile: currentAdminProfile,
-    getEmployees: () => employees
-  };
-  Promise.resolve().then(async () => {
-    const opsMod = await loadOpsViewsModule();
-    if (!opsMod?.getDashboardModuleSummary) return;
-    const freshOpsSummary = await opsMod.getDashboardModuleSummary(resolvedOpsCtx);
-    if (freshOpsSummary && typeof freshOpsSummary === 'object') {
-      writeCachedDashboardSummary(freshOpsSummary);
-      applyDashboardOpsSummaryToDom(freshOpsSummary, attWarnIcon);
-    }
-  }).catch(() => {});
+  // Hydrate live operational badges asynchronously only when bundle RPC wasn't used.
+  if (!useBundleOnly) {
+    const resolvedOpsCtx = opsCtx || {
+      isDemoMode,
+      supabase,
+      profile: currentAdminProfile,
+      getEmployees: () => employees
+    };
+    Promise.resolve().then(async () => {
+      const opsMod = await loadOpsViewsModule();
+      if (!opsMod?.getDashboardModuleSummary) return;
+      const freshOpsSummary = await opsMod.getDashboardModuleSummary(resolvedOpsCtx);
+      if (freshOpsSummary && typeof freshOpsSummary === 'object') {
+        writeCachedDashboardSummary(freshOpsSummary);
+        applyDashboardOpsSummaryToDom(freshOpsSummary, attWarnIcon);
+      }
+    }).catch(() => {});
+  }
 
   scheduleIdleModulePreload();
 }
@@ -3482,10 +3790,15 @@ function bindStage2CandidateActions() {
   tbody.addEventListener('click', async event => {
     const editBtn = event.target.closest('[data-stage2-edit]');
     if (editBtn) {
-      const applicant = applicants.find(item => item.id === editBtn.dataset.stage2Edit);
+      const targetId = editBtn.dataset.stage2Edit;
+      let applicant = applicants.find(item => item.id === targetId);
       if (!applicant) return;
       try {
-        await loadPositionList();
+        const [, hydrated] = await Promise.all([
+          loadPositionList(),
+          hydrateSingleApplicantDetail(targetId, { requireAnswers: false, requireFullForm: true })
+        ]);
+        if (hydrated) applicant = hydrated;
         await openStage2CandidateEditor(applicant);
       } catch (error) {
         say(formatAppError(error, 'Unable to open candidate editor.'));
@@ -10431,12 +10744,19 @@ function writeLocalDemoUsers(list = []) {
   } catch {}
 }
 
-async function loadUserMenuPermissions(force = false) {
+async function loadUserMenuPermissions(force = false, { backgroundRefresh = false } = {}) {
   if (userMenuPermissionsLoaded && !force) return userMenuPermissions;
   let storedLocal = {};
+  let hasStoredLocal = false;
   try {
-    const parsed = JSON.parse(localStorage.getItem(DEMO_USER_MENU_PERMISSIONS_KEY) || 'null');
-    if (parsed && typeof parsed === 'object') storedLocal = normalizeUserMenuPermissions(parsed);
+    const raw = localStorage.getItem(DEMO_USER_MENU_PERMISSIONS_KEY);
+    if (raw !== null) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        storedLocal = normalizeUserMenuPermissions(parsed);
+        hasStoredLocal = true;
+      }
+    }
   } catch {}
 
   if (isDemoMode || !supabase) {
@@ -10445,18 +10765,38 @@ async function loadUserMenuPermissions(force = false) {
     return userMenuPermissions;
   }
 
-  try {
+  const refreshFromServer = async () => {
     const { data, error } = await supabase
       .from('portal_settings')
       .select('value')
       .eq('key', USER_MENU_PERMISSIONS_KEY)
       .maybeSingle();
     if (!error && data?.value && typeof data.value === 'object') {
-      userMenuPermissions = normalizeUserMenuPermissions(data.value);
+      const normalized = normalizeUserMenuPermissions(data.value);
+      const changed = JSON.stringify(normalized) !== JSON.stringify(userMenuPermissions);
+      userMenuPermissions = normalized;
       try {
         localStorage.setItem(DEMO_USER_MENU_PERMISSIONS_KEY, JSON.stringify(userMenuPermissions));
       } catch {}
-    } else {
+      return changed;
+    }
+    return false;
+  };
+
+  if (!force && hasStoredLocal && backgroundRefresh) {
+    userMenuPermissions = storedLocal;
+    userMenuPermissionsLoaded = true;
+    void refreshFromServer()
+      .then(changed => {
+        if (changed && currentAdminProfile) applyAdminProfileUi(currentAdminProfile);
+      })
+      .catch(() => {});
+    return userMenuPermissions;
+  }
+
+  try {
+    const updated = await refreshFromServer();
+    if (!updated && !Object.keys(userMenuPermissions).length) {
       userMenuPermissions = storedLocal;
     }
   } catch {
@@ -10930,11 +11270,22 @@ function bindPrint() {
   const tbody = $('#candidate-rows');
   if (!tbody || tbody.dataset.printBound === '1') return;
   tbody.dataset.printBound = '1';
-  tbody.addEventListener('click', event => {
+  tbody.addEventListener('click', async event => {
     const button = event.target.closest('[data-print]');
     if (!button) return;
-    const record = applicants.find(a => a.id === button.dataset.print);
+    const targetId = button.dataset.print;
+    let record = applicants.find(a => a.id === targetId);
     if (!record) return;
+    const prevText = button.textContent;
+    button.disabled = true;
+    button.textContent = 'Loading…';
+    try {
+      const hydrated = await hydrateSingleApplicantDetail(targetId, { requireAnswers: true, requireFullForm: true });
+      if (hydrated) record = hydrated;
+    } catch {} finally {
+      button.disabled = false;
+      button.textContent = prevText;
+    }
     const sharedDisc = getDiscForApplicant(record);
     const printRecord = sharedDisc ? { ...record, disc_submissions: [sharedDisc] } : record;
     openPrintBrandModal(printRecord, button);
@@ -11156,10 +11507,16 @@ async function loadView(view, forceRefresh = false) {
     'attendanceDriverManagement', 'attendanceDriverReports', 'stationeryInput',
     'stationeryStock', 'stationeryReports', 'stationeryMaterials', 'vehicleReports'
   ]);
-  if (dataViews.has(view) && (!lastDataFetchedAt || forceRefresh)) {
+  const viewRequired = getRequiredSlicesForView(view);
+  const viewHasData = !forceRefresh && (
+    (view === 'dashboard' && dashboardBundleSnapshot && !loadedSlices.has('applicants')) ||
+    (viewRequired.every(s => s === 'dismissed' || loadedSlices.has(s)) &&
+      (!viewRequired.includes('applicants') || hasSufficientApplicantHydration(view)))
+  );
+  if (dataViews.has(view) && (!viewHasData || forceRefresh)) {
     let hasCached = false;
     if (!forceRefresh && !isDemoMode) {
-      const cached = await loadCachedWorkspaceSnapshot();
+      const cached = await loadCachedWorkspaceSnapshot(view);
       hasCached = cached.hit;
     }
     if (!hasCached && !isDemoMode) {
@@ -11177,10 +11534,18 @@ async function loadView(view, forceRefresh = false) {
     onHrmsConfigUpdated: cfg => { hrmsConnectorConfig = cfg; }
   };
 
+  const resolveOpsDomainForView = v => {
+    if (v.startsWith('stationery')) return 'stationery';
+    if (v.startsWith('attendanceDriver')) return 'driver';
+    if (v.startsWith('attendance')) return 'attendance';
+    if (v === 'vehicleReports') return 'vehicle';
+    if (v === 'opsSettings') return 'settings';
+    return 'all';
+  };
   const needsOpsModule = view.startsWith('attendance') || view.startsWith('stationery') || view === 'opsSettings' || view === 'vehicleReports';
   const prewarmOpsPromise = needsOpsModule
     ? loadOpsViewsModule().then(mod => {
-        if (!forceRefresh) void mod?.preloadOpsState?.(opsCtx);
+        if (!forceRefresh) void mod?.preloadOpsState?.(opsCtx, { domain: resolveOpsDomainForView(view) });
         return mod;
       }).catch(() => null)
     : null;
@@ -11190,7 +11555,7 @@ async function loadView(view, forceRefresh = false) {
       const configTask = (view === 'stage1' && (!recruitConfigLoaded || forceRefresh))
         ? loadRecruitmentConfig(forceRefresh).catch(() => {})
         : null;
-      const tasks = [refreshData(forceRefresh)];
+      const tasks = [refreshData(forceRefresh, { view })];
       if (prewarmOpsPromise) tasks.push(prewarmOpsPromise);
       if (configTask) tasks.push(configTask);
       await Promise.all(tasks);
@@ -11326,9 +11691,11 @@ async function resolveAdminProfileFromServer(session) {
 }
 
 function verifyAdminAccessInBackground(session) {
+  const prevPermsSig = JSON.stringify(userMenuPermissions || {});
   Promise.all([
     supabase.rpc('is_portal_admin'),
-    resolveAdminProfileFromServer(session)
+    resolveAdminProfileFromServer(session),
+    loadUserMenuPermissions(true).catch(() => null)
   ]).then(async ([adminCheck, freshProfile]) => {
     if (adminCheck?.error || !adminCheck?.data) {
       await supabase.auth.signOut().catch(() => {});
@@ -11340,7 +11707,10 @@ function verifyAdminAccessInBackground(session) {
     }
     writeCachedSessionProfile(freshProfile);
     const changed = JSON.stringify(freshProfile) !== JSON.stringify(currentAdminProfile);
-    applyAdminProfileUi(freshProfile);
+    const permsChanged = JSON.stringify(userMenuPermissions || {}) !== prevPermsSig;
+    if (changed || permsChanged) {
+      applyAdminProfileUi(freshProfile);
+    }
     if (changed && activeView === 'userManagement') {
       renderUserManagement().catch(() => {});
     }
@@ -11350,7 +11720,7 @@ function verifyAdminAccessInBackground(session) {
 async function openAdmin(session, { fromSessionRestore = false } = {}) {
   const cachedProfile = readCachedSessionProfile();
   if (fromSessionRestore && cachedProfile?.userId === session.user.id) {
-    await loadUserMenuPermissions(false).catch(() => {});
+    await loadUserMenuPermissions(false, { backgroundRefresh: true }).catch(() => {});
     applyAdminProfileUi(cachedProfile);
     loginView.classList.add('hidden');
     shell.classList.remove('hidden');
@@ -11359,16 +11729,26 @@ async function openAdmin(session, { fromSessionRestore = false } = {}) {
     return;
   }
 
+  const targetView = activeView || 'dashboard';
+  const prewarmDashboard = targetView === 'dashboard'
+    ? fetchDashboardBundleRpc().catch(() => null)
+    : Promise.resolve(null);
+
   const [{ data: isAdmin, error }, profile] = await Promise.all([
     supabase.rpc('is_portal_admin'),
     resolveAdminProfileFromServer(session),
-    loadUserMenuPermissions(true).catch(() => {})
+    loadUserMenuPermissions(true).catch(() => {}),
+    prewarmDashboard
   ]);
   if (error) {
+    dashboardBundleSnapshot = null;
+    dashboardBundleFetchedAt = 0;
     await supabase.auth.signOut();
     throw new Error('Signed in, but admin access verification failed.');
   }
   if (!isAdmin) {
+    dashboardBundleSnapshot = null;
+    dashboardBundleFetchedAt = 0;
     await supabase.auth.signOut();
     throw new Error('Signed in, but HR workspace privileges are not active for this account.');
   }
@@ -11376,7 +11756,7 @@ async function openAdmin(session, { fromSessionRestore = false } = {}) {
   applyAdminProfileUi(profile);
   loginView.classList.add('hidden');
   shell.classList.remove('hidden');
-  await loadView(activeView || 'dashboard', false);
+  await loadView(targetView, false);
 }
 
 $('#toggle-pin-visibility')?.addEventListener('click', () => {

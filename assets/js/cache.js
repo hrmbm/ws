@@ -1,4 +1,5 @@
 export const APP_BUILD = '20261124-hrga-workspace-22';
+export const CACHE_SCHEMA_VERSION = '20261210-ghp-rpc-v1';
 const DB_NAME = 'hrga-workspace-cache-db';
 const STORE_NAME = 'kv';
 
@@ -34,7 +35,7 @@ export async function cacheGet(key, { maxAgeMs = 15 * 60 * 1000 } = {}) {
       const req = tx.objectStore(STORE_NAME).get(key);
       req.onsuccess = () => {
         const entry = req.result;
-        if (!entry || entry.build !== APP_BUILD) {
+        if (!entry || (entry.build !== APP_BUILD && entry.schema !== CACHE_SCHEMA_VERSION)) {
           resolve(null);
           return;
         }
@@ -57,7 +58,7 @@ export async function cacheSet(key, value) {
   return new Promise(resolve => {
     try {
       const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).put({ build: APP_BUILD, savedAt: Date.now(), value }, key);
+      tx.objectStore(STORE_NAME).put({ build: APP_BUILD, schema: CACHE_SCHEMA_VERSION, savedAt: Date.now(), value }, key);
       tx.oncomplete = () => resolve(true);
       tx.onerror = () => resolve(false);
     } catch {
@@ -96,7 +97,7 @@ export async function cacheGetMany(keys = [], { maxAgeMs = 30 * 60 * 1000 } = {}
         const req = store.get(key);
         req.onsuccess = () => {
           const entry = req.result;
-          if (!entry || entry.build !== APP_BUILD) {
+          if (!entry || (entry.build !== APP_BUILD && entry.schema !== CACHE_SCHEMA_VERSION)) {
             out[key] = null;
             return;
           }
@@ -124,7 +125,7 @@ export async function cacheSetMany(entries = []) {
       const store = tx.objectStore(STORE_NAME);
       const savedAt = Date.now();
       for (const { key, value } of list) {
-        store.put({ build: APP_BUILD, savedAt, value }, key);
+        store.put({ build: APP_BUILD, schema: CACHE_SCHEMA_VERSION, savedAt, value }, key);
       }
       tx.oncomplete = () => resolve(true);
       tx.onerror = () => resolve(false);

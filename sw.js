@@ -77,7 +77,28 @@ self.addEventListener('fetch', event => {
   }
 
   if (!url.pathname.includes('/assets/') || !/\.(?:js|mjs|css)$/i.test(url.pathname)) return;
-  // Network-only with no-store when online; never let SW CacheStorage serve stale JS/CSS.
+  const isStaticPagesHost = /\.github\.io$/i.test(self.location.hostname || '');
+  if (isStaticPagesHost) {
+    // On static GitHub Pages CDN, serve cached version immediately and revalidate in background.
+    event.respondWith((async () => {
+      const cache = await caches.open(APP_ASSET_CACHE);
+      const cached = await cache.match(request);
+      const networkPromise = fetch(request).then(response => {
+        if (response.ok && response.type !== 'opaque') {
+          cache.put(request, response.clone()).catch(() => {});
+        }
+        return response;
+      });
+      if (cached) {
+        event.waitUntil(networkPromise.catch(() => {}));
+        return cached;
+      }
+      return networkPromise;
+    })());
+    return;
+  }
+
+  // Network-only with no-store when online on local Express dev; never let SW CacheStorage serve stale JS/CSS.
   event.respondWith(
     fetch(new Request(request, { cache: 'no-store' })).catch(async () => {
       const cached = await caches.match(request);

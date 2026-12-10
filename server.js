@@ -191,7 +191,28 @@ export function createAssetCache() {
     return cachedVersion;
   }
 
-  function loadEntry(filePath, liveVersion = null) {
+  function ensureEntryEncoding(entry, kind) {
+    if (!entry || !entry.compressible) return null;
+    if (kind === 'br') {
+      if (!entry.brotli) {
+        entry.brotli = zlib.brotliCompressSync(entry.raw, {
+          params: {
+            [zlib.constants.BROTLI_PARAM_QUALITY]: 4
+          }
+        });
+      }
+      return entry.brotli;
+    }
+    if (kind === 'gzip') {
+      if (!entry.gzip) {
+        entry.gzip = zlib.gzipSync(entry.raw, { level: 6 });
+      }
+      return entry.gzip;
+    }
+    return null;
+  }
+
+  function loadEntry(filePath, liveVersion = null, { deferCompression = false } = {}) {
     const stat = fs.statSync(filePath);
     const appliedVersion = liveVersion && shouldStampVersion(filePath) ? String(liveVersion) : '';
     const existing = cache.get(filePath);
@@ -215,9 +236,10 @@ export function createAssetCache() {
     }
     const verSuffix = appliedVersion ? `-${appliedVersion.slice(-10)}` : '';
     const etag = `W/"${stat.size.toString(16)}-${Math.trunc(stat.mtimeMs).toString(16)}${verSuffix}"`;
+    const compressible = COMPRESSIBLE_EXTS.has(ext) && raw.length >= 512;
     let gzip = null;
     let brotli = null;
-    if (COMPRESSIBLE_EXTS.has(ext) && raw.length >= 512) {
+    if (compressible && (!deferCompression || raw.length <= 140 * 1024)) {
       gzip = zlib.gzipSync(raw, { level: 6 });
       brotli = zlib.brotliCompressSync(raw, {
         params: {
@@ -233,6 +255,7 @@ export function createAssetCache() {
       appliedVersion,
       etag,
       contentType,
+      compressible,
       raw,
       gzip,
       brotli
@@ -241,13 +264,13 @@ export function createAssetCache() {
     return entry;
   }
 
-  function warmDirectory(dirPath, extensions, liveVersion = null) {
+  function warmDirectory(dirPath, extensions, liveVersion = null, options = {}) {
     if (!fs.existsSync(dirPath)) return;
     for (const item of fs.readdirSync(dirPath, { withFileTypes: true })) {
       const fullPath = path.join(dirPath, item.name);
       if (item.isFile() && extensions.has(path.extname(item.name).toLowerCase())) {
         try {
-          loadEntry(fullPath, liveVersion);
+          loadEntry(fullPath, liveVersion, options);
         } catch {}
       }
     }
@@ -271,22 +294,24 @@ export function createAssetCache() {
     for (const f of coreFiles) {
       if (fs.existsSync(f)) {
         try {
-          loadEntry(f, liveVersion);
+          loadEntry(f, liveVersion, { deferCompression: true });
         } catch {}
       }
     }
-    warmDirectory(path.join(__dirname, 'assets', 'js'), new Set(['.js', '.mjs']), liveVersion);
-    warmDirectory(path.join(__dirname, 'assets', 'css'), new Set(['.css']), liveVersion);
-    warmDirectory(path.join(__dirname, 'assets', 'vendor', 'leaflet'), new Set(['.js', '.css']), liveVersion);
-    warmDirectory(path.join(__dirname, 'assets', 'vendor', 'leaflet', 'images'), new Set(['.png']), liveVersion);
-    warmDirectory(path.join(__dirname, 'templates'), new Set(['.html']), liveVersion);
-    warmDirectory(path.join(__dirname, 'assets', 'contracts'), new Set(['.html', '.json']), liveVersion);
+    warmDirectory(path.join(__dirname, 'assets', 'js'), new Set(['.js', '.mjs']), liveVersion, { deferCompression: true });
+    warmDirectory(path.join(__dirname, 'assets', 'css'), new Set(['.css']), liveVersion, { deferCompression: true });
+    warmDirectory(path.join(__dirname, 'assets', 'vendor'), new Set(['.js', '.mjs']), liveVersion, { deferCompression: true });
+    warmDirectory(path.join(__dirname, 'assets', 'vendor', 'leaflet'), new Set(['.js', '.css']), liveVersion, { deferCompression: true });
+    warmDirectory(path.join(__dirname, 'assets', 'vendor', 'leaflet', 'images'), new Set(['.png']), liveVersion, { deferCompression: true });
+    warmDirectory(path.join(__dirname, 'templates'), new Set(['.html']), liveVersion, { deferCompression: true });
+    warmDirectory(path.join(__dirname, 'assets', 'contracts'), new Set(['.html', '.json']), liveVersion, { deferCompression: true });
     return cache.size;
   }
 
   return {
     cache,
     loadEntry,
+    ensureEntryEncoding,
     warmCoreAssets,
     computeAssetVersion
   };
@@ -499,18 +524,24 @@ export function createApp({ warmOnStart = true } = {}) {
         }
       }
 
-      if (entry.gzip || entry.brotli) {
+      if (entry.compressible) {
         res.setHeader('Vary', 'Accept-Encoding');
         const acceptEncoding = String(req.headers['accept-encoding'] || '').toLowerCase();
-        if (entry.brotli && /\bbr\b/.test(acceptEncoding)) {
-          res.setHeader('Content-Encoding', 'br');
-          res.setHeader('Content-Length', String(entry.brotli.length));
-          return res.status(200).end(req.method === 'HEAD' ? undefined : entry.brotli);
+        if (/\bbr\b/.test(acceptEncoding)) {
+          const brBuf = assetCache.ensureEntryEncoding(entry, 'br');
+          if (brBuf) {
+            res.setHeader('Content-Encoding', 'br');
+            res.setHeader('Content-Length', String(brBuf.length));
+            return res.status(200).end(req.method === 'HEAD' ? undefined : brBuf);
+          }
         }
-        if (entry.gzip && /\bgzip\b/.test(acceptEncoding)) {
-          res.setHeader('Content-Encoding', 'gzip');
-          res.setHeader('Content-Length', String(entry.gzip.length));
-          return res.status(200).end(req.method === 'HEAD' ? undefined : entry.gzip);
+        if (/\bgzip\b/.test(acceptEncoding)) {
+          const gzBuf = assetCache.ensureEntryEncoding(entry, 'gzip');
+          if (gzBuf) {
+            res.setHeader('Content-Encoding', 'gzip');
+            res.setHeader('Content-Length', String(gzBuf.length));
+            return res.status(200).end(req.method === 'HEAD' ? undefined : gzBuf);
+          }
         }
       }
 

@@ -169,9 +169,41 @@ function writeStoredDemoHrmsConfig(cfg = {}) {
   return norm;
 }
 
+const OPS_ALL_DOMAINS = ['settings', 'attendance', 'driver', 'vehicle', 'stationery'];
+
+function normalizeOpsDomainKey(domain = 'all') {
+  const key = String(domain || 'all').trim().toLowerCase();
+  if (['attendance', 'driver', 'vehicle', 'stationery', 'settings'].includes(key)) return key;
+  return 'all';
+}
+
+function expandOpsDomainTargets(domain = 'all') {
+  const key = normalizeOpsDomainKey(domain);
+  if (key === 'all') return [...OPS_ALL_DOMAINS];
+  if (key === 'settings') return ['settings'];
+  return ['settings', key];
+}
+
+function isMissingOpsRpcError(error) {
+  if (!error) return false;
+  const code = String(error.code || '').toUpperCase();
+  const msg = String(error.message || '').toLowerCase();
+  return code === '42883' || code === 'PGRST202' || code === '404' || msg.includes('could not find the function') || msg.includes('does not exist');
+}
+
+function resolveOpsCutoffIso(daysBack = 180) {
+  const d = new Date();
+  d.setDate(d.getDate() - Math.max(7, Number(daysBack) || 180));
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
 let opsStateCache = null;
 let opsStateCacheAt = 0;
 let opsStateCacheMode = '';
+let opsStateLoadedDomains = new Set();
 let opsStatePromise = null;
 let opsStateRevalidatePromise = null;
 
@@ -179,6 +211,7 @@ export function invalidateOpsStateCache() {
   opsStateCache = null;
   opsStateCacheAt = 0;
   opsStateCacheMode = '';
+  opsStateLoadedDomains = new Set();
   opsStatePromise = null;
   opsStateRevalidatePromise = null;
   cacheDelete(OPS_STATE_IDB_KEY).catch(() => {});
@@ -188,6 +221,10 @@ function syncOpsStateCache(state, ctx) {
   opsStateCache = state;
   opsStateCacheAt = Date.now();
   opsStateCacheMode = ctx?.isDemoMode ? 'demo' : (ctx?.supabase ? 'live' : 'fallback');
+  if (ctx?.isDemoMode || !ctx?.supabase) {
+    opsStateLoadedDomains = new Set(OPS_ALL_DOMAINS);
+  }
+  state._loadedDomains = [...opsStateLoadedDomains];
   opsStatePromise = null;
   opsStateRevalidatePromise = null;
   cacheSet(OPS_STATE_IDB_KEY, state).catch(() => {});
@@ -636,95 +673,169 @@ export function saveDemoOpsState(nextState) {
   return nextState;
 }
 
-async function fetchFreshLiveOpsState(sb) {
-  const state = buildEmptyLiveOpsState();
+function applyOpsSettingsRows(state, settingsRows, materialMeta) {
+  let deptRows = null;
+  let nextMeta = materialMeta || readStoredMaterialMeta();
+  if (Array.isArray(settingsRows)) {
+    const opsRow = settingsRows.find(r => r.key === OPS_SETTINGS_KEY);
+    const adjRow = settingsRows.find(r => r.key === DRIVER_ADJUSTMENTS_KEY);
+    const deptRow = settingsRows.find(r => r.key === STATIONERY_DEPTS_KEY);
+    const planRow = settingsRows.find(r => r.key === STATIONERY_PLAN_MANUAL_KEY);
+    const draftsRow = settingsRows.find(r => r.key === STATIONERY_PR_DRAFTS_KEY);
+    const stockDraftsRow = settingsRows.find(r => r.key === STATIONERY_STOCK_DRAFTS_KEY);
+    const matMetaRow = settingsRows.find(r => r.key === STATIONERY_MATERIAL_META_KEY);
+    const hrmsRow = settingsRows.find(r => r.key === HRMS_CONNECTOR_SETTINGS_KEY);
+    if (opsRow?.value) state.settings = normalizeOpsSettings(opsRow.value);
+    if (adjRow?.value && typeof adjRow.value === 'object') state.driverAdjustments = adjRow.value;
+    if (Array.isArray(deptRow?.value)) deptRows = deptRow.value;
+    if (planRow?.value && typeof planRow.value === 'object') state.stationeryPlanManual = planRow.value;
+    if (Array.isArray(draftsRow?.value)) state.stationeryPrDrafts = draftsRow.value;
+    if (Array.isArray(stockDraftsRow?.value)) state.stationeryStockDrafts = stockDraftsRow.value;
+    if (matMetaRow?.value && typeof matMetaRow.value === 'object') {
+      nextMeta = { ...nextMeta, ...matMetaRow.value };
+    }
+    if (hrmsRow?.value && typeof hrmsRow.value === 'object') {
+      state.hrmsConfig = normalizeHrmsConnectorConfig(hrmsRow.value);
+    }
+  }
+  state.stationeryDepartments = normalizeStationeryDepartments(
+    deptRows || readStoredDepartments() || SEED_STATIONERY_DEPARTMENTS,
+    state.settings.stationery.canonicalSlocs
+  );
+  state.settings.stationery.canonicalSlocs = state.stationeryDepartments.map(d => d.name);
+  return nextMeta;
+}
+
+async function fetchFreshLiveOpsState(sb, domain = 'all', baseState = null) {
+  const targetDomain = normalizeOpsDomainKey(domain);
+  const loadedTargets = expandOpsDomainTargets(targetDomain);
+  const state = baseState && typeof baseState === 'object' ? { ...baseState } : buildEmptyLiveOpsState();
+  const daysBack = 180;
+  const cutoffIso = resolveOpsCutoffIso(daysBack);
+
   try {
-    const settled = await Promise.allSettled([
-      sb.from('portal_settings').select('key,value').in('key', [OPS_SETTINGS_KEY, DRIVER_ADJUSTMENTS_KEY, STATIONERY_DEPTS_KEY, STATIONERY_PLAN_MANUAL_KEY, STATIONERY_PR_DRAFTS_KEY, STATIONERY_STOCK_DRAFTS_KEY, STATIONERY_MATERIAL_META_KEY, HRMS_CONNECTOR_SETTINGS_KEY]),
-      sb.from('attendance_calendar_days').select('*').order('cal_date', { ascending: true }),
-      sb.from('attendance_upload_batches').select('*').order('created_at', { ascending: false }).limit(30),
-      sb.from('attendance_raw_events').select('*').order('work_date', { ascending: false }).limit(2500),
-      sb.from('staff_attendance_reviews').select('*'),
-      sb.from('staff_conditional_holidays').select('*'),
-      sb.from('employee_leave_balances').select('*').order('employee_name', { ascending: true }),
-      sb.from('driver_daily_schedules').select('*').order('work_date', { ascending: false }),
-      sb.from('stationery_items').select('*').order('item_name', { ascending: true }),
-      sb.from('stationery_movements').select('*').order('tx_date', { ascending: false }).order('created_at', { ascending: false }).limit(5000),
-      sb.from('driver_attendance_reconciliations').select('*'),
-      sb.from('staff_meal_overrides').select('*')
-    ]);
-    const val = idx => (settled[idx]?.status === 'fulfilled' ? settled[idx].value : null);
-    const setRes = val(0);
-    const calRes = val(1);
-    const batRes = val(2);
-    const evRes = val(3);
-    const revRes = val(4);
-    const holRes = val(5);
-    const cutiRes = val(6);
-    const drvRes = val(7);
-    const stkItemRes = val(8);
-    const stkMvRes = val(9);
-    const recRes = val(10);
-    const mealRes = val(11);
-
-    let deptRows = null;
-    let materialMeta = readStoredMaterialMeta();
-    if (Array.isArray(setRes?.data)) {
-      const opsRow = setRes.data.find(r => r.key === OPS_SETTINGS_KEY);
-      const adjRow = setRes.data.find(r => r.key === DRIVER_ADJUSTMENTS_KEY);
-      const deptRow = setRes.data.find(r => r.key === STATIONERY_DEPTS_KEY);
-      const planRow = setRes.data.find(r => r.key === STATIONERY_PLAN_MANUAL_KEY);
-      const draftsRow = setRes.data.find(r => r.key === STATIONERY_PR_DRAFTS_KEY);
-      const stockDraftsRow = setRes.data.find(r => r.key === STATIONERY_STOCK_DRAFTS_KEY);
-      const matMetaRow = setRes.data.find(r => r.key === STATIONERY_MATERIAL_META_KEY);
-      const hrmsRow = setRes.data.find(r => r.key === HRMS_CONNECTOR_SETTINGS_KEY);
-      if (opsRow?.value) state.settings = normalizeOpsSettings(opsRow.value);
-      if (adjRow?.value && typeof adjRow.value === 'object') state.driverAdjustments = adjRow.value;
-      if (Array.isArray(deptRow?.value)) deptRows = deptRow.value;
-      if (planRow?.value && typeof planRow.value === 'object') state.stationeryPlanManual = planRow.value;
-      if (Array.isArray(draftsRow?.value)) state.stationeryPrDrafts = draftsRow.value;
-      if (Array.isArray(stockDraftsRow?.value)) state.stationeryStockDrafts = stockDraftsRow.value;
-      if (matMetaRow?.value && typeof matMetaRow.value === 'object') {
-        materialMeta = { ...materialMeta, ...matMetaRow.value };
+    if (typeof sb.rpc === 'function') {
+      const rpcRes = await sb.rpc('list_ops_domain_bundle', { p_domain: targetDomain, p_days_back: daysBack });
+      if (!rpcRes?.error && rpcRes?.data && typeof rpcRes.data === 'object') {
+        const bundle = rpcRes.data;
+        const materialMeta = applyOpsSettingsRows(state, bundle.settingsRows, readStoredMaterialMeta());
+        if (Array.isArray(bundle.calendarDays)) state.calendarDays = bundle.calendarDays;
+        if (Array.isArray(bundle.uploadBatches)) state.uploadBatches = bundle.uploadBatches;
+        if (Array.isArray(bundle.rawEvents)) state.rawEvents = bundle.rawEvents;
+        if (Array.isArray(bundle.staffReviews)) state.staffReviews = bundle.staffReviews;
+        if (Array.isArray(bundle.conditionalHolidays)) state.conditionalHolidays = bundle.conditionalHolidays;
+        if (Array.isArray(bundle.cutiBalances)) state.cutiBalances = bundle.cutiBalances;
+        if (Array.isArray(bundle.staffMealOverrides)) state.staffMealOverrides = bundle.staffMealOverrides;
+        if (Array.isArray(bundle.driverSchedules)) state.driverSchedules = bundle.driverSchedules;
+        if (Array.isArray(bundle.driverReconciliations)) state.driverReconciliations = bundle.driverReconciliations;
+        if (Array.isArray(bundle.stationeryItems)) {
+          state.stationeryItems = bundle.stationeryItems.length
+            ? mergeMaterialMeta(bundle.stationeryItems, materialMeta)
+            : mergeMaterialMeta(state.stationeryItems, materialMeta);
+        }
+        if (Array.isArray(bundle.stationeryMovements)) state.stationeryMovements = bundle.stationeryMovements;
+        return { state, loadedTargets };
       }
-      if (hrmsRow?.value && typeof hrmsRow.value === 'object') {
-        state.hrmsConfig = normalizeHrmsConnectorConfig(hrmsRow.value);
+      if (rpcRes?.error && !isMissingOpsRpcError(rpcRes.error)) {
+        console.warn('Operational RPC bundle fallback:', rpcRes.error.message || rpcRes.error);
       }
     }
-    state.stationeryDepartments = normalizeStationeryDepartments(
-      deptRows || readStoredDepartments() || SEED_STATIONERY_DEPARTMENTS,
-      state.settings.stationery.canonicalSlocs
-    );
-    state.settings.stationery.canonicalSlocs = state.stationeryDepartments.map(d => d.name);
 
-    if (Array.isArray(calRes?.data)) state.calendarDays = calRes.data;
-    if (Array.isArray(batRes?.data)) state.uploadBatches = batRes.data;
-    if (Array.isArray(evRes?.data)) state.rawEvents = evRes.data;
-    if (Array.isArray(revRes?.data)) state.staffReviews = revRes.data;
-    if (Array.isArray(holRes?.data)) state.conditionalHolidays = holRes.data;
-    if (Array.isArray(cutiRes?.data)) state.cutiBalances = cutiRes.data;
-    if (Array.isArray(drvRes?.data)) state.driverSchedules = drvRes.data;
-    if (Array.isArray(stkItemRes?.data) && stkItemRes.data.length) {
-      state.stationeryItems = mergeMaterialMeta(stkItemRes.data, materialMeta);
-    } else {
-      state.stationeryItems = mergeMaterialMeta(state.stationeryItems, materialMeta);
+    const needCalendar = targetDomain === 'all' || targetDomain === 'attendance' || targetDomain === 'driver';
+    const needAttendance = targetDomain === 'all' || targetDomain === 'attendance';
+    const needDriver = targetDomain === 'all' || targetDomain === 'driver';
+    const needVehicle = targetDomain === 'all' || targetDomain === 'driver' || targetDomain === 'vehicle';
+    const needStationery = targetDomain === 'all' || targetDomain === 'stationery';
+
+    const queryPlan = [];
+    const runTask = (slotName, promise) => queryPlan.push([slotName, promise]);
+
+    runTask('settings', sb.from('portal_settings').select('key,value').in('key', [
+      OPS_SETTINGS_KEY,
+      DRIVER_ADJUSTMENTS_KEY,
+      STATIONERY_DEPTS_KEY,
+      STATIONERY_PLAN_MANUAL_KEY,
+      STATIONERY_PR_DRAFTS_KEY,
+      STATIONERY_STOCK_DRAFTS_KEY,
+      STATIONERY_MATERIAL_META_KEY,
+      HRMS_CONNECTOR_SETTINGS_KEY
+    ]));
+
+    if (needCalendar) {
+      runTask('calendarDays', sb.from('attendance_calendar_days').select('*').order('cal_date', { ascending: true }));
+      const evQuery = sb.from('attendance_raw_events').select('*');
+      runTask('rawEvents', (typeof evQuery.gte === 'function' ? evQuery.gte('work_date', cutoffIso) : evQuery)
+        .order('work_date', { ascending: false })
+        .limit(2500));
     }
-    if (Array.isArray(stkMvRes?.data)) state.stationeryMovements = stkMvRes.data;
-    if (Array.isArray(recRes?.data)) state.driverReconciliations = recRes.data;
-    if (Array.isArray(mealRes?.data)) state.staffMealOverrides = mealRes.data;
+
+    if (needAttendance) {
+      runTask('uploadBatches', sb.from('attendance_upload_batches').select('*').order('created_at', { ascending: false }).limit(30));
+      const revQuery = sb.from('staff_attendance_reviews').select('*');
+      runTask('staffReviews', typeof revQuery.gte === 'function' ? revQuery.gte('work_date', cutoffIso) : revQuery);
+      runTask('conditionalHolidays', sb.from('staff_conditional_holidays').select('*'));
+      runTask('cutiBalances', sb.from('employee_leave_balances').select('*').order('employee_name', { ascending: true }));
+      const mealQuery = sb.from('staff_meal_overrides').select('*');
+      runTask('staffMealOverrides', typeof mealQuery.gte === 'function' ? mealQuery.gte('work_date', cutoffIso) : mealQuery);
+    }
+
+    if (needVehicle) {
+      const drvQuery = sb.from('driver_daily_schedules').select('*');
+      runTask('driverSchedules', (typeof drvQuery.gte === 'function' ? drvQuery.gte('work_date', cutoffIso) : drvQuery)
+        .order('work_date', { ascending: false }));
+    }
+
+    if (needDriver) {
+      const recQuery = sb.from('driver_attendance_reconciliations').select('*');
+      runTask('driverReconciliations', typeof recQuery.gte === 'function' ? recQuery.gte('work_date', cutoffIso) : recQuery);
+    }
+
+    if (needStationery) {
+      runTask('stationeryItems', sb.from('stationery_items').select('*').order('item_name', { ascending: true }));
+      runTask('stationeryMovements', sb.from('stationery_movements').select('*').order('tx_date', { ascending: false }).order('created_at', { ascending: false }).limit(5000));
+    }
+
+    const settled = await Promise.allSettled(queryPlan.map(([, p]) => p));
+    const results = Object.create(null);
+    queryPlan.forEach(([name], i) => {
+      results[name] = settled[i]?.status === 'fulfilled' ? settled[i].value : null;
+    });
+
+    const materialMeta = applyOpsSettingsRows(state, results.settings?.data, readStoredMaterialMeta());
+
+    if (Array.isArray(results.calendarDays?.data)) state.calendarDays = results.calendarDays.data;
+    if (Array.isArray(results.uploadBatches?.data)) state.uploadBatches = results.uploadBatches.data;
+    if (Array.isArray(results.rawEvents?.data)) state.rawEvents = results.rawEvents.data;
+    if (Array.isArray(results.staffReviews?.data)) state.staffReviews = results.staffReviews.data;
+    if (Array.isArray(results.conditionalHolidays?.data)) state.conditionalHolidays = results.conditionalHolidays.data;
+    if (Array.isArray(results.cutiBalances?.data)) state.cutiBalances = results.cutiBalances.data;
+    if (Array.isArray(results.driverSchedules?.data)) state.driverSchedules = results.driverSchedules.data;
+    if (needStationery) {
+      if (Array.isArray(results.stationeryItems?.data) && results.stationeryItems.data.length) {
+        state.stationeryItems = mergeMaterialMeta(results.stationeryItems.data, materialMeta);
+      } else {
+        state.stationeryItems = mergeMaterialMeta(state.stationeryItems, materialMeta);
+      }
+      if (Array.isArray(results.stationeryMovements?.data)) state.stationeryMovements = results.stationeryMovements.data;
+    }
+    if (Array.isArray(results.driverReconciliations?.data)) state.driverReconciliations = results.driverReconciliations.data;
+    if (Array.isArray(results.staffMealOverrides?.data)) state.staffMealOverrides = results.staffMealOverrides.data;
   } catch (err) {
     console.warn('Operational schema check fallback:', err?.message || err);
   }
-  return state;
+  return { state, loadedTargets };
 }
 
-function triggerOpsBackgroundRevalidate(sb, modeKey) {
+function triggerOpsBackgroundRevalidate(sb, modeKey, domain = 'all') {
   if (opsStateRevalidatePromise || opsStatePromise || !sb) return;
-  opsStateRevalidatePromise = fetchFreshLiveOpsState(sb)
-    .then(fresh => {
+  const targetDomain = normalizeOpsDomainKey(domain);
+  opsStateRevalidatePromise = fetchFreshLiveOpsState(sb, targetDomain, opsStateCache)
+    .then(({ state: fresh, loadedTargets }) => {
       opsStateCache = fresh;
       opsStateCacheAt = Date.now();
       opsStateCacheMode = modeKey;
+      loadedTargets.forEach(d => opsStateLoadedDomains.add(d));
+      fresh._loadedDomains = [...opsStateLoadedDomains];
       cacheSet(OPS_STATE_IDB_KEY, fresh).catch(() => {});
       return fresh;
     })
@@ -734,11 +845,15 @@ function triggerOpsBackgroundRevalidate(sb, modeKey) {
     });
 }
 
-async function loadOpsState(ctx, force = false) {
+async function loadOpsState(ctx, force = false, options = {}) {
+  const domain = normalizeOpsDomainKey(options?.domain || 'all');
+  const requiredTargets = expandOpsDomainTargets(domain);
   const modeKey = ctx.isDemoMode ? 'demo' : (ctx.supabase ? 'live' : 'fallback');
-  if (!force && opsStateCache && opsStateCacheMode === modeKey) {
+  const hasAllDomainsLoaded = () => requiredTargets.every(d => opsStateLoadedDomains.has(d));
+
+  if (!force && opsStateCache && opsStateCacheMode === modeKey && hasAllDomainsLoaded()) {
     if ((Date.now() - opsStateCacheAt) >= OPS_STATE_TTL_MS && modeKey === 'live') {
-      triggerOpsBackgroundRevalidate(ctx.supabase, modeKey);
+      triggerOpsBackgroundRevalidate(ctx.supabase, modeKey, domain);
     }
     return opsStateCache;
   }
@@ -747,39 +862,53 @@ async function loadOpsState(ctx, force = false) {
     opsStateCache = demoState;
     opsStateCacheAt = Date.now();
     opsStateCacheMode = modeKey;
+    opsStateLoadedDomains = new Set(OPS_ALL_DOMAINS);
     return demoState;
   }
-  if (!force && opsStatePromise) {
+  if (!force && opsStatePromise && hasAllDomainsLoaded()) {
     return opsStatePromise;
   }
   const sb = ctx.supabase;
-  opsStatePromise = (async () => {
-    if (!force) {
+  const fetchTask = (async () => {
+    if (!force && !opsStateCache) {
       const idb = await cacheGet(OPS_STATE_IDB_KEY, { maxAgeMs: OPS_STATE_IDB_MAX_AGE_MS }).catch(() => null);
       if (idb?.value && typeof idb.value === 'object' && idb.value.settings) {
         opsStateCache = idb.value;
         opsStateCacheAt = idb.savedAt || Date.now();
         opsStateCacheMode = modeKey;
-        if (idb.stale || (Date.now() - opsStateCacheAt) >= OPS_STATE_TTL_MS) {
-          triggerOpsBackgroundRevalidate(sb, modeKey);
+        const storedDomains = Array.isArray(idb.value._loadedDomains) && idb.value._loadedDomains.length
+          ? idb.value._loadedDomains
+          : OPS_ALL_DOMAINS;
+        opsStateLoadedDomains = new Set(storedDomains);
+        if (hasAllDomainsLoaded()) {
+          if (idb.stale || (Date.now() - opsStateCacheAt) >= OPS_STATE_TTL_MS) {
+            triggerOpsBackgroundRevalidate(sb, modeKey, domain);
+          }
+          return opsStateCache;
         }
-        return opsStateCache;
       }
     }
-    const state = await fetchFreshLiveOpsState(sb);
+    const { state, loadedTargets } = await fetchFreshLiveOpsState(sb, domain, opsStateCache);
     opsStateCache = state;
     opsStateCacheAt = Date.now();
     opsStateCacheMode = modeKey;
+    loadedTargets.forEach(d => opsStateLoadedDomains.add(d));
+    state._loadedDomains = [...opsStateLoadedDomains];
     cacheSet(OPS_STATE_IDB_KEY, state).catch(() => {});
     return state;
-  })().finally(() => {
-    opsStatePromise = null;
-  });
-  return opsStatePromise;
+  })();
+
+  if (domain === 'all' && !opsStatePromise) {
+    opsStatePromise = fetchTask.finally(() => {
+      opsStatePromise = null;
+    });
+    return opsStatePromise;
+  }
+  return fetchTask;
 }
 
-export function preloadOpsState(ctx) {
-  return loadOpsState(ctx, false).catch(() => null);
+export function preloadOpsState(ctx, options = {}) {
+  return loadOpsState(ctx, false, options).catch(() => null);
 }
 
 function getAllKnownEmployees(ctx) {
@@ -792,7 +921,7 @@ function getAllKnownEmployees(ctx) {
 // 1. ATTENDANCE UPLOAD CENTER
 // ============================================================================
 export async function renderAttendanceUploadView(host, ctx) {
-  const state = await loadOpsState(ctx);
+  const state = await loadOpsState(ctx, false, { domain: 'attendance' });
   const employees = getAllKnownEmployees(ctx);
   const exceptions = state.rawEvents.filter(e => e.is_exception);
 
@@ -1046,7 +1175,7 @@ export async function renderAttendanceUploadView(host, ctx) {
 // 2. ATTENDANCE CALENDAR SETTINGS (WITH NATIONAL HOLIDAY IMPORT & OVERRIDE REASON)
 // ============================================================================
 export async function renderAttendanceCalendarView(host, ctx) {
-  const state = await loadOpsState(ctx);
+  const state = await loadOpsState(ctx, false, { domain: 'attendance' });
   const currentMonth = host.dataset.calMonth || getLocalCurrentMonthKey();
   const [yr, mo] = currentMonth.split('-').map(Number);
   const daysInMonth = new Date(Date.UTC(yr, mo, 0)).getUTCDate();
@@ -1181,7 +1310,7 @@ export async function renderAttendanceCalendarView(host, ctx) {
 }
 
 export async function renderStaffHolidayView(host, ctx) {
-  const state = await loadOpsState(ctx);
+  const state = await loadOpsState(ctx, false, { domain: 'attendance' });
   const employees = getAllKnownEmployees(ctx);
 
   host.innerHTML = `
@@ -1282,7 +1411,7 @@ export async function renderStaffHolidayView(host, ctx) {
 // 3. EMPLOYEE DIRECTORY EXTENSIONS (DELTA SNAPSHOT RECONCILIATION & CUTI)
 // ============================================================================
 export async function renderEmployeeExtensionsView(host, tab, ctx) {
-  const state = await loadOpsState(ctx);
+  const state = await loadOpsState(ctx, false, { domain: 'attendance' });
   const employees = getAllKnownEmployees(ctx);
 
   if (tab === 'delta') {
@@ -1529,7 +1658,7 @@ function getStaffCodeClass(code) {
 }
 
 export async function renderStaffManagementView(host, ctx) {
-  const state = await loadOpsState(ctx);
+  const state = await loadOpsState(ctx, false, { domain: 'attendance' });
   const periodKey = host.dataset.staffPeriod || getLocalCurrentMonthKey();
   const entityFilter = host.dataset.staffEntity || 'ALL';
   let statusFilter = host.dataset.staffStatus || 'ALL';
@@ -1929,7 +2058,7 @@ export async function renderStaffManagementView(host, ctx) {
 }
 
 export async function renderStaffReportsView(host, ctx) {
-  const state = await loadOpsState(ctx);
+  const state = await loadOpsState(ctx, false, { domain: 'attendance' });
   const attCfg = state.settings.attendance;
   const codebook = attCfg.codebook || DEFAULT_STAFF_CODEBOOK;
   const legendHtml = STAFF_ATTENDANCE_CODE_ORDER
@@ -2552,7 +2681,7 @@ export async function renderStaffReportsView(host, ctx) {
 // 5. DRIVERS: MANUAL SCHEDULE, ATTENDANCE RECONCILIATION & REPORTS
 // ============================================================================
 export async function renderDriverScheduleView(host, ctx) {
-  const state = await loadOpsState(ctx);
+  const state = await loadOpsState(ctx, false, { domain: 'driver' });
   const allEmployees = getAllKnownEmployees(ctx);
   const eligibleDrivers = getEligibleDrivers(allEmployees, state.settings);
   const driverList = eligibleDrivers.length ? eligibleDrivers : getEligibleDrivers(SEED_DRIVERS, state.settings);
@@ -2947,7 +3076,7 @@ export async function renderDriverScheduleView(host, ctx) {
 }
 
 export async function renderDriverManagementView(host, ctx) {
-  const state = await loadOpsState(ctx);
+  const state = await loadOpsState(ctx, false, { domain: 'driver' });
   const allEmployees = getAllKnownEmployees(ctx);
   const eligibleDrivers = getEligibleDrivers(allEmployees, state.settings);
   const monthKey = host.dataset.drvRecMonth || getLocalCurrentMonthKey();
@@ -3197,7 +3326,7 @@ export async function renderDriverManagementView(host, ctx) {
 
 export async function renderDriverReportsView(host, ctx) {
   return renderDriverReportsModule(host, ctx, {
-    loadOpsState,
+    loadOpsState: (reportCtx, forceFlag = false) => loadOpsState(reportCtx, forceFlag, { domain: 'driver' }),
     saveDemoOpsState,
     invalidateOpsStateCache,
     syncOpsStateCache,
@@ -3213,7 +3342,7 @@ export async function renderDriverReportsView(host, ctx) {
 // 6. STATIONERY & ATK (BATCH INPUT, REPORT ATK 4-IN-1, PURCHASE PLAN SUGGESTION, MATERIAL MANAGEMENT)
 // ============================================================================
 export async function renderStationeryInputView(host, ctx) {
-  const state = await loadOpsState(ctx);
+  const state = await loadOpsState(ctx, false, { domain: 'stationery' });
   const departments = state.stationeryDepartments?.length
     ? state.stationeryDepartments
     : normalizeStationeryDepartments(SEED_STATIONERY_DEPARTMENTS, state.settings.stationery.canonicalSlocs);
@@ -4270,7 +4399,7 @@ function renderAtkBarChartSvg(series, scaleMax, ticks) {
 }
 
 export async function renderStationeryStockView(host, ctx) {
-  const state = await loadOpsState(ctx);
+  const state = await loadOpsState(ctx, false, { domain: 'stationery' });
   const currentMonthKey = getLocalCurrentMonthKey();
   const activeTab = host.dataset.atkReportTab || 'periodik';
   const periodMonth = host.dataset.atkRepMonth || currentMonthKey;
@@ -4852,7 +4981,7 @@ function buildPurchaseRequisitionPrintPagesHtml({ draft, reqRows, periodWindow, 
 }
 
 export async function renderStationeryReportsView(host, ctx) {
-  const state = await loadOpsState(ctx);
+  const state = await loadOpsState(ctx, false, { domain: 'stationery' });
   const allEmployees = getAllKnownEmployees(ctx);
   const stkCfg = state.settings.stationery;
   const prCfg = stkCfg.prConfig || DEFAULT_OPS_SETTINGS.stationery.prConfig;
@@ -5878,7 +6007,7 @@ export async function renderStationeryReportsView(host, ctx) {
 }
 
 export async function renderStationeryMaterialsView(host, ctx) {
-  const state = await loadOpsState(ctx);
+  const state = await loadOpsState(ctx, false, { domain: 'stationery' });
   const activeTab = host.dataset.matTab || 'materials';
   const items = normalizeStationeryItems(state.stationeryItems);
   const departments = state.stationeryDepartments?.length
@@ -6646,6 +6775,14 @@ export async function renderStationeryMaterialsView(host, ctx) {
 // 6B. DASHBOARD SUMMARY HELPER & VEHICLE REPORTS
 // ============================================================================
 export async function getDashboardModuleSummary(ctx) {
+  if (!ctx?.isDemoMode && typeof ctx?.supabase?.rpc === 'function') {
+    try {
+      const rpcRes = await ctx.supabase.rpc('get_workspace_dashboard_bundle', { p_month: getLocalCurrentMonthKey() });
+      if (!rpcRes?.error && rpcRes?.data?.opsSummary && typeof rpcRes.data.opsSummary === 'object') {
+        return rpcRes.data.opsSummary;
+      }
+    } catch {}
+  }
   const state = await loadOpsState(ctx);
   const currentMonthKey = getLocalCurrentMonthKey();
   const currentHalfPeriod = getCurrentDriverHalfPeriod();
@@ -6713,7 +6850,7 @@ export async function getDashboardModuleSummary(ctx) {
 }
 
 export async function renderVehicleReportsView(host, ctx) {
-  const state = await loadOpsState(ctx);
+  const state = await loadOpsState(ctx, false, { domain: 'vehicle' });
   const schedules = state.driverSchedules || [];
   const deptCounts = new Map();
   schedules.forEach(s => {
@@ -6800,7 +6937,7 @@ export async function renderVehicleReportsView(host, ctx) {
 // 7. SYSTEM SETTINGS -> OPERATIONS & FORMULAS (GROUPED TABS, SCHEDULES, DRIVER RULES, SIGNATORIES)
 // ============================================================================
 export async function renderOpsSettingsView(host, ctx) {
-  const state = await loadOpsState(ctx);
+  const state = await loadOpsState(ctx, false, { domain: 'settings' });
   const s = state.settings;
   const ws = s.attendance.workSchedules;
   const sig = s.driver.signatories;
@@ -7873,7 +8010,7 @@ export async function renderOpsSettingsView(host, ctx) {
 // 7. ATK DATA IMPORT ACTIONS (Used by System Settings -> Data Import)
 // ============================================================================
 export async function importStationeryMasterAction(ctx, { rawRows = [], replaceExisting = false } = {}) {
-  const state = await loadOpsState(ctx, true);
+  const state = await loadOpsState(ctx, true, { domain: 'stationery' });
   const parsed = parseStationeryMasterImportRows(rawRows);
   if (!parsed.rows.length) {
     throw new Error(parsed.errors.slice(0, 3).join(' ') || 'Tidak ada baris Master Item ATK valid.');
@@ -7936,7 +8073,7 @@ export async function importStationeryMovementsAction(ctx, {
   replaceLedger = false,
   autoSeedOpeningIfShort = true
 } = {}) {
-  const state = await loadOpsState(ctx, true);
+  const state = await loadOpsState(ctx, true, { domain: 'stationery' });
   const parsed = parseStationeryMovementImportRows(rawRows, state.settings);
   if (!parsed.rows.length) {
     throw new Error(parsed.errors.slice(0, 3).join(' ') || 'Tidak ada transaksi Stock Movement ATK yang valid.');
@@ -8024,7 +8161,7 @@ export async function importStationeryMovementsAction(ctx, {
 }
 
 export async function clearStationeryStockAndMovementsAction(ctx) {
-  const state = await loadOpsState(ctx, true);
+  const state = await loadOpsState(ctx, true, { domain: 'stationery' });
   const zeroedItems = normalizeStationeryItems(state.stationeryItems || []).map(it => ({
     ...it,
     opening_stock: 0,
@@ -8053,7 +8190,7 @@ export async function clearStationeryStockAndMovementsAction(ctx) {
 }
 
 export async function importDriverScheduleAction(ctx, { rawRows = [], replaceExisting = false } = {}) {
-  const state = await loadOpsState(ctx, true);
+  const state = await loadOpsState(ctx, true, { domain: 'driver' });
   const allEmployees = getAllKnownEmployees(ctx);
   const parsed = parseDriverScheduleImportRows(rawRows, allEmployees, state.settings);
   if (!parsed.rows.length) {
@@ -8107,7 +8244,7 @@ export async function importDriverScheduleAction(ctx, { rawRows = [], replaceExi
 }
 
 export async function exportDriverScheduleTemplateXlsx(ctx) {
-  const state = await loadOpsState(ctx);
+  const state = await loadOpsState(ctx, false, { domain: 'driver' });
   const allEmployees = getAllKnownEmployees(ctx);
   const refRows = buildDriverReferenceRows(allEmployees, state.settings);
   await exportMultiSheetObjectsXlsx('Template_Jadwal_Driver.xlsx', [

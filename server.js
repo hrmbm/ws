@@ -655,6 +655,19 @@ export function createApp({ warmOnStart = true } = {}) {
   });
 
   // HRMS Apps Script sync proxy endpoints (supports unmodified GAS /callback RPC & optional HrgaSync.gs doPost)
+  app.use('/api/hrms', (req, res, next) => {
+    const origin = String(req.headers.origin || '').trim();
+    if (/^https:\/\/[a-z0-9-]+\.github\.io$/i.test(origin) || /^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?$/i.test(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, apikey');
+    }
+    if (req.method === 'OPTIONS') {
+      return res.status(204).end();
+    }
+    return next();
+  });
   app.use('/api/hrms', express.json({ limit: '6mb' }));
 
   const forwardToHrms = async (webAppUrl, payload) => {

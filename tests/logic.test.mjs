@@ -3593,15 +3593,23 @@ test('HRMS unmodified GAS /callback RPC, 100% full-replace plan, active employee
     { employee_no: 'C', employment_status: 'RESIGN' }
   ]).length, 1);
 
-  // 6. Pull-only 100% auto-replace UI & SQL migration contracts
+  // 6. Pull-only 100% auto-replace UI, GitHub Pages Edge relay & SQL migration contracts
   const modalsJs = fs.readFileSync('assets/js/admin-modals.js', 'utf8');
   assert.ok(modalsJs.includes('buildHrmsFullReplacePlan'));
   assert.ok(modalsJs.includes('onReplaceAll'));
   assert.ok(modalsJs.includes('id="hrms-sync-progress"'));
   assert.ok(modalsJs.includes('setProgress('));
+  assert.ok(modalsJs.includes('/functions/v1/hrms-proxy'), 'Static/GitHub Pages must route HRMS pull through Supabase Edge Function hrms-proxy');
   assert.ok(!modalsJs.includes('id="hrms-post-btn"'), 'POST-to-HRMS button must not appear in UI');
   assert.ok(!modalsJs.includes('id="hrms-bulk-ws"'), 'Workspace-overwrite-HRMS bulk button must not appear in UI');
   assert.ok(!modalsJs.includes('id="hrms-bulk-hr"'));
+
+  assert.ok(fs.existsSync('supabase/functions/hrms-proxy/index.ts'));
+  const edgeProxyTs = fs.readFileSync('supabase/functions/hrms-proxy/index.ts', 'utf8');
+  assert.ok(edgeProxyTs.includes('Access-Control-Allow-Origin'));
+  assert.ok(edgeProxyTs.includes('verifyWorkspaceSession'));
+  assert.ok(edgeProxyTs.includes('pullEmployeesViaGasRpc'));
+  assert.ok(edgeProxyTs.includes("script.google.com"));
 
   const adminJs = fs.readFileSync('assets/js/admin.js', 'utf8');
   assert.ok(adminJs.includes('onReplaceAll: async plan =>'));

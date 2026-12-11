@@ -3597,6 +3597,8 @@ test('HRMS unmodified GAS /callback RPC, 100% full-replace plan, active employee
   const modalsJs = fs.readFileSync('assets/js/admin-modals.js', 'utf8');
   assert.ok(modalsJs.includes('buildHrmsFullReplacePlan'));
   assert.ok(modalsJs.includes('onReplaceAll'));
+  assert.ok(modalsJs.includes('id="hrms-sync-progress"'));
+  assert.ok(modalsJs.includes('setProgress('));
   assert.ok(!modalsJs.includes('id="hrms-post-btn"'), 'POST-to-HRMS button must not appear in UI');
   assert.ok(!modalsJs.includes('id="hrms-bulk-ws"'), 'Workspace-overwrite-HRMS bulk button must not appear in UI');
   assert.ok(!modalsJs.includes('id="hrms-bulk-hr"'));

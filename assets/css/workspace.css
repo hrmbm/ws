@@ -7001,6 +7001,58 @@ td > .searchable-select {
   min-width: 0;
 }
 
+.hrms-progress-wrap {
+  margin-top: 10px;
+  padding: 12px 14px;
+  border: 1px solid #b8dce2;
+  border-radius: 10px;
+  background: #f0f9fa;
+}
+
+.hrms-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.hrms-progress-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink, #0f172a);
+}
+
+.hrms-progress-pct {
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--brand, #0d5c6b);
+}
+
+.hrms-progress-track {
+  width: 100%;
+  height: 10px;
+  border-radius: 999px;
+  background: #d8ecee;
+  overflow: hidden;
+}
+
+.hrms-progress-fill {
+  width: var(--hrms-progress, 0%);
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #0d5c6b 0%, #148699 55%, #0d5c6b 100%);
+  background-size: 200% 100%;
+  transition: width 260ms ease;
+  animation: hrmsProgressShimmer 1.4s linear infinite;
+}
+
+@keyframes hrmsProgressShimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: 0 0; }
+}
+
 .hrms-save-creds-toggle {
   display: inline-flex;
   align-items: center;

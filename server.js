@@ -393,7 +393,9 @@ export function parseGasCallbackResponse(rawText = '') {
     };
   }
   if (opExec[2]) {
-    const rawMsg = String(opExec[2]?.[2] || opExec[2]?.[1] || 'ScriptError')
+    const rawMsg = (Array.isArray(opExec[2])
+      ? String(opExec[2][2] || opExec[2][1] || opExec[2][0] || 'ScriptError')
+      : String(opExec[2] || 'ScriptError'))
       .replace(/^Error:\s*/i, '')
       .trim();
     const isAuthError = /email|password|login|token|auth|session|izin|akses|salah/i.test(rawMsg);
@@ -428,7 +430,7 @@ export async function invokeHrmsGasRpc(webAppUrl, fnName, args = [], { fetchFn =
     },
     body: bodyParams.toString(),
     redirect: 'follow',
-    signal: AbortSignal.timeout(25000)
+    signal: AbortSignal.timeout(60000)
   });
   const text = await res.text();
   if (!res.ok) {
@@ -475,13 +477,17 @@ export async function pullEmployeesViaGasRpc(webAppUrl, email, password, { rpcFn
     const payload = empRes.result;
     const rows = Array.isArray(payload)
       ? payload
-      : (Array.isArray(payload?.data) ? payload.data : null);
+      : (Array.isArray(payload?.data)
+        ? payload.data
+        : (Array.isArray(payload?.employees)
+          ? payload.employees
+          : (Array.isArray(payload?.rows) ? payload.rows : null)));
     if (!rows) {
       return {
         ok: false,
         status: 502,
         code: 'HRMS_INVALID_PAYLOAD',
-        error: 'Format daftar karyawan dari HRMS tidak dikenali.'
+        error: payload?.message || payload?.error || 'Format daftar karyawan dari HRMS tidak dikenali.'
       };
     }
     return {
@@ -683,7 +689,7 @@ export function createApp({ warmOnStart = true } = {}) {
         code: isWebhookOnly ? 'HRMS_SYNC_NOT_INSTALLED' : (parsed?.code || 'HRMS_ERROR'),
         error: isWebhookOnly
           ? 'Endpoint doPost sync khusus belum terpasang di HRMS.'
-          : (parsed?.error || 'Permintaan ke HRMS gagal diproses.')
+          : (parsed?.error || parsed?.message || 'Permintaan ke HRMS gagal diproses.')
       };
     }
     return { ok: true, status: 200, data: parsed };

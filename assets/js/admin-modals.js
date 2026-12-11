@@ -2161,6 +2161,15 @@ export function openHrmsSyncModal({
           <span>Simpan alamat &amp; akun HRMS di Settings untuk sinkronisasi berikutnya</span>
         </label>
       </form>
+      <div id="hrms-sync-progress" class="hrms-progress-wrap hidden" role="status" aria-live="polite">
+        <div class="hrms-progress-head">
+          <span id="hrms-progress-label" class="hrms-progress-label">Menghubungi HRMS…</span>
+          <span id="hrms-progress-pct" class="hrms-progress-pct">0%</span>
+        </div>
+        <div class="hrms-progress-track">
+          <div id="hrms-progress-fill" class="hrms-progress-fill"></div>
+        </div>
+      </div>
       <div id="hrms-sync-error" class="form-error" style="margin-top:8px"></div>
       <div id="hrms-sync-status" class="upload-preview-box hidden" style="margin-top:8px"></div>
       <div id="hrms-sync-toolbar" class="hrms-sync-toolbar hidden">
@@ -2199,6 +2208,10 @@ export function openHrmsSyncModal({
   const passEyeBtn = $('#hrms-password-eye', modal);
   const saveCredsCb = $('#hrms-save-creds-cb', modal);
   const pullBtn = $('#hrms-pull-btn', modal);
+  const progressBox = $('#hrms-sync-progress', modal);
+  const progressLabel = $('#hrms-progress-label', modal);
+  const progressPct = $('#hrms-progress-pct', modal);
+  const progressFill = $('#hrms-progress-fill', modal);
   const errBox = $('#hrms-sync-error', modal);
   const statusBox = $('#hrms-sync-status', modal);
   const toolbar = $('#hrms-sync-toolbar', modal);
@@ -2244,6 +2257,7 @@ export function openHrmsSyncModal({
   }
 
   errBox.textContent = '';
+  progressBox?.classList.add('hidden');
   statusBox.classList.add('hidden');
   toolbar.classList.add('hidden');
   footer.classList.add('hidden');
@@ -2254,6 +2268,7 @@ export function openHrmsSyncModal({
   let lastCounts = null;
   let activeFilter = 'actionable';
   let searchQuery = '';
+  let isPulling = false;
 
   if (passEyeBtn) {
     passEyeBtn.onclick = () => {
@@ -2417,9 +2432,21 @@ export function openHrmsSyncModal({
       if (resp.status === 404 || resp.status === 405) {
         useDirectFallback = true;
       } else {
-        const json = await resp.json().catch(() => ({}));
-        if (!resp.ok || !json.ok) {
-          throw new Error(json.error || 'Permintaan ke HRMS gagal diproses.');
+        const rawText = await resp.text();
+        let json = null;
+        try {
+          json = rawText ? JSON.parse(rawText) : null;
+        } catch {
+          json = null;
+        }
+        if (!resp.ok || !json?.ok) {
+          const cleanText = rawText && !/^</.test(rawText.trim()) ? rawText.trim().slice(0, 180) : '';
+          throw new Error(
+            json?.error ||
+            json?.message ||
+            cleanText ||
+            `Server proxy HRMS merespon HTTP ${resp.status}.`
+          );
         }
         return json;
       }
@@ -2438,15 +2465,62 @@ export function openHrmsSyncModal({
     try {
       parsed = JSON.parse(text);
     } catch {
-      throw new Error('Endpoint sync tidak tersedia di mode statis. Jalankan melalui server Workspace.');
+      throw new Error('Server proxy /api/hrms/pull tidak tersedia di hosting statis ini. Jalankan melalui server Workspace.');
     }
     if (!parsed || parsed.ok !== true) {
-      throw new Error(parsed?.error || 'Permintaan ke HRMS gagal diproses.');
+      if (parsed && parsed.received === true && !Object.prototype.hasOwnProperty.call(parsed, 'ok')) {
+        throw new Error('Server proxy /api/hrms/pull tidak aktif di alamat web ini dan HRMS belum memakai handler doPost sync. Gunakan server Workspace (port 3000 / AI Studio) untuk menarik data dari HRMS.');
+      }
+      throw new Error(parsed?.error || parsed?.message || 'Permintaan ke HRMS gagal diproses.');
     }
     return parsed;
   };
 
+  let progressTimer = null;
+  let progressValue = 0;
+
+  const setProgress = (pct, label) => {
+    progressValue = Math.max(0, Math.min(100, Math.round(pct)));
+    progressBox?.classList.remove('hidden');
+    if (progressLabel && label) progressLabel.textContent = label;
+    if (progressPct) progressPct.textContent = `${progressValue}%`;
+    if (progressFill) progressFill.style.setProperty('--hrms-progress', `${progressValue}%`);
+  };
+
+  const startProgressTicker = (maxPct, stepPct = 2, intervalMs = 450, labelFn = null) => {
+    if (progressTimer) clearInterval(progressTimer);
+    progressTimer = setInterval(() => {
+      if (progressValue < maxPct) {
+        const next = Math.min(maxPct, progressValue + stepPct);
+        setProgress(next, labelFn ? labelFn(next) : undefined);
+      }
+    }, intervalMs);
+  };
+
+  const stopProgressTicker = () => {
+    if (progressTimer) {
+      clearInterval(progressTimer);
+      progressTimer = null;
+    }
+  };
+
+  const setBusy = busy => {
+    isPulling = busy;
+    pullBtn.disabled = busy;
+    pullBtn.textContent = busy ? 'Menarik & Mengganti Directory…' : 'Tarik & Ganti Directory';
+    if (savedRepullBtn) {
+      savedRepullBtn.disabled = busy;
+      savedRepullBtn.textContent = busy ? 'Menyinkronkan…' : 'Tarik & Sinkronkan Ulang';
+    }
+    if (savedEditBtn) savedEditBtn.disabled = busy;
+    if (savedSettingsBtn) savedSettingsBtn.disabled = busy;
+    if (urlInput) urlInput.disabled = busy;
+    if (emailInput) emailInput.disabled = busy;
+    if (passInput) passInput.disabled = busy;
+  };
+
   const executeHrmsPull = async (webAppUrl, email, password, { saveIfChecked = true } = {}) => {
+    if (isPulling) return;
     errBox.textContent = '';
     statusBox.classList.add('hidden');
     if (!webAppUrl || !email || !password) {
@@ -2459,18 +2533,21 @@ export function openHrmsSyncModal({
       sessionStorage.setItem(EMAIL_STORE_KEY, email);
     } catch {}
 
-    pullBtn.disabled = true;
-    pullBtn.textContent = 'Menarik & Mengganti Directory…';
-    if (savedRepullBtn) {
-      savedRepullBtn.disabled = true;
-      savedRepullBtn.textContent = 'Menyinkronkan…';
-    }
+    setBusy(true);
+    setProgress(10, 'Menghubungi & login ke HRMS…');
+    startProgressTicker(48, 3, 450, pct => (
+      pct >= 25 ? 'Menarik seluruh data karyawan dari HRMS…' : 'Menghubungi & login ke HRMS…'
+    ));
+
     try {
       const json = await callHrmsSyncEndpoint('api/hrms/pull', webAppUrl, {
         action: 'hrms_sync_pull',
         email,
         password
       });
+      stopProgressTicker();
+      setProgress(56, 'Menyiapkan data & membandingkan Employee Directory…');
+
       if (saveIfChecked && saveCredsCb?.checked && typeof onSaveConfig === 'function') {
         await onSaveConfig({ webAppUrl, email, password, updatedAt: new Date().toISOString() }).catch(() => {});
         if (savedLabel) savedLabel.textContent = email;
@@ -2481,6 +2558,9 @@ export function openHrmsSyncModal({
         throw new Error('HRMS mengembalikan 0 karyawan valid. Penggantian 100% Employee Directory dibatalkan agar data tidak hilang.');
       }
 
+      setProgress(68, `Mengganti 100% Employee Directory (${plan.counts.totalHrms} karyawan)…`);
+      startProgressTicker(88, 2, 400);
+
       if (typeof onReplaceAll === 'function') {
         const replaced = await onReplaceAll(plan);
         currentEmployees = Array.isArray(replaced) ? replaced : plan.finalEmployees;
@@ -2490,10 +2570,12 @@ export function openHrmsSyncModal({
       } else {
         currentEmployees = plan.finalEmployees;
       }
+      stopProgressTicker();
 
+      setProgress(93, 'Memuat ulang Employee Directory & menyinkronkan absensi…');
       comparison = plan.comparison;
       lastCounts = plan.counts;
-      const summaryText = `Directory 100% diganti dengan HRMS (${plan.counts.totalHrms} karyawan aktif). Diperbarui: ${plan.counts.diffUpdatedCount} · Ditambahkan: ${plan.counts.insertedCount} · Dihapus: ${plan.counts.deletedCount} · Identik: ${plan.counts.identicalCount}.`;
+      const summaryText = `Directory 100% diganti dengan HRMS (${plan.counts.totalHrms} karyawan). Diperbarui: ${plan.counts.diffUpdatedCount} · Ditambahkan: ${plan.counts.insertedCount} · Dihapus: ${plan.counts.deletedCount} · Identik: ${plan.counts.identicalCount}.`;
       statusBox.textContent = summaryText;
       statusBox.classList.remove('hidden');
       toolbar.classList.remove('hidden');
@@ -2511,18 +2593,21 @@ export function openHrmsSyncModal({
           summaryText
         });
       }
+
+      setProgress(100, 'Sinkronisasi 100% selesai!');
+      setTimeout(() => {
+        if (!isPulling) progressBox?.classList.add('hidden');
+      }, 650);
     } catch (err) {
+      stopProgressTicker();
+      progressBox?.classList.add('hidden');
       errBox.textContent = formatAppError(err, 'Gagal menarik dan menyinkronkan data HRMS.');
       if (hasSavedCreds) {
         connFormEl?.classList.remove('hidden');
       }
     } finally {
-      pullBtn.disabled = false;
-      pullBtn.textContent = 'Tarik & Ganti Directory';
-      if (savedRepullBtn) {
-        savedRepullBtn.disabled = false;
-        savedRepullBtn.textContent = 'Tarik & Sinkronkan Ulang';
-      }
+      stopProgressTicker();
+      setBusy(false);
     }
   };
 

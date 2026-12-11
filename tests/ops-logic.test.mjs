@@ -31,11 +31,16 @@ import {
 import {
   parseExcelOrTextDate,
   parseAttendanceDateTime,
+  inspectTimeValue,
+  computeFileSha256Hex,
   parseLaporanTransaksiRows,
   parseDataPresensiRows,
   parseRadinAttendanceRows,
+  parseRadinAttendanceWithAudit,
   parseLaporanAbsensiSyncRows,
+  parseLaporanAbsensiSyncWithAudit,
   detectAttendanceWorkbookSource,
+  parseAttendanceWorkbookWithAudit,
   parseAttendanceRowsBySource,
   buildAttendanceBatchResult,
   getStaffPayrollPeriodWindow,
@@ -3984,5 +3989,169 @@ test('Phase 23: 5 PM multi-tap folding, check_in===check_out repair, cross-sourc
     null,
     'Vendor security badge S-MBM-010 must NEVER auto-merge into staff employee SUTIKNO'
   );
+});
+
+test('Phase 25: Attendance Upload audit — real Excel sample (19 cols), guarded fallbacks, time/date bounds, reconciliation & full SHA-256', async () => {
+  // 1. Real workbook sample end-to-end via XLSX + parseAttendanceWorkbookWithAudit
+  const buf = fs.readFileSync('Laporan_Absensi_Sync_2026-12-06_sampai_2026-12-07.xlsx');
+  const wb = read(buf, { type: 'buffer', cellDates: false });
+  const sheets = wb.SheetNames.map(name => ({
+    name,
+    aoa: utils.sheet_to_json(wb.Sheets[name], { header: 1, defval: '', blankrows: false })
+  }));
+
+  const audit = parseAttendanceWorkbookWithAudit(sheets, { selectedSource: 'auto' });
+  assert.equal(audit.sourceType, 'laporan_absensi_sync');
+  assert.equal(audit.sheetName, 'Laporan Absensi');
+  assert.equal(audit.headerRowIndex, 0);
+  assert.equal(audit.physicalRowCount, 74);
+  assert.equal(audit.dataRowCount, 73);
+  assert.equal(audit.parsedRows.length, 73);
+  assert.equal(audit.rejectedRows.length, 0);
+  assert.equal(audit.skippedLegendRows.length, 0);
+  assert.equal(audit.dataRowCount, audit.parsedRows.length + audit.rejectedRows.length + audit.skippedLegendRows.length);
+
+  // Verify every single parsed row maintains full traceability and canonical ISO dates (2026-12-06..07, no TZ drift)
+  assert.ok(audit.parsedRows.every(r => r.sheet_name === 'Laporan Absensi' && Number.isInteger(r.excel_row) && r.excel_row >= 2));
+  assert.ok(audit.parsedRows.every(r => r.work_date === '2026-12-06' || r.work_date === '2026-12-07'));
+  assert.ok(audit.parsedRows.every(r => !String(r.check_in).includes('Belum') && !String(r.check_out).includes('Belum')));
+
+  // Verify all 19 columns mapped including newly added shiftLabel, scheduleIn, scheduleOut, timeOffHourly, positionCode, area & _source
+  const rowWithArea = audit.parsedRows.find(r => r.raw_payload.area === 'Dalam Kantor');
+  assert.ok(rowWithArea, 'Column 19 (Area = "Dalam Kantor") must be extracted and preserved in raw_payload');
+  assert.ok(rowWithArea.raw_payload.shiftLabel, 'Label Shift must be extracted');
+  assert.ok(rowWithArea.raw_payload.scheduleIn && rowWithArea.raw_payload.scheduleOut, 'Jadwal Clock In & Clock Out must be extracted');
+  assert.ok(audit.parsedRows.some(r => r.raw_payload.positionCode === 'STAFF'), 'Kode Jabatan must be extracted when populated');
+  assert.equal(rowWithArea.raw_payload._source.sheetName, 'Laporan Absensi');
+  assert.equal(rowWithArea.raw_payload._source.excelRow, rowWithArea.excel_row);
+  assert.match(rowWithArea.raw_payload._source.rawDate, /^\d{2}-\d{2}-\d{4}$/);
+
+  const dl1Row = audit.parsedRows.find(r => r.raw_payload.rawCode === 'DL1');
+  assert.ok(dl1Row, 'Kode Presensi DL1 must retain original rawCode while normalizing raw_code to H');
+  assert.equal(dl1Row.raw_code, 'H');
+
+  // 2. Guarded positional fallback on minimal Sync headers (optional Cabang/Organisasi/Jabatan absent -> stay '', no column bleed)
+  const minimalAudit = parseLaporanAbsensiSyncWithAudit([
+    ['NIK Karyawan', 'Nama Karyawan', 'Tanggal', 'Jam Masuk', 'Jam Pulang', 'Kode'],
+    ['ST 230505', 'SIROJUDDIN', '09-12-2026', '07:45', '17:05', 'H']
+  ], { sheetName: 'MinimalSheet' });
+  assert.equal(minimalAudit.parsedRows.length, 1);
+  assert.equal(minimalAudit.parsedRows[0].home_base, '', 'Missing Cabang column must stay empty rather than bleeding index 2 (Tanggal)');
+  assert.equal(minimalAudit.parsedRows[0].department, '', 'Missing Organisasi column must stay empty rather than bleeding index 3 (Jam Masuk)');
+  assert.equal(minimalAudit.parsedRows[0].position, '', 'Missing Jabatan column must stay empty rather than bleeding index 4 (Jam Pulang)');
+  assert.equal(minimalAudit.parsedRows[0].raw_payload.rawCode, 'H');
+
+  // 3. Time & calendar date edge cases (reject invalid bounds cleanly instead of silently coercing)
+  assert.equal(inspectTimeValue(0.3125).value, '07:30:00');
+  assert.equal(inspectTimeValue('07.30').value, '07:30:00');
+  assert.equal(inspectTimeValue('7:29 AM').value, '07:29:00');
+  assert.equal(inspectTimeValue('Belum Clock In').kind, 'empty');
+  assert.equal(inspectTimeValue('25:99').kind, 'invalid');
+  assert.equal(inspectTimeValue('24:00').kind, 'invalid');
+  assert.equal(parseAttendanceDateTime('2026-02-30'), null, 'Non-existent Feb 30 must be rejected');
+  assert.equal(parseAttendanceDateTime(46364.999999)?.date, '2026-12-09', 'Rounding near midnight must not shift date backwards');
+
+  // Radin '-' without punches preserves '-' + PERLU_PEMERIKSAAN_HR rather than false 'H'
+  const radinDashAudit = parseRadinAttendanceWithAudit([
+    ['Employee ID', 'Date', 'Full Name', 'Attendance Code', 'Check In', 'Check Out', 'Organization'],
+    ['ST 000009', '2026-12-08', 'TEST RADIN', '-', '', '', 'RADIN']
+  ], { sheetName: 'RadinDash' });
+  assert.equal(radinDashAudit.parsedRows[0].raw_code, '-');
+  assert.equal(radinDashAudit.parsedRows[0].source_status, 'PERLU_PEMERIKSAAN_HR');
+
+  // 4. Full source-to-result row reconciliation across valid, blank identity, invalid date, invalid time & legend rows
+  const mixedAudit = parseLaporanAbsensiSyncWithAudit([
+    ['ID KARYAWAN', 'NAMA LENGKAP', 'TANGGAL', 'CLOCK IN', 'CLOCK OUT', 'KODE PRESENSI'],
+    ['ST 1001', 'VALID USER', '07-12-2026', '07:25', '17:00', 'H'],
+    ['', '', '07-12-2026', '07:25', '17:00', 'H'],
+    ['ST 1002', 'BAD DATE', '31-02-2026', '07:25', '17:00', 'H'],
+    ['ST 1003', 'BAD TIME', '07-12-2026', '25:99', '17:00', 'H'],
+    ['Uang Makan Reguler / Harian', '', '', '', '', '']
+  ], { sheetName: 'MixedTest' });
+  assert.equal(mixedAudit.dataRowCount, 5);
+  assert.equal(mixedAudit.parsedRows.length, 1);
+  assert.equal(mixedAudit.rejectedRows.length, 3);
+  assert.equal(mixedAudit.skippedLegendRows.length, 1);
+  assert.equal(mixedAudit.dataRowCount, mixedAudit.parsedRows.length + mixedAudit.rejectedRows.length + mixedAudit.skippedLegendRows.length);
+  assert.deepEqual(mixedAudit.rejectedRows.map(r => r.excel_row), [3, 4, 5]);
+
+  // 5. Full-file SHA-256 hash detects single-byte edits past row 200
+  const largeA = new Uint8Array(4096);
+  const largeB = new Uint8Array(4096);
+  largeA.fill(65);
+  largeB.fill(65);
+  largeB[3999] = 66;
+  const hashA = await computeFileSha256Hex(largeA.buffer);
+  const hashB = await computeFileSha256Hex(largeB.buffer);
+  assert.match(hashA, /^[0-9a-f]{64}$/);
+  assert.notEqual(hashA, hashB, 'Full-file SHA-256 must change when bytes late in file differ');
+
+  // 6. Batch builder preserves sourceRows traceability, reconciliation summary & detects area delta on re-upload
+  const emp1 = { id: 'e-1', employee_no: 'ST 1001', full_name: 'VALID USER', department: 'IT', home_base: 'PASURUAN', company_entity: 'MITRA' };
+  const batch1 = buildAttendanceBatchResult({
+    filename: 'mixed.xlsx',
+    sourceType: 'laporan_absensi_sync',
+    fileHash: hashA,
+    parseAudit: mixedAudit,
+    rawPunches: mixedAudit.parsedRows,
+    existingEvents: [],
+    existingReviews: [],
+    employees: [emp1],
+    settings: DEFAULT_OPS_SETTINGS
+  });
+  assert.equal(batch1.batch.file_hash, hashA);
+  assert.equal(batch1.reconciliation.rejectedRowCount, 3);
+  assert.equal(batch1.batch.reconciliation.legendSkippedCount, 1);
+  assert.equal(batch1.accepted[0].raw_payload.sourceRows[0].sheet, 'MixedTest');
+  assert.equal(batch1.accepted[0].raw_payload.sourceRows[0].row, 2);
+
+  const areaUpdate = buildAttendanceBatchResult({
+    filename: 'mixed_area_update.xlsx',
+    sourceType: 'laporan_absensi_sync',
+    rawPunches: [{
+      sheet_name: 'MixedTest',
+      excel_row: 2,
+      employee_no: 'ST 1001',
+      employee_name: 'VALID USER',
+      work_date: '2026-12-07',
+      check_in: '07:25:00',
+      check_out: '17:00:00',
+      raw_code: 'H',
+      source_status: 'M',
+      raw_payload: { rawCode: 'H', ket: '', area: 'Dalam Kantor' }
+    }],
+    existingEvents: batch1.accepted,
+    existingReviews: [],
+    employees: [emp1],
+    settings: DEFAULT_OPS_SETTINGS
+  });
+  assert.equal(areaUpdate.updated.length, 1, 'Changed Area metadata on re-upload must update payload cleanly without duplicate row');
+  assert.equal(areaUpdate.updated[0].raw_payload.area, 'Dalam Kantor');
+  assert.equal(areaUpdate.updated[0].raw_payload.sourceRows.length, 2);
+
+  // 7. Real 1 10 DT.xls workbook (2,410 physical rows, M/D/YYYY AM/PM, Lembur, PIN-only 5107, >1200 chunking)
+  const dtBuf = fs.readFileSync('1 10 DT.xls');
+  const dtWb = read(dtBuf, { type: 'buffer', cellDates: false });
+  const dtSheets = dtWb.SheetNames.map(name => ({
+    name,
+    aoa: utils.sheet_to_json(dtWb.Sheets[name], { header: 1, defval: '', blankrows: false })
+  }));
+  const dtAudit = parseAttendanceWorkbookWithAudit(dtSheets, { selectedSource: 'auto' });
+  assert.equal(dtAudit.sourceType, 'mitra_transaksi');
+  assert.equal(dtAudit.sheetName, 'Sheet1');
+  assert.equal(dtAudit.physicalRowCount, 2410);
+  assert.equal(dtAudit.dataRowCount, 2409);
+  assert.equal(dtAudit.parsedRows.length, 2409);
+  assert.equal(dtAudit.rejectedRows.length, 0);
+  const dtDates = [...new Set(dtAudit.parsedRows.map(r => r.work_date))].sort();
+  assert.deepEqual(dtDates, [
+    '2026-12-01', '2026-12-02', '2026-12-03', '2026-12-04', '2026-12-05',
+    '2026-12-06', '2026-12-07', '2026-12-08', '2026-12-09', '2026-12-10'
+  ]);
+  const dindaRow = dtAudit.parsedRows.find(r => r.employee_no === 'ST 200802' && r.work_date === '2026-12-09' && r.raw_payload.stNew === 'Lembur Keluar');
+  assert.ok(dindaRow && dindaRow.direction === 'OUT' && dindaRow.punch_time === '17:20:00');
+  const pin5107Rows = dtAudit.parsedRows.filter(r => r.machine_pin === '5107');
+  assert.equal(pin5107Rows.length, 2);
+  assert.ok(pin5107Rows.every(r => r.employee_no === '5107'));
 });
 

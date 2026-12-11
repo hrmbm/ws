@@ -457,3 +457,170 @@ test('Phase 24: System Settings danger purge uploaded attendance RPC, password g
   assert.ok(rpcMock.rpcCalls.some(c => c.fn === 'purge_uploaded_attendance_rpc'));
 });
 
+test('Phase 25: SQL v20 batch status constraint, reconciliation columns, chunked ingest lifecycle & fail_attendance_batch_rpc', async () => {
+  const sqlV20 = readText('database/migrations/20261216_hrga_v20_attendance_upload_audit.sql');
+  assert.ok(sqlV20.includes('attendance_upload_batches_status_check'));
+  for (const st of ["'processing'", "'completed'", "'partial_exceptions'", "'failed'"]) {
+    assert.ok(sqlV20.includes(st), `v20 SQL must allow status ${st}`);
+  }
+  assert.ok(sqlV20.includes('ADD COLUMN IF NOT EXISTS reconciliation jsonb'));
+  assert.ok(sqlV20.includes('ADD COLUMN IF NOT EXISTS error_message text'));
+  assert.ok(sqlV20.includes('FUNCTION public.att_parse_iso_date_safe(text)'));
+  assert.ok(sqlV20.includes('FUNCTION public.fail_attendance_batch_rpc(text, text)'));
+  assert.ok(sqlV20.includes('FUNCTION public.ingest_attendance_batch_rpc(jsonb, jsonb)'));
+  assert.ok(sqlV20.includes('has_more_chunks'));
+  assert.ok(sqlV20.includes('_v20_raw_punches'));
+  assert.ok(sqlV20.includes('sourceRows'));
+  assert.ok(sqlV20.includes('GRANT EXECUTE ON FUNCTION public.fail_attendance_batch_rpc(text, text) TO authenticated;'));
+  assert.ok(sqlV20.includes('GRANT EXECUTE ON FUNCTION public.ingest_attendance_batch_rpc(jsonb, jsonb) TO authenticated;'));
+  const v20AdminChecks = (sqlV20.match(/SELECT public\.is_portal_admin\(\) INTO v_allowed;/g) || []).length;
+  assert.equal(v20AdminChecks, 2, 'Both external v20 SECURITY DEFINER RPCs must verify public.is_portal_admin()');
+
+  const ops = await import('../assets/js/ops-views.js');
+
+  // 1. Multi-chunk (>1200 rows) backend RPC upload sends has_more_chunks=true on chunk 0 and false on final chunk
+  const largePunches = Array.from({ length: 1205 }, (_, i) => ({
+    sheet_name: 'Laporan Absensi',
+    excel_row: i + 2,
+    employee_no: `ST ${String(10000 + i)}`,
+    employee_name: `KARYAWAN ${i + 1}`,
+    work_date: '2026-12-07',
+    check_in: '07:25:00',
+    check_out: '17:00:00',
+    raw_code: 'H',
+    source_status: 'M',
+    raw_payload: { area: 'Dalam Kantor' }
+  }));
+  const chunks = ops.chunkPunchesByEmpDate(largePunches, 1200);
+  assert.equal(chunks.length, 2);
+
+  const multiChunkMock = makeMockSupabase({
+    rpcImpl: async (fn, params) => {
+      if (fn === 'ingest_attendance_batch_rpc') {
+        const chunkLen = Array.isArray(params.p_punches) ? params.p_punches.length : 0;
+        return {
+          data: {
+            ok: true,
+            batch: {
+              id: params.p_batch.id,
+              status: params.p_batch.has_more_chunks ? 'processing' : 'completed',
+              reconciliation: params.p_batch.reconciliation || {}
+            },
+            acceptedCount: chunkLen,
+            updatedCount: 0,
+            duplicateCount: 0,
+            hrLockedSkippedCount: 0,
+            exceptionCount: 0,
+            rejectedCount: 0,
+            legendSkippedCount: 0
+          },
+          error: null
+        };
+      }
+      return { data: null, error: { code: '42883', message: 'missing' } };
+    }
+  });
+  const okMulti = await ops.submitAttendanceBatch({
+    ctx: { isDemoMode: false, supabase: multiChunkMock.client },
+    state: { settings: {}, rawEvents: [], staffReviews: [] },
+    employees: [],
+    filename: 'multi.xlsx',
+    sourceType: 'laporan_absensi_sync',
+    rawPunches: largePunches,
+    fileHash: 'a'.repeat(64),
+    parseAudit: { sheetName: 'Laporan Absensi', headerRowIndex: 0, physicalRowCount: 1206, dataRowCount: 1205, rejectedRows: [], skippedLegendRows: [] }
+  });
+  assert.equal(okMulti.ok, true);
+  assert.equal(okMulti.mode, 'server');
+  assert.equal(okMulti.acceptedCount, 1205);
+  const ingestCalls = multiChunkMock.rpcCalls.filter(c => c.fn === 'ingest_attendance_batch_rpc');
+  assert.equal(ingestCalls.length, 2);
+  assert.equal(ingestCalls[0].params.p_batch.append_chunk, false);
+  assert.equal(ingestCalls[0].params.p_batch.has_more_chunks, true);
+  assert.equal(ingestCalls[0].params.p_punches[0].excel_row, 2);
+  assert.equal(ingestCalls[0].params.p_punches[0].sheet_name, 'Laporan Absensi');
+  assert.equal(ingestCalls[1].params.p_batch.append_chunk, true);
+  assert.equal(ingestCalls[1].params.p_batch.has_more_chunks, false);
+  assert.equal(okMulti.batch.status, 'completed');
+
+  // 2. Chunk 2 failure automatically invokes fail_attendance_batch_rpc and never reports ok=true
+  let chunkAttempt = 0;
+  const failChunkMock = makeMockSupabase({
+    rpcImpl: async (fn, params) => {
+      if (fn === 'ingest_attendance_batch_rpc') {
+        chunkAttempt++;
+        if (chunkAttempt === 1) {
+          return { data: { ok: true, batch: { id: params.p_batch.id, status: 'processing' }, acceptedCount: 1200 }, error: null };
+        }
+        return { data: null, error: { message: 'chunk 2 timeout' } };
+      }
+      if (fn === 'fail_attendance_batch_rpc') {
+        return { data: { ok: true, id: params.p_batch_id, status: 'failed' }, error: null };
+      }
+      return { data: null, error: { code: '42883', message: 'missing' } };
+    }
+  });
+  const failOut = await ops.submitAttendanceBatch({
+    ctx: { isDemoMode: false, supabase: failChunkMock.client },
+    state: { settings: {}, rawEvents: [], staffReviews: [] },
+    employees: [],
+    filename: 'fail_chunk2.xlsx',
+    sourceType: 'laporan_absensi_sync',
+    rawPunches: largePunches,
+    fileHash: 'b'.repeat(64)
+  });
+  assert.equal(failOut.ok, false);
+  const failRpcCall = failChunkMock.rpcCalls.find(c => c.fn === 'fail_attendance_batch_rpc');
+  assert.ok(failRpcCall, 'Failed mid-chunk upload must call fail_attendance_batch_rpc');
+  assert.match(failRpcCall.params.p_error, /Chunk 2\/2 gagal/);
+
+  // 3. Fallback when v18/v20 RPCs are missing uses fetchScopeFn aliases and strips v20 batch columns on legacy REST insert
+  const insertedPayloads = [];
+  const restFallbackClient = {
+    async rpc(fn) {
+      return { data: null, error: { code: '42883', message: `function ${fn} does not exist` } };
+    },
+    from(table) {
+      return {
+        insert(payload) {
+          insertedPayloads.push({ table, payload });
+          return Promise.resolve({ error: null });
+        },
+        upsert(payload) {
+          insertedPayloads.push({ table, payload });
+          return Promise.resolve({ error: null });
+        }
+      };
+    }
+  };
+  const fbOut = await ops.submitAttendanceBatch({
+    ctx: { isDemoMode: false, supabase: restFallbackClient },
+    state: { settings: {}, rawEvents: [], staffReviews: [] },
+    employees: [{ id: 'emp-alias', employee_no: 'ST 1001', full_name: 'ALIASES USER', department: 'IT' }],
+    filename: 'fallback.xlsx',
+    sourceType: 'laporan_absensi_sync',
+    rawPunches: [{
+      sheet_name: 'Sheet1',
+      excel_row: 2,
+      employee_no: 'OLD-01',
+      employee_name: 'ALIASES USER',
+      work_date: '2026-12-07',
+      check_in: '07:20:00',
+      check_out: '17:00:00',
+      raw_code: 'H',
+      source_status: 'M',
+      raw_payload: {}
+    }],
+    fetchScopeFn: async () => ({
+      scopeEvents: [],
+      scopeReviews: [],
+      identityAliases: [{ raw_nik: 'OLD-01', raw_nik_compact: 'OLD-01', target_employee_no: 'ST 1001', employee_id: 'emp-alias', is_active: true }]
+    })
+  });
+  assert.equal(fbOut.ok, true);
+  assert.equal(fbOut.mode, 'rest');
+  assert.equal(fbOut.result.accepted[0].employee_no, 'ST 1001', 'Fallback must resolve identity aliases');
+  const legacyBatchInsert = insertedPayloads.find(x => x.table === 'attendance_upload_batches');
+  assert.ok(legacyBatchInsert && !('reconciliation' in legacyBatchInsert.payload) && !('error_message' in legacyBatchInsert.payload), 'Legacy REST fallback must strip v20 columns');
+});
+

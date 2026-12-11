@@ -50,35 +50,65 @@ export function parseExcelOrTextDate(raw) {
   return parseExternalDateToIso(raw, { allowExcelSerial: true });
 }
 
+function buildValidCalendarIso(year, month, day, { minYear = 1900, maxYear = 2199 } = {}) {
+  const y = Number(year);
+  const m = Number(month);
+  const d = Number(day);
+  if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) return null;
+  if (y < minYear || y > maxYear || m < 1 || m > 12 || d < 1 || d > 31) return null;
+  const utc = new Date(Date.UTC(y, m - 1, d));
+  if (utc.getUTCFullYear() !== y || utc.getUTCMonth() !== m - 1 || utc.getUTCDate() !== d) {
+    return null;
+  }
+  return `${y}-${pad2(m)}-${pad2(d)}`;
+}
+
 export function parseAttendanceDateTime(raw, { minYear = 2000, maxYear = 2100, preferDmy = false } = {}) {
   if (raw === null || raw === undefined || raw === '') return null;
+  if (raw instanceof Date) {
+    if (Number.isNaN(raw.getTime())) return null;
+    const yyyy = raw.getUTCFullYear();
+    if (yyyy < minYear || yyyy > maxYear) return null;
+    const iso = buildValidCalendarIso(yyyy, raw.getUTCMonth() + 1, raw.getUTCDate(), { minYear, maxYear });
+    if (!iso) return null;
+    return {
+      date: iso,
+      time: `${pad2(raw.getUTCHours())}:${pad2(raw.getUTCMinutes())}:${pad2(raw.getUTCSeconds())}`
+    };
+  }
   if (typeof raw === 'number' && Number.isFinite(raw)) {
-    const isoDate = excelSerialToIsoDate(Math.floor(raw), { minYear, maxYear });
+    const totalSeconds = Math.round(raw * 86400);
+    const wholeDays = Math.floor(totalSeconds / 86400);
+    const secOfDay = ((totalSeconds % 86400) + 86400) % 86400;
+    const isoDate = excelSerialToIsoDate(wholeDays, { minYear, maxYear });
     if (!isoDate) return null;
-    const frac = raw - Math.floor(raw);
-    const totalSec = Math.round(frac * 86400) % 86400;
-    const hh = Math.floor(totalSec / 3600);
-    const mm = Math.floor((totalSec % 3600) / 60);
-    const ss = totalSec % 60;
+    const hh = Math.floor(secOfDay / 3600);
+    const mm = Math.floor((secOfDay % 3600) / 60);
+    const ss = secOfDay % 60;
     return { date: isoDate, time: `${pad2(hh)}:${pad2(mm)}:${pad2(ss)}` };
   }
 
   const str = String(raw).trim();
-  if (!str) return null;
+  if (!str || str === '-' || str === '—' || /^#(REF|VALUE|NAME|DIV|N\/A)/i.test(str)) return null;
 
   // Slash format M/D/YYYY or D/M/YYYY h:mm[:ss] [AM|PM] (sheet-level preferDmy resolves ambiguous 01..12 dates)
-  const slashMatch = str.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?$/i);
+  const slashMatch = str.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})\s+(\d{1,2})[:.](\d{2})(?:[:.](\d{2}))?\s*(AM|PM)?$/i);
   if (slashMatch) {
     const p1 = Number(slashMatch[1]);
     const p2 = Number(slashMatch[2]);
     const yyyy = Number(slashMatch[3]);
-    if (yyyy < minYear || yyyy > maxYear) return null;
     let hh = Number(slashMatch[4]);
     const mm = Number(slashMatch[5]);
     const ss = Number(slashMatch[6] || 0);
     const ampm = (slashMatch[7] || '').toUpperCase();
-    if (ampm === 'PM' && hh < 12) hh += 12;
-    if (ampm === 'AM' && hh === 12) hh = 0;
+    if (ampm === 'PM') {
+      if (hh < 1 || hh > 12) return null;
+      if (hh < 12) hh += 12;
+    } else if (ampm === 'AM') {
+      if (hh < 1 || hh > 12) return null;
+      if (hh === 12) hh = 0;
+    }
+    if (hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59) return null;
     let month = p1;
     let day = p2;
     if (p1 > 12 && p2 <= 12) {
@@ -91,32 +121,57 @@ export function parseAttendanceDateTime(raw, { minYear = 2000, maxYear = 2100, p
       day = p1;
       month = p2;
     }
-    if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+    const isoDate = buildValidCalendarIso(yyyy, month, day, { minYear, maxYear });
+    if (!isoDate) return null;
     return {
-      date: `${yyyy}-${pad2(month)}-${pad2(day)}`,
+      date: isoDate,
       time: `${pad2(hh)}:${pad2(mm)}:${pad2(ss)}`
     };
   }
 
-  // ISO style YYYY-MM-DD HH:mm[:ss]
-  const isoMatch = str.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{1,2}):(\d{2})(?::(\d{2}))?)?/);
+  // ISO style YYYY-MM-DD [T| ]HH:mm[:ss][.sss][AM|PM][Z|offset]
+  const isoMatch = str.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T\s]+(\d{1,2})[:.](\d{2})(?:[:.](\d{2})(?:\.\d+)?)?\s*(AM|PM)?(?:\s*(?:Z|[+-]\d{2}:?\d{2}))?)?$/i);
   if (isoMatch) {
-    const yyyy = Number(isoMatch[1]);
-    if (yyyy < minYear || yyyy > maxYear) return null;
-    const time = isoMatch[4] !== undefined
-      ? `${pad2(isoMatch[4])}:${pad2(isoMatch[5])}:${pad2(isoMatch[6] || 0)}`
-      : '';
-    return { date: `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`, time };
+    const isoDate = buildValidCalendarIso(isoMatch[1], isoMatch[2], isoMatch[3], { minYear, maxYear });
+    if (!isoDate) return null;
+    if (isoMatch[4] === undefined) {
+      return { date: isoDate, time: '' };
+    }
+    let hh = Number(isoMatch[4]);
+    const mm = Number(isoMatch[5]);
+    const ss = Number(isoMatch[6] || 0);
+    const ampm = (isoMatch[7] || '').toUpperCase();
+    if (ampm === 'PM') {
+      if (hh < 1 || hh > 12) return null;
+      if (hh < 12) hh += 12;
+    } else if (ampm === 'AM') {
+      if (hh < 1 || hh > 12) return null;
+      if (hh === 12) hh = 0;
+    }
+    if (hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59) return null;
+    return { date: isoDate, time: `${pad2(hh)}:${pad2(mm)}:${pad2(ss)}` };
   }
 
-  // DD-MM-YYYY HH:mm[:ss]
-  const dmyMatch = str.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+  // DD-MM-YYYY or DD/MM/YYYY HH:mm[:ss] [AM|PM]
+  const dmyMatch = str.match(/^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{4})\s+(\d{1,2})[:.](\d{2})(?:[:.](\d{2}))?\s*(AM|PM)?$/i);
   if (dmyMatch) {
-    const yyyy = Number(dmyMatch[3]);
-    if (yyyy < minYear || yyyy > maxYear) return null;
+    const isoDate = buildValidCalendarIso(dmyMatch[3], dmyMatch[2], dmyMatch[1], { minYear, maxYear });
+    if (!isoDate) return null;
+    let hh = Number(dmyMatch[4]);
+    const mm = Number(dmyMatch[5]);
+    const ss = Number(dmyMatch[6] || 0);
+    const ampm = (dmyMatch[7] || '').toUpperCase();
+    if (ampm === 'PM') {
+      if (hh < 1 || hh > 12) return null;
+      if (hh < 12) hh += 12;
+    } else if (ampm === 'AM') {
+      if (hh < 1 || hh > 12) return null;
+      if (hh === 12) hh = 0;
+    }
+    if (hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59) return null;
     return {
-      date: `${dmyMatch[3]}-${pad2(dmyMatch[2])}-${pad2(dmyMatch[1])}`,
-      time: `${pad2(dmyMatch[4])}:${pad2(dmyMatch[5])}:${pad2(dmyMatch[6] || 0)}`
+      date: isoDate,
+      time: `${pad2(hh)}:${pad2(mm)}:${pad2(ss)}`
     };
   }
 
@@ -128,12 +183,57 @@ export function parseAttendanceDateTime(raw, { minYear = 2000, maxYear = 2100, p
   return null;
 }
 
+export function inspectTimeValue(raw) {
+  if (raw === null || raw === undefined || raw === '') {
+    return { kind: 'empty', value: '' };
+  }
+  if (raw instanceof Date) {
+    if (Number.isNaN(raw.getTime())) {
+      return { kind: 'invalid', value: '', raw: String(raw) };
+    }
+    return {
+      kind: 'valid',
+      value: `${pad2(raw.getUTCHours())}:${pad2(raw.getUTCMinutes())}:${pad2(raw.getUTCSeconds())}`
+    };
+  }
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw < 0 || raw >= 1) {
+      return { kind: 'invalid', value: '', raw: String(raw) };
+    }
+    const totalSec = Math.min(86399, Math.round(raw * 86400));
+    const hh = Math.floor(totalSec / 3600);
+    const mm = Math.floor((totalSec % 3600) / 60);
+    const ss = totalSec % 60;
+    return { kind: 'valid', value: `${pad2(hh)}:${pad2(mm)}:${pad2(ss)}` };
+  }
+  const s = String(raw).trim();
+  if (!s || s === '-' || s === '—' || /^belum\s+clock\s*(in|out)$/i.test(s)) {
+    return { kind: 'empty', value: '' };
+  }
+  const m = s.match(/^(\d{1,2})[:.](\d{2})(?:[:.](\d{2}))?(?:\s*(AM|PM))?$/i);
+  if (!m) {
+    return { kind: 'invalid', value: '', raw: s };
+  }
+  let hh = Number(m[1]);
+  const mm = Number(m[2]);
+  const ss = Number(m[3] || 0);
+  const ampm = (m[4] || '').toUpperCase();
+  if (ampm === 'PM') {
+    if (hh < 1 || hh > 12) return { kind: 'invalid', value: '', raw: s };
+    if (hh < 12) hh += 12;
+  } else if (ampm === 'AM') {
+    if (hh < 1 || hh > 12) return { kind: 'invalid', value: '', raw: s };
+    if (hh === 12) hh = 0;
+  }
+  if (hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59) {
+    return { kind: 'invalid', value: '', raw: s };
+  }
+  return { kind: 'valid', value: `${pad2(hh)}:${pad2(mm)}:${pad2(ss)}` };
+}
+
 export function normalizeTimeString(raw) {
-  const s = String(raw || '').trim();
-  if (!s) return '';
-  const m = s.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
-  if (!m) return '';
-  return `${pad2(m[1])}:${pad2(m[2])}:${pad2(m[3] || 0)}`;
+  const res = inspectTimeValue(raw);
+  return res.kind === 'valid' ? res.value : '';
 }
 
 export function timeToSeconds(raw) {
@@ -228,6 +328,38 @@ export function computeSimpleHashHex(input = '') {
   return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
 }
 
+export async function computeFileSha256Hex(input, fallbackSeed = '') {
+  let bytes = null;
+  if (input instanceof ArrayBuffer) {
+    bytes = new Uint8Array(input);
+  } else if (ArrayBuffer.isView(input)) {
+    bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+  } else if (typeof input === 'string') {
+    bytes = new TextEncoder().encode(input);
+  }
+  if (bytes && globalThis.crypto?.subtle?.digest) {
+    try {
+      const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
+      return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+    } catch {}
+  }
+  if (bytes) {
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b9;
+    let h3 = 0x517cc1b7;
+    let h4 = 0x27d4eb2f;
+    for (let i = 0; i < bytes.length; i++) {
+      const b = bytes[i];
+      h1 = Math.imul(h1 ^ b, 0x01000193);
+      h2 = Math.imul(h2 ^ (b + (i & 255)), 0x85ebca6b);
+      h3 = Math.imul(h3 ^ (b + ((i >>> 8) & 255)), 0xc2b2ae35);
+      h4 = Math.imul(h4 ^ ((b << 1) | (b >>> 7)), 0x165667b1);
+    }
+    return [h1, h2, h3, h4].map(n => (n >>> 0).toString(16).padStart(8, '0')).join('');
+  }
+  return computeSimpleHashHex(String(fallbackSeed || ''));
+}
+
 function findHeaderRowIndex(rows, requiredPatterns, maxScan = 40) {
   for (let i = 0; i < Math.min(rows.length, maxScan); i++) {
     const cells = Array.isArray(rows[i]) ? rows[i].map(c => normKey(c)).filter(Boolean) : [];
@@ -254,10 +386,23 @@ function detectSlashDmyInColumn(rows = [], start = 0, colIdx = 3) {
   return dmyEvidence > 0 && mdyEvidence === 0;
 }
 
-export function parseLaporanTransaksiRows(aoa = []) {
-  const idx = findHeaderRowIndex(aoa, [/NIK/, /NAMA/, /WAKTU/]);
-  const start = idx >= 0 ? idx + 1 : 0;
-  const header = idx >= 0 ? aoa[idx].map(normKey) : ['NO. ID', 'NIK', 'NAMA', 'WAKTU', 'STATUS', 'STATUS BARU', 'PENGECUALIAN', 'OPERASI'];
+const ATTENDANCE_TARIFF_LEGEND_RX = /^(uang\s+makan|pulsa\s+per\s+hari|transport\s+per\s+hari|tarif\s+piket)/i;
+
+function readCellWithHeaderGuard(row, detectedIdx, fallbackIdx, hasHeader) {
+  if (detectedIdx >= 0) return row[detectedIdx];
+  return hasHeader ? '' : row[fallbackIdx];
+}
+
+function rawCellText(v) {
+  return String(v ?? '').trim();
+}
+
+export function parseLaporanTransaksiWithAudit(aoa = [], { sheetName = '' } = {}) {
+  const rows = Array.isArray(aoa) ? aoa : [];
+  const idx = findHeaderRowIndex(rows, [/NIK/, /NAMA/, /WAKTU/]);
+  const hasHeader = idx >= 0;
+  const start = hasHeader ? idx + 1 : 0;
+  const header = hasHeader ? rows[idx].map(normKey) : ['NO. ID', 'NIK', 'NAMA', 'WAKTU', 'STATUS', 'STATUS BARU', 'PENGECUALIAN', 'OPERASI'];
   const col = key => header.findIndex(h => h === key || h.includes(key));
   const cNoId = col('NO. ID');
   const cNik = col('NIK');
@@ -266,26 +411,73 @@ export function parseLaporanTransaksiRows(aoa = []) {
   const cStatus = col('STATUS');
   const cStatusNew = col('STATUS BARU');
   const cExc = col('PENGECUALIAN');
-  const timeColIdx = cWaktu >= 0 ? cWaktu : 3;
-  const preferDmy = detectSlashDmyInColumn(aoa, start, timeColIdx);
+  const cOperasi = col('OPERASI');
+  const timeColIdx = hasHeader ? cWaktu : (cWaktu >= 0 ? cWaktu : 3);
+  const preferDmy = timeColIdx >= 0 ? detectSlashDmyInColumn(rows, start, timeColIdx) : false;
 
-  const parsed = [];
-  for (let r = start; r < aoa.length; r++) {
-    const row = aoa[r];
+  const parsedRows = [];
+  const rejectedRows = [];
+  const skippedLegendRows = [];
+  const warnings = [];
+  let dataRowCount = 0;
+
+  for (let r = start; r < rows.length; r++) {
+    const row = rows[r];
     if (!Array.isArray(row) || !row.some(v => String(v ?? '').trim() !== '')) continue;
-    const rawTime = row[timeColIdx];
-    const dt = parseAttendanceDateTime(rawTime, { minYear: 2000, preferDmy });
-    if (!dt) continue;
-    const rawNik = String((cNik >= 0 ? row[cNik] : row[1]) ?? '').trim();
-    const rawPin = String((cNoId >= 0 ? row[cNoId] : row[0]) ?? '').trim();
-    const nama = String((cNama >= 0 ? row[cNama] : row[2]) ?? '').trim();
-    const st = String((cStatus >= 0 ? row[cStatus] : row[4]) ?? '').trim();
-    const stNew = String((cStatusNew >= 0 ? row[cStatusNew] : row[5]) ?? '').trim();
-    const exc = String((cExc >= 0 ? row[cExc] : row[6]) ?? '').trim();
+    dataRowCount++;
+    const excelRow = r + 1;
+
+    const rawNik = rawCellText(readCellWithHeaderGuard(row, cNik, 1, hasHeader));
+    const rawPin = rawCellText(readCellWithHeaderGuard(row, cNoId, 0, hasHeader));
+    const nama = rawCellText(readCellWithHeaderGuard(row, cNama, 2, hasHeader));
+    const rawTime = timeColIdx >= 0 ? row[timeColIdx] : '';
+
+    if (ATTENDANCE_TARIFF_LEGEND_RX.test(rawNik) || ATTENDANCE_TARIFF_LEGEND_RX.test(nama)) {
+      skippedLegendRows.push({
+        sheet_name: sheetName,
+        excel_row: excelRow,
+        reason: 'Baris legenda tarif dilewati',
+        raw: { nik: rawNik, nama, waktu: rawCellText(rawTime) }
+      });
+      continue;
+    }
+
+    if (!rawNik && !rawPin && !nama) {
+      rejectedRows.push({
+        sheet_name: sheetName,
+        excel_row: excelRow,
+        employee_no: '',
+        employee_name: '',
+        raw_date: rawCellText(rawTime),
+        reason: 'Identitas karyawan kosong (NIK/PIN/Nama)'
+      });
+      continue;
+    }
+
+    const dt = parseAttendanceDateTime(rawTime, { minYear: 2000, maxYear: 2100, preferDmy });
+    if (!dt) {
+      rejectedRows.push({
+        sheet_name: sheetName,
+        excel_row: excelRow,
+        employee_no: rawNik || rawPin,
+        employee_name: nama,
+        raw_date: rawCellText(rawTime),
+        reason: `Format tanggal/waktu tidak valid: "${rawCellText(rawTime)}"`
+      });
+      continue;
+    }
+
+    const st = rawCellText(readCellWithHeaderGuard(row, cStatus, 4, hasHeader));
+    const stNew = rawCellText(readCellWithHeaderGuard(row, cStatusNew, 5, hasHeader));
+    const exc = rawCellText(readCellWithHeaderGuard(row, cExc, 6, hasHeader));
+    const operasi = rawCellText(readCellWithHeaderGuard(row, cOperasi, 7, hasHeader));
     const effective = (stNew || st).toLowerCase();
     const isOut = effective.includes('keluar') || effective.includes('out');
-    parsed.push({
+
+    parsedRows.push({
       source_type: 'mitra_transaksi',
+      sheet_name: sheetName,
+      excel_row: excelRow,
       employee_no: rawNik || rawPin,
       machine_pin: rawPin,
       employee_name: nama,
@@ -293,35 +485,122 @@ export function parseLaporanTransaksiRows(aoa = []) {
       punch_time: dt.time,
       direction: isOut ? 'OUT' : 'IN',
       raw_code: exc && exc.toUpperCase() !== 'OK' ? exc : (stNew || st || 'IN'),
-      raw_payload: { st, stNew, exc }
+      raw_payload: {
+        st,
+        stNew,
+        exc,
+        operasi,
+        _source: {
+          sheetName,
+          excelRow,
+          rawNik,
+          rawPin,
+          rawName: nama,
+          rawWaktu: rawCellText(rawTime),
+          rawStatus: st,
+          rawStatusNew: stNew,
+          rawExc: exc
+        }
+      }
     });
   }
-  return parsed;
+
+  return {
+    sourceType: 'mitra_transaksi',
+    sheetName,
+    headerRowIndex: idx,
+    physicalRowCount: rows.length,
+    dataRowCount,
+    parsedRows,
+    rejectedRows,
+    skippedLegendRows,
+    warnings
+  };
 }
 
-export function parseDataPresensiRows(aoa = []) {
-  const idx = findHeaderRowIndex(aoa, [/NAMA/, /TGL\/WAKTU|WAKTU/]);
-  const start = idx >= 0 ? idx + 1 : 0;
-  const header = idx >= 0 ? aoa[idx].map(normKey) : ['DEPARTEMEN', 'NAMA', 'NO.ID', 'TGL/WAKTU', 'LOKASI ID', 'NO.PIN', 'KODE VERIFIKASI', 'NO.KARTU'];
+export function parseLaporanTransaksiRows(aoa = [], options = {}) {
+  return parseLaporanTransaksiWithAudit(aoa, options).parsedRows;
+}
+
+export function parseDataPresensiWithAudit(aoa = [], { sheetName = '' } = {}) {
+  const rows = Array.isArray(aoa) ? aoa : [];
+  const idx = findHeaderRowIndex(rows, [/NAMA/, /TGL\/WAKTU|WAKTU/]);
+  const hasHeader = idx >= 0;
+  const start = hasHeader ? idx + 1 : 0;
+  const header = hasHeader ? rows[idx].map(normKey) : ['DEPARTEMEN', 'NAMA', 'NO.ID', 'TGL/WAKTU', 'LOKASI ID', 'NO.PIN', 'KODE VERIFIKASI', 'NO.KARTU'];
   const col = rx => header.findIndex(h => rx.test(h));
   const cDept = col(/DEPARTEMEN/);
   const cNama = col(/^NAMA$/);
-  const cNoId = col(/NO\.?ID/);
-  const cWaktu = col(/TGL\/WAKTU|WAKTU/);
-  const cPin = col(/NO\.?PIN/);
+  const cNoId = col(/NO\.?\s*ID/);
+  const cWaktu = col(/TGL\s*\/\s*WAKTU|WAKTU/);
+  const cLokasi = col(/LOKASI/);
+  const cPin = col(/NO\.?\s*PIN|^PIN$/);
+  const cVerif = col(/KODE VERIFIKASI|VERIFIKASI/);
+  const cKartu = col(/NO\.?\s*KARTU/);
+  const timeColIdx = hasHeader ? cWaktu : (cWaktu >= 0 ? cWaktu : 3);
+  const preferDmy = timeColIdx >= 0 ? detectSlashDmyInColumn(rows, start, timeColIdx) : false;
 
-  const parsed = [];
-  for (let r = start; r < aoa.length; r++) {
-    const row = aoa[r];
+  const parsedRows = [];
+  const rejectedRows = [];
+  const skippedLegendRows = [];
+  const warnings = [];
+  let dataRowCount = 0;
+
+  for (let r = start; r < rows.length; r++) {
+    const row = rows[r];
     if (!Array.isArray(row) || !row.some(v => String(v ?? '').trim() !== '')) continue;
-    const dt = parseAttendanceDateTime(cWaktu >= 0 ? row[cWaktu] : row[3]);
-    if (!dt) continue;
-    const rawPin = String((cNoId >= 0 ? row[cNoId] : row[2]) ?? '').trim();
-    const empNik = String((cPin >= 0 ? row[cPin] : row[5]) ?? '').trim();
-    const nama = String((cNama >= 0 ? row[cNama] : row[1]) ?? '').trim();
-    const dept = String((cDept >= 0 ? row[cDept] : row[0]) ?? '').trim();
-    parsed.push({
+    dataRowCount++;
+    const excelRow = r + 1;
+
+    const dept = rawCellText(readCellWithHeaderGuard(row, cDept, 0, hasHeader));
+    const nama = rawCellText(readCellWithHeaderGuard(row, cNama, 1, hasHeader));
+    const rawPin = rawCellText(readCellWithHeaderGuard(row, cNoId, 2, hasHeader));
+    const empNik = rawCellText(readCellWithHeaderGuard(row, cPin, 5, hasHeader));
+    const rawTime = timeColIdx >= 0 ? row[timeColIdx] : '';
+
+    if (ATTENDANCE_TARIFF_LEGEND_RX.test(empNik) || ATTENDANCE_TARIFF_LEGEND_RX.test(rawPin) || ATTENDANCE_TARIFF_LEGEND_RX.test(nama)) {
+      skippedLegendRows.push({
+        sheet_name: sheetName,
+        excel_row: excelRow,
+        reason: 'Baris legenda tarif dilewati',
+        raw: { empNik, rawPin, nama }
+      });
+      continue;
+    }
+
+    if (!empNik && !rawPin && !nama) {
+      rejectedRows.push({
+        sheet_name: sheetName,
+        excel_row: excelRow,
+        employee_no: '',
+        employee_name: '',
+        raw_date: rawCellText(rawTime),
+        reason: 'Identitas karyawan kosong (NIK/PIN/Nama)'
+      });
+      continue;
+    }
+
+    const dt = parseAttendanceDateTime(rawTime, { minYear: 2000, maxYear: 2100, preferDmy });
+    if (!dt) {
+      rejectedRows.push({
+        sheet_name: sheetName,
+        excel_row: excelRow,
+        employee_no: empNik || rawPin,
+        employee_name: nama,
+        raw_date: rawCellText(rawTime),
+        reason: `Format tanggal/waktu tidak valid: "${rawCellText(rawTime)}"`
+      });
+      continue;
+    }
+
+    const lokasiId = rawCellText(readCellWithHeaderGuard(row, cLokasi, 4, hasHeader));
+    const verifikasi = rawCellText(readCellWithHeaderGuard(row, cVerif, 6, hasHeader));
+    const noKartu = rawCellText(readCellWithHeaderGuard(row, cKartu, 7, hasHeader));
+
+    parsedRows.push({
       source_type: 'mitra_presensi',
+      sheet_name: sheetName,
+      excel_row: excelRow,
       employee_no: empNik || rawPin,
       machine_pin: rawPin,
       employee_name: nama,
@@ -330,46 +609,150 @@ export function parseDataPresensiRows(aoa = []) {
       punch_time: dt.time,
       direction: dt.time >= '12:00:00' ? 'OUT' : 'IN',
       raw_code: 'M',
-      raw_payload: { dept, rawPin, empNik }
+      raw_payload: {
+        dept,
+        rawPin,
+        empNik,
+        lokasiId,
+        verifikasi,
+        noKartu,
+        _source: {
+          sheetName,
+          excelRow,
+          rawDept: dept,
+          rawName: nama,
+          rawNoId: rawPin,
+          rawNoPin: empNik,
+          rawWaktu: rawCellText(rawTime)
+        }
+      }
     });
   }
-  return parsed;
+
+  return {
+    sourceType: 'mitra_presensi',
+    sheetName,
+    headerRowIndex: idx,
+    physicalRowCount: rows.length,
+    dataRowCount,
+    parsedRows,
+    rejectedRows,
+    skippedLegendRows,
+    warnings
+  };
 }
 
-export function parseRadinAttendanceRows(aoa = []) {
-  const idx = findHeaderRowIndex(aoa, [/EMPLOYEE ID/, /DATE/, /FULL NAME/]);
-  const start = idx >= 0 ? idx + 1 : 0;
-  const header = idx >= 0 ? aoa[idx].map(normKey) : [];
-  const col = rx => header.findIndex(h => rx.test(h));
-  const cId = idx >= 0 ? col(/EMPLOYEE ID/) : 0;
-  const cDate = idx >= 0 ? col(/^DATE/) : 1;
-  const cName = idx >= 0 ? col(/FULL NAME/) : 2;
-  const cCode = idx >= 0 ? col(/ATTENDANCE CODE/) : 3;
-  const cIn = idx >= 0 ? col(/^CHECK IN$/) : 4;
-  const cOut = idx >= 0 ? col(/^CHECK OUT$/) : 5;
-  const cOff = idx >= 0 ? col(/TIME OFF CODE/) : 12;
-  const cOrg = idx >= 0 ? col(/ORGANIZATION/) : 17;
-  const cKet = idx >= 0 ? col(/^(KET|KETERANGAN|REMARK|NOTE)$/) : -1;
+export function parseDataPresensiRows(aoa = [], options = {}) {
+  return parseDataPresensiWithAudit(aoa, options).parsedRows;
+}
 
-  const parsed = [];
-  const tariffLegendRx = /^(uang\s+makan|pulsa\s+per\s+hari|transport\s+per\s+hari|tarif\s+piket)/i;
-  for (let r = start; r < aoa.length; r++) {
-    const row = aoa[r];
+export function parseRadinAttendanceWithAudit(aoa = [], { sheetName = '' } = {}) {
+  const rows = Array.isArray(aoa) ? aoa : [];
+  const idx = findHeaderRowIndex(rows, [/EMPLOYEE ID/, /DATE/, /FULL NAME/]);
+  const hasHeader = idx >= 0;
+  const start = hasHeader ? idx + 1 : 0;
+  const header = hasHeader ? rows[idx].map(normKey) : [];
+  const col = rx => header.findIndex(h => rx.test(h));
+  const cId = hasHeader ? col(/EMPLOYEE ID/) : 0;
+  const cDate = hasHeader ? col(/^DATE/) : 1;
+  const cName = hasHeader ? col(/FULL NAME/) : 2;
+  const cCode = hasHeader ? col(/ATTENDANCE CODE/) : 3;
+  const cIn = hasHeader ? col(/^CHECK IN$/) : 4;
+  const cOut = hasHeader ? col(/^CHECK OUT$/) : 5;
+  const cOff = hasHeader ? col(/TIME OFF CODE/) : 12;
+  const cOrg = hasHeader ? col(/ORGANIZATION/) : 17;
+  const cKet = hasHeader ? col(/^(KET|KETERANGAN|REMARK|NOTE)$/) : -1;
+
+  const parsedRows = [];
+  const rejectedRows = [];
+  const skippedLegendRows = [];
+  const warnings = [];
+  let dataRowCount = 0;
+
+  for (let r = start; r < rows.length; r++) {
+    const row = rows[r];
     if (!Array.isArray(row) || !row.some(v => String(v ?? '').trim() !== '')) continue;
-    const nik = String(row[cId >= 0 ? cId : 0] ?? '').trim();
-    const name = String(row[cName >= 0 ? cName : 2] ?? '').trim();
-    if (tariffLegendRx.test(nik) || tariffLegendRx.test(name)) continue;
-    const workDate = parseExcelOrTextDate(row[cDate >= 0 ? cDate : 1]);
-    if (!workDate || workDate < '2000-01-01' || workDate > '2100-12-31') continue;
-    const attCode = normKey(row[cCode >= 0 ? cCode : 3]) || 'H';
-    const checkIn = normalizeTimeString(row[cIn >= 0 ? cIn : 4]);
-    const checkOut = normalizeTimeString(row[cOut >= 0 ? cOut : 5]);
-    const timeOffCode = normKey(row[cOff >= 0 ? cOff : 12]);
-    const org = String(row[cOrg >= 0 ? cOrg : 17] ?? '').trim();
-    const ket = cKet >= 0 ? String(row[cKet] ?? '').trim() : '';
-    const mappedCode = normalizeReholzAttendanceCode(timeOffCode || attCode || 'H') || 'H';
-    parsed.push({
+    dataRowCount++;
+    const excelRow = r + 1;
+
+    const nik = rawCellText(cId >= 0 ? row[cId] : '');
+    const name = rawCellText(cName >= 0 ? row[cName] : '');
+    const rawDateCell = cDate >= 0 ? row[cDate] : '';
+
+    if (ATTENDANCE_TARIFF_LEGEND_RX.test(nik) || ATTENDANCE_TARIFF_LEGEND_RX.test(name)) {
+      skippedLegendRows.push({
+        sheet_name: sheetName,
+        excel_row: excelRow,
+        reason: 'Baris legenda tarif dilewati',
+        raw: { nik, name, date: rawCellText(rawDateCell) }
+      });
+      continue;
+    }
+
+    if (!nik && !name) {
+      rejectedRows.push({
+        sheet_name: sheetName,
+        excel_row: excelRow,
+        employee_no: '',
+        employee_name: '',
+        raw_date: rawCellText(rawDateCell),
+        reason: 'Identitas karyawan kosong (Employee ID & Full Name)'
+      });
+      continue;
+    }
+
+    const workDate = parseExcelOrTextDate(rawDateCell);
+    if (!workDate || workDate < '2000-01-01' || workDate > '2100-12-31') {
+      rejectedRows.push({
+        sheet_name: sheetName,
+        excel_row: excelRow,
+        employee_no: nik,
+        employee_name: name,
+        raw_date: rawCellText(rawDateCell),
+        reason: `Tanggal tidak valid atau di luar rentang: "${rawCellText(rawDateCell)}"`
+      });
+      continue;
+    }
+
+    const rawCodeCell = rawCellText(cCode >= 0 ? row[cCode] : '');
+    const rawInCell = cIn >= 0 ? row[cIn] : '';
+    const rawOutCell = cOut >= 0 ? row[cOut] : '';
+    const rawOffCell = rawCellText(cOff >= 0 ? row[cOff] : '');
+    const org = rawCellText(cOrg >= 0 ? row[cOrg] : '');
+    const ket = cKet >= 0 ? rawCellText(row[cKet]) : '';
+
+    const inInspect = inspectTimeValue(rawInCell);
+    const outInspect = inspectTimeValue(rawOutCell);
+    if (inInspect.kind === 'invalid' || outInspect.kind === 'invalid') {
+      const badParts = [];
+      if (inInspect.kind === 'invalid') badParts.push(`Check In "${inInspect.raw}"`);
+      if (outInspect.kind === 'invalid') badParts.push(`Check Out "${outInspect.raw}"`);
+      rejectedRows.push({
+        sheet_name: sheetName,
+        excel_row: excelRow,
+        employee_no: nik,
+        employee_name: name,
+        raw_date: rawCellText(rawDateCell),
+        reason: `Format jam tidak valid (${badParts.join(', ')})`
+      });
+      continue;
+    }
+
+    const attCode = normKey(rawCodeCell);
+    const timeOffCode = normKey(rawOffCell);
+    const checkIn = inInspect.value;
+    const checkOut = outInspect.value;
+
+    const mappedFromCode = normalizeReholzAttendanceCode(timeOffCode || attCode);
+    const mappedCode = mappedFromCode || ((checkIn || checkOut) ? 'H' : '-');
+    const sourceStatus = mappedCode === 'H'
+      ? ((checkIn || checkOut) ? 'M' : 'H')
+      : (mappedCode === '-' ? 'PERLU_PEMERIKSAAN_HR' : mappedCode);
+
+    parsedRows.push({
       source_type: 'radin_xlsx',
+      sheet_name: sheetName,
+      excel_row: excelRow,
       employee_no: nik,
       employee_name: name,
       department: org,
@@ -377,28 +760,57 @@ export function parseRadinAttendanceRows(aoa = []) {
       check_in: checkIn,
       check_out: checkOut,
       raw_code: mappedCode,
-      source_status: mappedCode === 'H' ? ((checkIn || checkOut) ? 'M' : 'H') : mappedCode,
-      raw_payload: { attCode, timeOffCode, org, ket }
+      source_status: sourceStatus,
+      raw_payload: {
+        attCode,
+        timeOffCode,
+        org,
+        ket,
+        _source: {
+          sheetName,
+          excelRow,
+          rawNik: nik,
+          rawName: name,
+          rawDate: rawCellText(rawDateCell),
+          rawCheckIn: rawCellText(rawInCell),
+          rawCheckOut: rawCellText(rawOutCell),
+          rawAttCode: rawCodeCell,
+          rawTimeOff: rawOffCell,
+          rawOrg: org,
+          rawKet: ket
+        }
+      }
     });
   }
-  return parsed;
+
+  return {
+    sourceType: 'radin_xlsx',
+    sheetName,
+    headerRowIndex: idx,
+    physicalRowCount: rows.length,
+    dataRowCount,
+    parsedRows,
+    rejectedRows,
+    skippedLegendRows,
+    warnings
+  };
 }
 
-function cleanSyncPunchTime(raw) {
-  const txt = String(raw ?? '').trim();
-  if (!txt || /^belum\s+clock\s*(in|out)$/i.test(txt) || txt === '-' || txt === '—') return '';
-  return normalizeTimeString(txt);
+export function parseRadinAttendanceRows(aoa = [], options = {}) {
+  return parseRadinAttendanceWithAudit(aoa, options).parsedRows;
 }
 
-export function parseLaporanAbsensiSyncRows(aoa = []) {
-  const idx = findHeaderRowIndex(aoa, [
+export function parseLaporanAbsensiSyncWithAudit(aoa = [], { sheetName = '' } = {}) {
+  const rows = Array.isArray(aoa) ? aoa : [];
+  const idx = findHeaderRowIndex(rows, [
     /^(ID KARYAWAN|NIK KARYAWAN|NIK|EMPLOYEE ID)$/,
     /^(TANGGAL|TGL|DATE)$/,
-    /^(CLOCK IN|CLOCK OUT|JAM MASUK|JAM PULANG|JAM KELUAR|KODE PRESENSI|JADWAL CLOCK IN|NAMA LENGKAP|NAMA KARYAWAN)$/
+    /^(CLOCK IN|CLOCK OUT|JAM MASUK|JAM PULANG|JAM KELUAR|KODE PRESENSI|KODE|CODE|JADWAL CLOCK IN|NAMA LENGKAP|NAMA KARYAWAN)$/
   ]);
-  const start = idx >= 0 ? idx + 1 : 0;
-  const header = idx >= 0
-    ? aoa[idx].map(normKey)
+  const hasHeader = idx >= 0;
+  const start = hasHeader ? idx + 1 : 0;
+  const header = hasHeader
+    ? rows[idx].map(normKey)
     : [
         'ID KARYAWAN', 'NAMA LENGKAP', 'CABANG', 'ORGANISASI', 'JABATAN',
         'TANGGAL', 'SHIFT', 'KODE SHIFT', 'LABEL SHIFT',
@@ -415,31 +827,104 @@ export function parseLaporanAbsensiSyncRows(aoa = []) {
   const cDate = col(/^(TANGGAL|TGL|DATE)$/);
   const cShift = col(/^SHIFT$/);
   const cShiftCode = col(/^KODE SHIFT$/);
-  const cCode = col(/^(KODE PRESENSI|ATTENDANCE CODE)$/);
+  const cShiftLabel = col(/^(LABEL SHIFT|SHIFT LABEL)$/);
+  const cSchedIn = col(/^(JADWAL CLOCK IN|SCHEDULE IN|JADWAL MASUK)$/);
+  const cSchedOut = col(/^(JADWAL CLOCK OUT|SCHEDULE OUT|JADWAL KELUAR|JADWAL PULANG)$/);
+  const cCode = col(/^(KODE PRESENSI|ATTENDANCE CODE|KODE|CODE)$/);
   const cTimeOff = col(/^(KODE TIME OFF|TIME OFF CODE)$/);
+  const cTimeOffHourly = col(/^(RINCIAN TIME OFF PER JAM|TIME OFF DETAIL|RINCIAN TIME OFF)$/);
   const cIn = col(/^(CLOCK IN|CHECK IN|JAM MASUK)$/);
   const cOut = col(/^(CLOCK OUT|CHECK OUT|JAM PULANG|JAM KELUAR)$/);
-  const cKet = col(/^(KET|KETERANGAN)$/);
+  const cKet = col(/^(KET|KETERANGAN|REMARK|NOTE)$/);
+  const cPosCode = col(/^(KODE JABATAN|POSITION CODE)$/);
+  const cArea = col(/^(AREA|LOKASI|LOCATION)$/);
 
-  const parsed = [];
-  for (let r = start; r < aoa.length; r++) {
-    const row = aoa[r];
+  const parsedRows = [];
+  const rejectedRows = [];
+  const skippedLegendRows = [];
+  const warnings = [];
+  let dataRowCount = 0;
+
+  for (let r = start; r < rows.length; r++) {
+    const row = rows[r];
     if (!Array.isArray(row) || !row.some(v => String(v ?? '').trim() !== '')) continue;
-    const workDate = parseExcelOrTextDate(row[cDate >= 0 ? cDate : 5]);
-    if (!workDate || workDate < '2000-01-01' || workDate > '2100-12-31') continue;
-    const nik = String(row[cId >= 0 ? cId : 0] ?? '').trim();
-    const name = String(row[cName >= 0 ? cName : 1] ?? '').trim();
-    if (!nik && !name) continue;
-    const branch = String(row[cBranch >= 0 ? cBranch : 2] ?? '').trim();
-    const org = String(row[cOrg >= 0 ? cOrg : 3] ?? '').trim();
-    const pos = String(row[cPos >= 0 ? cPos : 4] ?? '').trim();
-    const shiftRaw = String(row[cShift >= 0 ? cShift : 6] ?? '').trim();
-    const shiftCode = String(row[cShiftCode >= 0 ? cShiftCode : 7] ?? '').trim();
-    const rawCodeVal = String(row[cCode >= 0 ? cCode : 11] ?? '').trim();
-    const rawTimeOffVal = String(row[cTimeOff >= 0 ? cTimeOff : 12] ?? '').trim();
-    const checkIn = cleanSyncPunchTime(row[cIn >= 0 ? cIn : 14]);
-    const checkOut = cleanSyncPunchTime(row[cOut >= 0 ? cOut : 15]);
-    const ket = String(row[cKet >= 0 ? cKet : 16] ?? '').trim();
+    dataRowCount++;
+    const excelRow = r + 1;
+
+    const rawDateCell = readCellWithHeaderGuard(row, cDate, 5, hasHeader);
+    const nik = rawCellText(readCellWithHeaderGuard(row, cId, 0, hasHeader));
+    const name = rawCellText(readCellWithHeaderGuard(row, cName, 1, hasHeader));
+
+    if (ATTENDANCE_TARIFF_LEGEND_RX.test(nik) || ATTENDANCE_TARIFF_LEGEND_RX.test(name)) {
+      skippedLegendRows.push({
+        sheet_name: sheetName,
+        excel_row: excelRow,
+        reason: 'Baris legenda tarif dilewati',
+        raw: { nik, name, date: rawCellText(rawDateCell) }
+      });
+      continue;
+    }
+
+    if (!nik && !name) {
+      rejectedRows.push({
+        sheet_name: sheetName,
+        excel_row: excelRow,
+        employee_no: '',
+        employee_name: '',
+        raw_date: rawCellText(rawDateCell),
+        reason: 'Identitas karyawan kosong (ID Karyawan & Nama Lengkap)'
+      });
+      continue;
+    }
+
+    const workDate = parseExcelOrTextDate(rawDateCell);
+    if (!workDate || workDate < '2000-01-01' || workDate > '2100-12-31') {
+      rejectedRows.push({
+        sheet_name: sheetName,
+        excel_row: excelRow,
+        employee_no: nik,
+        employee_name: name,
+        raw_date: rawCellText(rawDateCell),
+        reason: `Tanggal tidak valid atau di luar rentang: "${rawCellText(rawDateCell)}"`
+      });
+      continue;
+    }
+
+    const rawInCell = readCellWithHeaderGuard(row, cIn, 14, hasHeader);
+    const rawOutCell = readCellWithHeaderGuard(row, cOut, 15, hasHeader);
+    const inInspect = inspectTimeValue(rawInCell);
+    const outInspect = inspectTimeValue(rawOutCell);
+    if (inInspect.kind === 'invalid' || outInspect.kind === 'invalid') {
+      const badParts = [];
+      if (inInspect.kind === 'invalid') badParts.push(`Clock In "${inInspect.raw}"`);
+      if (outInspect.kind === 'invalid') badParts.push(`Clock Out "${outInspect.raw}"`);
+      rejectedRows.push({
+        sheet_name: sheetName,
+        excel_row: excelRow,
+        employee_no: nik,
+        employee_name: name,
+        raw_date: rawCellText(rawDateCell),
+        reason: `Format jam tidak valid (${badParts.join(', ')})`
+      });
+      continue;
+    }
+
+    const branch = rawCellText(readCellWithHeaderGuard(row, cBranch, 2, hasHeader));
+    const org = rawCellText(readCellWithHeaderGuard(row, cOrg, 3, hasHeader));
+    const pos = rawCellText(readCellWithHeaderGuard(row, cPos, 4, hasHeader));
+    const shiftRaw = rawCellText(readCellWithHeaderGuard(row, cShift, 6, hasHeader));
+    const shiftCode = rawCellText(readCellWithHeaderGuard(row, cShiftCode, 7, hasHeader));
+    const shiftLabel = rawCellText(readCellWithHeaderGuard(row, cShiftLabel, 8, hasHeader));
+    const scheduleIn = rawCellText(readCellWithHeaderGuard(row, cSchedIn, 9, hasHeader));
+    const scheduleOut = rawCellText(readCellWithHeaderGuard(row, cSchedOut, 10, hasHeader));
+    const rawCodeVal = rawCellText(readCellWithHeaderGuard(row, cCode, 11, hasHeader));
+    const rawTimeOffVal = rawCellText(readCellWithHeaderGuard(row, cTimeOff, 12, hasHeader));
+    const timeOffHourly = rawCellText(readCellWithHeaderGuard(row, cTimeOffHourly, 13, hasHeader));
+    const checkIn = inInspect.value;
+    const checkOut = outInspect.value;
+    const ket = rawCellText(readCellWithHeaderGuard(row, cKet, 16, hasHeader));
+    const positionCode = rawCellText(readCellWithHeaderGuard(row, cPosCode, 17, hasHeader));
+    const area = rawCellText(readCellWithHeaderGuard(row, cArea, 18, hasHeader));
 
     const codeUpper = normKey(rawCodeVal);
     const timeOffUpper = normKey(rawTimeOffVal);
@@ -471,8 +956,10 @@ export function parseLaporanAbsensiSyncRows(aoa = []) {
       sourceStatus = 'PERLU_PEMERIKSAAN_HR';
     }
 
-    parsed.push({
+    parsedRows.push({
       source_type: 'laporan_absensi_sync',
+      sheet_name: sheetName,
+      excel_row: excelRow,
       employee_no: nik,
       employee_name: name,
       department: org,
@@ -483,10 +970,54 @@ export function parseLaporanAbsensiSyncRows(aoa = []) {
       check_out: checkOut,
       raw_code: effectiveCode,
       source_status: sourceStatus,
-      raw_payload: { branch, org, pos, shift: shiftRaw, shiftCode, rawCode: rawCodeVal, timeOff: rawTimeOffVal, ket }
+      raw_payload: {
+        branch,
+        org,
+        pos,
+        shift: shiftRaw,
+        shiftCode,
+        shiftLabel,
+        scheduleIn,
+        scheduleOut,
+        rawCode: rawCodeVal,
+        timeOff: rawTimeOffVal,
+        timeOffHourly,
+        ket,
+        positionCode,
+        area,
+        _source: {
+          sheetName,
+          excelRow,
+          rawNik: nik,
+          rawName: name,
+          rawDate: rawCellText(rawDateCell),
+          rawCheckIn: rawCellText(rawInCell),
+          rawCheckOut: rawCellText(rawOutCell),
+          rawCode: rawCodeVal,
+          rawTimeOff: rawTimeOffVal,
+          rawKet: ket,
+          rawArea: area,
+          rawPosCode: positionCode
+        }
+      }
     });
   }
-  return parsed;
+
+  return {
+    sourceType: 'laporan_absensi_sync',
+    sheetName,
+    headerRowIndex: idx,
+    physicalRowCount: rows.length,
+    dataRowCount,
+    parsedRows,
+    rejectedRows,
+    skippedLegendRows,
+    warnings
+  };
+}
+
+export function parseLaporanAbsensiSyncRows(aoa = [], options = {}) {
+  return parseLaporanAbsensiSyncWithAudit(aoa, options).parsedRows;
 }
 
 export function detectAttendanceWorkbookSource(sheets = []) {
@@ -526,7 +1057,7 @@ export function detectAttendanceWorkbookSource(sheets = []) {
     const syncHdr = matchCells([
       /^(ID KARYAWAN|NIK KARYAWAN|NIK|EMPLOYEE ID)$/,
       /^(TANGGAL|TGL|DATE)$/,
-      /^(CLOCK IN|CLOCK OUT|JAM MASUK|JAM PULANG|JAM KELUAR|KODE PRESENSI|JADWAL CLOCK IN|NAMA LENGKAP|NAMA KARYAWAN)$/
+      /^(CLOCK IN|CLOCK OUT|JAM MASUK|JAM PULANG|JAM KELUAR|KODE PRESENSI|KODE|CODE|JADWAL CLOCK IN|NAMA LENGKAP|NAMA KARYAWAN)$/
     ]);
     if (syncHdr >= 0) {
       return {
@@ -570,11 +1101,70 @@ export function detectAttendanceWorkbookSource(sheets = []) {
   return null;
 }
 
-export function parseAttendanceRowsBySource(sourceType = 'mitra_transaksi', aoa = []) {
-  if (sourceType === 'laporan_absensi_sync') return parseLaporanAbsensiSyncRows(aoa);
-  if (sourceType === 'mitra_presensi') return parseDataPresensiRows(aoa);
-  if (sourceType === 'radin_xlsx') return parseRadinAttendanceRows(aoa);
-  return parseLaporanTransaksiRows(aoa);
+export function parseAttendanceSheetWithAudit(sourceType = 'mitra_transaksi', aoa = [], options = {}) {
+  if (sourceType === 'laporan_absensi_sync') return parseLaporanAbsensiSyncWithAudit(aoa, options);
+  if (sourceType === 'mitra_presensi') return parseDataPresensiWithAudit(aoa, options);
+  if (sourceType === 'radin_xlsx') return parseRadinAttendanceWithAudit(aoa, options);
+  return parseLaporanTransaksiWithAudit(aoa, options);
+}
+
+export function parseAttendanceWorkbookWithAudit(sheets = [], { selectedSource = 'auto' } = {}) {
+  const list = Array.isArray(sheets) ? sheets : [];
+  const detected = detectAttendanceWorkbookSource(list);
+  const resolvedSource = selectedSource === 'auto'
+    ? (detected?.sourceType || '')
+    : selectedSource;
+
+  if (!resolvedSource) {
+    return {
+      sourceType: '',
+      sheetName: '',
+      headerRowIndex: -1,
+      physicalRowCount: list.reduce((sum, s) => sum + (Array.isArray(s?.aoa) ? s.aoa.length : 0), 0),
+      dataRowCount: 0,
+      parsedRows: [],
+      rejectedRows: [],
+      skippedLegendRows: [],
+      warnings: ['Format header kolom file absensi tidak dikenali.']
+    };
+  }
+
+  let bestAudit = null;
+  if (detected && detected.sourceType === resolvedSource && Array.isArray(detected.aoa)) {
+    bestAudit = parseAttendanceSheetWithAudit(resolvedSource, detected.aoa, {
+      sheetName: detected.sheetName || ''
+    });
+    if (bestAudit.parsedRows.length || bestAudit.rejectedRows.length) {
+      return bestAudit;
+    }
+  }
+
+  for (const s of list) {
+    const sName = String(s?.sheetName || s?.name || '').trim();
+    const audit = parseAttendanceSheetWithAudit(resolvedSource, Array.isArray(s?.aoa) ? s.aoa : [], {
+      sheetName: sName
+    });
+    if (audit.parsedRows.length || audit.rejectedRows.length) {
+      return audit;
+    }
+    if (!bestAudit) bestAudit = audit;
+  }
+
+  return bestAudit || {
+    sourceType: resolvedSource,
+    sheetName: detected?.sheetName || String(list[0]?.name || list[0]?.sheetName || ''),
+    headerRowIndex: -1,
+    physicalRowCount: 0,
+    dataRowCount: 0,
+    parsedRows: [],
+    rejectedRows: [],
+    skippedLegendRows: [],
+    warnings: []
+  };
+}
+
+export function parseAttendanceRowsBySource(sourceType = 'mitra_transaksi', aoa = [], options = {}) {
+  return parseAttendanceSheetWithAudit(sourceType, aoa, options).parsedRows;
 }
 
 export function sanitizePunchPair(checkInRaw = '', checkOutRaw = '') {
@@ -758,6 +1348,8 @@ export function buildAttendanceBatchResult({
   filename = 'upload.xlsx',
   sourceType = 'mitra_transaksi',
   rawPunches = [],
+  fileHash = '',
+  parseAudit = null,
   existingEvents = [],
   existingReviews = [],
   employees = [],
@@ -780,8 +1372,10 @@ export function buildAttendanceBatchResult({
   // Group raw punches by (canonical or raw employee_no + work_date + sourceType)
   const dailyMap = new Map();
   const exceptions = [];
+  const rejectedRows = Array.isArray(parseAudit?.rejectedRows) ? [...parseAudit.rejectedRows] : [];
 
-  for (const row of rawPunches) {
+  for (let idxRow = 0; idxRow < rawPunches.length; idxRow++) {
+    const row = rawPunches[idxRow];
     const rawDisplayNik = row.employee_no || row.machine_pin || '';
     const emp = resolveAttendanceEmployeeFallback(rawDisplayNik, row.employee_name || '', employees, identityAliases);
     const displayNik = emp ? emp.employee_no : rawDisplayNik;
@@ -807,20 +1401,42 @@ export function buildAttendanceBatchResult({
       }
     }
     if (!row.work_date || row.work_date < '2000-01-01') {
-      exceptions.push({
+      const rejItem = {
+        sheet_name: row.sheet_name || parseAudit?.sheetName || '',
+        excel_row: row.excel_row || (idxRow + 1),
         employee_no: displayNik,
         employee_name: row.employee_name || '',
         work_date: '',
         reason: 'Format tanggal tidak valid'
-      });
+      };
+      rejectedRows.push(rejItem);
+      exceptions.push(rejItem);
       continue;
     }
+
+    const rowPair = sanitizePunchPair(row.check_in || '', row.check_out || '');
+    const punchT = normalizeTimeString(row.punch_time || '');
+    const traceEntry = {
+      sheet: row.sheet_name || row.raw_payload?._source?.sheetName || parseAudit?.sheetName || '',
+      row: row.excel_row || row.raw_payload?._source?.excelRow || null,
+      raw_nik: rawDisplayNik,
+      raw_name: row.employee_name || '',
+      work_date: row.work_date,
+      check_in: rowPair.check_in,
+      check_out: rowPair.check_out,
+      punch_time: punchT,
+      direction: row.direction || '',
+      raw_code: resolvedRawCode,
+      source_status: resolvedSourceStatus
+    };
 
     const key = `${compactNik(displayNik)}|${row.work_date}|${sourceType}`;
     let entry = dailyMap.get(key);
     if (!entry) {
       const hasEmployeeMatch = Boolean(emp);
       const preJoin = emp?.join_date && row.work_date < emp.join_date;
+      const basePayload = row.raw_payload && typeof row.raw_payload === 'object' ? { ...row.raw_payload } : {};
+      basePayload.sourceRows = [traceEntry];
       entry = {
         id: `ev-${computeSimpleHashHex(key)}`,
         source_type: sourceType,
@@ -840,13 +1456,16 @@ export function buildAttendanceBatchResult({
         exception_reason: !hasEmployeeMatch
           ? `NIK/PIN "${displayNik}" belum terdaftar di Employee Directory`
           : (preJoin ? `Absensi sebelum Tgl Masuk (${emp.join_date})` : ''),
-        raw_payload: row.raw_payload || {}
+        raw_payload: basePayload
       };
       dailyMap.set(key, entry);
+    } else {
+      if (!Array.isArray(entry.raw_payload.sourceRows)) {
+        entry.raw_payload.sourceRows = [];
+      }
+      entry.raw_payload.sourceRows.push(traceEntry);
     }
 
-    const rowPair = sanitizePunchPair(row.check_in || '', row.check_out || '');
-    const punchT = normalizeTimeString(row.punch_time || '');
     if (rowPair.check_in) {
       entry._inPunches.push(rowPair.check_in);
       entry._allPunches.push(rowPair.check_in);
@@ -956,7 +1575,13 @@ export function buildAttendanceBatchResult({
       const incKet = normKey(ev.raw_payload?.ket || '');
       const oldOrigCode = normKey(existingEv.raw_payload?.rawCode || existingEv.raw_payload?.attCode || '');
       const incOrigCode = normKey(ev.raw_payload?.rawCode || ev.raw_payload?.attCode || '');
-      const changedPayload = Boolean((incKet && incKet !== oldKet) || (incOrigCode && incOrigCode !== oldOrigCode));
+      const oldArea = String(existingEv.raw_payload?.area || '').trim();
+      const incArea = String(ev.raw_payload?.area || '').trim();
+      const changedPayload = Boolean(
+        (incKet && incKet !== oldKet)
+        || (incOrigCode && incOrigCode !== oldOrigCode)
+        || (incArea && incArea !== oldArea)
+      );
 
       const changedPunches = mergedIn !== oldInRaw || mergedOut !== oldOutRaw;
       const changedStatus = mergedRaw !== oldRaw || mergedStatus !== oldStatus;
@@ -967,9 +1592,12 @@ export function buildAttendanceBatchResult({
         continue;
       }
 
+      const prevTrace = Array.isArray(existingEv.raw_payload?.sourceRows) ? existingEv.raw_payload.sourceRows : [];
+      const incTrace = Array.isArray(ev.raw_payload?.sourceRows) ? ev.raw_payload.sourceRows : [];
       const mergedPayload = {
         ...(existingEv.raw_payload && typeof existingEv.raw_payload === 'object' ? existingEv.raw_payload : {}),
-        ...(ev.raw_payload && typeof ev.raw_payload === 'object' ? ev.raw_payload : {})
+        ...(ev.raw_payload && typeof ev.raw_payload === 'object' ? ev.raw_payload : {}),
+        sourceRows: [...prevTrace, ...incTrace]
       };
       const mergedEv = {
         ...existingEv,
@@ -1026,11 +1654,30 @@ export function buildAttendanceBatchResult({
 
   const allTouched = [...accepted, ...updated];
   const dates = allTouched.map(a => a.work_date).filter(Boolean).sort();
+  const resolvedFileHash = fileHash || computeSimpleHashHex(`${filename}|${JSON.stringify(rawPunches)}`);
+  const reconciliation = {
+    sheetName: parseAudit?.sheetName || '',
+    headerRowIndex: Number.isInteger(parseAudit?.headerRowIndex) ? parseAudit.headerRowIndex : null,
+    physicalRowCount: Number(parseAudit?.physicalRowCount ?? rawPunches.length),
+    dataRowCount: Number(parseAudit?.dataRowCount ?? rawPunches.length),
+    parsedValidCount: rawPunches.length,
+    rejectedRowCount: rejectedRows.length,
+    rejectedRows: rejectedRows.slice(0, 50),
+    legendSkippedCount: Number(parseAudit?.skippedLegendRows?.length || 0),
+    groupedEventCount: dailyMap.size,
+    acceptedCount: accepted.length,
+    updatedCount: updated.length,
+    duplicateCount,
+    hrLockedSkippedCount: hrLockedSkipped.length,
+    exceptionCount: exceptions.length,
+    warnings: Array.isArray(parseAudit?.warnings) ? parseAudit.warnings : []
+  };
+
   const batch = {
-    id: `batch-${computeSimpleHashHex(`${filename}|${Date.now()}|${allTouched.length}`)}`,
+    id: `batch-${computeSimpleHashHex(`${filename}|${resolvedFileHash}|${Date.now()}|${allTouched.length}`)}`,
     source_type: sourceType,
     filename,
-    file_hash: computeSimpleHashHex(JSON.stringify(rawPunches.slice(0, 200)) + filename),
+    file_hash: resolvedFileHash,
     period_start: dates[0] || null,
     period_end: dates[dates.length - 1] || null,
     row_count: rawPunches.length,
@@ -1038,6 +1685,7 @@ export function buildAttendanceBatchResult({
     duplicate_count: duplicateCount,
     exception_count: exceptions.length,
     status: exceptions.length ? 'partial_exceptions' : 'completed',
+    reconciliation,
     created_at: new Date().toISOString()
   };
 
@@ -1049,7 +1697,9 @@ export function buildAttendanceBatchResult({
     duplicateCount,
     hrLockedSkipped,
     hrLockedSkippedCount: hrLockedSkipped.length,
-    exceptions
+    exceptions,
+    rejectedRows,
+    reconciliation
   };
 }
 

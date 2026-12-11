@@ -30,12 +30,14 @@ import {
   compactNik,
   normKey,
   computeSimpleHashHex,
+  computeFileSha256Hex,
   parseLaporanTransaksiRows,
   parseDataPresensiRows,
   parseRadinAttendanceRows,
   parseLaporanAbsensiSyncRows,
   detectAttendanceWorkbookSource,
   parseAttendanceRowsBySource,
+  parseAttendanceWorkbookWithAudit,
   buildAttendanceBatchResult,
   consolidateCrossSourceEvents,
   resolveAttendanceEmployeeFallback,
@@ -987,6 +989,331 @@ function getAllKnownEmployees(ctx) {
 // ============================================================================
 // 1. ATTENDANCE UPLOAD CENTER
 // ============================================================================
+function renderBatchStatusBadge(status = '') {
+  const s = String(status || '').trim().toLowerCase();
+  if (s === 'failed') return '<span class="pill danger">Gagal</span>';
+  if (s === 'processing') return '<span class="pill gold">Diproses</span>';
+  if (s === 'partial_exceptions') return '<span class="pill gold">Ada Pengecualian</span>';
+  return '<span class="pill green">Selesai</span>';
+}
+
+export function chunkPunchesByEmpDate(punches, maxChunkSize = 1200) {
+  const byKey = new Map();
+  for (const p of punches || []) {
+    const k = `${compactNik(p.employee_no || p.machine_pin || '')}|${p.work_date || ''}`;
+    if (!byKey.has(k)) byKey.set(k, []);
+    byKey.get(k).push(p);
+  }
+  const chunks = [];
+  let cur = [];
+  for (const list of byKey.values()) {
+    if (cur.length && cur.length + list.length > maxChunkSize) {
+      chunks.push(cur);
+      cur = [];
+    }
+    cur.push(...list);
+  }
+  if (cur.length || !chunks.length) chunks.push(cur);
+  return chunks;
+}
+
+export async function submitAttendanceBatch({
+  ctx,
+  state,
+  employees = [],
+  filename = 'upload.xlsx',
+  sourceType = 'laporan_absensi_sync',
+  rawPunches = [],
+  fileHash = '',
+  parseAudit = null,
+  fetchScopeFn = null,
+  onProgress = null
+}) {
+  const parsedDates = rawPunches.map(p => p.work_date).filter(Boolean).sort();
+  const minDate = parsedDates[0] || '';
+  const maxDate = parsedDates[parsedDates.length - 1] || '';
+  const resolvedFileHash = fileHash || computeSimpleHashHex(`${filename}|${JSON.stringify(rawPunches)}`);
+  const baseReconciliation = {
+    sheetName: parseAudit?.sheetName || '',
+    headerRowIndex: Number.isInteger(parseAudit?.headerRowIndex) ? parseAudit.headerRowIndex : null,
+    physicalRowCount: Number(parseAudit?.physicalRowCount ?? rawPunches.length),
+    dataRowCount: Number(parseAudit?.dataRowCount ?? rawPunches.length),
+    parsedValidCount: rawPunches.length,
+    rejectedRowCount: Number(parseAudit?.rejectedRows?.length || 0),
+    rejectedRows: Array.isArray(parseAudit?.rejectedRows) ? parseAudit.rejectedRows.slice(0, 50) : [],
+    legendSkippedCount: Number(parseAudit?.skippedLegendRows?.length || 0),
+    warnings: Array.isArray(parseAudit?.warnings) ? parseAudit.warnings : []
+  };
+
+  // Fast Backend SQL Ingestion Engine (server-side alias resolution, multi-tap folding, HR lock protection)
+  if (!ctx.isDemoMode && typeof ctx.supabase?.rpc === 'function') {
+    const batchId = `batch-${computeSimpleHashHex(`${filename}|${resolvedFileHash}|${Date.now()}|${rawPunches.length}`)}`;
+    const punchChunks = chunkPunchesByEmpDate(rawPunches, 1200);
+    let usedBackendIngest = false;
+    let batchInsertedOnServer = false;
+    let totalAccepted = 0;
+    let totalUpdated = 0;
+    let totalDuplicates = 0;
+    let totalHrLocked = 0;
+    let totalExceptions = 0;
+    let totalServerRejected = 0;
+    let totalLegendSkipped = 0;
+    let serverRejectedSamples = [];
+    let finalBatch = null;
+
+    for (let ci = 0; ci < punchChunks.length; ci++) {
+      if (punchChunks.length > 1 && typeof onProgress === 'function') {
+        onProgress(ci + 1, punchChunks.length);
+      }
+      const chunkPayload = punchChunks[ci].map(p => ({
+        sheet_name: p.sheet_name || p.raw_payload?._source?.sheetName || parseAudit?.sheetName || '',
+        excel_row: p.excel_row || p.raw_payload?._source?.excelRow || null,
+        employee_no: p.employee_no || p.machine_pin || '',
+        machine_pin: p.machine_pin || '',
+        employee_name: p.employee_name || '',
+        work_date: p.work_date || '',
+        punch_time: p.punch_time || '',
+        direction: p.direction || '',
+        check_in: p.check_in || '',
+        check_out: p.check_out || '',
+        raw_code: p.raw_code || '',
+        source_status: p.source_status || '',
+        department: p.department || '',
+        home_base: p.home_base || '',
+        position: p.position || '',
+        raw_payload: p.raw_payload && typeof p.raw_payload === 'object' ? p.raw_payload : {}
+      }));
+
+      let rpcRes = null;
+      let thrownErr = null;
+      try {
+        rpcRes = await ctx.supabase.rpc('ingest_attendance_batch_rpc', {
+          p_batch: {
+            id: batchId,
+            source_type: sourceType,
+            filename,
+            file_hash: resolvedFileHash,
+            period_start: minDate || null,
+            period_end: maxDate || null,
+            row_count: rawPunches.length,
+            append_chunk: ci > 0,
+            has_more_chunks: ci < punchChunks.length - 1,
+            ...(ci === 0 ? { reconciliation: baseReconciliation } : {})
+          },
+          p_punches: chunkPayload
+        });
+      } catch (err) {
+        thrownErr = err;
+      }
+
+      if (!thrownErr && !rpcRes?.error && rpcRes?.data?.ok) {
+        usedBackendIngest = true;
+        batchInsertedOnServer = true;
+        finalBatch = rpcRes.data.batch || finalBatch;
+        totalAccepted += Number(rpcRes.data.acceptedCount || 0);
+        totalUpdated += Number(rpcRes.data.updatedCount || 0);
+        totalDuplicates += Number(rpcRes.data.duplicateCount || 0);
+        totalHrLocked += Number(rpcRes.data.hrLockedSkippedCount || 0);
+        totalExceptions += Number(rpcRes.data.exceptionCount || 0);
+        totalServerRejected += Number(rpcRes.data.rejectedCount || 0);
+        totalLegendSkipped += Number(rpcRes.data.legendSkippedCount || 0);
+        if (Array.isArray(rpcRes.data.rejectedRows) && rpcRes.data.rejectedRows.length) {
+          serverRejectedSamples.push(...rpcRes.data.rejectedRows);
+        }
+      } else if (ci === 0 && !thrownErr && isMissingOpsRpcError(rpcRes?.error)) {
+        usedBackendIngest = false;
+        break;
+      } else {
+        const errObj = thrownErr || rpcRes?.error || { message: 'RPC error' };
+        const errText = formatAppError(errObj);
+        const failDetail = `Chunk ${ci + 1}/${punchChunks.length} gagal: ${errText}`;
+        if (batchInsertedOnServer || ci > 0) {
+          await ctx.supabase.rpc('fail_attendance_batch_rpc', {
+            p_batch_id: batchId,
+            p_error: failDetail
+          }).catch(() => {});
+        }
+        return {
+          ok: false,
+          mode: 'server',
+          batchId,
+          failedChunkIndex: ci,
+          totalChunks: punchChunks.length,
+          errorMessage: `Gagal memproses batch di server (${failDetail})`
+        };
+      }
+    }
+
+    if (usedBackendIngest) {
+      const totalRejected = baseReconciliation.rejectedRowCount + totalServerRejected;
+      return {
+        ok: true,
+        mode: 'server',
+        batch: finalBatch,
+        acceptedCount: totalAccepted,
+        updatedCount: totalUpdated,
+        duplicateCount: totalDuplicates,
+        hrLockedSkippedCount: totalHrLocked,
+        exceptionCount: totalExceptions,
+        rejectedCount: totalRejected,
+        reconciliation: {
+          ...baseReconciliation,
+          serverRejectedCount: totalServerRejected,
+          serverLegendSkippedCount: totalLegendSkipped,
+          rejectedRowCount: totalRejected,
+          rejectedRows: [...baseReconciliation.rejectedRows, ...serverRejectedSamples].slice(0, 50),
+          acceptedCount: totalAccepted,
+          updatedCount: totalUpdated,
+          duplicateCount: totalDuplicates,
+          hrLockedSkippedCount: totalHrLocked,
+          exceptionCount: totalExceptions
+        }
+      };
+    }
+  }
+
+  const scopeData = typeof fetchScopeFn === 'function'
+    ? await fetchScopeFn(minDate, maxDate)
+    : { scopeEvents: state.rawEvents || [], scopeReviews: state.staffReviews || [], identityAliases: [] };
+
+  const result = buildAttendanceBatchResult({
+    filename,
+    sourceType,
+    rawPunches,
+    fileHash: resolvedFileHash,
+    parseAudit,
+    existingEvents: scopeData.scopeEvents || [],
+    existingReviews: scopeData.scopeReviews || [],
+    employees,
+    identityAliases: scopeData.identityAliases || [],
+    settings: state.settings
+  });
+
+  if (ctx.isDemoMode) {
+    return { ok: true, mode: 'demo', result };
+  }
+
+  const touchedEvents = [...result.accepted, ...result.updated];
+  const completedKeys = result.updated
+    .filter(u => u.check_in && u.check_out)
+    .map(u => ({ employee_no: u.employee_no, work_date: u.work_date }));
+
+  let usedRpc = false;
+  if (typeof ctx.supabase.rpc === 'function') {
+    const chunkSize = 1200;
+    if (!touchedEvents.length) {
+      const rpcRes = await ctx.supabase.rpc('upsert_attendance_batch_rpc', {
+        p_batch: result.batch,
+        p_events: [],
+        p_completed_keys: []
+      });
+      if (!rpcRes?.error) {
+        usedRpc = true;
+      } else if (!isMissingOpsRpcError(rpcRes.error)) {
+        return {
+          ok: false,
+          mode: 'fallback-rpc',
+          errorMessage: `Gagal menyimpan batch absensi: ${formatAppError(rpcRes.error)}`
+        };
+      }
+    } else {
+      for (let i = 0; i < touchedEvents.length; i += chunkSize) {
+        const evChunk = touchedEvents.slice(i, i + chunkSize);
+        const rpcRes = await ctx.supabase.rpc('upsert_attendance_batch_rpc', {
+          p_batch: result.batch,
+          p_events: evChunk,
+          p_completed_keys: i === 0 ? completedKeys : []
+        });
+        if (!rpcRes?.error) {
+          usedRpc = true;
+        } else if (isMissingOpsRpcError(rpcRes.error)) {
+          usedRpc = false;
+          break;
+        } else {
+          return {
+            ok: false,
+            mode: 'fallback-rpc',
+            errorMessage: `Gagal menyimpan log absensi batch: ${formatAppError(rpcRes.error)}`
+          };
+        }
+      }
+    }
+  }
+
+  if (!usedRpc) {
+    const { reconciliation: _rec, error_message: _errMsg, ...legacyBatch } = result.batch;
+    const { error: batErr } = await ctx.supabase.from('attendance_upload_batches').insert(legacyBatch);
+    if (batErr) {
+      return {
+        ok: false,
+        mode: 'rest',
+        errorMessage: `Gagal menyimpan batch absensi: ${formatAppError(batErr)}`
+      };
+    }
+    if (result.accepted.length) {
+      for (let i = 0; i < result.accepted.length; i += 200) {
+        const chunk = result.accepted.slice(i, i + 200);
+        const evQuery = ctx.supabase.from('attendance_raw_events');
+        const { error: evErr } = typeof evQuery.upsert === 'function'
+          ? await evQuery.upsert(chunk, { onConflict: 'id' })
+          : await evQuery.insert(chunk);
+        if (evErr) {
+          return {
+            ok: false,
+            mode: 'rest',
+            errorMessage: `Batch tersimpan, namun sebagian log baru gagal disimpan: ${formatAppError(evErr)}`
+          };
+        }
+      }
+    }
+    if (result.updated.length) {
+      for (let i = 0; i < result.updated.length; i += 20) {
+        const chunk = result.updated.slice(i, i + 20);
+        const chunkRes = await Promise.all(
+          chunk.map(u =>
+            ctx.supabase.from('attendance_raw_events').update({
+              batch_id: result.batch.id,
+              employee_no: u.employee_no,
+              employee_name: u.employee_name,
+              check_in: u.check_in,
+              check_out: u.check_out,
+              raw_code: u.raw_code,
+              source_status: u.source_status,
+              fingerprint: u.fingerprint,
+              raw_payload: u.raw_payload,
+              is_exception: Boolean(u.is_exception),
+              exception_reason: u.exception_reason || null
+            }).eq('id', u.id)
+          )
+        );
+        const firstErr = chunkRes.find(r => r?.error)?.error;
+        if (firstErr) {
+          return {
+            ok: false,
+            mode: 'rest',
+            errorMessage: `Batch tersimpan, namun sebagian pembaruan lanjutan gagal disimpan: ${formatAppError(firstErr)}`
+          };
+        }
+        const completedChunk = chunk.filter(u => u.check_in && u.check_out);
+        if (completedChunk.length) {
+          await Promise.all(
+            completedChunk.map(u =>
+              ctx.supabase
+                .from('staff_attendance_reviews')
+                .delete()
+                .eq('employee_no', u.employee_no)
+                .eq('work_date', u.work_date)
+                .eq('is_confirmed', false)
+            )
+          ).catch(() => {});
+        }
+      }
+    }
+  }
+
+  return { ok: true, mode: usedRpc ? 'fallback-rpc' : 'rest', result };
+}
+
 export async function renderAttendanceUploadView(host, ctx) {
   const state = await loadOpsState(ctx, false, { domain: 'attendance' });
   const employees = getAllKnownEmployees(ctx);
@@ -1041,10 +1368,11 @@ export async function renderAttendanceUploadView(host, ctx) {
                 <th>Nama File</th>
                 <th>Sumber</th>
                 <th>Rentang Tanggal</th>
-                <th class="num">Total Baris</th>
-                <th class="num">Baru Masuk</th>
-                <th class="num">Duplikat Dilewati</th>
+                <th class="num">Baris Sumber</th>
+                <th class="num">Baru / Update</th>
+                <th class="num">Duplikat</th>
                 <th class="num">Pengecualian</th>
+                <th>Status</th>
               </tr>
             </thead>
             <tbody id="ops-att-batch-tbody"></tbody>
@@ -1080,22 +1408,29 @@ export async function renderAttendanceUploadView(host, ctx) {
   renderChunkedRows(
     host.querySelector('#ops-att-batch-tbody'),
     state.uploadBatches,
-    b => `
+    b => {
+      const rec = b?.reconciliation && typeof b.reconciliation === 'object' ? b.reconciliation : {};
+      const rejCount = Number(rec.rejectedRowCount || 0);
+      const dataCount = Number(rec.dataRowCount || b.row_count || 0);
+      const rowDisplay = rejCount > 0 ? `${dataCount} (${rejCount} ditolak)` : `${b.row_count ?? dataCount}`;
+      return `
       <tr>
         <td data-sort-value="${esc((b.created_at || '').slice(0, 19))}">${esc(formatDmyDash(b.created_at))} ${esc(String(b.created_at || '').slice(11, 16))}</td>
-        <td><b>${esc(b.filename)}</b></td>
+        <td><b>${esc(b.filename)}</b>${b.error_message ? `<div class="muted"><small>${esc(b.error_message)}</small></div>` : ''}</td>
         <td><span class="pill">${esc(b.source_type)}</span></td>
         <td data-sort-value="${esc(b.period_start || '')}">${esc(formatDmyDash(b.period_start, '-'))} s/d ${esc(formatDmyDash(b.period_end, '-'))}</td>
-        <td class="num">${b.row_count}</td>
+        <td class="num">${esc(rowDisplay)}</td>
         <td class="num"><b>${b.inserted_count}</b></td>
         <td class="num">${b.duplicate_count}</td>
         <td class="num">${b.exception_count ? `<span class="pill danger">${b.exception_count}</span>` : '<span class="pill green">0</span>'}</td>
+        <td>${renderBatchStatusBadge(b.status)}</td>
       </tr>
-    `,
+    `;
+    },
     {
       initialCount: 20,
       chunkSize: 30,
-      emptyHtml: '<tr><td colspan="8" class="empty">Belum ada batch upload.</td></tr>'
+      emptyHtml: '<tr><td colspan="9" class="empty">Belum ada batch upload.</td></tr>'
     }
   );
 
@@ -1158,19 +1493,30 @@ export async function renderAttendanceUploadView(host, ctx) {
   const fetchFullUploadScope = async (minDate, maxDate) => {
     let scopeEvents = state.rawEvents || [];
     let scopeReviews = state.staffReviews || [];
+    let identityAliases = [];
     if (ctx.isDemoMode || !ctx.supabase || !minDate || !maxDate) {
-      return { scopeEvents, scopeReviews };
+      return { scopeEvents, scopeReviews, identityAliases };
     }
     try {
+      const aliasPromise = ctx.supabase
+        .from('attendance_identity_aliases')
+        .select('raw_nik,raw_nik_compact,raw_name,target_employee_no,employee_id,is_active')
+        .eq('is_active', true);
+
       if (typeof ctx.supabase.rpc === 'function') {
-        const scopeRes = await ctx.supabase.rpc('get_attendance_events_for_dates', {
-          p_start_date: minDate,
-          p_end_date: maxDate
-        });
+        const [scopeRes, aliasRes] = await Promise.all([
+          ctx.supabase.rpc('get_attendance_events_for_dates', {
+            p_start_date: minDate,
+            p_end_date: maxDate
+          }),
+          aliasPromise.catch(() => ({ data: [] }))
+        ]);
+        if (Array.isArray(aliasRes?.data)) identityAliases = aliasRes.data;
         if (!scopeRes?.error && scopeRes?.data && Array.isArray(scopeRes.data.events)) {
           return {
             scopeEvents: scopeRes.data.events,
-            scopeReviews: Array.isArray(scopeRes.data.confirmedReviews) ? scopeRes.data.confirmedReviews : scopeReviews
+            scopeReviews: Array.isArray(scopeRes.data.confirmedReviews) ? scopeRes.data.confirmedReviews : scopeReviews,
+            identityAliases
           };
         }
       }
@@ -1188,14 +1534,16 @@ export async function renderAttendanceUploadView(host, ctx) {
         }
         return allRows;
       };
-      const [evRows, revRows] = await Promise.all([
+      const [evRows, revRows, aliasRes] = await Promise.all([
         fetchPaged('attendance_raw_events', '*'),
-        fetchPaged('staff_attendance_reviews', 'id,employee_no,work_date,is_confirmed')
+        fetchPaged('staff_attendance_reviews', 'id,employee_no,work_date,is_confirmed'),
+        aliasPromise.catch(() => ({ data: [] }))
       ]);
       if (evRows.length) scopeEvents = evRows;
       if (revRows.length) scopeReviews = revRows;
+      if (Array.isArray(aliasRes?.data)) identityAliases = aliasRes.data;
     } catch {}
-    return { scopeEvents, scopeReviews };
+    return { scopeEvents, scopeReviews, identityAliases };
   };
 
   const mergeBatchResultIntoState = result => {
@@ -1224,254 +1572,75 @@ export async function renderAttendanceUploadView(host, ctx) {
     }
   };
 
-  const chunkPunchesByEmpDate = (punches, maxChunkSize = 1200) => {
-    const byKey = new Map();
-    for (const p of punches || []) {
-      const k = `${compactNik(p.employee_no || p.machine_pin || '')}|${p.work_date || ''}`;
-      if (!byKey.has(k)) byKey.set(k, []);
-      byKey.get(k).push(p);
-    }
-    const chunks = [];
-    let cur = [];
-    for (const list of byKey.values()) {
-      if (cur.length && cur.length + list.length > maxChunkSize) {
-        chunks.push(cur);
-        cur = [];
-      }
-      cur.push(...list);
-    }
-    if (cur.length || !chunks.length) chunks.push(cur);
-    return chunks;
-  };
-
-  const handleBatchSave = async (filename, sourceType, rawPunches) => {
-    const parsedDates = rawPunches.map(p => p.work_date).filter(Boolean).sort();
-    const minDate = parsedDates[0] || '';
-    const maxDate = parsedDates[parsedDates.length - 1] || '';
-
-    // Fast Backend SQL Ingestion Engine (server-side alias resolution, multi-tap folding, HR lock protection)
-    if (!ctx.isDemoMode && typeof ctx.supabase?.rpc === 'function') {
-      const batchId = `batch-${computeSimpleHashHex(`${filename}|${Date.now()}|${rawPunches.length}`)}`;
-      const punchChunks = chunkPunchesByEmpDate(rawPunches, 1200);
-      let usedBackendIngest = false;
-      let totalAccepted = 0;
-      let totalUpdated = 0;
-      let totalDuplicates = 0;
-      let totalHrLocked = 0;
-      let totalExceptions = 0;
-
-      for (let ci = 0; ci < punchChunks.length; ci++) {
-        if (punchChunks.length > 1) {
-          setUploadButtonBusy(true, `Memproses di Server (${ci + 1}/${punchChunks.length})…`);
-        }
-        const chunkPayload = punchChunks[ci].map(p => ({
-          employee_no: p.employee_no || p.machine_pin || '',
-          machine_pin: p.machine_pin || '',
-          employee_name: p.employee_name || '',
-          work_date: p.work_date || '',
-          punch_time: p.punch_time || '',
-          direction: p.direction || '',
-          check_in: p.check_in || '',
-          check_out: p.check_out || '',
-          raw_code: p.raw_code || '',
-          source_status: p.source_status || '',
-          department: p.department || '',
-          home_base: p.home_base || '',
-          position: p.position || '',
-          raw_payload: p.raw_payload && typeof p.raw_payload === 'object' ? p.raw_payload : {}
-        }));
-
-        const rpcRes = await ctx.supabase.rpc('ingest_attendance_batch_rpc', {
-          p_batch: {
-            id: batchId,
-            source_type: sourceType,
-            filename,
-            file_hash: computeSimpleHashHex(JSON.stringify(rawPunches.slice(0, 200)) + filename),
-            period_start: minDate || null,
-            period_end: maxDate || null,
-            row_count: rawPunches.length,
-            append_chunk: ci > 0
-          },
-          p_punches: chunkPayload
-        });
-
-        if (!rpcRes?.error && rpcRes?.data?.ok) {
-          usedBackendIngest = true;
-          totalAccepted += Number(rpcRes.data.acceptedCount || 0);
-          totalUpdated += Number(rpcRes.data.updatedCount || 0);
-          totalDuplicates += Number(rpcRes.data.duplicateCount || 0);
-          totalHrLocked += Number(rpcRes.data.hrLockedSkippedCount || 0);
-          totalExceptions += Number(rpcRes.data.exceptionCount || 0);
-        } else if (ci === 0 && isMissingOpsRpcError(rpcRes?.error)) {
-          usedBackendIngest = false;
-          break;
-        } else {
-          showInlineBanner(host, `Gagal memproses batch di server: ${formatAppError(rpcRes?.error || { message: 'RPC error' })}`, 'error');
-          invalidateOpsStateCache();
-          return;
-        }
-      }
-
-      if (usedBackendIngest) {
-        invalidateOpsStateCache();
-        await loadOpsState(ctx, true, { domain: 'attendance' });
-        await renderAttendanceUploadView(host, ctx);
-        const summaryParts = [`${totalAccepted} baru masuk`];
-        if (totalUpdated) summaryParts.push(`${totalUpdated} memperbarui data lama`);
-        summaryParts.push(`${totalDuplicates} duplikat identik dilewati`);
-        if (totalHrLocked) summaryParts.push(`${totalHrLocked} dipertahankan sesuai penyesuaian HR`);
-        summaryParts.push(`${totalExceptions} pengecualian`);
-        showInlineBanner(
-          host,
-          `Batch "${filename}" selesai (Server): ${summaryParts.join(', ')}.`,
-          totalExceptions ? 'warn' : 'ok'
-        );
-        return;
-      }
-    }
-
-    const { scopeEvents, scopeReviews } = await fetchFullUploadScope(minDate, maxDate);
-
-    const result = buildAttendanceBatchResult({
+  const handleBatchSave = async (filename, sourceType, rawPunches, { fileHash = '', parseAudit = null } = {}) => {
+    const out = await submitAttendanceBatch({
+      ctx,
+      state,
+      employees,
       filename,
       sourceType,
       rawPunches,
-      existingEvents: scopeEvents,
-      existingReviews: scopeReviews,
-      employees,
-      settings: state.settings
+      fileHash,
+      parseAudit,
+      fetchScopeFn: fetchFullUploadScope,
+      onProgress: (cur, total) => setUploadButtonBusy(true, `Memproses di Server (${cur}/${total})…`)
     });
 
+    if (!out.ok) {
+      invalidateOpsStateCache();
+      if (!ctx.isDemoMode && out.mode === 'server') {
+        await loadOpsState(ctx, true, { domain: 'attendance' }).catch(() => {});
+        await renderAttendanceUploadView(host, ctx).catch(() => {});
+      }
+      showInlineBanner(host, out.errorMessage || 'Gagal menyimpan batch absensi.', 'error');
+      return;
+    }
+
+    if (out.mode === 'server') {
+      invalidateOpsStateCache();
+      await loadOpsState(ctx, true, { domain: 'attendance' });
+      await renderAttendanceUploadView(host, ctx);
+      const summaryParts = [`${out.acceptedCount} baru masuk`];
+      if (out.updatedCount) summaryParts.push(`${out.updatedCount} memperbarui data lama`);
+      summaryParts.push(`${out.duplicateCount} duplikat identik dilewati`);
+      if (out.hrLockedSkippedCount) summaryParts.push(`${out.hrLockedSkippedCount} dipertahankan sesuai penyesuaian HR`);
+      if (out.rejectedCount) summaryParts.push(`${out.rejectedCount} baris ditolak validasi`);
+      summaryParts.push(`${out.exceptionCount} pengecualian`);
+      showInlineBanner(
+        host,
+        `Batch "${filename}" selesai (${parseAudit?.dataRowCount ?? rawPunches.length} baris sumber): ${summaryParts.join(', ')}.`,
+        (out.exceptionCount || out.rejectedCount) ? 'warn' : 'ok'
+      );
+      return;
+    }
+
+    const { result } = out;
     if (ctx.isDemoMode) {
       mergeBatchResultIntoState(result);
       saveDemoOpsState(state);
     } else {
-      const touchedEvents = [...result.accepted, ...result.updated];
-      const completedKeys = result.updated
-        .filter(u => u.check_in && u.check_out)
-        .map(u => ({ employee_no: u.employee_no, work_date: u.work_date }));
-
-      let usedRpc = false;
-      if (typeof ctx.supabase.rpc === 'function') {
-        const chunkSize = 1200;
-        if (!touchedEvents.length) {
-          const rpcRes = await ctx.supabase.rpc('upsert_attendance_batch_rpc', {
-            p_batch: result.batch,
-            p_events: [],
-            p_completed_keys: []
-          });
-          if (!rpcRes?.error) {
-            usedRpc = true;
-          } else if (!isMissingOpsRpcError(rpcRes.error)) {
-            showInlineBanner(host, `Gagal menyimpan batch absensi: ${formatAppError(rpcRes.error)}`, 'error');
-            invalidateOpsStateCache();
-            return;
-          }
-        } else {
-          for (let i = 0; i < touchedEvents.length; i += chunkSize) {
-            const evChunk = touchedEvents.slice(i, i + chunkSize);
-            const rpcRes = await ctx.supabase.rpc('upsert_attendance_batch_rpc', {
-              p_batch: result.batch,
-              p_events: evChunk,
-              p_completed_keys: i === 0 ? completedKeys : []
-            });
-            if (!rpcRes?.error) {
-              usedRpc = true;
-            } else if (isMissingOpsRpcError(rpcRes.error)) {
-              usedRpc = false;
-              break;
-            } else {
-              showInlineBanner(host, `Gagal menyimpan log absensi batch: ${formatAppError(rpcRes.error)}`, 'error');
-              invalidateOpsStateCache();
-              return;
-            }
-          }
-        }
-      }
-
-      if (!usedRpc) {
-        const { error: batErr } = await ctx.supabase.from('attendance_upload_batches').insert(result.batch);
-        if (batErr) {
-          showInlineBanner(host, `Gagal menyimpan batch absensi: ${formatAppError(batErr)}`, 'error');
-          return;
-        }
-        if (result.accepted.length) {
-          for (let i = 0; i < result.accepted.length; i += 200) {
-            const chunk = result.accepted.slice(i, i + 200);
-            const evQuery = ctx.supabase.from('attendance_raw_events');
-            const { error: evErr } = typeof evQuery.upsert === 'function'
-              ? await evQuery.upsert(chunk, { onConflict: 'id' })
-              : await evQuery.insert(chunk);
-            if (evErr) {
-              showInlineBanner(host, `Batch tersimpan, namun sebagian log baru gagal disimpan: ${formatAppError(evErr)}`, 'error');
-              invalidateOpsStateCache();
-              return;
-            }
-          }
-        }
-        if (result.updated.length) {
-          for (let i = 0; i < result.updated.length; i += 20) {
-            const chunk = result.updated.slice(i, i + 20);
-            const chunkRes = await Promise.all(
-              chunk.map(u =>
-                ctx.supabase.from('attendance_raw_events').update({
-                  batch_id: result.batch.id,
-                  employee_no: u.employee_no,
-                  employee_name: u.employee_name,
-                  check_in: u.check_in,
-                  check_out: u.check_out,
-                  raw_code: u.raw_code,
-                  source_status: u.source_status,
-                  fingerprint: u.fingerprint,
-                  raw_payload: u.raw_payload,
-                  is_exception: Boolean(u.is_exception),
-                  exception_reason: u.exception_reason || null
-                }).eq('id', u.id)
-              )
-            );
-            const firstErr = chunkRes.find(r => r?.error)?.error;
-            if (firstErr) {
-              showInlineBanner(host, `Batch tersimpan, namun sebagian pembaruan lanjutan gagal disimpan: ${formatAppError(firstErr)}`, 'error');
-              invalidateOpsStateCache();
-              return;
-            }
-            const completedChunk = chunk.filter(u => u.check_in && u.check_out);
-            if (completedChunk.length) {
-              await Promise.all(
-                completedChunk.map(u =>
-                  ctx.supabase
-                    .from('staff_attendance_reviews')
-                    .delete()
-                    .eq('employee_no', u.employee_no)
-                    .eq('work_date', u.work_date)
-                    .eq('is_confirmed', false)
-                )
-              ).catch(() => {});
-            }
-          }
-        }
-      }
       mergeBatchResultIntoState(result);
       syncOpsStateCache(state, ctx);
     }
 
     await renderAttendanceUploadView(host, ctx);
+    const rejCount = result.rejectedRows?.length || 0;
     const summaryParts = [`${result.accepted.length} baru masuk`];
     if (result.continuedCount) summaryParts.push(`${result.continuedCount} memperbarui data lama`);
     summaryParts.push(`${result.duplicateCount} duplikat identik dilewati`);
     if (result.hrLockedSkippedCount) summaryParts.push(`${result.hrLockedSkippedCount} dipertahankan sesuai penyesuaian HR`);
+    if (rejCount) summaryParts.push(`${rejCount} baris ditolak validasi`);
     summaryParts.push(`${result.exceptions.length} pengecualian`);
     showInlineBanner(
       host,
-      `Batch "${filename}" selesai: ${summaryParts.join(', ')}.`,
-      result.exceptions.length ? 'warn' : 'ok'
+      `Batch "${filename}" selesai (${parseAudit?.dataRowCount ?? rawPunches.length} baris sumber): ${summaryParts.join(', ')}.`,
+      (result.exceptions.length || rejCount) ? 'warn' : 'ok'
     );
   };
 
-  const readWorkbookSheets = async file => {
+  const readWorkbookSheetsFromBuffer = async buf => {
     const XLSX = await loadXlsx();
-    const buf = await file.arrayBuffer();
-    const wb = XLSX.read(buf);
+    const wb = XLSX.read(buf, { type: 'array', cellDates: false });
     return wb.SheetNames.map(name => ({
       name,
       aoa: XLSX.utils.sheet_to_json(wb.Sheets[name], { header: 1, defval: '' })
@@ -1483,7 +1652,7 @@ export async function renderAttendanceUploadView(host, ctx) {
     const sourceSel = host.querySelector('#ops-upload-source');
     if (!file || !sourceSel) return;
     try {
-      const sheets = await readWorkbookSheets(file);
+      const sheets = await readWorkbookSheetsFromBuffer(await file.arrayBuffer());
       const detected = detectAttendanceWorkbookSource(sheets);
       if (detected?.sourceType) {
         sourceSel.value = detected.sourceType;
@@ -1505,36 +1674,27 @@ export async function renderAttendanceUploadView(host, ctx) {
         if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => setTimeout(resolve, 0));
         else setTimeout(resolve, 0);
       });
-      const sheets = await readWorkbookSheets(file);
-      const detected = detectAttendanceWorkbookSource(sheets);
-      const resolvedSource = selectedSource === 'auto'
-        ? (detected?.sourceType || '')
-        : selectedSource;
-      if (!resolvedSource) {
+      const buf = await file.arrayBuffer();
+      const [fileHash, sheets] = await Promise.all([
+        computeFileSha256Hex(buf, file.name),
+        readWorkbookSheetsFromBuffer(buf)
+      ]);
+      const audit = parseAttendanceWorkbookWithAudit(sheets, { selectedSource });
+      if (!audit.sourceType) {
         showInlineBanner(host, 'Format kolom file absensi tidak dikenali. Pastikan header kolom sesuai dengan format Laporan Absensi Sync, Transaksi, Presensi Mesin, atau Radin.', 'error');
         return;
       }
-      let parsed = [];
-      if (detected && detected.sourceType === resolvedSource && Array.isArray(detected.aoa)) {
-        parsed = parseAttendanceRowsBySource(resolvedSource, detected.aoa);
-      }
-      if (!parsed.length) {
-        for (const s of sheets) {
-          const rows = parseAttendanceRowsBySource(resolvedSource, s.aoa);
-          if (rows.length) {
-            parsed = rows;
-            break;
-          }
-        }
-      }
-      if (!parsed.length) {
-        showInlineBanner(host, 'Tidak ada baris absensi valid yang ditemukan di file ini.', 'error');
+      if (!audit.parsedRows.length) {
+        const rejNote = audit.rejectedRows.length
+          ? ` ${audit.rejectedRows.length} baris ditolak (${audit.rejectedRows.slice(0, 2).map(r => `Baris ${r.excel_row}: ${r.reason}`).join('; ')}).`
+          : '';
+        showInlineBanner(host, `Tidak ada baris absensi valid yang ditemukan di file ini.${rejNote}`, 'error');
         return;
       }
       const sourceSel = host.querySelector('#ops-upload-source');
-      if (sourceSel) sourceSel.value = resolvedSource;
-      setUploadButtonBusy(true, `Menyimpan ${parsed.length} Baris…`);
-      await handleBatchSave(file.name, resolvedSource, parsed);
+      if (sourceSel) sourceSel.value = audit.sourceType;
+      setUploadButtonBusy(true, `Menyimpan ${audit.parsedRows.length} Baris…`);
+      await handleBatchSave(file.name, audit.sourceType, audit.parsedRows, { fileHash, parseAudit: audit });
     } catch (err) {
       showInlineBanner(host, err?.message || 'Gagal membaca file absensi.', 'error');
     } finally {

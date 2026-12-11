@@ -5815,7 +5815,7 @@ function renderEmployees() {
           }
         }
 
-        await supabase.rpc('reconcile_attendance_backend_rpc').catch(() => {});
+        await Promise.resolve(supabase.rpc('reconcile_attendance_backend_rpc')).catch(() => {});
 
         const { data: syncedRows } = await supabase
           .from('employees')

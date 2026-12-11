@@ -1510,7 +1510,7 @@ export async function renderAttendanceUploadView(host, ctx) {
             p_start_date: minDate,
             p_end_date: maxDate
           }),
-          aliasPromise.catch(() => ({ data: [] }))
+          Promise.resolve(aliasPromise).catch(() => ({ data: [] }))
         ]);
         if (Array.isArray(aliasRes?.data)) identityAliases = aliasRes.data;
         if (!scopeRes?.error && scopeRes?.data && Array.isArray(scopeRes.data.events)) {
@@ -1538,7 +1538,7 @@ export async function renderAttendanceUploadView(host, ctx) {
       const [evRows, revRows, aliasRes] = await Promise.all([
         fetchPaged('attendance_raw_events', '*'),
         fetchPaged('staff_attendance_reviews', 'id,employee_no,work_date,is_confirmed'),
-        aliasPromise.catch(() => ({ data: [] }))
+        Promise.resolve(aliasPromise).catch(() => ({ data: [] }))
       ]);
       if (evRows.length) scopeEvents = evRows;
       if (revRows.length) scopeReviews = revRows;

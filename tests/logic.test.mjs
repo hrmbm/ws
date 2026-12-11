@@ -3616,6 +3616,7 @@ test('HRMS unmodified GAS /callback RPC, 100% full-replace plan, active employee
   assert.ok(adminJs.includes('isEmployeeActive(e)'));
   assert.ok(adminJs.includes('replace_employees_from_hrms_rpc'));
   assert.ok(adminJs.includes('reconcile_attendance_backend_rpc'));
+  assert.ok(!/supabase\.rpc\([^)]*\)\.catch\(/.test(adminJs), 'Must not call .catch() directly on supabase.rpc() builder');
 
   assert.ok(fs.existsSync('database/migrations/20261217_hrga_v21_active_employees_staff_rpc.sql'));
   const v21Sql = fs.readFileSync('database/migrations/20261217_hrga_v21_active_employees_staff_rpc.sql', 'utf8');

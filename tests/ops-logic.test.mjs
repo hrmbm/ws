@@ -65,7 +65,12 @@ import {
   normalizeReholzAttendanceCode,
   isReholzEmployeeRecord,
   isReholzKetOntime,
-  normalizeStaffAttendanceCode
+  normalizeStaffAttendanceCode,
+  sanitizePunchPair,
+  foldDailyPunchTimes,
+  mergePunchWindows,
+  resolveAttendanceEmployeeFallback,
+  consolidateCrossSourceEvents
 } from '../assets/js/attendance-logic.js';
 import { normalizeTime24Hm, formatTime24Typing } from '../assets/js/common.js';
 import { buildDeptPdfSheetHtml, buildSummaryPdfSheetHtml, buildStaffMealDeptPrintBlockHtml, buildStaffMealGlobalPrintSheetHtml } from '../assets/js/driver-reports.js';
@@ -3838,3 +3843,146 @@ test('Phase 22: Reholz code mapping + Ket=Ontime protection, >1000-row upload de
   assert.ok(workspaceCss.includes('@keyframes opsBtnSpin'));
   assert.ok(workspaceCss.includes('.ops-rev-time-pair .input.is-invalid-time'));
 });
+
+test('Phase 23: 5 PM multi-tap folding, check_in===check_out repair, cross-source consolidation, parser guards & identity alias rules', () => {
+  // 1. Poisoned same-timestamp repair (evening >=12:00 -> checkout only; morning <12:00 -> checkin only)
+  assert.deepEqual(sanitizePunchPair('17:03:00', '17:03:00'), { check_in: '', check_out: '17:03:00' });
+  assert.deepEqual(sanitizePunchPair('07:19:00', '07:19:00'), { check_in: '07:19:00', check_out: '' });
+
+  // 2. 5 PM multi-tap folding: tapping twice around 17:01 (IN) & 17:03 (OUT) without morning tap -> check_in='', check_out='17:03:00'
+  const eveningOnly = foldDailyPunchTimes({
+    inPunches: ['17:01:00'],
+    outPunches: ['17:03:00'],
+    allPunches: ['17:01:00', '17:03:00']
+  });
+  assert.deepEqual(eveningOnly, { check_in: '', check_out: '17:03:00' });
+
+  // Merging evening double-taps onto an existing morning check-in preserves 07:20:00 and sets 17:03:00
+  const mergedWithMorning = mergePunchWindows('07:20:00', '', '17:01:00', '17:03:00');
+  assert.deepEqual(mergedWithMorning, { check_in: '07:20:00', check_out: '17:03:00' });
+
+  // Reverse upload order (evening double-tap uploaded first, morning tap uploaded second) still yields 07:20 - 17:03
+  const mergedReverse = mergePunchWindows('17:01:00', '17:03:00', '07:20:00', '');
+  assert.deepEqual(mergedReverse, { check_in: '07:20:00', check_out: '17:03:00' });
+
+  // Batch builder folds evening multi-tap and merges cleanly onto existing morning event without overwriting morning punch
+  const stMorningEmp = {
+    id: 'e-240401',
+    employee_no: 'ST 240401',
+    full_name: 'WENDYS PRATAMA',
+    department: 'MARKETING & OPERATION',
+    home_base: 'SURABAYA',
+    company_entity: 'MITRA',
+    employment_status: 'TETAP'
+  };
+  const eveningBatch = buildAttendanceBatchResult({
+    filename: 'evening_taps.xls',
+    sourceType: 'mitra_transaksi',
+    rawPunches: [
+      { source_type: 'mitra_transaksi', employee_no: 'ST 240401', employee_name: 'WENDYS PRATAMA', work_date: '2026-12-07', punch_time: '17:01:00', direction: 'IN', raw_code: 'IN' },
+      { source_type: 'mitra_transaksi', employee_no: 'ST 240401', employee_name: 'WENDYS PRATAMA', work_date: '2026-12-07', punch_time: '17:03:00', direction: 'OUT', raw_code: 'OUT' }
+    ],
+    existingEvents: [
+      { id: 'ev-w1', employee_no: 'ST 240401', employee_name: 'WENDYS PRATAMA', work_date: '2026-12-07', source_type: 'mitra_transaksi', check_in: '07:20:00', check_out: '', raw_code: 'IN', source_status: 'M', fingerprint: 'old-w1' }
+    ],
+    existingReviews: [],
+    employees: [stMorningEmp],
+    settings: DEFAULT_OPS_SETTINGS
+  });
+  assert.equal(eveningBatch.updated.length, 1);
+  assert.equal(eveningBatch.updated[0].check_in, '07:20:00');
+  assert.equal(eveningBatch.updated[0].check_out, '17:03:00');
+
+  // 3. Cross-source consolidation: blank laporan_absensi_sync must NOT shadow complete mitra_transaksi punches
+  const empAyuk = {
+    id: 'e-260501',
+    employee_no: 'ST 260501',
+    full_name: 'AYUK NUR KOTIFAH',
+    department: 'FINANCE & ACCOUNTING',
+    home_base: 'SURABAYA',
+    company_entity: 'MITRA',
+    employment_status: 'TETAP'
+  };
+  const crossEvents = [
+    {
+      employee_no: 'ST 260501',
+      work_date: '2026-12-08',
+      source_type: 'laporan_absensi_sync',
+      check_in: '',
+      check_out: '',
+      raw_code: '-',
+      source_status: 'PERLU_PEMERIKSAAN_HR',
+      raw_payload: { rawCode: '-', ket: '' }
+    },
+    {
+      employee_no: 'ST 260501',
+      work_date: '2026-12-08',
+      source_type: 'mitra_transaksi',
+      check_in: '07:19:00',
+      check_out: '17:04:00',
+      raw_code: 'M',
+      source_status: 'M',
+      raw_payload: {}
+    }
+  ];
+  const consolidated = consolidateCrossSourceEvents(crossEvents, DEFAULT_OPS_SETTINGS.attendance.sourcePriority);
+  const ayukMerged = consolidated.get('ST260501|2026-12-08');
+  assert.equal(ayukMerged.check_in, '07:19:00');
+  assert.equal(ayukMerged.check_out, '17:04:00');
+  assert.equal(ayukMerged.source_status, 'M');
+
+  const crossPeriod = processStaffAttendancePeriod({
+    periodKey: '2027-01',
+    employees: [empAyuk],
+    rawEvents: crossEvents,
+    settings: DEFAULT_OPS_SETTINGS,
+    dateRange: { startDate: '2026-12-08', endDate: '2026-12-08' }
+  });
+  const ayukDay = crossPeriod.summaries[0].days[0];
+  assert.equal(ayukDay.code, 'H');
+  assert.equal(ayukDay.check_in, '07:19:00');
+  assert.equal(ayukDay.check_out, '17:04:00');
+  assert.equal(ayukDay.getsMealAllowance, true);
+
+  const crossMeal = processStaffMealAllowanceReport({
+    anchorDateIso: '2026-12-08',
+    employees: [empAyuk],
+    rawEvents: crossEvents,
+    settings: DEFAULT_OPS_SETTINGS
+  });
+  const ayukMealDay = crossMeal.rows[0].days.find(d => d.work_date === '2026-12-08');
+  assert.equal(ayukMealDay.eligible, true);
+  assert.equal(ayukMealDay.amount, 10000);
+
+  // 4. Parser guards: Radin legend rows & pre-2000 Excel serial dates rejected; sheet-level DMY disambiguation
+  const radinWithLegend = parseRadinAttendanceRows([
+    ['Employee ID', 'Date', 'Full Name', 'Attendance Code', 'Check In', 'Check Out', '', '', '', '', '', '', 'Time Off Code', '', '', '', '', 'Organization'],
+    ['ST 240101', '2026-12-08', 'STAFF REHOLZ', 'H', '08:00', '17:00', '', '', '', '', '', '', '', '', '', '', '', 'RADIN'],
+    ['Uang Makan Reguler / Harian', 10000, 'Tarif Harian', '', '', '', '', '', '', '', '', '', '', '', '', '', '', ''],
+    ['Pulsa per Hari', 20000, 'Legend', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '']
+  ]);
+  assert.equal(radinWithLegend.length, 1);
+  assert.equal(radinWithLegend[0].work_date, '2026-12-08');
+
+  const dmySheet = parseLaporanTransaksiRows([
+    ['No. ID', 'NIK', 'Nama', 'Waktu', 'Status', 'Status Baru', 'Pengecualian'],
+    ['1', 'ST 260501', 'AYUK', '15/12/2026 07:19', 'Masuk', 'Masuk', 'OK'],
+    ['1', 'ST 260501', 'AYUK', '08/12/2026 17:04', 'Keluar', 'Keluar', 'OK']
+  ]);
+  assert.equal(dmySheet.length, 2);
+  assert.equal(dmySheet[0].work_date, '2026-12-15');
+  assert.equal(dmySheet[1].work_date, '2026-12-08', 'Sheet-level DMY evidence (15/12/2026) must parse 08/12/2026 as Dec 8, not Aug 12');
+
+  // 5. Identity alias resolution vs S-MBM vendor security guard
+  const empBudi = { id: 'e-budi', employee_no: 'KT 120509', full_name: 'BUDI HARTOYO' };
+  const empSutiknoStaff = { id: 'e-sutikno', employee_no: 'ST 250905', full_name: 'SUTIKNO' };
+  const aliasList = [{ raw_nik: 'KT 130201', raw_nik_compact: 'KT130201', target_employee_no: 'KT 120509', employee_id: 'e-budi', is_active: true }];
+  assert.equal(resolveAttendanceEmployeeFallback('KT 130201', 'BUDI', [empBudi, empSutiknoStaff], aliasList)?.employee_no, 'KT 120509');
+  assert.equal(resolveAttendanceEmployeeFallback('SFRD2345', 'BUDI HARTOYO', [empBudi, empSutiknoStaff], [])?.employee_no, 'KT 120509');
+  assert.equal(
+    resolveAttendanceEmployeeFallback('S-MBM-010', 'SUTIKNO', [empBudi, empSutiknoStaff], []),
+    null,
+    'Vendor security badge S-MBM-010 must NEVER auto-merge into staff employee SUTIKNO'
+  );
+});
+

@@ -28,6 +28,8 @@ import {
 } from './ops-seed-data.js?v=20261124-hrga-workspace-22';
 import {
   compactNik,
+  normKey,
+  computeSimpleHashHex,
   parseLaporanTransaksiRows,
   parseDataPresensiRows,
   parseRadinAttendanceRows,
@@ -35,6 +37,8 @@ import {
   detectAttendanceWorkbookSource,
   parseAttendanceRowsBySource,
   buildAttendanceBatchResult,
+  consolidateCrossSourceEvents,
+  resolveAttendanceEmployeeFallback,
   processStaffAttendancePeriod,
   getStaffPayrollPeriodWindow,
   shiftMonthKey,
@@ -1097,14 +1101,17 @@ export async function renderAttendanceUploadView(host, ctx) {
   renderChunkedRows(
     host.querySelector('#ops-att-exc-tbody'),
     exceptions,
-    ev => `
+    ev => {
+      const suggested = resolveAttendanceEmployeeFallback(ev.employee_no, ev.employee_name, employees, []);
+      const suggestedNik = suggested?.employee_no || '';
+      return `
       <tr>
         <td data-sort-value="${esc(ev.work_date || '')}">${esc(formatDmyDash(ev.work_date))}</td>
         <td><code>${esc(ev.employee_no)}</code></td>
         <td>${esc(ev.employee_name)} <small>(${esc(ev.source_type)})</small></td>
         <td><span class="pill gold">${esc(ev.exception_reason || 'Perlu pemetaan')}</span></td>
         <td>
-          <select class="input ops-map-emp" data-ev-id="${esc(ev.id)}" aria-label="Pilih karyawan untuk ${esc(ev.employee_no)}">
+          <select class="input ops-map-emp" data-ev-id="${esc(ev.id)}" data-suggested-nik="${esc(suggestedNik)}" aria-label="Pilih karyawan untuk ${esc(ev.employee_no)}">
             ${empMapOptionsHtml}
           </select>
         </td>
@@ -1112,13 +1119,16 @@ export async function renderAttendanceUploadView(host, ctx) {
           <button type="button" class="btn btn-sm btn-primary ops-resolve-exc" data-ev-id="${esc(ev.id)}">Petakan</button>
         </td>
       </tr>
-    `,
+    `;
+    },
     {
       initialCount: 20,
       chunkSize: 25,
       emptyHtml: '<tr><td colspan="6" class="empty">Tidak ada anomali. Semua data terpetakan bersih.</td></tr>',
       onComplete: () => {
         host.querySelectorAll('.ops-map-emp').forEach(sel => {
+          const suggestedNik = sel.dataset.suggestedNik || '';
+          if (suggestedNik && !sel.value) sel.value = suggestedNik;
           enhanceSearchableSelect(sel, { placeholder: 'Cari NIK / nama karyawan…' });
         });
       }
@@ -1213,10 +1223,112 @@ export async function renderAttendanceUploadView(host, ctx) {
     }
   };
 
+  const chunkPunchesByEmpDate = (punches, maxChunkSize = 1200) => {
+    const byKey = new Map();
+    for (const p of punches || []) {
+      const k = `${compactNik(p.employee_no || p.machine_pin || '')}|${p.work_date || ''}`;
+      if (!byKey.has(k)) byKey.set(k, []);
+      byKey.get(k).push(p);
+    }
+    const chunks = [];
+    let cur = [];
+    for (const list of byKey.values()) {
+      if (cur.length && cur.length + list.length > maxChunkSize) {
+        chunks.push(cur);
+        cur = [];
+      }
+      cur.push(...list);
+    }
+    if (cur.length || !chunks.length) chunks.push(cur);
+    return chunks;
+  };
+
   const handleBatchSave = async (filename, sourceType, rawPunches) => {
     const parsedDates = rawPunches.map(p => p.work_date).filter(Boolean).sort();
     const minDate = parsedDates[0] || '';
     const maxDate = parsedDates[parsedDates.length - 1] || '';
+
+    // Fast Backend SQL Ingestion Engine (server-side alias resolution, multi-tap folding, HR lock protection)
+    if (!ctx.isDemoMode && typeof ctx.supabase?.rpc === 'function') {
+      const batchId = `batch-${computeSimpleHashHex(`${filename}|${Date.now()}|${rawPunches.length}`)}`;
+      const punchChunks = chunkPunchesByEmpDate(rawPunches, 1200);
+      let usedBackendIngest = false;
+      let totalAccepted = 0;
+      let totalUpdated = 0;
+      let totalDuplicates = 0;
+      let totalHrLocked = 0;
+      let totalExceptions = 0;
+
+      for (let ci = 0; ci < punchChunks.length; ci++) {
+        if (punchChunks.length > 1) {
+          setUploadButtonBusy(true, `Memproses di Server (${ci + 1}/${punchChunks.length})…`);
+        }
+        const chunkPayload = punchChunks[ci].map(p => ({
+          employee_no: p.employee_no || p.machine_pin || '',
+          machine_pin: p.machine_pin || '',
+          employee_name: p.employee_name || '',
+          work_date: p.work_date || '',
+          punch_time: p.punch_time || '',
+          direction: p.direction || '',
+          check_in: p.check_in || '',
+          check_out: p.check_out || '',
+          raw_code: p.raw_code || '',
+          source_status: p.source_status || '',
+          department: p.department || '',
+          home_base: p.home_base || '',
+          position: p.position || '',
+          raw_payload: p.raw_payload && typeof p.raw_payload === 'object' ? p.raw_payload : {}
+        }));
+
+        const rpcRes = await ctx.supabase.rpc('ingest_attendance_batch_rpc', {
+          p_batch: {
+            id: batchId,
+            source_type: sourceType,
+            filename,
+            file_hash: computeSimpleHashHex(JSON.stringify(rawPunches.slice(0, 200)) + filename),
+            period_start: minDate || null,
+            period_end: maxDate || null,
+            row_count: rawPunches.length,
+            append_chunk: ci > 0
+          },
+          p_punches: chunkPayload
+        });
+
+        if (!rpcRes?.error && rpcRes?.data?.ok) {
+          usedBackendIngest = true;
+          totalAccepted += Number(rpcRes.data.acceptedCount || 0);
+          totalUpdated += Number(rpcRes.data.updatedCount || 0);
+          totalDuplicates += Number(rpcRes.data.duplicateCount || 0);
+          totalHrLocked += Number(rpcRes.data.hrLockedSkippedCount || 0);
+          totalExceptions += Number(rpcRes.data.exceptionCount || 0);
+        } else if (ci === 0 && isMissingOpsRpcError(rpcRes?.error)) {
+          usedBackendIngest = false;
+          break;
+        } else {
+          showInlineBanner(host, `Gagal memproses batch di server: ${formatAppError(rpcRes?.error || { message: 'RPC error' })}`, 'error');
+          invalidateOpsStateCache();
+          return;
+        }
+      }
+
+      if (usedBackendIngest) {
+        invalidateOpsStateCache();
+        await loadOpsState(ctx, true, { domain: 'attendance' });
+        await renderAttendanceUploadView(host, ctx);
+        const summaryParts = [`${totalAccepted} baru masuk`];
+        if (totalUpdated) summaryParts.push(`${totalUpdated} memperbarui data lama`);
+        summaryParts.push(`${totalDuplicates} duplikat identik dilewati`);
+        if (totalHrLocked) summaryParts.push(`${totalHrLocked} dipertahankan sesuai penyesuaian HR`);
+        summaryParts.push(`${totalExceptions} pengecualian`);
+        showInlineBanner(
+          host,
+          `Batch "${filename}" selesai (Server): ${summaryParts.join(', ')}.`,
+          totalExceptions ? 'warn' : 'ok'
+        );
+        return;
+      }
+    }
+
     const { scopeEvents, scopeReviews } = await fetchFullUploadScope(minDate, maxDate);
 
     const result = buildAttendanceBatchResult({
@@ -1443,7 +1555,7 @@ export async function renderAttendanceUploadView(host, ctx) {
 
   host.querySelector('#ops-att-exc-tbody')?.addEventListener('click', async event => {
     const btn = event.target.closest('.ops-resolve-exc');
-    if (!btn) return;
+    if (!btn || btn.disabled) return;
     const id = btn.dataset.evId;
     const sel = host.querySelector(`.ops-map-emp[data-ev-id="${id}"]`);
     const targetNik = sel?.value || '';
@@ -1453,22 +1565,66 @@ export async function renderAttendanceUploadView(host, ctx) {
     }
     const emp = employees.find(e => e.employee_no === targetNik);
     const applyResolved = () => {
-      const idx = state.rawEvents.findIndex(e => e.id === id);
-      if (idx >= 0) {
-        state.rawEvents[idx] = {
-          ...state.rawEvents[idx],
+      const targetEv = state.rawEvents.find(e => e.id === id);
+      const rawNikCompact = compactNik(targetEv?.employee_no || '');
+      const rawNameNorm = normKey(targetEv?.employee_name || '');
+      state.rawEvents = (state.rawEvents || []).map(ev => {
+        const sameExc = ev.id === id || (
+          ev.is_exception &&
+          rawNikCompact &&
+          compactNik(ev.employee_no) === rawNikCompact &&
+          (!rawNameNorm || normKey(ev.employee_name) === rawNameNorm)
+        );
+        if (!sameExc) return ev;
+        return {
+          ...ev,
+          employee_id: emp?.id || ev.employee_id || null,
           employee_no: targetNik,
           employee_name: emp?.full_name || targetNik,
           is_exception: false,
           exception_reason: ''
         };
-      }
+      });
     };
     if (ctx.isDemoMode) {
       applyResolved();
       saveDemoOpsState(state);
-    } else {
+      await renderAttendanceUploadView(host, ctx);
+      showInlineBanner(host, `Pengecualian berhasil dipetakan ke ${targetNik}.`, 'ok');
+      return;
+    }
+
+    btn.disabled = true;
+    const origBtnText = btn.textContent;
+    btn.textContent = 'Memetakan…';
+
+    try {
+      if (typeof ctx.supabase?.rpc === 'function') {
+        const rpcRes = await ctx.supabase.rpc('map_attendance_identity_rpc', {
+          p_event_id: id,
+          p_target_employee_no: targetNik,
+          p_save_alias: true
+        });
+        if (!rpcRes?.error && rpcRes?.data?.ok) {
+          const totalMapped = Number(rpcRes.data.resolved_count || 0) + Number(rpcRes.data.merged_count || 0);
+          invalidateOpsStateCache();
+          await loadOpsState(ctx, true, { domain: 'attendance' });
+          await renderAttendanceUploadView(host, ctx);
+          showInlineBanner(
+            host,
+            `Berhasil memetakan ${totalMapped || 1} baris pengecualian ke ${targetNik} (tersimpan sebagai alias permanen).`,
+            'ok'
+          );
+          return;
+        }
+        if (rpcRes?.error && !isMissingOpsRpcError(rpcRes.error)) {
+          showInlineBanner(host, `Gagal memetakan pengecualian: ${formatAppError(rpcRes.error)}`, 'error');
+          return;
+        }
+      }
+
       const { error } = await ctx.supabase.from('attendance_raw_events').update({
+        employee_id: emp?.id || null,
         employee_no: targetNik,
         employee_name: emp?.full_name || targetNik,
         is_exception: false,
@@ -1480,9 +1636,14 @@ export async function renderAttendanceUploadView(host, ctx) {
       }
       applyResolved();
       syncOpsStateCache(state, ctx);
+      await renderAttendanceUploadView(host, ctx);
+      showInlineBanner(host, `Pengecualian berhasil dipetakan ke ${targetNik}.`, 'ok');
+    } finally {
+      if (btn.isConnected) {
+        btn.disabled = false;
+        btn.textContent = origBtnText;
+      }
     }
-    await renderAttendanceUploadView(host, ctx);
-    showInlineBanner(host, `Pengecualian berhasil dipetakan ke ${targetNik}.`, 'ok');
   });
 }
 
@@ -2005,17 +2166,15 @@ export async function renderStaffManagementView(host, ctx) {
       .filter(m => m && m.employee_no && m.work_date)
       .map(m => [`${compactNik(m.employee_no)}|${m.work_date}`, m])
   );
-  const rawEventByKey = new Map(
-    (state.rawEvents || [])
-      .filter(ev => ev && ev.employee_no && ev.work_date)
-      .map(ev => [`${compactNik(ev.employee_no)}|${ev.work_date}`, ev])
-  );
+  const rawEventByKey = consolidateCrossSourceEvents(state.rawEvents || [], attCfg.sourcePriority);
 
   let employees = [];
   let empByNik = new Map();
   let computed = { window: null, summaries: [] };
   let summaryByNik = new Map();
   let dayLookup = {};
+  const staffCompRpcCache = new Map();
+  let staffComputeSeq = 0;
 
   const isDateInRange = d => Boolean(d?.work_date && d.work_date >= dateFrom && d.work_date <= dateTo);
   const isStaffDayAttention = d => Boolean(
@@ -2027,7 +2186,8 @@ export async function renderStaffManagementView(host, ctx) {
     )
   );
 
-  const recomputeStaffRangeData = () => {
+  const recomputeStaffRangeData = async () => {
+    const seq = ++staffComputeSeq;
     dateFrom = host.dataset.staffDateFrom || todayIso;
     dateTo = host.dataset.staffDateTo || dateFrom;
     if (dateTo < dateFrom) {
@@ -2040,50 +2200,75 @@ export async function renderStaffManagementView(host, ctx) {
     employees = getStaffEmployeesList(ctx, state.settings, entityFilter, false);
     empByNik = new Map(employees.map(e => [compactNik(e.employee_no), e]));
 
-    const startPk = getStaffPayrollPeriodKeyForDate(dateFrom, state.settings);
-    const endPk = getStaffPayrollPeriodKeyForDate(dateTo, state.settings);
-    const periodKeysToCompute = [periodKey];
-    if (!periodKeysToCompute.includes(startPk)) periodKeysToCompute.push(startPk);
-    let cursorPk = startPk;
-    for (let guard = 0; guard < 6 && cursorPk <= endPk; guard++) {
-      if (!periodKeysToCompute.includes(cursorPk)) periodKeysToCompute.push(cursorPk);
-      cursorPk = shiftMonthKey(cursorPk, 1);
-    }
-
-    const periodOutputs = periodKeysToCompute.map(pk =>
-      processStaffAttendancePeriod({
-        periodKey: pk,
-        employees,
-        rawEvents: state.rawEvents,
-        calendarDays: state.calendarDays,
-        holidaySchedules: state.conditionalHolidays,
-        leaveBalances: state.cutiBalances,
-        existingReviews: state.staffReviews,
-        mealOverrides: state.staffMealOverrides || [],
-        settings: state.settings,
-        dateRange: { startDate: dateFrom, endDate: dateTo }
-      })
-    );
-    const baseComputed = periodOutputs[0];
-    const mergedDaysByNik = new Map();
-    for (const out of periodOutputs) {
-      for (const s of out.summaries) {
-        const nk = compactNik(s.employee_no);
-        if (!mergedDaysByNik.has(nk)) mergedDaysByNik.set(nk, new Map());
-        const dMap = mergedDaysByNik.get(nk);
-        for (const d of s.days) dMap.set(d.work_date, d);
+    let nextComputed = null;
+    const rpcCacheKey = `${dateFrom}|${dateTo}|${entityFilter}`;
+    if (!ctx.isDemoMode && typeof ctx.supabase?.rpc === 'function') {
+      if (staffCompRpcCache.has(rpcCacheKey)) {
+        nextComputed = staffCompRpcCache.get(rpcCacheKey);
+      } else {
+        try {
+          const rpcRes = await ctx.supabase.rpc('get_staff_attendance_computed_rpc', {
+            p_start_date: dateFrom,
+            p_end_date: dateTo,
+            p_entity: entityFilter
+          });
+          if (!rpcRes?.error && rpcRes?.data && Array.isArray(rpcRes.data.summaries)) {
+            nextComputed = rpcRes.data;
+            staffCompRpcCache.set(rpcCacheKey, nextComputed);
+          }
+        } catch {}
       }
     }
-    computed = {
-      window: baseComputed.window,
-      summaries: baseComputed.summaries.map(s => {
-        const nk = compactNik(s.employee_no);
-        const mergedDays = [...(mergedDaysByNik.get(nk)?.values() || s.days)].sort((a, b) =>
-          String(a.work_date).localeCompare(String(b.work_date))
-        );
-        return { ...s, days: mergedDays };
-      })
-    };
+    if (seq !== staffComputeSeq) return;
+
+    if (!nextComputed) {
+      const startPk = getStaffPayrollPeriodKeyForDate(dateFrom, state.settings);
+      const endPk = getStaffPayrollPeriodKeyForDate(dateTo, state.settings);
+      const periodKeysToCompute = [periodKey];
+      if (!periodKeysToCompute.includes(startPk)) periodKeysToCompute.push(startPk);
+      let cursorPk = startPk;
+      for (let guard = 0; guard < 6 && cursorPk <= endPk; guard++) {
+        if (!periodKeysToCompute.includes(cursorPk)) periodKeysToCompute.push(cursorPk);
+        cursorPk = shiftMonthKey(cursorPk, 1);
+      }
+
+      const periodOutputs = periodKeysToCompute.map(pk =>
+        processStaffAttendancePeriod({
+          periodKey: pk,
+          employees,
+          rawEvents: state.rawEvents,
+          calendarDays: state.calendarDays,
+          holidaySchedules: state.conditionalHolidays,
+          leaveBalances: state.cutiBalances,
+          existingReviews: state.staffReviews,
+          mealOverrides: state.staffMealOverrides || [],
+          settings: state.settings,
+          dateRange: { startDate: dateFrom, endDate: dateTo }
+        })
+      );
+      const baseComputed = periodOutputs[0];
+      const mergedDaysByNik = new Map();
+      for (const out of periodOutputs) {
+        for (const s of out.summaries) {
+          const nk = compactNik(s.employee_no);
+          if (!mergedDaysByNik.has(nk)) mergedDaysByNik.set(nk, new Map());
+          const dMap = mergedDaysByNik.get(nk);
+          for (const d of s.days) dMap.set(d.work_date, d);
+        }
+      }
+      nextComputed = {
+        window: baseComputed.window,
+        summaries: baseComputed.summaries.map(s => {
+          const nk = compactNik(s.employee_no);
+          const mergedDays = [...(mergedDaysByNik.get(nk)?.values() || s.days)].sort((a, b) =>
+            String(a.work_date).localeCompare(String(b.work_date))
+          );
+          return { ...s, days: mergedDays };
+        })
+      };
+    }
+
+    computed = nextComputed;
     summaryByNik = new Map(computed.summaries.map(s => [compactNik(s.employee_no), s]));
     dayLookup = {};
     for (const sum of computed.summaries) {
@@ -2104,7 +2289,7 @@ export async function renderStaffManagementView(host, ctx) {
     }
   };
 
-  recomputeStaffRangeData();
+  await recomputeStaffRangeData();
 
   const codeSelectOptsCache = new Map();
   const codeSelectOptionsHtml = selectedCode => {
@@ -2377,7 +2562,7 @@ export async function renderStaffManagementView(host, ctx) {
 
   paintStaffRowsOnly();
 
-  const applyDateRangeInPlace = (nextFrom, nextTo) => {
+  const applyDateRangeInPlace = async (nextFrom, nextTo) => {
     const cleanFrom = nextFrom || todayIso;
     const cleanTo = !nextTo || nextTo < cleanFrom ? cleanFrom : nextTo;
     host.dataset.staffDateFrom = cleanFrom;
@@ -2387,7 +2572,7 @@ export async function renderStaffManagementView(host, ctx) {
     const toInp = host.querySelector('#ops-staff-date-to');
     if (fromInp && fromInp.value !== cleanFrom) fromInp.value = cleanFrom;
     if (toInp && toInp.value !== cleanTo) toInp.value = cleanTo;
-    recomputeStaffRangeData();
+    await recomputeStaffRangeData();
     paintStaffRowsOnly();
   };
 
@@ -2411,10 +2596,10 @@ export async function renderStaffManagementView(host, ctx) {
   host.querySelector('#ops-staff-date-from')?.addEventListener('change', handleDateRangeInput);
   host.querySelector('#ops-staff-date-to')?.addEventListener('change', handleDateRangeInput);
 
-  host.querySelector('#ops-staff-entity')?.addEventListener('change', e => {
+  host.querySelector('#ops-staff-entity')?.addEventListener('change', async e => {
     host.dataset.staffEntity = e.target.value || 'ALL';
     host.dataset.staffPage = '1';
-    recomputeStaffRangeData();
+    await recomputeStaffRangeData();
     paintStaffRowsOnly();
   });
 
@@ -2613,6 +2798,7 @@ export async function renderStaffManagementView(host, ctx) {
     } else {
       mealOvMap.delete(`${nk}|${workDate}`);
     }
+    staffCompRpcCache.clear();
   };
 
   staffTbody?.addEventListener('click', async e => {
@@ -2915,8 +3101,12 @@ export async function renderStaffReportsView(host, ctx) {
   let currentReportCtx = null;
   const absReportMemo = new Map();
   const mealReportMemo = new Map();
+  const absReportRpcCache = new Map();
+  const mealReportRpcCache = new Map();
+  let reportPaintSeq = 0;
 
-  const paintStaffReportResults = () => {
+  const paintStaffReportResults = async () => {
+    const paintSeq = ++reportPaintSeq;
     const activeCard = host.dataset.staffRepCard || 'absensi';
     const todayIso = getLocalTodayIso();
     const periodKey = host.dataset.staffRepPeriod || getStaffPayrollPeriodKeyForDate(todayIso, state.settings);
@@ -2940,10 +3130,55 @@ export async function renderStaffReportsView(host, ctx) {
       ? ['H', ...attCfg.staffReportTotalColumns]
       : [...attCfg.staffReportTotalColumns];
 
-    const getComputedAbsensi = () => {
+    const absWin = getStaffPayrollPeriodWindow(periodKey, state.settings);
+    const mealWin = getWeeklyMealPeriodWindow(mealAnchor, state.settings);
+
+    const loadBackendAbsensi = async () => {
       const memoKey = `${periodKey}|${entityFilter}|${query}`;
       if (absReportMemo.has(memoKey)) return absReportMemo.get(memoKey);
-      const computed = processStaffAttendancePeriod({
+
+      let fullComputed = null;
+      const rpcKey = `${absWin.startDate}|${absWin.endDate}|${entityFilter}`;
+      if (!ctx.isDemoMode && typeof ctx.supabase?.rpc === 'function') {
+        if (absReportRpcCache.has(rpcKey)) {
+          fullComputed = absReportRpcCache.get(rpcKey);
+        } else {
+          try {
+            const rpcRes = await ctx.supabase.rpc('get_staff_attendance_computed_rpc', {
+              p_start_date: absWin.startDate,
+              p_end_date: absWin.endDate,
+              p_entity: entityFilter
+            });
+            if (!rpcRes?.error && rpcRes?.data && Array.isArray(rpcRes.data.summaries)) {
+              fullComputed = {
+                window: { ...absWin, ...(rpcRes.data.window || {}) },
+                summaries: rpcRes.data.summaries
+              };
+              absReportRpcCache.set(rpcKey, fullComputed);
+            }
+          } catch {}
+        }
+      }
+
+      if (fullComputed) {
+        const filteredSummaries = query
+          ? fullComputed.summaries.filter(r =>
+              String(r.employee_name || '').toLowerCase().includes(query) ||
+              String(r.employee_no || '').toLowerCase().includes(query) ||
+              String(r.department || '').toLowerCase().includes(query)
+            )
+          : fullComputed.summaries;
+        const computedVal = { window: fullComputed.window, summaries: filteredSummaries };
+        const absTotalsVal = {};
+        totalCols.forEach(c => {
+          absTotalsVal[c] = filteredSummaries.reduce((s, r) => s + Number(r.counts?.[c] || 0), 0);
+        });
+        const val = { computed: computedVal, absTotals: absTotalsVal };
+        absReportMemo.set(memoKey, val);
+        return val;
+      }
+
+      const computedFallback = processStaffAttendancePeriod({
         periodKey,
         employees: getFilteredEmployees({ forMeal: false }),
         rawEvents: state.rawEvents,
@@ -2954,19 +3189,69 @@ export async function renderStaffReportsView(host, ctx) {
         mealOverrides: state.staffMealOverrides || [],
         settings: state.settings
       });
-      const absTotals = {};
+      const absTotalsFallback = {};
       totalCols.forEach(c => {
-        absTotals[c] = computed.summaries.reduce((s, r) => s + Number(r.counts?.[c] || 0), 0);
+        absTotalsFallback[c] = computedFallback.summaries.reduce((s, r) => s + Number(r.counts?.[c] || 0), 0);
       });
-      const val = { computed, absTotals };
+      const val = { computed: computedFallback, absTotals: absTotalsFallback };
       absReportMemo.set(memoKey, val);
       return val;
     };
 
-    const getComputedMeal = () => {
+    const loadBackendMeal = async () => {
       const memoKey = `${mealAnchor}|${entityFilter}|${query}`;
       if (mealReportMemo.has(memoKey)) return mealReportMemo.get(memoKey);
-      const mealRep = processStaffMealAllowanceReport({
+
+      let fullMeal = null;
+      const rpcKey = `${mealAnchor}|${entityFilter}`;
+      if (!ctx.isDemoMode && typeof ctx.supabase?.rpc === 'function') {
+        if (mealReportRpcCache.has(rpcKey)) {
+          fullMeal = mealReportRpcCache.get(rpcKey);
+        } else {
+          try {
+            const rpcRes = await ctx.supabase.rpc('get_staff_meal_report_rpc', {
+              p_anchor_date: mealAnchor,
+              p_entity: entityFilter
+            });
+            if (!rpcRes?.error && rpcRes?.data && Array.isArray(rpcRes.data.rows)) {
+              fullMeal = {
+                ...rpcRes.data,
+                window: { ...mealWin, ...(rpcRes.data.window || {}) }
+              };
+              mealReportRpcCache.set(rpcKey, fullMeal);
+            }
+          } catch {}
+        }
+      }
+
+      if (fullMeal) {
+        let effMeal = fullMeal;
+        if (query) {
+          const rows = fullMeal.rows.filter(r =>
+            String(r.employee_name || '').toLowerCase().includes(query) ||
+            String(r.employee_no || '').toLowerCase().includes(query) ||
+            String(r.department || '').toLowerCase().includes(query)
+          );
+          const grandTotalEligibleDays = rows.reduce((s, r) => s + Number(r.totalEligibleDays || 0), 0);
+          const grandTotalAmount = rows.reduce((s, r) => s + Number(r.totalAmount || 0), 0);
+          const grandTotalEkstraMealAmount = rows.reduce((s, r) => s + Number(r.totalEkstraMealAmount || 0), 0);
+          const grandTotalCombinedAmount = rows.reduce((s, r) => s + Number(r.totalCombinedAmount ?? r.totalAmount ?? 0), 0);
+          effMeal = {
+            ...fullMeal,
+            rows,
+            grandTotalEligibleDays,
+            grandTotalAmount,
+            grandTotalEkstraMealAmount,
+            grandTotalCombinedAmount
+          };
+        }
+        const groupedMealVal = groupMealReportByDepartment(effMeal);
+        const val = { mealRep: effMeal, groupedMeal: groupedMealVal };
+        mealReportMemo.set(memoKey, val);
+        return val;
+      }
+
+      const mealRepFallback = processStaffMealAllowanceReport({
         anchorDateIso: mealAnchor,
         employees: getFilteredEmployees({ forMeal: true }),
         rawEvents: state.rawEvents,
@@ -2976,17 +3261,18 @@ export async function renderStaffReportsView(host, ctx) {
         mealOverrides: state.staffMealOverrides || [],
         settings: state.settings
       });
-      const groupedMeal = groupMealReportByDepartment(mealRep);
-      const val = { mealRep, groupedMeal };
+      const groupedMealFallback = groupMealReportByDepartment(mealRepFallback);
+      const val = { mealRep: mealRepFallback, groupedMeal: groupedMealFallback };
       mealReportMemo.set(memoKey, val);
       return val;
     };
 
-    const absWin = getStaffPayrollPeriodWindow(periodKey, state.settings);
-    const mealWin = getWeeklyMealPeriodWindow(mealAnchor, state.settings);
+    const absCtx = activeCard === 'absensi' ? await loadBackendAbsensi() : null;
+    const mealCtx = activeCard === 'uang_makan' ? await loadBackendMeal() : null;
+    if (paintSeq !== reportPaintSeq) return;
 
-    const absCtx = activeCard === 'absensi' ? getComputedAbsensi() : null;
-    const mealCtx = activeCard === 'uang_makan' ? getComputedMeal() : null;
+    const getComputedAbsensi = () => absCtx || absReportMemo.get(`${periodKey}|${entityFilter}|${query}`);
+    const getComputedMeal = () => mealCtx || mealReportMemo.get(`${mealAnchor}|${entityFilter}|${query}`);
     const computed = absCtx?.computed || null;
     const absTotals = absCtx?.absTotals || {};
     const mealRep = mealCtx?.mealRep || null;
@@ -3316,7 +3602,7 @@ export async function renderStaffReportsView(host, ctx) {
     }
   };
 
-  paintStaffReportResults();
+  await paintStaffReportResults();
 
   host.querySelectorAll('[data-staff-card]').forEach(btn => {
     btn.addEventListener('click', () => {

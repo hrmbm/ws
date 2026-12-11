@@ -700,3 +700,57 @@
 ### Segment 2: Automated Verification & Build Health
 - [x] **Sub-Segment 2.1 (`tests/ops-logic.test.mjs`, `tests/perf-arch.test.mjs`, syntax, build, lint & HTTP verification)**:
   - Added `Phase 22` tests across `tests/ops-logic.test.mjs` and `tests/perf-arch.test.mjs`; all `60/60` tests passed cleanly (`node --test tests/ops-logic.test.mjs tests/perf-arch.test.mjs`), along with `node --check` on every module in `assets/js/*.js`, `compile_applet`, `lint_applet`, and live local HTTP 200 checks.
+
+---
+
+## Phase 23 — Backend-First Attendance Compute, Canonical NIK/PIN Alias Mapping, Multi-Tap 5 PM Protection & Cross-Source Punch Unification
+
+### Sub-Segment 0.1: Live Database & Pipeline Audit Findings
+- [x] **Req #1 (Backend Does Not Handle Heavy Attendance Ingestion & Computation)**:
+  - Audited `ops-views.js`, `attendance-logic.js`, and Supabase SQL (`v14`–`v17`): upload parsing, identity matching, punch folding, deduplication, and Staff Attendance/Meal evaluation ran almost entirely in browser JS instead of PostgreSQL. Meanwhile `get_staff_attendance_summary_rpc` (`v15`) was never wired to replace full client attendance/meal loops.
+- [x] **Req #2 (NIK / Machine PIN Mismatches & Employees With Complete Punches Read as Absent)**:
+  - Audited live `attendance_raw_events` (`1,484` rows) against `public.employees` (`178` rows):
+    1. **Zero canonical `employee_id` linkage & missing persistent alias table**: `1,484 / 1,484` rows had `employee_id = NULL`. Distinct real staff mismatches sat unlinked as `is_exception = true` (`KT 130201` -> `KT 120509` `BUDI HARTOYO`, `SFRD2345` -> `ST 260903` `SAMSUL HARIYADI`), and mapping an exception in UI (`ops-resolve-exc`) only updated 1 row without storing a reusable alias rule for subsequent uploads.
+    2. **Cross-source shadow bug (`laporan_absensi_sync` blank row hiding `mitra_transaksi` punches)**: Both `processStaffAttendancePeriod` (`attendance-logic.js:1027`) and `get_workspace_dashboard_bundle` (`v16:313`) picked strictly the lowest `sourcePriority` row (`laporan_absensi_sync`) per `(employee, date)` even when that sync row had empty `check_in = ''`, `check_out = ''`, `source_status = 'PERLU_PEMERIKSAAN_HR'`, completely hiding complete `07:19 - 17:04` machine punches present in `mitra_transaksi` (e.g. `ST 260501` Dec 8–9).
+    3. **Garbage historical rows**: `excelSerialToIsoDate` accepted serials `1000..36525`, causing Radin XLSX tariff legend lines (`Uang Makan Reguler / Harian`, `Pulsa per Hari`, `Transport per Hari`, `Tarif Piket per Jam`, Rp amounts `10000`–`20000`) to enter DB with `1910–1954` work dates.
+- [x] **Req #3 (Multiple Evening / 5 PM Taps Overwriting Morning Clock-In & Setting `check_in = check_out`)**:
+  - Audited `35` live rows in `attendance_raw_events` with `check_in = check_out` (`>= 12:00:00`, e.g., `ST 240401` `17:03 / 17:03`, `ST 150201` `17:02 / 17:02`, `ST 210608` `18:13 / 18:13`, `ST 121110` `17:11 / 17:11`):
+    1. Clustered afternoon/evening taps (`>= 12:00:00`, span `< 60 min`, e.g. `17:01` and `17:03`) or poisoned DB rows (`oldIn = oldOut >= 12:00`) were treated as a full `incIn && incOut` pair in `buildAttendanceBatchResult:740`, overwriting valid morning `07:xx` clock-ins or locking `check_in = '17:03:00'`.
+    2. `mitra_transaksi` `M/D/YYYY` vs `DD/MM/YYYY` sheet-level date order was resolved row-by-row instead of inspecting column consistency across the sheet.
+
+### Sub-Segment 0.2: Implementation Plan
+1. **Backend Tables, Canonical Identity Resolver & Data Repair (`database/migrations/20261214_hrga_v18_backend_attendance_engine.sql` + Live Supabase)**:
+   - Create `public.attendance_identity_aliases` (persistent NIK / Machine PIN / exact-name alias mapping table with RLS).
+   - Build `public.resolve_attendance_employee(raw_nik, raw_name, source_type)` (Tier 1: compact/alnum NIK -> Tier 2: saved aliases -> Tier 3: unambiguous normalized full-name auto-alias matching `>= 2` tokens without security/shift collision).
+   - Build `public.ingest_attendance_batch_rpc(p_batch, p_punches)` (`SECURITY DEFINER`, `is_portal_admin()`): receives parsed punch rows directly, resolves canonical `employee_id` & `employee_no`, folds raw punches safely (protecting morning `check_in` from 5 PM double-taps, treating clustered `< 60m` `>= 12:00` taps as `check_out` only), guards `staff_attendance_reviews.is_confirmed = true`, repairs poisoned rows, avoids `23505`, and clears stale pending reviews.
+   - Build `public.map_attendance_identity_rpc(p_event_id, p_target_employee_no, p_save_alias)` to persist alias rules and retroactively merge/resolve matching exceptions.
+   - Run `public.reconcile_attendance_backend_rpc()` in migration to clean existing 1910–1954 legend rows, repair `check_in = check_out` evening single-tap rows (`35` rows), backfill `employee_id`, and link unambiguous historical aliases (`KT 130201 -> KT 120509`, `SFRD2345 -> ST 260903`).
+2. **Backend Attendance & Meal Compute RPCs (`database/migrations/20261214_hrga_v18_backend_attendance_engine.sql` + Live Supabase)**:
+   - Build `public.get_staff_attendance_computed_rpc(p_start_date, p_end_date, p_entity, p_settings)` computing cross-source punch merges, schedules, Reholz code mapping (`H/DL*/P* -> H`, `SDL* -> L`, `SDR*/STD -> S`, `CT -> CT`, `ITB -> I`, unknown -> `CT`), Reholz `Ket = Ontime` override, late/early flags, meal eligibility, and Ekstra Meal directly in PostgreSQL.
+   - Build `public.get_staff_meal_report_rpc(p_anchor_date, p_entity, p_settings)` and update `public.get_workspace_dashboard_bundle` so Dashboard KPIs also use cross-source punch merging and alias-linked `employee_id` matching.
+3. **Upload Parser, Punch-Folding & Frontend Thin-Client Wiring (`assets/js/attendance-logic.js`, `assets/js/ops-views.js`)**:
+   - Guard attendance date parsing (`minYear = 2000`, reject legend/tariff text lines, sheet-level DMY/MDY consistency).
+   - Fix `foldAndMergePunches` in `attendance-logic.js` (`mergeEventPunches` + `mergeRawEventsAcrossSources`): clustered `< 60m` `>= 12:00` taps NEVER populate `check_in`, re-uploads preserve earliest valid `< 12:00` punch & latest valid `>= 12:00` punch across sources (`mitra_transaksi` + `laporan_absensi_sync`), and repair stale `check_in === check_out` rows.
+   - Wire `ops-views.js` Attendance Upload to `ingest_attendance_batch_rpc` + `map_attendance_identity_rpc` (with candidate match pre-selection & alias saving), and wire `renderStaffManagementView` & `renderStaffReportsView` to use `get_staff_attendance_computed_rpc` / `get_staff_meal_report_rpc` fast path while keeping JS fallback in sync for demo/offline/unit tests.
+4. **Tests & End-to-End Verification (`tests/ops-logic.test.mjs`, `tests/perf-arch.test.mjs`)**:
+   - Add Phase 23 tests covering 5 PM multi-tap morning preservation, `check_in = check_out` sanitization, cross-source completeness merge (`sync` blank vs `mitra_transaksi` punches), alias resolution, Radin legend rejection, and v18 backend RPC verification.
+
+### Segment 1: Implementation & Verification Progress
+- [x] **Sub-Segment 1.1 (Live Database & Pipeline Root-Cause Audit)**: Audited live Supabase (`attendance_raw_events`, `staff_attendance_reviews`, `employees`), identified 0% `employee_id` linkage, blank `laporan_absensi_sync` shadowing complete `mitra_transaksi` punches, `check_in = check_out` evening tap poisoning (`35` rows), `1910–1954` Radin legend garbage rows, and missing alias persistence.
+- [x] **Sub-Segment 1.2 (PostgreSQL Backend Engine v18 — `database/migrations/20261214_hrga_v18_backend_attendance_engine.sql` & Live Supabase)**:
+  - Created `public.attendance_identity_aliases` + RLS policies (`att_aliases_admin_all`) and indexes (`idx_att_alias_nik_source`, `idx_att_alias_name_source`, `idx_att_raw_emp_id_date`).
+  - Deployed `att_fold_and_merge_punches` and `resolve_attendance_employee` (3-tier resolver: compact/alphanumeric NIK -> persistent aliases -> unambiguous full-name match, never auto-merging vendor `S-MBM-*` security badges).
+  - Deployed `ingest_attendance_batch_rpc` (backend canonical normalization, 5 PM multi-tap folding/morning preservation, server-side `is_confirmed = true` HR lock protection, `23505`-free upsert, stale review cleanup) and `map_attendance_identity_rpc` (one-click exception mapping + persistent alias creation + retroactive historical merge).
+  - Deployed `get_staff_attendance_computed_rpc`, `get_staff_meal_report_rpc`, and updated `get_workspace_dashboard_bundle` with cross-source punch consolidation (preventing blank sync rows from hiding machine punches), `COALESCE(cd.day_type, '')` boolean safety, Reholz code mapping (`H/DL*/P* -> H`, `SDL* -> L`, `SDR*/STD -> S`, `CT -> CT`, `ITB -> I`, other codes -> `CT`), and Reholz `Ket = Ontime` protection.
+  - Executed `reconcile_attendance_backend_rpc()` live on DB (idempotent): purged `5` legend rows (`1910–1954`), repaired `35` poisoned `check_in = check_out` evening rows, linked `1,350` rows to canonical `employee_id` + NIK (including `KT 130201 -> KT 120509` and `SFRD2345 -> ST 260903`), leaving `0` `check_in = check_out` rows, `0` pre-2000 rows, and preserving `129` genuinely unmapped vendor/numeric IDs in HR Exception Queue.
+- [x] **Sub-Segment 1.3 (Parser Safeguards, Punch Folding & Cross-Source Merge — `assets/js/attendance-logic.js`)**:
+  - Guarded `excelSerialToIsoDate` & `parseAttendanceDateTime` (`minYear = 2000`), added `detectSlashDmyInColumn` sheet-level DMY/MDY disambiguation in `parseLaporanTransaksiRows`, and ignored tariff legend lines in `parseRadinAttendanceRows`.
+  - Exported `sanitizePunchPair`, `foldDailyPunchTimes`, `mergePunchWindows`, `resolveAttendanceEmployeeFallback`, and `consolidateCrossSourceEvents` — wired across `buildAttendanceBatchResult`, `processStaffAttendancePeriod`, and `processStaffMealAllowanceReport`.
+- [x] **Sub-Segment 1.4 (Frontend Thin-Client RPC Wiring — `assets/js/ops-views.js`)**:
+  - Wired Attendance Upload (`handleBatchSave`) to chunked `ingest_attendance_batch_rpc` (grouped cleanly by employee+date) and `.ops-resolve-exc` to `map_attendance_identity_rpc` (with `resolveAttendanceEmployeeFallback` suggested candidate pre-selection and persistent alias registration).
+  - Wired `renderStaffManagementView` (`recomputeStaffRangeData`) and `renderStaffReportsView` (`paintStaffReportResults`) to `get_staff_attendance_computed_rpc` & `get_staff_meal_report_rpc` with response caching, race-condition sequence guards, and synchronized JS fallback for Demo/offline mode.
+
+### Segment 2: Automated Verification & Build Health
+- [x] **Sub-Segment 2.1 (Tests, Syntax, Build, Lint & Live Server Verification)**:
+  - Added Phase 23 unit & integration tests in `tests/ops-logic.test.mjs` and `tests/perf-arch.test.mjs` (`62/62` passing across ops & perf-arch suites).
+  - Verified `node --check` on every `assets/js/*.js` module, `compile_applet`, `lint_applet`, live Supabase RPC outputs (`get_staff_attendance_computed_rpc`, `get_staff_meal_report_rpc`, `get_workspace_dashboard_bundle`), and local server `/healthz` + `/`.

@@ -362,3 +362,35 @@ test('Phase 22: SQL v17 compact-NIK indexes + full-scope/atomic batch RPCs and U
   assert.ok(commonJs.includes('normalizeTime24Hm') && commonJs.includes('formatTime24Typing'));
 });
 
+test('Phase 23: SQL v18 backend attendance engine RPCs, alias table, 5 PM protection & ops-views RPC wiring', () => {
+  const sqlV18 = readText('database/migrations/20261214_hrga_v18_backend_attendance_engine.sql');
+  assert.ok(sqlV18.includes('CREATE TABLE IF NOT EXISTS public.attendance_identity_aliases'));
+  assert.ok(sqlV18.includes('CREATE POLICY att_aliases_admin_all'));
+  const requiredV18Rpcs = [
+    'att_fold_and_merge_punches',
+    'resolve_attendance_employee',
+    'ingest_attendance_batch_rpc',
+    'map_attendance_identity_rpc',
+    'get_staff_attendance_computed_rpc',
+    'get_staff_meal_report_rpc',
+    'get_workspace_dashboard_bundle',
+    'reconcile_attendance_backend_rpc'
+  ];
+  for (const fn of requiredV18Rpcs) {
+    assert.ok(sqlV18.includes(`FUNCTION public.${fn}`), `SQL v18 migration missing ${fn}`);
+  }
+  const v18AdminChecks = (sqlV18.match(/SELECT public\.is_portal_admin\(\) INTO v_allowed;/g) || []).length;
+  assert.equal(v18AdminChecks, 5, 'All 5 external-facing v18 SECURITY DEFINER compute/mutation RPCs must verify public.is_portal_admin()');
+  assert.ok(sqlV18.includes('AND r.is_confirmed = true'), 'v18 ingest RPC must preserve HR confirmed adjustments server-side');
+  assert.ok(sqlV18.includes('COALESCE(cd.day_type, \'\')'), 'v18 compute RPC must avoid NULL booleans from LEFT JOIN calendar days');
+
+  const opsViewsJs = readText('assets/js/ops-views.js');
+  for (const rpcName of [
+    'ingest_attendance_batch_rpc',
+    'map_attendance_identity_rpc',
+    'get_staff_attendance_computed_rpc',
+    'get_staff_meal_report_rpc'
+  ]) {
+    assert.ok(opsViewsJs.includes(rpcName), `ops-views.js must wire ${rpcName}`);
+  }
+});

@@ -3462,6 +3462,158 @@ test('Phase 16: Interview POSITION column, Add/Edit matching fix (no normalizePh
   assert.ok(commonText.includes('rebuildOptionIndex'));
 });
 
+test('HRMS unmodified GAS /callback RPC, 100% full-replace plan, active employee filter, and pull-only UI contracts', async () => {
+  const {
+    validateHrmsUrl,
+    parseGasCallbackResponse,
+    pullEmployeesViaGasRpc,
+    postEmployeesViaGasRpc
+  } = await import('../server.js');
+  const { buildHrmsFullReplacePlan } = await import('../assets/js/hrms-sync-logic.js');
+  const { isEmployeeActive, filterActiveEmployees } = await import('../assets/js/workspace-logic.js');
+
+  const validUrl = 'https://script.google.com/macros/s/AKfycbzyc9LfxrFkguMja6eUhSh6ZcwsUl9-dLKhZ7BA5eoBMFWG9PDiLCpp3YFN1QgdjAIXHg/exec';
+  assert.equal(validateHrmsUrl(validUrl), validUrl);
+  assert.equal(validateHrmsUrl('https://evil.example.com/macros/s/abc/exec'), null);
+
+  // 1. Parse GAS callback responses (JSON result, ScriptError auth failure vs general script error, HTML)
+  const okCallback = parseGasCallbackResponse(`)]}'\n[["op.exec",[0,${JSON.stringify(JSON.stringify({ success: true, token: 'tok-123' }))}],null,null]]`);
+  assert.equal(okCallback.ok, true);
+  assert.deepEqual(okCallback.result, { success: true, token: 'tok-123' });
+
+  const authErrCallback = parseGasCallbackResponse(`)]}'\n[["op.exec",null,["ScriptError",null,"Error: Password salah"],null]]`);
+  assert.equal(authErrCallback.ok, false);
+  assert.equal(authErrCallback.status, 401);
+  assert.equal(authErrCallback.code, 'HRMS_AUTH_FAILED');
+
+  const scriptErrCallback = parseGasCallbackResponse(`)]}'\n[["op.exec",null,["ScriptError",null,"Error: Sheet Data tidak ditemukan"],null]]`);
+  assert.equal(scriptErrCallback.ok, false);
+  assert.equal(scriptErrCallback.status, 400);
+  assert.equal(scriptErrCallback.code, 'HRMS_SCRIPT_ERROR');
+
+  assert.equal(parseGasCallbackResponse('<html><body>Sign in</body></html>').code, 'HRMS_RPC_PARSE_ERROR');
+
+  // 2. pullEmployeesViaGasRpc invokes login -> getEmployees -> logout and cleans up session even on error
+  const pullCalls = [];
+  const pulled = await pullEmployeesViaGasRpc(validUrl, 'hr@mitra.co.id', 'pw-test', {
+    rpcFn: async (_url, fnName, args) => {
+      pullCalls.push({ fnName, args });
+      if (fnName === 'login') return { ok: true, result: { success: true, token: 'sess-1', user: { email: 'hr@mitra.co.id' } } };
+      if (fnName === 'getEmployees') return { ok: true, result: [{ _rowNumber: 2, NIK: 'ST 001', NAMA: 'BUDI SANTOSO', STATUS: 'TETAP' }] };
+      if (fnName === 'logout') return { ok: true, result: { success: true } };
+      throw new Error(`Unexpected RPC call: ${fnName}`);
+    }
+  });
+  assert.equal(pulled.ok, true);
+  assert.equal(pulled.data.mode, 'gas_rpc');
+  assert.equal(pulled.data.employees.length, 1);
+  assert.deepEqual(pullCalls.map(c => c.fnName), ['login', 'getEmployees', 'logout']);
+
+  const failedPullCalls = [];
+  const authFailed = await pullEmployeesViaGasRpc(validUrl, 'wrong@mitra.co.id', 'bad', {
+    rpcFn: async (_url, fnName) => {
+      failedPullCalls.push(fnName);
+      return { ok: true, result: { success: false, message: 'Email atau password salah' } };
+    }
+  });
+  assert.equal(authFailed.ok, false);
+  assert.equal(authFailed.status, 401);
+  assert.deepEqual(failedPullCalls, ['login']);
+
+  // 3. postEmployeesViaGasRpc supports backend proxy updateEmployee / addEmployee via GAS RPC
+  const postCalls = [];
+  const posted = await postEmployeesViaGasRpc(validUrl, 'hr@mitra.co.id', 'pw-test', [
+    { action: 'update', nik: 'ST-001', proposedRow: { NIK: 'ST 001', NAMA: 'BUDI REVISED' } },
+    { action: 'add', nik: 'ST 002', proposedRow: { NIK: 'ST 002', NAMA: 'SITI BARU' } }
+  ], {
+    rpcFn: async (_url, fnName, args) => {
+      postCalls.push({ fnName, args });
+      if (fnName === 'login') return { ok: true, result: { success: true, token: 'sess-2' } };
+      if (fnName === 'getEmployees') return { ok: true, result: [{ _rowNumber: 7, NIK: 'ST 001', NAMA: 'BUDI LAMA' }] };
+      if (fnName === 'updateEmployee' || fnName === 'addEmployee' || fnName === 'logout') return { ok: true, result: { success: true } };
+      throw new Error(`Unexpected RPC call: ${fnName}`);
+    }
+  });
+  assert.equal(posted.ok, true);
+  assert.equal(posted.data.updatedCount, 1);
+  assert.equal(posted.data.addedCount, 1);
+  assert.equal(postCalls.find(c => c.fnName === 'updateEmployee')?.args[1], 7);
+  assert.deepEqual(postCalls.map(c => c.fnName), ['login', 'getEmployees', 'updateEmployee', 'addEmployee', 'logout']);
+
+  // 4. buildHrmsFullReplacePlan replaces 100% of Employee Directory cleanly and guards against empty HRMS
+  const emptyGuard = buildHrmsFullReplacePlan([], [{ id: 'emp-1', employee_no: 'ST 001', full_name: 'BUDI' }], []);
+  assert.equal(emptyGuard.canReplace, false);
+  assert.equal(emptyGuard.toDelete.length, 1);
+
+  const plan = buildHrmsFullReplacePlan(
+    [
+      { _rowNumber: 2, NIK: 'ST 001', NAMA: 'BUDI SANTOSO', DEPARTEMENT: 'PRODUKSI', JABATAN: 'SUPERVISOR', ALAMAT: '', STATUS: 'TETAP', PERUSAHAAN: 'MITRA' },
+      { _rowNumber: 3, NIK: 'ST 002', NAMA: 'DEWI ANGGRAINI', DEPARTEMENT: 'FINANCE', JABATAN: 'STAFF', STATUS: 'KONTRAK', PERUSAHAAN: 'REHOLZ' },
+      { _rowNumber: 4, NIK: 'ST 001', NAMA: 'DUPLICATE ROW IN HRMS IGNORED', DEPARTEMENT: 'PRODUKSI' }
+    ],
+    [
+      { id: 'ws-1', applicant_id: 'app-1', created_at: '2026-01-01T00:00:00Z', employee_no: 'st-001', full_name: 'BUDI SANTOSO', department: 'GA', position: 'STAFF', address: 'ALAMAT LAMA', employment_status: 'KONTRAK', company_entity: 'MITRA' },
+      { id: 'ws-dup', employee_no: 'ST001', full_name: 'BUDI DUPLIKAT LOKAL', department: 'GA', employment_status: 'KONTRAK' },
+      { id: 'ws-stale', employee_no: 'ST 999', full_name: 'KARYAWAN LAMA NON HRMS', department: 'IT', employment_status: 'TETAP' }
+    ],
+    []
+  );
+  assert.equal(plan.canReplace, true);
+  assert.equal(plan.finalEmployees.length, 2);
+  assert.equal(plan.toUpdate.length, 1);
+  assert.equal(plan.toUpdate[0].id, 'ws-1');
+  assert.equal(plan.toUpdate[0].applicant_id, 'app-1');
+  assert.equal(plan.toUpdate[0].address, '', 'Blanked HRMS fields must overwrite stale Workspace values');
+  assert.equal(plan.toUpdate[0].employment_status, 'TETAP');
+  assert.equal(plan.toInsert.length, 1);
+  assert.equal(plan.toInsert[0].employee_no, 'ST 002');
+  assert.equal('id' in plan.toInsert[0], false);
+  assert.deepEqual(
+    plan.toDelete.map(d => ({ id: d.id, reason: d.reason })),
+    [
+      { id: 'ws-dup', reason: 'duplicate_nik' },
+      { id: 'ws-stale', reason: 'not_in_hrms' }
+    ]
+  );
+
+  // 5. Active employee filtering rules
+  assert.equal(isEmployeeActive({ employee_no: 'ST 1', employment_status: 'TETAP' }), true);
+  assert.equal(isEmployeeActive({ employee_no: 'ST 2', employment_status: 'KONTRAK' }), true);
+  assert.equal(isEmployeeActive({ employee_no: 'ST 3', employment_status: '' }), true);
+  assert.equal(isEmployeeActive({ employee_no: 'ST 4', employment_status: 'NONAKTIF' }), false);
+  assert.equal(isEmployeeActive({ employee_no: 'ST 5', employment_status: 'non-aktif' }), false);
+  assert.equal(isEmployeeActive({ employee_no: 'ST 6', employment_status: 'Resign per Des 2026' }), false);
+  assert.equal(isEmployeeActive({ employee_no: 'ST 7', employment_status: 'INACTIVE' }), false);
+  assert.equal(isEmployeeActive({ employee_no: 'ST 8', employment_status: 'TERMINATED' }), false);
+  assert.equal(isEmployeeActive({ employee_no: 'ST 9', employment_status: 'KELUAR' }), false);
+  assert.equal(isEmployeeActive({ employee_no: 'ST 10', employment_status: 'TETAP', is_active: false }), false);
+  assert.equal(filterActiveEmployees([
+    { employee_no: 'A', employment_status: 'TETAP' },
+    { employee_no: 'B', employment_status: 'NONAKTIF' },
+    { employee_no: 'C', employment_status: 'RESIGN' }
+  ]).length, 1);
+
+  // 6. Pull-only 100% auto-replace UI & SQL migration contracts
+  const modalsJs = fs.readFileSync('assets/js/admin-modals.js', 'utf8');
+  assert.ok(modalsJs.includes('buildHrmsFullReplacePlan'));
+  assert.ok(modalsJs.includes('onReplaceAll'));
+  assert.ok(!modalsJs.includes('id="hrms-post-btn"'), 'POST-to-HRMS button must not appear in UI');
+  assert.ok(!modalsJs.includes('id="hrms-bulk-ws"'), 'Workspace-overwrite-HRMS bulk button must not appear in UI');
+  assert.ok(!modalsJs.includes('id="hrms-bulk-hr"'));
+
+  const adminJs = fs.readFileSync('assets/js/admin.js', 'utf8');
+  assert.ok(adminJs.includes('onReplaceAll: async plan =>'));
+  assert.ok(adminJs.includes('isEmployeeActive(e)'));
+  assert.ok(adminJs.includes('replace_employees_from_hrms_rpc'));
+  assert.ok(adminJs.includes('reconcile_attendance_backend_rpc'));
+
+  assert.ok(fs.existsSync('database/migrations/20261217_hrga_v21_active_employees_staff_rpc.sql'));
+  const v21Sql = fs.readFileSync('database/migrations/20261217_hrga_v21_active_employees_staff_rpc.sql', 'utf8');
+  assert.ok(v21Sql.includes('CREATE OR REPLACE FUNCTION public.is_employee_active'));
+  assert.ok(v21Sql.includes('CREATE OR REPLACE FUNCTION public.get_staff_attendance_summary_rpc'));
+});
+
+
 
 
 

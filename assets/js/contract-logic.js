@@ -4,7 +4,8 @@ import {
   normalizeDisplayNik,
   normalizeCompanyEntity,
   normalizeHomeBase,
-  normalizeEmployeeRecordUppercase
+  normalizeEmployeeRecordUppercase,
+  isEmployeeActive
 } from './workspace-logic.js?v=20261124-hrga-workspace-22';
 import {
   computeEndDate,
@@ -135,6 +136,7 @@ export function getExpiringContractWindow(referenceDate = new Date()) {
 }
 
 export function isContractEmployee(employee) {
+  if (!isEmployeeActive(employee)) return false;
   const status = String(employee?.employment_status || '').trim().toUpperCase();
   if (['TETAP', 'PERMANENT', 'RESIGN', 'NONAKTIF', 'INACTIVE', 'TERMINATED'].includes(status)) {
     return false;

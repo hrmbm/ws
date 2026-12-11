@@ -2049,6 +2049,40 @@ export function normalizeEmploymentStatus(value = '') {
   return upper.slice(0, 30);
 }
 
+const INACTIVE_EMPLOYMENT_STATUSES = new Set([
+  'NONAKTIF',
+  'NON AKTIF',
+  'TIDAK AKTIF',
+  'INACTIVE',
+  'RESIGN',
+  'RESIGNED',
+  'TERMINATED',
+  'KELUAR',
+  'BERHENTI',
+  'PHK',
+  'PENSIUN',
+  'OUT',
+  'EX',
+  'OFFBOARDED'
+]);
+
+export function isEmployeeActive(employee = null) {
+  if (!employee || typeof employee !== 'object') return false;
+  if (employee.is_active === false || employee.active === false) return false;
+  const rawStatus = employee.employment_status ?? employee.STATUS ?? employee.status ?? '';
+  const statusUpper = String(rawStatus).trim().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').toUpperCase();
+  if (!statusUpper) return true;
+  if (INACTIVE_EMPLOYMENT_STATUSES.has(statusUpper)) return false;
+  if (/^(?:NON\s*AKTIF|TIDAK\s*AKTIF|INACTIVE|RESIGN|TERMINATED|KELUAR|BERHENTI|PHK|PENSIUN)\b/.test(statusUpper)) {
+    return false;
+  }
+  return true;
+}
+
+export function filterActiveEmployees(employees = []) {
+  return (employees || []).filter(emp => isEmployeeActive(emp));
+}
+
 export function parseEmployeeSpreadsheetRows(rawRows = []) {
   const parsed = [];
   const errors = [];

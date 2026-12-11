@@ -40,8 +40,7 @@ import {
   HRMS_DEFAULT_WEB_APP_URL,
   normalizeHrmsConnectorConfig,
   hasCompleteHrmsConnectorConfig,
-  computeHrmsSyncComparison,
-  buildHrmsSyncExecutionPlan
+  buildHrmsFullReplacePlan
 } from './hrms-sync-logic.js?v=20261124-hrga-workspace-22';
 
 /**
@@ -2113,8 +2112,9 @@ export function openHrmsSyncModal({
   savedConfig = null,
   onSaveConfig = null,
   onOpenSettings = null,
-  onApplyLocal,
-  onCompleted
+  onReplaceAll = null,
+  onApplyLocal = null,
+  onCompleted = null
 } = {}) {
   let modal = $('#hrms-sync-modal');
   if (!modal) {
@@ -2123,7 +2123,7 @@ export function openHrmsSyncModal({
     modal.className = 'modal-backdrop hidden';
     modal.innerHTML = `<section class="employee-modal-card hrms-sync-modal-card" role="dialog" aria-modal="true" aria-labelledby="hrms-sync-title">
       <div class="employee-modal-head">
-        <div><h2 id="hrms-sync-title">Sinkronkan dengan HRMS</h2></div>
+        <div><h2 id="hrms-sync-title">Tarik Employee Directory dari HRMS</h2></div>
         <button type="button" class="modal-close" id="hrms-sync-close" aria-label="Close">&times;</button>
       </div>
       <div id="hrms-conn-saved-bar" class="hrms-conn-saved-bar hidden">
@@ -2132,7 +2132,7 @@ export function openHrmsSyncModal({
           <span id="hrms-saved-account-label" style="font-size:12.5px;font-weight:600;color:var(--ink)"></span>
         </div>
         <div style="display:flex;flex-wrap:wrap;gap:6px">
-          <button type="button" class="btn btn-primary btn-xs" id="hrms-saved-repull">Ambil Ulang Data</button>
+          <button type="button" class="btn btn-primary btn-xs" id="hrms-saved-repull">Tarik &amp; Sinkronkan Ulang</button>
           <button type="button" class="btn btn-secondary btn-xs" id="hrms-saved-edit">Edit Koneksi</button>
           <button type="button" class="btn btn-secondary btn-xs" id="hrms-saved-settings">Settings HRMS</button>
         </div>
@@ -2155,7 +2155,7 @@ export function openHrmsSyncModal({
             </button>
           </div>
         </div>
-        <button type="submit" class="btn btn-primary" id="hrms-pull-btn">Ambil Data HRMS</button>
+        <button type="submit" class="btn btn-primary" id="hrms-pull-btn">Tarik &amp; Ganti Directory</button>
         <label class="hrms-save-creds-toggle" style="grid-column:1 / -1">
           <input type="checkbox" id="hrms-save-creds-cb">
           <span>Simpan alamat &amp; akun HRMS di Settings untuk sinkronisasi berikutnya</span>
@@ -2166,18 +2166,14 @@ export function openHrmsSyncModal({
       <div id="hrms-sync-toolbar" class="hrms-sync-toolbar hidden">
         <div class="hrms-filter-tabs" id="hrms-filter-tabs" role="tablist"></div>
         <div class="hrms-sync-actions-bar">
-          <input id="hrms-sync-search" class="input" type="search" placeholder="Cari nama / NIK / departemen…" style="width:220px;height:32px">
-          <button type="button" class="btn btn-secondary btn-xs" id="hrms-bulk-ws">Pilih Semua Workspace</button>
-          <button type="button" class="btn btn-secondary btn-xs" id="hrms-bulk-hr">Pilih Semua HRMS</button>
-          <button type="button" class="btn btn-secondary btn-xs" id="hrms-bulk-reset">Reset</button>
+          <input id="hrms-sync-search" class="input" type="search" placeholder="Cari nama / NIK / departemen…" style="width:240px;height:32px">
         </div>
       </div>
       <div id="hrms-sync-results" class="hrms-sync-body"></div>
       <div id="hrms-sync-footer" class="hrms-sync-footer hidden">
         <div id="hrms-sync-summary-line" class="hrms-sync-summary-line"></div>
         <div class="employee-modal-actions" style="margin:0">
-          <button type="button" class="btn btn-secondary" id="hrms-cancel-btn">Tutup</button>
-          <button type="button" class="btn btn-primary" id="hrms-post-btn" disabled>Post Perubahan</button>
+          <button type="button" class="btn btn-primary" id="hrms-cancel-btn">Tutup</button>
         </div>
       </div>
     </section>`;
@@ -2211,7 +2207,6 @@ export function openHrmsSyncModal({
   const resultsHost = $('#hrms-sync-results', modal);
   const footer = $('#hrms-sync-footer', modal);
   const summaryLine = $('#hrms-sync-summary-line', modal);
-  const postBtn = $('#hrms-post-btn', modal);
 
   const normSaved = savedConfig && typeof savedConfig === 'object'
     ? normalizeHrmsConnectorConfig(savedConfig)
@@ -2254,11 +2249,11 @@ export function openHrmsSyncModal({
   footer.classList.add('hidden');
   resultsHost.innerHTML = '';
 
+  let currentEmployees = Array.isArray(employees) ? [...employees] : [];
   let comparison = null;
+  let lastCounts = null;
   let activeFilter = 'actionable';
   let searchQuery = '';
-  let fieldDecisions = {};
-  let rowActions = {};
 
   if (passEyeBtn) {
     passEyeBtn.onclick = () => {
@@ -2311,12 +2306,12 @@ export function openHrmsSyncModal({
   const renderFilterTabs = () => {
     if (!comparison) return;
     const s = comparison.summary;
-    const actionableCount = s.diffCount + s.workspaceOnlyCount + s.hrmsOnlyCount;
+    const changedCount = s.diffCount + s.workspaceOnlyCount + s.hrmsOnlyCount;
     const tabs = [
-      { id: 'actionable', label: `Perlu Review (${actionableCount})` },
-      { id: 'diff', label: `Berbeda (${s.diffCount})` },
-      { id: 'workspace_only', label: `Hanya Workspace (${s.workspaceOnlyCount})` },
-      { id: 'hrms_only', label: `Hanya HRMS (${s.hrmsOnlyCount})` },
+      { id: 'actionable', label: `Semua Perubahan (${changedCount})` },
+      { id: 'diff', label: `Diperbarui (${s.diffCount})` },
+      { id: 'hrms_only', label: `Ditambahkan (${s.hrmsOnlyCount})` },
+      { id: 'workspace_only', label: `Dihapus (${s.workspaceOnlyCount})` },
       { id: 'identical', label: `Identik (${s.identicalCount})` }
     ];
     tabsHost.innerHTML = tabs
@@ -2332,11 +2327,8 @@ export function openHrmsSyncModal({
   };
 
   const refreshFooter = () => {
-    if (!comparison) return;
-    const plan = buildHrmsSyncExecutionPlan(comparison, { fieldDecisions, rowActions });
-    const c = plan.counts;
-    summaryLine.textContent = `Directory: ${c.totalLocalChanges} · Antrean HRMS: ${c.totalHrmsProposals}`;
-    postBtn.disabled = c.totalActions === 0;
+    if (!comparison || !lastCounts) return;
+    summaryLine.textContent = `Total Aktif HRMS: ${lastCounts.totalHrms} · Diperbarui: ${lastCounts.diffUpdatedCount} · Ditambahkan: ${lastCounts.insertedCount} · Dihapus: ${lastCounts.deletedCount}`;
   };
 
   const renderResults = () => {
@@ -2353,7 +2345,7 @@ export function openHrmsSyncModal({
           <div class="hrms-diff-head">
             <div class="hrms-diff-ident">
               <b>${esc(item.full_name || '-')}</b>
-              <span>NIK ${esc(item.employee_no || '-')} · ${esc(item.workspaceEmployee?.department || '-')}</span>
+              <span>NIK ${esc(item.employee_no || '-')} · ${esc(item.hrmsEmployee?.department || item.workspaceEmployee?.department || '-')}</span>
             </div>
             <span class="status-pill gray">Identik · 18 Kolom Cocok</span>
           </div>
@@ -2361,70 +2353,45 @@ export function openHrmsSyncModal({
       }
 
       if (item.kind === 'workspace_only') {
-        const act = rowActions[item.id] || 'skip';
         return `<div class="hrms-diff-card" data-item-id="${esc(item.id)}">
           <div class="hrms-diff-head">
             <div class="hrms-diff-ident">
               <b>${esc(item.full_name || '-')}</b>
               <span>NIK ${esc(item.employee_no || '-')} · ${esc(item.workspaceEmployee?.department || '-')} · ${esc(item.workspaceEmployee?.company_entity || '-')}</span>
             </div>
-            <div style="display:flex;align-items:center;gap:8px">
-              <span class="status-pill blue">Hanya di Employee Directory</span>
-              <div class="hrms-choice-group">
-                <button type="button" class="hrms-choice-btn ${act === 'push_to_hrms' ? 'is-active' : ''}" data-row-id="${esc(item.id)}" data-row-choice="push_to_hrms">Antrekan ke HRMS</button>
-                <button type="button" class="hrms-choice-btn ${act === 'skip' ? 'is-active' : ''}" data-row-id="${esc(item.id)}" data-row-choice="skip">Lewati</button>
-              </div>
-            </div>
+            <span class="status-pill red">Dihapus dari Directory (Tidak ada di HRMS)</span>
           </div>
         </div>`;
       }
 
       if (item.kind === 'hrms_only') {
-        const act = rowActions[item.id] || 'skip';
         return `<div class="hrms-diff-card" data-item-id="${esc(item.id)}">
           <div class="hrms-diff-head">
             <div class="hrms-diff-ident">
               <b>${esc(item.full_name || '-')}</b>
               <span>NIK ${esc(item.employee_no || '-')} · ${esc(item.hrmsEmployee?.department || '-')} · ${esc(item.hrmsEmployee?.company_entity || '-')}</span>
             </div>
-            <div style="display:flex;align-items:center;gap:8px">
-              <span class="status-pill amber">Hanya di HRMS</span>
-              <div class="hrms-choice-group">
-                <button type="button" class="hrms-choice-btn ${act === 'pull_to_workspace' ? 'is-active' : ''}" data-row-id="${esc(item.id)}" data-row-choice="pull_to_workspace">Tarik ke Directory</button>
-                <button type="button" class="hrms-choice-btn ${act === 'skip' ? 'is-active' : ''}" data-row-id="${esc(item.id)}" data-row-choice="skip">Lewati</button>
-              </div>
-            </div>
+            <span class="status-pill green">Ditambahkan dari HRMS</span>
           </div>
         </div>`;
       }
 
-      const itemDecs = fieldDecisions[item.id] || {};
-      const rowsHtml = item.diffs.map(diff => {
-        const chosen = itemDecs[diff.key] || 'skip';
-        return `<tr>
-          <td><b>${esc(diff.label)}</b></td>
-          <td class="hrms-val-ws">${esc(diff.workspaceDisplay)}</td>
-          <td class="hrms-val-hr">${esc(diff.hrmsDisplay)}</td>
-          <td>
-            <div class="hrms-choice-group">
-              <button type="button" class="hrms-choice-btn ${chosen === 'workspace' ? 'is-active' : ''}" data-item-id="${esc(item.id)}" data-field-key="${esc(diff.key)}" data-choice="workspace">Workspace</button>
-              <button type="button" class="hrms-choice-btn ${chosen === 'hrms' ? 'is-active' : ''}" data-item-id="${esc(item.id)}" data-field-key="${esc(diff.key)}" data-choice="hrms">HRMS</button>
-              <button type="button" class="hrms-choice-btn ${chosen === 'skip' ? 'is-active' : ''}" data-item-id="${esc(item.id)}" data-field-key="${esc(diff.key)}" data-choice="skip">Lewati</button>
-            </div>
-          </td>
-        </tr>`;
-      }).join('');
+      const rowsHtml = item.diffs.map(diff => `<tr>
+        <td><b>${esc(diff.label)}</b></td>
+        <td class="hrms-val-ws">${esc(diff.workspaceDisplay)}</td>
+        <td class="hrms-val-hr">${esc(diff.hrmsDisplay)}</td>
+      </tr>`).join('');
 
       return `<div class="hrms-diff-card" data-item-id="${esc(item.id)}">
         <div class="hrms-diff-head">
           <div class="hrms-diff-ident">
             <b>${esc(item.full_name || '-')}</b>
-            <span>NIK ${esc(item.employee_no || '-')} · ${esc(item.workspaceEmployee?.department || item.hrmsEmployee?.department || '-')}</span>
+            <span>NIK ${esc(item.employee_no || '-')} · ${esc(item.hrmsEmployee?.department || item.workspaceEmployee?.department || '-')}</span>
           </div>
-          <span class="status-pill amber">${item.diffs.length} Perbedaan</span>
+          <span class="status-pill amber">${item.diffs.length} Kolom Diperbarui</span>
         </div>
         <table class="hrms-diff-table">
-          <thead><tr><th>KOLOM</th><th>EMPLOYEE DIRECTORY</th><th>HRMS</th><th>PAKAI NILAI</th></tr></thead>
+          <thead><tr><th>KOLOM</th><th>SEBELUMNYA</th><th>HRMS (DITERAPKAN)</th></tr></thead>
           <tbody>${rowsHtml}</tbody>
         </table>
       </div>`;
@@ -2433,62 +2400,8 @@ export function openHrmsSyncModal({
     refreshFooter();
   };
 
-  resultsHost.onclick = event => {
-    const fieldBtn = event.target.closest('[data-field-key]');
-    if (fieldBtn) {
-      const id = fieldBtn.dataset.itemId;
-      const key = fieldBtn.dataset.fieldKey;
-      const choice = fieldBtn.dataset.choice;
-      if (!fieldDecisions[id]) fieldDecisions[id] = {};
-      fieldDecisions[id][key] = choice;
-      const group = fieldBtn.closest('.hrms-choice-group');
-      group?.querySelectorAll('[data-choice]').forEach(b => b.classList.toggle('is-active', b.dataset.choice === choice));
-      refreshFooter();
-      return;
-    }
-    const rowBtn = event.target.closest('[data-row-choice]');
-    if (rowBtn) {
-      const id = rowBtn.dataset.rowId;
-      const choice = rowBtn.dataset.rowChoice;
-      rowActions[id] = choice;
-      const group = rowBtn.closest('.hrms-choice-group');
-      group?.querySelectorAll('[data-row-choice]').forEach(b => b.classList.toggle('is-active', b.dataset.rowChoice === choice));
-      refreshFooter();
-    }
-  };
-
   searchInput.oninput = () => {
     searchQuery = searchInput.value.trim().toLowerCase();
-    renderResults();
-  };
-
-  $('#hrms-bulk-ws', modal).onclick = () => {
-    for (const item of getFilteredItems()) {
-      if (item.kind === 'diff') {
-        if (!fieldDecisions[item.id]) fieldDecisions[item.id] = {};
-        for (const d of item.diffs) fieldDecisions[item.id][d.key] = 'workspace';
-      } else if (item.kind === 'workspace_only') {
-        rowActions[item.id] = 'push_to_hrms';
-      }
-    }
-    renderResults();
-  };
-
-  $('#hrms-bulk-hr', modal).onclick = () => {
-    for (const item of getFilteredItems()) {
-      if (item.kind === 'diff') {
-        if (!fieldDecisions[item.id]) fieldDecisions[item.id] = {};
-        for (const d of item.diffs) fieldDecisions[item.id][d.key] = 'hrms';
-      } else if (item.kind === 'hrms_only') {
-        rowActions[item.id] = 'pull_to_workspace';
-      }
-    }
-    renderResults();
-  };
-
-  $('#hrms-bulk-reset', modal).onclick = () => {
-    fieldDecisions = {};
-    rowActions = {};
     renderResults();
   };
 
@@ -2525,12 +2438,9 @@ export function openHrmsSyncModal({
     try {
       parsed = JSON.parse(text);
     } catch {
-      throw new Error('Endpoint sync belum aktif di HRMS. Pasang HrgaSync.gs & sambungkan doPost(e) di Google Apps Script HRMS, lalu Deploy New version.');
+      throw new Error('Endpoint sync tidak tersedia di mode statis. Jalankan melalui server Workspace.');
     }
     if (!parsed || parsed.ok !== true) {
-      if (parsed && parsed.received === true && !Object.prototype.hasOwnProperty.call(parsed, 'ok')) {
-        throw new Error('Endpoint sync belum aktif di HRMS. Pasang HrgaSync.gs & sambungkan doPost(e) di Google Apps Script HRMS, lalu Deploy New version.');
-      }
       throw new Error(parsed?.error || 'Permintaan ke HRMS gagal diproses.');
     }
     return parsed;
@@ -2550,7 +2460,7 @@ export function openHrmsSyncModal({
     } catch {}
 
     pullBtn.disabled = true;
-    pullBtn.textContent = 'Mengambil Data…';
+    pullBtn.textContent = 'Menarik & Mengganti Directory…';
     if (savedRepullBtn) {
       savedRepullBtn.disabled = true;
       savedRepullBtn.textContent = 'Menyinkronkan…';
@@ -2566,28 +2476,52 @@ export function openHrmsSyncModal({
         if (savedLabel) savedLabel.textContent = email;
       }
       const hrmsRows = Array.isArray(json.employees) ? json.employees : [];
-      comparison = computeHrmsSyncComparison(hrmsRows, employees, applicants);
-      fieldDecisions = {};
-      rowActions = {};
-      const s = comparison.summary;
-      statusBox.textContent = `HRMS: ${s.totalHrms} · Directory: ${s.totalWorkspace} · Berbeda: ${s.diffCount} (${s.totalFieldDiffs} kolom) · Hanya Workspace: ${s.workspaceOnlyCount} · Hanya HRMS: ${s.hrmsOnlyCount} · Identik: ${s.identicalCount}`;
+      const plan = buildHrmsFullReplacePlan(hrmsRows, currentEmployees, applicants);
+      if (!plan.canReplace || !plan.finalEmployees.length) {
+        throw new Error('HRMS mengembalikan 0 karyawan valid. Penggantian 100% Employee Directory dibatalkan agar data tidak hilang.');
+      }
+
+      if (typeof onReplaceAll === 'function') {
+        const replaced = await onReplaceAll(plan);
+        currentEmployees = Array.isArray(replaced) ? replaced : plan.finalEmployees;
+      } else if (typeof onApplyLocal === 'function') {
+        await onApplyLocal(plan.toUpdate, plan.toInsert, plan.toDelete);
+        currentEmployees = plan.finalEmployees;
+      } else {
+        currentEmployees = plan.finalEmployees;
+      }
+
+      comparison = plan.comparison;
+      lastCounts = plan.counts;
+      const summaryText = `Directory 100% diganti dengan HRMS (${plan.counts.totalHrms} karyawan aktif). Diperbarui: ${plan.counts.diffUpdatedCount} · Ditambahkan: ${plan.counts.insertedCount} · Dihapus: ${plan.counts.deletedCount} · Identik: ${plan.counts.identicalCount}.`;
+      statusBox.textContent = summaryText;
       statusBox.classList.remove('hidden');
       toolbar.classList.remove('hidden');
       footer.classList.remove('hidden');
+      const s = comparison.summary;
       activeFilter = (s.diffCount + s.workspaceOnlyCount + s.hrmsOnlyCount) > 0 ? 'actionable' : 'identical';
       renderFilterTabs();
       renderResults();
+
+      if (typeof onCompleted === 'function') {
+        await onCompleted({
+          localChanges: plan.counts.diffUpdatedCount + plan.counts.insertedCount + plan.counts.deletedCount,
+          remoteProposals: 0,
+          totalHrms: plan.counts.totalHrms,
+          summaryText
+        });
+      }
     } catch (err) {
-      errBox.textContent = formatAppError(err, 'Gagal mengambil data HRMS.');
+      errBox.textContent = formatAppError(err, 'Gagal menarik dan menyinkronkan data HRMS.');
       if (hasSavedCreds) {
         connFormEl?.classList.remove('hidden');
       }
     } finally {
       pullBtn.disabled = false;
-      pullBtn.textContent = 'Ambil Data HRMS';
+      pullBtn.textContent = 'Tarik & Ganti Directory';
       if (savedRepullBtn) {
         savedRepullBtn.disabled = false;
-        savedRepullBtn.textContent = 'Ambil Ulang Data';
+        savedRepullBtn.textContent = 'Tarik & Sinkronkan Ulang';
       }
     }
   };
@@ -2601,66 +2535,6 @@ export function openHrmsSyncModal({
   connFormEl.onsubmit = async event => {
     event.preventDefault();
     await executeHrmsPull(urlInput.value.trim(), emailInput.value.trim(), passInput.value, { saveIfChecked: true });
-  };
-
-  postBtn.onclick = async () => {
-    if (!comparison) return;
-    const plan = buildHrmsSyncExecutionPlan(comparison, { fieldDecisions, rowActions });
-    if (!plan.counts.totalActions) return;
-
-    const webAppUrl = urlInput.value.trim();
-    const email = emailInput.value.trim();
-    const password = passInput.value;
-    errBox.textContent = '';
-
-    if (plan.hrmsProposals.length && (!webAppUrl || !email || !password)) {
-      errBox.textContent = 'Email dan password HRMS diperlukan untuk mengirim notifikasi perubahan ke HRMS.';
-      return;
-    }
-
-    postBtn.disabled = true;
-    postBtn.textContent = 'Memposting…';
-    try {
-      if (plan.counts.totalLocalChanges > 0 && typeof onApplyLocal === 'function') {
-        await onApplyLocal(plan.localUpdates, plan.localInserts);
-      }
-
-      let remoteMsg = '';
-      if (plan.hrmsProposals.length > 0) {
-        const json = await callHrmsSyncEndpoint('api/hrms/post', webAppUrl, {
-          action: 'hrms_sync_post',
-          email,
-          password,
-          submittedBy: currentProfile?.full_name || currentProfile?.username || email,
-          submittedAt: new Date().toISOString(),
-          items: plan.hrmsProposals
-        });
-        remoteMsg = `Antrean HRMS: ${plan.hrmsProposals.length} (Batch ${json.batchId || 'OK'}).`;
-      }
-
-      const localMsg = plan.counts.totalLocalChanges > 0
-        ? `Directory diperbarui: ${plan.counts.totalLocalChanges}.`
-        : '';
-      statusBox.textContent = [localMsg, remoteMsg].filter(Boolean).join(' ');
-      statusBox.classList.remove('hidden');
-
-      if (typeof onCompleted === 'function') {
-        await onCompleted({
-          localChanges: plan.counts.totalLocalChanges,
-          remoteProposals: plan.hrmsProposals.length,
-          summaryText: statusBox.textContent
-        });
-      }
-      fieldDecisions = {};
-      rowActions = {};
-      refreshFooter();
-    } catch (err) {
-      errBox.textContent = formatAppError(err, 'Gagal memposting hasil sinkronisasi.');
-    } finally {
-      postBtn.disabled = false;
-      postBtn.textContent = 'Post Perubahan';
-      refreshFooter();
-    }
   };
 
   modal.classList.remove('hidden');

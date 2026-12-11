@@ -46,6 +46,7 @@ import {
   formatCompanyEntityName,
   normalizeCompanyEntity,
   normalizeEmployeeRecordUppercase,
+  isEmployeeActive,
   formatDmyDash,
   isRootAdminAccount,
   maskPin,
@@ -2074,7 +2075,7 @@ async function renderDashboard(opsCtx = null) {
   const bundle = useBundleOnly ? dashboardBundleSnapshot : null;
   const total = useBundleOnly ? Number(bundle.totalCandidates || 0) : applicants.length;
   const stage1 = useBundleOnly ? Number(bundle.totalLeads || 0) : stage1Leads.length;
-  const hired = useBundleOnly ? Number(bundle.totalEmployees || 0) : employees.length;
+  const hired = useBundleOnly ? Number(bundle.totalEmployees || 0) : employees.filter(e => isEmployeeActive(e)).length;
   const submitted = useBundleOnly
     ? Number(bundle.submittedForms || 0)
     : applicants.filter(a => ['application_submitted', 'disc_completed', 'stage4_pending', 'os_sent', 'hired'].includes(a.stage)).length;
@@ -2105,12 +2106,14 @@ async function renderDashboard(opsCtx = null) {
 
   const cachedOps = (useBundleOnly && bundle?.opsSummary) ? bundle.opsSummary : readCachedDashboardSummary();
   const activeNonDriverStaffCount = employees.filter(e =>
+    isEmployeeActive(e) &&
     !/SOPIR|DRIVER/i.test(String(e.position || '')) &&
     !/SOPIR|DRIVER/i.test(String(e.department || '')) &&
     !/ADMIN/i.test(String(e.employee_no || '')) &&
     !/\bSIKUS\b/i.test(String(e.full_name || ''))
   ).length;
   const activeDriverCount = employees.filter(e =>
+    isEmployeeActive(e) &&
     (/SOPIR|DRIVER/i.test(String(e.position || '')) || /SOPIR|DRIVER/i.test(String(e.department || ''))) &&
     !/\bSIKUS\b/i.test(String(e.full_name || ''))
   ).length;
@@ -5700,28 +5703,57 @@ function renderEmployees() {
         content.dataset.opsSetTab = 'hrms';
         void loadView('opsSettings', false);
       },
-      onApplyLocal: async (localUpdates = [], localInserts = []) => {
+      onReplaceAll: async plan => {
+        if (!plan?.canReplace || !Array.isArray(plan?.finalEmployees) || !plan.finalEmployees.length) {
+          throw new Error('Data HRMS kosong. Penggantian 100% Employee Directory dibatalkan.');
+        }
         const nowIso = new Date().toISOString();
-        const combined = [...localUpdates, ...localInserts].map(r => normalizeEmployeeRecordUppercase(r));
-        if (!combined.length) return;
+
         if (isDemoMode || !supabase) {
-          combined.forEach(item => {
-            const key = String(item.employee_no || '').trim().toUpperCase();
-            const existingIdx = employees.findIndex(e => (item.id && e.id === item.id) || String(e.employee_no || '').trim().toUpperCase() === key);
-            if (existingIdx >= 0) {
-              employees[existingIdx] = { ...employees[existingIdx], ...item, updated_at: nowIso };
-            } else {
-              employees.unshift({ id: `emp-hrms-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, ...item, updated_at: nowIso });
-            }
+          employees = plan.finalEmployees.map(item => {
+            const clean = normalizeEmployeeRecordUppercase(item);
+            delete clean._hrmsRowNumber;
+            return {
+              ...clean,
+              id: clean.id || `emp-hrms-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              updated_at: nowIso
+            };
           });
           workspaceIndexesCache = null;
-          return;
+          invalidateDataCache();
+          return employees;
         }
 
-        const prepareDbPayload = row => {
-          const item = { ...row, updated_at: nowIso };
-          delete item.id;
-          delete item._hrmsRowNumber;
+        if (employeesExtendedMissing) {
+          throw new Error('Please run SQL migration v8 (database/migrations/20261124_hrga_v8_dk_integration_and_clear_attendance.sql) before syncing the 18-column Employee Directory.');
+        }
+
+        const prepareDbPayload = (row, includeId = false) => {
+          const clean = normalizeEmployeeRecordUppercase(row);
+          const item = {
+            full_name: clean.full_name || '',
+            employee_no: clean.employee_no || '',
+            department: clean.department || '',
+            join_date: clean.join_date || null,
+            position: clean.position || '',
+            contract_start_date: clean.contract_start_date || null,
+            contract_end_date: clean.contract_end_date || null,
+            address: clean.address || '',
+            ktp_nik: clean.ktp_nik || '',
+            birth_place: clean.birth_place || '',
+            birth_date: clean.birth_date || null,
+            phone: clean.phone || '',
+            employment_status: clean.employment_status || 'KONTRAK',
+            is_active: isEmployeeActive(clean),
+            education: clean.education || '',
+            gender: clean.gender || '',
+            religion: clean.religion || '',
+            home_base: clean.home_base || 'PASURUAN',
+            company_entity: clean.company_entity || 'MITRA',
+            applicant_id: row.applicant_id || null,
+            updated_at: nowIso
+          };
+          if (includeId && row.id) item.id = row.id;
           if (employeesV8Missing) {
             delete item.home_base;
             delete item.company_entity;
@@ -5729,46 +5761,81 @@ function renderEmployees() {
           if (employeesSalaryTierMissing) {
             delete item.salary_tier;
           }
-          if (employeesExtendedMissing) {
-            return {
-              employee_no: item.employee_no,
-              department: item.department,
-              position: item.position,
-              employment_status: item.employment_status,
-              join_date: item.join_date,
-              notes: item.notes,
-              updated_at: nowIso
-            };
-          }
           return item;
         };
 
-        for (const upd of localUpdates) {
-          const norm = normalizeEmployeeRecordUppercase(upd);
-          if (norm.id) {
-            const { error } = await supabase.from('employees').update(prepareDbPayload(norm)).eq('id', norm.id);
-            if (error) throw error;
-          } else {
-            const { error } = await supabase.from('employees').upsert(prepareDbPayload(norm), { onConflict: 'employee_no' });
-            if (error) throw error;
+        // Prefer atomic PostgreSQL replace_employees_from_hrms_rpc when available
+        const rpcRows = plan.finalEmployees.map(row => prepareDbPayload(row, false));
+        const { error: rpcReplaceErr } = await supabase.rpc('replace_employees_from_hrms_rpc', {
+          p_rows: rpcRows
+        });
+        const rpcMissing = rpcReplaceErr && (
+          String(rpcReplaceErr.code || '') === 'PGRST202' ||
+          String(rpcReplaceErr.code || '') === '42883' ||
+          /replace_employees_from_hrms_rpc|does not exist|could not find/i.test(String(rpcReplaceErr.message || ''))
+        );
+        if (rpcReplaceErr && !rpcMissing) {
+          throw rpcReplaceErr;
+        }
+
+        if (rpcMissing) {
+          // Fallback for environments without replace_employees_from_hrms_rpc:
+          // reconcile against authoritative DB rows so stale or duplicate NIKs are 100% replaced
+          const { data: freshDbRows, error: fetchErr } = await supabase
+            .from('employees')
+            .select('id,employee_no,applicant_id,created_at');
+          if (fetchErr) throw fetchErr;
+
+          const { buildHrmsFullReplacePlan } = await loadHrmsSyncLogicModule();
+          const dbPlan = buildHrmsFullReplacePlan(plan.hrmsRawRows || [], freshDbRows || [], applicants);
+          if (!dbPlan.canReplace || !dbPlan.finalEmployees.length) {
+            throw new Error('Data HRMS kosong. Penggantian 100% Employee Directory dibatalkan.');
+          }
+
+          const chunkSize = 100;
+          const deleteIds = dbPlan.toDelete.map(d => d.id).filter(Boolean);
+          for (let i = 0; i < deleteIds.length; i += chunkSize) {
+            const { error: delErr } = await supabase
+              .from('employees')
+              .delete()
+              .in('id', deleteIds.slice(i, i + chunkSize));
+            if (delErr) throw delErr;
+          }
+
+          for (let i = 0; i < dbPlan.toUpdate.length; i += chunkSize) {
+            const batch = dbPlan.toUpdate.slice(i, i + chunkSize).map(row => prepareDbPayload(row, true));
+            const { error: updErr } = await supabase.from('employees').upsert(batch, { onConflict: 'id' });
+            if (updErr) throw updErr;
+          }
+
+          for (let i = 0; i < dbPlan.toInsert.length; i += chunkSize) {
+            const batch = dbPlan.toInsert.slice(i, i + chunkSize).map(row => prepareDbPayload(row, false));
+            const { error: insErr } = await supabase.from('employees').upsert(batch, { onConflict: 'employee_no' });
+            if (insErr) throw insErr;
           }
         }
-        if (localInserts.length) {
-          const batch = localInserts.map(ins => prepareDbPayload(normalizeEmployeeRecordUppercase(ins)));
-          const { error } = await supabase.from('employees').upsert(batch, { onConflict: 'employee_no' });
-          if (error) throw error;
+
+        await supabase.rpc('reconcile_attendance_backend_rpc').catch(() => {});
+
+        const { data: syncedRows } = await supabase
+          .from('employees')
+          .select('*')
+          .order('full_name', { ascending: true });
+        if (Array.isArray(syncedRows)) {
+          employees = syncedRows;
         }
+        invalidateDataCache();
+        workspaceIndexesCache = null;
+        return employees;
       },
-      onCompleted: async ({ localChanges, summaryText }) => {
+      onCompleted: async ({ summaryText }) => {
         if (summaryText) say(summaryText);
-        if (localChanges > 0) {
-          invalidateDataCache();
-          workspaceIndexesCache = null;
-          if (isDemoMode || !supabase) {
-            renderEmployees();
-          } else {
-            await loadView('employees', true);
-          }
+        invalidateDataCache();
+        workspaceIndexesCache = null;
+        if (isDemoMode || !supabase) {
+          renderEmployees();
+        } else {
+          await loadView('employees', true);
         }
       }
     });
@@ -5814,11 +5881,12 @@ async function openEmployeeEditor(employee = null, applicant = null) {
               department: fields.department,
               position: fields.position,
               employment_status: fields.employment_status,
+              is_active: isEmployeeActive(fields),
               join_date: fields.join_date,
               notes: fields.notes,
               updated_at: nowIso
             }
-          : { ...fields, id: undefined, updated_at: nowIso };
+          : { ...fields, id: undefined, is_active: isEmployeeActive(fields), updated_at: nowIso };
         delete updatePayload.id;
         if (employeesV8Missing) {
           delete updatePayload.home_base;
@@ -5843,7 +5911,7 @@ async function openEmployeeEditor(employee = null, applicant = null) {
         if (error) throw error;
         say('Candidate added to Employee Directory.');
       } else {
-        const insertPayload = { ...fields };
+        const insertPayload = { ...fields, is_active: isEmployeeActive(fields) };
         delete insertPayload.id;
         insertPayload.updated_at = nowIso;
         if (employeesV8Missing) {

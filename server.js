@@ -324,6 +324,284 @@ export function createAssetCache() {
   };
 }
 
+export function validateHrmsUrl(raw) {
+  const candidate = String(raw || process.env.HRMS_WEB_APP_URL || '').trim();
+  if (!candidate) return null;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'https:') return null;
+    if (parsed.hostname !== 'script.google.com') return null;
+    if (!/^\/macros\/s\/[A-Za-z0-9_-]+\/(?:exec|dev)$/.test(parsed.pathname)) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function buildGasCallbackUrl(webAppUrl) {
+  const parsed = new URL(webAppUrl);
+  parsed.pathname = parsed.pathname.replace(/\/(?:exec|dev)$/, '/callback');
+  parsed.search = '';
+  parsed.searchParams.set('nocache_id', `${Date.now()}${Math.floor(Math.random() * 1000)}`);
+  parsed.searchParams.set('rt', 'j');
+  parsed.searchParams.set('csid', '');
+  parsed.searchParams.set('mid', '');
+  parsed.searchParams.set('mctx', '');
+  parsed.searchParams.set('eei', '');
+  parsed.searchParams.set('func', '');
+  parsed.searchParams.set('token', '');
+  return parsed.toString();
+}
+
+function findGasOpExecFrame(node) {
+  if (!Array.isArray(node)) return null;
+  if (node[0] === 'op.exec') return node;
+  for (const child of node) {
+    if (Array.isArray(child)) {
+      const found = findGasOpExecFrame(child);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+export function parseGasCallbackResponse(rawText = '') {
+  const cleaned = String(rawText || '').replace(/^\)\]\}'\s*/, '').trim();
+  if (!cleaned || /^</.test(cleaned)) {
+    return {
+      ok: false,
+      code: 'HRMS_RPC_PARSE_ERROR',
+      error: 'Respon /callback HRMS bukan JSON RPC yang valid.'
+    };
+  }
+  let parsed = null;
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch {
+    return {
+      ok: false,
+      code: 'HRMS_RPC_PARSE_ERROR',
+      error: 'Gagal membaca format JSON RPC dari HRMS.'
+    };
+  }
+  const opExec = findGasOpExecFrame(parsed);
+  if (!opExec) {
+    return {
+      ok: false,
+      code: 'HRMS_RPC_PARSE_ERROR',
+      error: 'Frame op.exec tidak ditemukan pada respon HRMS.'
+    };
+  }
+  if (opExec[2]) {
+    const rawMsg = String(opExec[2]?.[2] || opExec[2]?.[1] || 'ScriptError')
+      .replace(/^Error:\s*/i, '')
+      .trim();
+    const isAuthError = /email|password|login|token|auth|session|izin|akses|salah/i.test(rawMsg);
+    return {
+      ok: false,
+      status: isAuthError ? 401 : 400,
+      code: isAuthError ? 'HRMS_AUTH_FAILED' : 'HRMS_SCRIPT_ERROR',
+      error: rawMsg || 'Eksekusi fungsi HRMS gagal.'
+    };
+  }
+  const rawPayload = opExec[1]?.[1];
+  if (typeof rawPayload === 'string') {
+    try {
+      return { ok: true, result: JSON.parse(rawPayload) };
+    } catch {
+      return { ok: true, result: rawPayload };
+    }
+  }
+  return { ok: true, result: rawPayload ?? null };
+}
+
+export async function invokeHrmsGasRpc(webAppUrl, fnName, args = [], { fetchFn = fetch } = {}) {
+  const callbackUrl = buildGasCallbackUrl(webAppUrl);
+  const bodyParams = new URLSearchParams({
+    request: JSON.stringify([fnName, JSON.stringify(args), null, [0], null, null, null, 0])
+  });
+  const res = await fetchFn(callbackUrl, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded;charset=utf-8',
+      'X-Same-Domain': '1'
+    },
+    body: bodyParams.toString(),
+    redirect: 'follow',
+    signal: AbortSignal.timeout(25000)
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    return {
+      ok: false,
+      status: 502,
+      code: 'HRMS_RPC_HTTP_ERROR',
+      error: `HRMS /callback merespon HTTP ${res.status}.`
+    };
+  }
+  return parseGasCallbackResponse(text);
+}
+
+export async function pullEmployeesViaGasRpc(webAppUrl, email, password, { rpcFn = invokeHrmsGasRpc } = {}) {
+  const loginRes = await rpcFn(webAppUrl, 'login', [email, password, { source: 'HRGA_WORKSPACE_SYNC' }]);
+  if (!loginRes.ok) {
+    return {
+      ok: false,
+      status: loginRes.status || 401,
+      code: loginRes.code || 'HRMS_AUTH_FAILED',
+      error: loginRes.error || 'Login ke HRMS gagal.'
+    };
+  }
+  const loginData = loginRes.result;
+  if (!loginData || !loginData.success || !loginData.token) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'HRMS_AUTH_FAILED',
+      error: loginData?.message || 'Email atau password HRMS salah.'
+    };
+  }
+  const token = loginData.token;
+  try {
+    const empRes = await rpcFn(webAppUrl, 'getEmployees', [token]);
+    if (!empRes.ok) {
+      return {
+        ok: false,
+        status: empRes.status || 502,
+        code: empRes.code || 'HRMS_PULL_FAILED',
+        error: empRes.error || 'Gagal membaca data karyawan dari HRMS.'
+      };
+    }
+    const payload = empRes.result;
+    const rows = Array.isArray(payload)
+      ? payload
+      : (Array.isArray(payload?.data) ? payload.data : null);
+    if (!rows) {
+      return {
+        ok: false,
+        status: 502,
+        code: 'HRMS_INVALID_PAYLOAD',
+        error: 'Format daftar karyawan dari HRMS tidak dikenali.'
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      data: {
+        ok: true,
+        mode: 'gas_rpc',
+        employees: rows,
+        user: loginData.user || null,
+        permissions: payload?.permissions || loginData.permissions || null,
+        pulledAt: new Date().toISOString()
+      }
+    };
+  } finally {
+    await rpcFn(webAppUrl, 'logout', [token]).catch(() => {});
+  }
+}
+
+export async function postEmployeesViaGasRpc(webAppUrl, email, password, items = [], { rpcFn = invokeHrmsGasRpc } = {}) {
+  const loginRes = await rpcFn(webAppUrl, 'login', [email, password, { source: 'HRGA_WORKSPACE_SYNC' }]);
+  if (!loginRes.ok) {
+    return {
+      ok: false,
+      status: loginRes.status || 401,
+      code: loginRes.code || 'HRMS_AUTH_FAILED',
+      error: loginRes.error || 'Login ke HRMS gagal.'
+    };
+  }
+  const loginData = loginRes.result;
+  if (!loginData || !loginData.success || !loginData.token) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'HRMS_AUTH_FAILED',
+      error: loginData?.message || 'Email atau password HRMS salah.'
+    };
+  }
+  const token = loginData.token;
+  const normNik = v => String(v ?? '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+
+  try {
+    const existingRes = await rpcFn(webAppUrl, 'getEmployees', [token]);
+    const existingRows = Array.isArray(existingRes?.result)
+      ? existingRes.result
+      : (Array.isArray(existingRes?.result?.data) ? existingRes.result.data : []);
+    const rowNumByNik = new Map();
+    for (const r of existingRows) {
+      const k = normNik(r?.NIK ?? r?.nik ?? r?.employee_no ?? '');
+      const rn = Number(r?._rowNumber);
+      if (k && Number.isFinite(rn) && rn > 0 && !rowNumByNik.has(k)) {
+        rowNumByNik.set(k, rn);
+      }
+    }
+
+    let updatedCount = 0;
+    let addedCount = 0;
+    const errors = [];
+
+    for (const item of items || []) {
+      const action = String(item?.action || '').toLowerCase();
+      const rowData = item?.proposedRow || item?.data || null;
+      if (!rowData || typeof rowData !== 'object') {
+        errors.push({ nik: item?.nik || '', action, error: 'Payload baris HRMS kosong.' });
+        continue;
+      }
+      if (action === 'update') {
+        const nikKey = normNik(item?.nik || rowData?.NIK || rowData?.nik || '');
+        const resolvedRowNum = Number(item?.rowNumber) || rowNumByNik.get(nikKey) || 0;
+        if (!resolvedRowNum) {
+          errors.push({ nik: item?.nik || nikKey, action, error: 'Nomor baris HRMS (_rowNumber) tidak ditemukan.' });
+          continue;
+        }
+        const updRes = await rpcFn(webAppUrl, 'updateEmployee', [token, resolvedRowNum, rowData]);
+        if (!updRes.ok || updRes.result?.success === false) {
+          errors.push({ nik: item?.nik || nikKey, action, error: updRes.result?.message || updRes.error || 'Gagal memperbarui baris HRMS.' });
+        } else {
+          updatedCount += 1;
+        }
+      } else if (action === 'add') {
+        const addRes = await rpcFn(webAppUrl, 'addEmployee', [token, rowData]);
+        if (!addRes.ok || addRes.result?.success === false) {
+          errors.push({ nik: item?.nik || rowData?.NIK || '', action, error: addRes.result?.message || addRes.error || 'Gagal menambah baris HRMS.' });
+        } else {
+          addedCount += 1;
+        }
+      } else {
+        errors.push({ nik: item?.nik || '', action, error: `Aksi tidak didukung: ${action}` });
+      }
+    }
+
+    const appliedCount = updatedCount + addedCount;
+    if (appliedCount === 0 && errors.length > 0) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'HRMS_POST_FAILED',
+        error: errors[0].error,
+        data: { ok: false, errors }
+      };
+    }
+
+    return {
+      ok: true,
+      status: 200,
+      data: {
+        ok: true,
+        mode: 'gas_rpc',
+        batchId: `RPC-${Date.now()}`,
+        appliedCount,
+        updatedCount,
+        addedCount,
+        errors
+      }
+    };
+  } finally {
+    await rpcFn(webAppUrl, 'logout', [token]).catch(() => {});
+  }
+}
+
 export function createApp({ warmOnStart = true } = {}) {
   const app = express();
   app.disable('x-powered-by');
@@ -370,22 +648,8 @@ export function createApp({ warmOnStart = true } = {}) {
     return next();
   });
 
-  // HRMS Apps Script two-way sync proxy endpoints (avoids browser CORS/302 issues and keeps credentials off disk)
+  // HRMS Apps Script sync proxy endpoints (supports unmodified GAS /callback RPC & optional HrgaSync.gs doPost)
   app.use('/api/hrms', express.json({ limit: '6mb' }));
-
-  const validateHrmsUrl = raw => {
-    const candidate = String(raw || process.env.HRMS_WEB_APP_URL || '').trim();
-    if (!candidate) return null;
-    try {
-      const parsed = new URL(candidate);
-      if (parsed.protocol !== 'https:') return null;
-      if (parsed.hostname !== 'script.google.com') return null;
-      if (!/^\/macros\/s\/[A-Za-z0-9_-]+\/(?:exec|dev)$/.test(parsed.pathname)) return null;
-      return parsed.toString();
-    } catch {
-      return null;
-    }
-  };
 
   const forwardToHrms = async (webAppUrl, payload) => {
     const upstreamRes = await fetch(webAppUrl, {
@@ -407,7 +671,7 @@ export function createApp({ warmOnStart = true } = {}) {
         status: 502,
         code: isHtml ? 'HRMS_ENDPOINT_NOT_READY' : 'HRMS_INVALID_JSON',
         error: isHtml
-          ? 'Web App HRMS belum membalas JSON sync (kemungkinan doPost sync belum dipasang/di-deploy). Ikuti panduan pada docs/HRMS_SYNC_GUIDE.md.'
+          ? 'Web App HRMS belum membalas JSON sync.'
           : 'Respon HRMS bukan JSON yang valid.'
       };
     }
@@ -418,7 +682,7 @@ export function createApp({ warmOnStart = true } = {}) {
         status: isWebhookOnly ? 502 : (parsed?.status === 401 ? 401 : 400),
         code: isWebhookOnly ? 'HRMS_SYNC_NOT_INSTALLED' : (parsed?.code || 'HRMS_ERROR'),
         error: isWebhookOnly
-          ? 'Endpoint sync belum aktif di HRMS. Pasang HrgaSync.gs & sambungkan doPost(e) di Google Apps Script HRMS, lalu Deploy New version.'
+          ? 'Endpoint doPost sync khusus belum terpasang di HRMS.'
           : (parsed?.error || 'Permintaan ke HRMS gagal diproses.')
       };
     }
@@ -440,15 +704,27 @@ export function createApp({ warmOnStart = true } = {}) {
     }
 
     try {
-      const result = await forwardToHrms(webAppUrl, {
+      const rpcRes = await pullEmployeesViaGasRpc(webAppUrl, email, password);
+      if (rpcRes.ok) {
+        return res.json(rpcRes.data);
+      }
+      if (rpcRes.code === 'HRMS_AUTH_FAILED' || rpcRes.status === 401) {
+        return res.status(401).json({ ok: false, code: rpcRes.code, error: rpcRes.error });
+      }
+      // Fallback to custom HrgaSync.gs doPost only if /callback RPC isn't available
+      const fallback = await forwardToHrms(webAppUrl, {
         action: 'hrms_sync_pull',
         email,
         password
-      });
-      if (!result.ok) {
-        return res.status(result.status).json({ ok: false, code: result.code, error: result.error });
+      }).catch(() => null);
+      if (fallback?.ok) {
+        return res.json(fallback.data);
       }
-      return res.json(result.data);
+      return res.status(rpcRes.status || 502).json({
+        ok: false,
+        code: rpcRes.code || 'HRMS_PULL_FAILED',
+        error: rpcRes.error || fallback?.error || 'Gagal menarik data karyawan dari HRMS.'
+      });
     } catch (err) {
       return res.status(502).json({
         ok: false,
@@ -476,11 +752,11 @@ export function createApp({ warmOnStart = true } = {}) {
       return res.status(400).json({ ok: false, error: 'Email dan password HRMS wajib diisi.' });
     }
     if (!items.length) {
-      return res.status(400).json({ ok: false, error: 'Tidak ada item perubahan untuk dikirim ke antrean persetujuan HRMS.' });
+      return res.status(400).json({ ok: false, error: 'Tidak ada item perubahan untuk dikirim ke HRMS.' });
     }
 
     try {
-      const result = await forwardToHrms(webAppUrl, {
+      const doPostRes = await forwardToHrms(webAppUrl, {
         action: 'hrms_sync_post',
         email,
         password,
@@ -489,17 +765,25 @@ export function createApp({ warmOnStart = true } = {}) {
         submittedAt: new Date().toISOString(),
         items
       });
-      if (!result.ok) {
-        return res.status(result.status).json({ ok: false, code: result.code, error: result.error });
+      if (doPostRes.ok) {
+        return res.json(doPostRes.data);
       }
-      return res.json(result.data);
+      if (doPostRes.code !== 'HRMS_SYNC_NOT_INSTALLED' && doPostRes.code !== 'HRMS_ENDPOINT_NOT_READY') {
+        return res.status(doPostRes.status).json({ ok: false, code: doPostRes.code, error: doPostRes.error });
+      }
+      // Fallback: apply updates/additions directly through unmodified HRMS /callback RPC
+      const rpcRes = await postEmployeesViaGasRpc(webAppUrl, email, password, items);
+      if (!rpcRes.ok) {
+        return res.status(rpcRes.status || 400).json({ ok: false, code: rpcRes.code, error: rpcRes.error, details: rpcRes.data || null });
+      }
+      return res.json(rpcRes.data);
     } catch (err) {
       return res.status(502).json({
         ok: false,
         code: 'HRMS_NETWORK_ERROR',
         error: err?.name === 'TimeoutError'
           ? 'Koneksi ke Google Apps Script HRMS timeout. Coba lagi.'
-          : (err?.message || 'Gagal mengirim notifikasi perubahan ke HRMS.')
+          : (err?.message || 'Gagal mengirim perubahan ke HRMS.')
       });
     }
   });

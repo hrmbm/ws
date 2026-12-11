@@ -138,6 +138,7 @@ import {
   getLocalCurrentMonthKey,
   getCurrentDriverHalfPeriod,
   isRootAdminAccount,
+  isEmployeeActive,
   formatDmyDash,
   verifyPinRevealPassword
 } from './workspace-logic.js?v=20261124-hrga-workspace-22';
@@ -1948,7 +1949,9 @@ export async function renderAttendanceCalendarView(host, ctx) {
 
 export async function renderStaffHolidayView(host, ctx) {
   const state = await loadOpsState(ctx, false, { domain: 'attendance' });
-  const employees = getAllKnownEmployees(ctx);
+  const employees = getAllKnownEmployees(ctx).filter(
+    e => isEmployeeActive(e) && !isEmployeeExcludedFromAttendance(e, state.settings)
+  );
 
   host.innerHTML = `
     <div class="card ops-card">
@@ -2277,6 +2280,7 @@ export async function renderEmployeeExtensionsView(host, tab, ctx) {
 // ============================================================================
 function getStaffEmployeesList(ctx, settings, entityFilter = 'ALL', includeDrivers = false, { forMeal = false } = {}) {
   return getAllKnownEmployees(ctx).filter(e => {
+    if (!isEmployeeActive(e)) return false;
     if (isEmployeeExcludedFromAttendance(e, settings)) return false;
     if (!includeDrivers && (/SOPIR|DRIVER/i.test(String(e.position || '')) || isEligibleDriver(e, settings))) return false;
     if (forMeal && isEmployeeExcludedFromMeal(e, settings)) return false;
@@ -2426,6 +2430,13 @@ export async function renderStaffManagementView(host, ctx) {
           );
           return { ...s, days: mergedDays };
         })
+      };
+    }
+
+    if (nextComputed && getAllKnownEmployees(ctx).length > 0) {
+      nextComputed = {
+        ...nextComputed,
+        summaries: nextComputed.summaries.filter(s => empByNik.has(compactNik(s.employee_no)))
       };
     }
 
@@ -3322,13 +3333,20 @@ export async function renderStaffReportsView(host, ctx) {
       }
 
       if (fullComputed) {
+        const hasKnownDirectory = getAllKnownEmployees(ctx).length > 0;
+        const activeStaffNiks = hasKnownDirectory
+          ? new Set(getStaffEmployeesList(ctx, state.settings, entityFilter, false).map(e => compactNik(e.employee_no)))
+          : null;
+        const activeSummaries = activeStaffNiks
+          ? fullComputed.summaries.filter(r => activeStaffNiks.has(compactNik(r.employee_no)))
+          : fullComputed.summaries;
         const filteredSummaries = query
-          ? fullComputed.summaries.filter(r =>
+          ? activeSummaries.filter(r =>
               String(r.employee_name || '').toLowerCase().includes(query) ||
               String(r.employee_no || '').toLowerCase().includes(query) ||
               String(r.department || '').toLowerCase().includes(query)
             )
-          : fullComputed.summaries;
+          : activeSummaries;
         const computedVal = { window: fullComputed.window, summaries: filteredSummaries };
         const absTotalsVal = {};
         totalCols.forEach(c => {
@@ -3387,12 +3405,46 @@ export async function renderStaffReportsView(host, ctx) {
 
       if (fullMeal) {
         let effMeal = fullMeal;
-        if (query) {
-          const rows = fullMeal.rows.filter(r =>
-            String(r.employee_name || '').toLowerCase().includes(query) ||
-            String(r.employee_no || '').toLowerCase().includes(query) ||
-            String(r.department || '').toLowerCase().includes(query)
-          );
+        const hasKnownDirectory = getAllKnownEmployees(ctx).length > 0;
+        const activeMealNiks = hasKnownDirectory
+          ? new Set(getStaffEmployeesList(ctx, state.settings, entityFilter, false, { forMeal: true }).map(e => compactNik(e.employee_no)))
+          : null;
+        if (hasKnownDirectory || query) {
+          const rows = fullMeal.rows.filter(r => {
+            if (activeMealNiks && !activeMealNiks.has(compactNik(r.employee_no))) return false;
+            if (query) {
+              return (
+                String(r.employee_name || '').toLowerCase().includes(query) ||
+                String(r.employee_no || '').toLowerCase().includes(query) ||
+                String(r.department || '').toLowerCase().includes(query)
+              );
+            }
+            return true;
+          });
+          const dailyTotals = (fullMeal.window?.dayMeta || []).map((meta, di) => {
+            let eligibleCount = 0;
+            let totalAmount = 0;
+            let ekstraMealCount = 0;
+            let totalEkstraMealAmount = 0;
+            let totalCombinedAmount = 0;
+            for (const row of rows) {
+              const d = row.days?.[di];
+              if (!d) continue;
+              if (d.eligible) eligibleCount += 1;
+              totalAmount += Number(d.amount || 0);
+              if (Number(d.ekstraMealAmount || 0) > 0) ekstraMealCount += 1;
+              totalEkstraMealAmount += Number(d.ekstraMealAmount || 0);
+              totalCombinedAmount += Number(d.combinedAmount ?? (Number(d.amount || 0) + Number(d.ekstraMealAmount || 0)));
+            }
+            return {
+              dateStr: meta.dateStr,
+              eligibleCount,
+              totalAmount,
+              ekstraMealCount,
+              totalEkstraMealAmount,
+              totalCombinedAmount
+            };
+          });
           const grandTotalEligibleDays = rows.reduce((s, r) => s + Number(r.totalEligibleDays || 0), 0);
           const grandTotalAmount = rows.reduce((s, r) => s + Number(r.totalAmount || 0), 0);
           const grandTotalEkstraMealAmount = rows.reduce((s, r) => s + Number(r.totalEkstraMealAmount || 0), 0);
@@ -3400,6 +3452,7 @@ export async function renderStaffReportsView(host, ctx) {
           effMeal = {
             ...fullMeal,
             rows,
+            ...(dailyTotals.length ? { dailyTotals } : {}),
             grandTotalEligibleDays,
             grandTotalAmount,
             grandTotalEkstraMealAmount,
@@ -8185,7 +8238,9 @@ export async function renderOpsSettingsView(host, ctx) {
   const ws = s.attendance.workSchedules;
   const sig = s.driver.signatories;
   const hrmsCfg = normalizeHrmsConnectorConfig(state.hrmsConfig || {});
-  const employees = getAllKnownEmployees(ctx).sort((a, b) => String(a.full_name || '').localeCompare(String(b.full_name || '')));
+  const employees = getAllKnownEmployees(ctx)
+    .filter(e => isEmployeeActive(e))
+    .sort((a, b) => String(a.full_name || '').localeCompare(String(b.full_name || '')));
   const activeTab = host.dataset.opsSetTab || 'schedules';
   const effectiveMealExceptions = (!s.attendance.mealExceptionsManaged &&
     s.attendance.exemptReholzSurabayaFromMeal !== false &&

@@ -4155,3 +4155,44 @@ test('Phase 25: Attendance Upload audit — real Excel sample (19 cols), guarded
   assert.ok(pin5107Rows.every(r => r.employee_no === '5107'));
 });
 
+test('Staff attendance and Uang Makan formulas completely exclude inactive employees', () => {
+  const activeMitra = { id: 'act-1', employee_no: 'ST 1001', full_name: 'AKTIF MITRA', department: 'PRODUKSI', home_base: 'PASURUAN', company_entity: 'MITRA', employment_status: 'TETAP' };
+  const inactiveNonaktif = { id: 'inact-1', employee_no: 'ST 1002', full_name: 'NONAKTIF USER', department: 'PRODUKSI', home_base: 'PASURUAN', company_entity: 'MITRA', employment_status: 'NONAKTIF' };
+  const inactiveResign = { id: 'inact-2', employee_no: 'ST 1003', full_name: 'RESIGN USER', department: 'GA', home_base: 'SURABAYA', company_entity: 'REHOLZ', employment_status: 'RESIGN' };
+
+  assert.equal(isEmployeeExcludedFromAttendance(activeMitra, DEFAULT_OPS_SETTINGS), false);
+  assert.equal(isEmployeeExcludedFromAttendance(inactiveNonaktif, DEFAULT_OPS_SETTINGS), true);
+  assert.equal(isEmployeeExcludedFromAttendance(inactiveResign, DEFAULT_OPS_SETTINGS), true);
+
+  const rawEvents = [
+    { employee_no: 'ST 1001', work_date: '2026-11-02', check_in: '07:25:00', check_out: '18:30:00', source_type: 'presensi', source_status: 'H' },
+    { employee_no: 'ST 1002', work_date: '2026-11-02', check_in: '07:25:00', check_out: '19:30:00', source_type: 'presensi', source_status: 'H' },
+    { employee_no: 'ST 1003', work_date: '2026-11-02', check_in: '07:25:00', check_out: '19:30:00', source_type: 'presensi', source_status: 'H' }
+  ];
+
+  const periodRes = processStaffAttendancePeriod({
+    periodKey: '2026-11',
+    employees: [activeMitra, inactiveNonaktif, inactiveResign],
+    rawEvents,
+    settings: DEFAULT_OPS_SETTINGS
+  });
+  assert.deepEqual(periodRes.summaries.map(r => r.employee_no), ['ST 1001']);
+  assert.ok(periodRes.dailyRecords.every(d => d.employee_no === 'ST 1001'));
+
+  const mealRes = processStaffMealAllowanceReport({
+    anchorDateIso: '2026-11-05',
+    employees: [activeMitra, inactiveNonaktif, inactiveResign],
+    rawEvents,
+    settings: DEFAULT_OPS_SETTINGS
+  });
+  assert.deepEqual(mealRes.rows.map(r => r.employee_no), ['ST 1001']);
+  assert.equal(mealRes.grandTotalAmount, 10000);
+  assert.equal(mealRes.grandTotalEkstraMealAmount, 0);
+  assert.equal(mealRes.grandTotalCombinedAmount, 10000);
+
+  const opsViewsJs = fs.readFileSync('assets/js/ops-views.js', 'utf8');
+  assert.ok(opsViewsJs.includes('if (!isEmployeeActive(e)) return false;'));
+  assert.ok(opsViewsJs.includes('activeMealNiks'));
+});
+
+

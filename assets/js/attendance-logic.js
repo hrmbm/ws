@@ -10,6 +10,7 @@ import {
   normalizeCompanyEntity,
   isReholzCompanyEntity,
   normalizeHomeBase,
+  isEmployeeActive,
   parseExternalDateToIso,
   formatDmyDash
 } from './workspace-logic.js';
@@ -18,6 +19,7 @@ export {
   normalizeCompanyEntity,
   isReholzCompanyEntity,
   normalizeHomeBase,
+  isEmployeeActive,
   STAFF_ATTENDANCE_CODE_ORDER,
   DEFAULT_STAFF_CODEBOOK
 };
@@ -1931,6 +1933,7 @@ export function processStaffAttendancePeriod({
   const dailyRecords = [];
 
   for (const emp of employees) {
+    if (!emp || !isEmployeeActive(emp)) continue;
     const nikKey = compactNik(emp.employee_no);
     const isDriver = /SOPIR|DRIVER/i.test(String(emp.position || '')) || /SOPIR|DRIVER/i.test(String(emp.department || ''));
     const isReholzEmp = isReholzEmployeeRecord(emp, null);
@@ -2245,6 +2248,7 @@ export function processStaffMealAllowanceReport({
   let grandTotalCombinedAmount = 0;
 
   for (const emp of employees) {
+    if (!emp || !isEmployeeActive(emp)) continue;
     const nikKey = compactNik(emp.employee_no);
     const isReholzEmp = isReholzEmployeeRecord(emp, null);
     const mealEx = resolveEmployeeMealException(emp, cfg);
@@ -2832,6 +2836,7 @@ export function isReholzSurabayaEmployee(employee = null) {
 
 export function isEmployeeExcludedFromAttendance(employee = null, settingsOrAttCfg = DEFAULT_OPS_SETTINGS) {
   if (!employee) return false;
+  if (!isEmployeeActive(employee)) return true;
   if (/ADMIN/i.test(String(employee.employee_no || ''))) return true;
   const cfg = settingsOrAttCfg?.attendance ? normalizeOpsSettings(settingsOrAttCfg) : null;
   const att = cfg ? cfg.attendance : settingsOrAttCfg;

@@ -516,3 +516,82 @@ export function buildHrmsSyncExecutionPlan(comparison, { fieldDecisions = {}, ro
     }
   };
 }
+
+export function buildHrmsFullReplacePlan(hrmsRawRows = [], workspaceEmployees = [], applicants = []) {
+  const hrmsByNik = new Map();
+  const orderedHrmsRows = [];
+
+  for (const rawRow of hrmsRawRows || []) {
+    const mapped = mapHrmsRowToWorkspaceEmployee(rawRow);
+    const key = normalizeEmployeeMatchKey(mapped.employee_no || '');
+    if (!key || !mapped.full_name || hrmsByNik.has(key)) continue;
+    const cleanRecord = normalizeEmployeeRecordUppercase({ ...mapped });
+    delete cleanRecord._hrmsRowNumber;
+    hrmsByNik.set(key, cleanRecord);
+    orderedHrmsRows.push({ key, record: cleanRecord });
+  }
+
+  const matchedPrimaryByKey = new Map();
+  const toDelete = [];
+
+  for (const emp of workspaceEmployees || []) {
+    if (!emp) continue;
+    const key = normalizeEmployeeMatchKey(emp.employee_no || '');
+    if (key && hrmsByNik.has(key) && !matchedPrimaryByKey.has(key)) {
+      matchedPrimaryByKey.set(key, emp);
+    } else {
+      toDelete.push({
+        id: emp.id || null,
+        employee_no: emp.employee_no || '',
+        full_name: emp.full_name || '',
+        reason: key && matchedPrimaryByKey.has(key) ? 'duplicate_nik' : 'not_in_hrms'
+      });
+    }
+  }
+
+  const toUpdate = [];
+  const toInsert = [];
+  const finalEmployees = [];
+
+  for (const { key, record } of orderedHrmsRows) {
+    const existing = matchedPrimaryByKey.get(key) || null;
+    if (existing) {
+      const updated = {
+        ...record,
+        ...(existing.id ? { id: existing.id } : {}),
+        ...(existing.applicant_id ? { applicant_id: existing.applicant_id } : {}),
+        ...(existing.created_at ? { created_at: existing.created_at } : {})
+      };
+      toUpdate.push(updated);
+      finalEmployees.push(updated);
+    } else {
+      const inserted = { ...record };
+      delete inserted.id;
+      toInsert.push(inserted);
+      finalEmployees.push(inserted);
+    }
+  }
+
+  const comparison = computeHrmsSyncComparison(hrmsRawRows, workspaceEmployees, applicants);
+  const canReplace = orderedHrmsRows.length > 0;
+
+  return {
+    canReplace,
+    hrmsRawRows: Array.isArray(hrmsRawRows) ? hrmsRawRows : [],
+    toUpdate,
+    toInsert,
+    toDelete,
+    finalEmployees,
+    comparison,
+    counts: {
+      totalHrms: orderedHrmsRows.length,
+      totalWorkspaceBefore: (workspaceEmployees || []).length,
+      updatedCount: toUpdate.length,
+      diffUpdatedCount: comparison.summary.diffCount,
+      insertedCount: toInsert.length,
+      deletedCount: toDelete.length,
+      identicalCount: comparison.summary.identicalCount
+    }
+  };
+}
+

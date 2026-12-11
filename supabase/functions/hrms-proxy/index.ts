@@ -212,6 +212,67 @@ async function pullEmployeesViaGasRpc(webAppUrl: string, email: string, password
   }
 }
 
+async function pullLeavesViaGasRpc(webAppUrl: string, email: string, password: string) {
+  const loginRes = await invokeHrmsGasRpc(webAppUrl, 'login', [email, password, { source: 'HRGA_WORKSPACE_SYNC' }]);
+  if (!loginRes.ok) {
+    return {
+      ok: false,
+      status: loginRes.status || 401,
+      code: loginRes.code || 'HRMS_AUTH_FAILED',
+      error: loginRes.error || 'Login ke HRMS gagal.'
+    };
+  }
+  const loginData = loginRes.result as Record<string, unknown> | null;
+  if (!loginData || !loginData.success || !loginData.token) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'HRMS_AUTH_FAILED',
+      error: String(loginData?.message || 'Email atau password HRMS salah.')
+    };
+  }
+  const token = String(loginData.token);
+  try {
+    const leaveRes = await invokeHrmsGasRpc(webAppUrl, 'getEmployeeLeaves', [token]);
+    if (!leaveRes.ok) {
+      return {
+        ok: false,
+        status: leaveRes.status || 502,
+        code: leaveRes.code || 'HRMS_LEAVE_PULL_FAILED',
+        error: leaveRes.error || 'Fungsi getEmployeeLeaves belum terpasang di HRMS.'
+      };
+    }
+    const payload = leaveRes.result as Record<string, unknown> | unknown[] | null;
+    const rows = Array.isArray(payload)
+      ? payload
+      : (Array.isArray(payload?.data)
+        ? payload.data
+        : (Array.isArray(payload?.leaves)
+          ? payload.leaves
+          : (Array.isArray(payload?.rows) ? payload.rows : null)));
+    if (!rows) {
+      return {
+        ok: false,
+        status: 502,
+        code: 'HRMS_INVALID_PAYLOAD',
+        error: String((payload as Record<string, unknown> | null)?.message || (payload as Record<string, unknown> | null)?.error || 'Format daftar cuti dari HRMS tidak dikenali.')
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      data: {
+        ok: true,
+        mode: 'gas_rpc_edge_leave',
+        leaves: rows,
+        pulledAt: new Date().toISOString()
+      }
+    };
+  } finally {
+    await invokeHrmsGasRpc(webAppUrl, 'logout', [token]).catch(() => {});
+  }
+}
+
 async function postEmployeesViaGasRpc(
   webAppUrl: string,
   email: string,
@@ -402,6 +463,7 @@ Deno.serve(async (req: Request) => {
 
   const rawAction = String(body.action || 'pull').toLowerCase();
   const isPostAction = rawAction === 'post' || rawAction === 'hrms_sync_post';
+  const isLeavePullAction = rawAction === 'pull_leave' || rawAction === 'hrms_sync_pull_leave';
   const webAppUrl = validateHrmsUrl(body.webAppUrl);
   const email = String(body.email || '').trim();
   const password = String(body.password || '');
@@ -429,6 +491,18 @@ Deno.serve(async (req: Request) => {
         }, postRes.status || 400);
       }
       return jsonResponse(postRes.data, 200);
+    }
+
+    if (isLeavePullAction) {
+      const leaveRes = await pullLeavesViaGasRpc(webAppUrl, email, password);
+      if (!leaveRes.ok) {
+        return jsonResponse({
+          ok: false,
+          code: leaveRes.code || 'HRMS_LEAVE_PULL_FAILED',
+          error: leaveRes.error || 'Gagal menarik data cuti dari HRMS.'
+        }, leaveRes.status || 502);
+      }
+      return jsonResponse(leaveRes.data, 200);
     }
 
     const pullRes = await pullEmployeesViaGasRpc(webAppUrl, email, password);

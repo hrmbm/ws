@@ -31,4 +31,10 @@ Buka `Index.html` di Google Apps Script:
 ## 4. Deploy Ulang Web App
 1. Klik **Deploy** -> **Manage deployments** -> klik ikon pensil (**Edit**) pada deployment aktif Anda.
 2. Ubah **Version** menjadi **New version**, lalu klik **Deploy**.
-   - Menggunakan *Manage deployments -> New version* menjaga URL `/exec` tetap sama seperti sebelumnya sehingga tombol **Sinkronkan dengan HRMS** di HR&GA Workspace langsung terhubung.
+   - Menggunakan *Manage deployments -> New version* menjaga URL `/exec` tetap sama seperti sebelumnya sehingga tombol **Sinkronkan dengan HRMS** dan **Tarik Cuti HRMS** di HR&GA Workspace langsung terhubung.
+
+## 5. Sinkronisasi Annual Leave (1 Tahun Masa Kerja & Patokan NIK)
+- `HrgaSync.gs` menyertakan `calculateAnnualLeaveEntitlement_` dan `getEmployeeLeaves(token)` (`hrms_sync_pull_leave`).
+- Pencocokan antar HRMS dan Workspace menggunakan **NIK** sebagai kunci utama.
+- Karyawan yang masa kerjanya belum genap **1 tahun** dari `TGL MASUK` (`join_date`) otomatis memiliki hak cuti `0`, dan hak cuti baru timbul serta ter-renew otomatis setiap ulang tahun tanggal masuk kerja.
+

@@ -267,7 +267,12 @@ const REHOLZ_H_CODES = new Set([
 const REHOLZ_L_CODES = new Set(['L', 'O', 'OFF', 'LIBUR', 'SDL1', 'SDL2', 'SDL3', 'SDL4', 'SDLL']);
 const REHOLZ_S_CODES = new Set(['S', 'SDR', 'STD', 'SDR-DL1', 'SDR-DL2', 'SDR-DL3', 'SDR-DL4', 'SDR-DLL']);
 const REHOLZ_I_CODES = new Set(['I', 'ITB', 'BPJS']);
-const REHOLZ_CT_CODES = new Set(['CT', 'CI']);
+const REHOLZ_CT_CODES = new Set(['CT', 'CUTI', 'CUTI TAHUNAN']);
+export const REHOLZ_CI_CODES = new Set([
+  'CI', 'CBA', 'CH', 'CIH', 'CIM', 'CK', 'CKA', 'CKM', 'CKTN',
+  'CL', 'CM', 'CMA', 'CRM', 'CTPDP', 'CTSPB',
+  'DLKA1', 'DLKA2', 'DLKA3', 'DLKA4', 'OTL'
+]);
 
 export function normalizeReholzAttendanceCode(raw = '') {
   const code = normKey(raw);
@@ -276,13 +281,14 @@ export function normalizeReholzAttendanceCode(raw = '') {
   if (REHOLZ_L_CODES.has(code)) return 'L';
   if (REHOLZ_S_CODES.has(code)) return 'S';
   if (REHOLZ_CT_CODES.has(code)) return 'CT';
+  if (REHOLZ_CI_CODES.has(code)) return 'CI';
   if (REHOLZ_I_CODES.has(code)) return 'I';
-  if (code === 'PC') return 'PA';
+  if (code === 'PC') return 'PC';
   if (code === 'A' || code === 'T' || code === 'PA' || code === 'DS' || code === 'PERLU_PEMERIKSAAN_HR') {
     return code;
   }
-  // Kode izin lain di luar pemetaan di atas = Cuti Istimewa -> masuk ke CT
-  return 'CT';
+  // Kode time off Reholz lain = Cuti Istimewa -> masuk ke CI (tidak mengurangi cuti tahunan)
+  return 'CI';
 }
 
 export function isReholzEmployeeRecord(emp = null, ev = null) {
@@ -309,11 +315,33 @@ export function normalizeStaffAttendanceCode(raw = '', { isReholz = false } = {}
   if (REHOLZ_L_CODES.has(code)) return 'L';
   if (REHOLZ_S_CODES.has(code)) return 'S';
   if (REHOLZ_CT_CODES.has(code)) return 'CT';
+  if (REHOLZ_CI_CODES.has(code)) return 'CI';
   if (REHOLZ_I_CODES.has(code)) return 'I';
-  if (code === 'PC') return 'PA';
+  if (code === 'PC') return 'PC';
   if (STAFF_ATTENDANCE_CODE_ORDER.includes(code)) return code;
   if (code === 'PERLU_PEMERIKSAAN_HR' || code === '-' || code === '—') return code;
-  return isReholz ? 'CT' : code;
+  return isReholz ? 'CI' : code;
+}
+
+export function getStaffAdjustmentPriorityRank(dayInfo = {}, effectiveCode = null) {
+  const code = String(effectiveCode ?? dayInfo?.code ?? '').trim().toUpperCase();
+  const inVal = String(dayInfo?.check_in || '').trim();
+  const outVal = String(dayInfo?.check_out || '').trim();
+  const flags = Array.isArray(dayInfo?.ruleFlags) ? dayInfo.ruleFlags : [];
+  const nonPunchCodes = new Set(['L', 'S', 'I', 'A', 'CT', 'CI', 'PC', 'DS', '-']);
+
+  if (!inVal && !outVal && !nonPunchCodes.has(code)) {
+    return 1; // 1. Kosong Absen Keduanya
+  }
+  if ((Boolean(inVal) !== Boolean(outVal)) && (!nonPunchCodes.has(code) || code === 'H' || code === 'T' || code === 'PA')) {
+    return 2; // 2. Kosong Absen Salah Satu
+  }
+  if (code === 'T' || flags.includes('T')) return 3;   // 3. Terlambat
+  if (code === 'PA' || flags.includes('PA')) return 4; // 4. Pulang Awal
+  if (code === 'H') return 5;                          // 5. Hadir
+  if (code === 'PC' || code === 'DS') return 6;
+  if (code === 'CT' || code === 'CI' || code === 'S' || code === 'I' || code === 'A') return 7;
+  return 8;
 }
 
 export function computeSimpleHashHex(input = '') {
@@ -1922,7 +1950,26 @@ export function processStaffAttendancePeriod({
       .filter(m => m && m.work_date && m.employee_no)
       .map(m => [`${compactNik(m.employee_no)}|${m.work_date}`, m])
   );
-  const leaveByNik = new Map(leaveBalances.map(l => [compactNik(l.employee_no), l]));
+  const leaveByNik = new Map();
+  const plannedLeaveDateSetByNik = new Map();
+  for (const lb of leaveBalances || []) {
+    if (!lb || !lb.employee_no) continue;
+    const nk = compactNik(lb.employee_no);
+    if (!nk) continue;
+    if (!leaveByNik.has(nk)) leaveByNik.set(nk, lb);
+    if (!plannedLeaveDateSetByNik.has(nk)) plannedLeaveDateSetByNik.set(nk, new Set());
+    const dateSet = plannedLeaveDateSetByNik.get(nk);
+    const rawDates = Array.isArray(lb.diambil_dates) ? lb.diambil_dates : [];
+    for (const item of rawDates) {
+      const iso = typeof item === 'string'
+        ? (parseExcelOrTextDate(item) || String(item).slice(0, 10))
+        : (parseExcelOrTextDate(item?.date || '') || String(item?.date || '').slice(0, 10));
+      const src = typeof item === 'object' && item ? String(item.source || 'CT').toUpperCase() : 'CT';
+      if (iso && /^\d{4}-\d{2}-\d{2}$/.test(iso) && src !== 'PC') {
+        dateSet.add(iso);
+      }
+    }
+  }
   const holidayScheduleSet = new Set(
     holidaySchedules.map(h => `${compactNik(h.employee_no)}|${h.work_date}`)
   );
@@ -1937,6 +1984,7 @@ export function processStaffAttendancePeriod({
     const nikKey = compactNik(emp.employee_no);
     const isDriver = /SOPIR|DRIVER/i.test(String(emp.position || '')) || /SOPIR|DRIVER/i.test(String(emp.department || ''));
     const isReholzEmp = isReholzEmployeeRecord(emp, null);
+    const empPlannedCtDates = plannedLeaveDateSetByNik.get(nikKey) || null;
 
     const counts = {
       H: 0,
@@ -1946,6 +1994,8 @@ export function processStaffAttendancePeriod({
       T: 0,
       PA: 0,
       CT: 0,
+      CI: 0,
+      PC: 0,
       L: 0,
       DS: 0,
       PENDING: 0
@@ -1967,6 +2017,8 @@ export function processStaffAttendancePeriod({
           isOffDay: false,
           isSunday: meta.isSunday,
           isHoliday: false,
+          uploaded_check_in: '',
+          uploaded_check_out: '',
           code: '-',
           locked: true,
           source_type: '',
@@ -1987,9 +2039,12 @@ export function processStaffAttendancePeriod({
       const ev = eventMap.get(`${nikKey}|${dateStr}`);
       const review = reviewMap.get(`${nikKey}|${dateStr}`);
       const mealOverride = mealOvMap.get(`${nikKey}|${dateStr}`) || null;
+      const hasPlannedAnnualLeave = Boolean(empPlannedCtDates && empPlannedCtDates.has(dateStr));
 
-      const checkIn = normalizeTimeString(review?.check_in_time || '') || ev?.check_in || '';
-      const checkOut = normalizeTimeString(review?.check_out_time || '') || ev?.check_out || '';
+      const uploadedIn = ev?.check_in || '';
+      const uploadedOut = ev?.check_out || '';
+      const checkIn = uploadedIn || normalizeTimeString(review?.check_in_time || '') || '';
+      const checkOut = uploadedOut || normalizeTimeString(review?.check_out_time || '') || '';
       const reholzOntime = (isReholzEmp || isReholzEmployeeRecord(emp, ev)) && isReholzKetOntime(ev);
 
       const rawArrivalEval = checkIn
@@ -2043,6 +2098,10 @@ export function processStaffAttendancePeriod({
       if (attCfg.preserveConfirmedReviews && review?.is_confirmed && review.final_code) {
         finalCode = normalizeStaffAttendanceCode(review.final_code, { isReholz: isReholzEmp });
         isConfirmed = true;
+      } else if (hasPlannedAnnualLeave && !isOffDay && !checkIn && !checkOut && !(ev && ['S', 'I', 'A', 'CT', 'CI', 'PC', 'L', 'DS'].includes(normalizeStaffAttendanceCode(ev.source_status || ev.raw_code, { isReholz: isReholzEmp })))) {
+        finalCode = 'CT';
+        isConfirmed = false;
+        needsReview = false;
       } else if (review && review.is_confirmed === false && review.final_code === 'PERLU_PEMERIKSAAN_HR') {
         finalCode = 'PERLU_PEMERIKSAAN_HR';
         isConfirmed = false;
@@ -2050,7 +2109,7 @@ export function processStaffAttendancePeriod({
       } else if (ev) {
         const isReholz = isReholzEmp || isReholzEmployeeRecord(emp, ev);
         const rawNorm = normalizeStaffAttendanceCode(ev.source_status || ev.raw_code, { isReholz });
-        if (['S', 'I', 'A', 'CT', 'L', 'DS'].includes(rawNorm)) {
+        if (['S', 'I', 'A', 'CT', 'CI', 'PC', 'L', 'DS'].includes(rawNorm)) {
           finalCode = rawNorm;
         } else if (checkIn && checkOut) {
           if (isOffDay || reholzOntime) {
@@ -2083,6 +2142,8 @@ export function processStaffAttendancePeriod({
           finalCode = 'H';
         } else if (['T', 'PA'].includes(rawNorm)) {
           finalCode = reholzOntime ? 'H' : rawNorm;
+        } else if (hasPlannedAnnualLeave && !isOffDay) {
+          finalCode = 'CT';
         } else {
           finalCode = attCfg.autoMarkNoPunchAs;
           needsReview = finalCode === 'PERLU_PEMERIKSAAN_HR';
@@ -2092,6 +2153,8 @@ export function processStaffAttendancePeriod({
         isConfirmed = Boolean(review.is_confirmed);
       } else if (isOffDay) {
         finalCode = 'L';
+      } else if (hasPlannedAnnualLeave) {
+        finalCode = 'CT';
       } else {
         finalCode = attCfg.autoMarkNoPunchAs;
         needsReview = finalCode === 'PERLU_PEMERIKSAAN_HR';
@@ -2141,6 +2204,8 @@ export function processStaffAttendancePeriod({
         isHoliday,
         check_in: checkIn,
         check_out: checkOut,
+        uploaded_check_in: uploadedIn,
+        uploaded_check_out: uploadedOut,
         scheduleStart: schedule.startTime,
         scheduleEnd: schedule.endTime,
         ruleFlags,
@@ -2154,15 +2219,15 @@ export function processStaffAttendancePeriod({
         code: finalCode,
         is_confirmed: isConfirmed,
         needs_review: needsReview,
-        review_reason: review?.reason || '',
-        source_type: ev?.source_type || (isOffDay ? 'calendar' : 'none')
+        review_reason: review?.reason || (finalCode === 'CT' && hasPlannedAnnualLeave && !review?.is_confirmed ? 'Cuti Tahunan (Annual Leave)' : ''),
+        source_type: ev?.source_type || (finalCode === 'CT' && hasPlannedAnnualLeave ? 'annual_leave' : (isOffDay ? 'calendar' : 'none'))
       };
       empDays.push(rec);
       dailyRecords.push(rec);
     }
 
     const totalPresent = counts.H + counts.T + counts.PA + counts.DS;
-    const totalHadir = Math.round((counts.H + counts.T + counts.PA + counts.DS + counts.CT) * 100) / 100;
+    const totalHadir = Math.round((counts.H + counts.T + counts.PA + counts.DS + counts.CT + counts.CI + counts.PC) * 100) / 100;
     const absenPotong = counts.A;
     const totalPotonganHari = Math.round((absenPotong + counts.T * attCfg.latePenaltyWeight) * 100) / 100;
     const bobotKetidakhadiran = Math.round((absenPotong + counts.S + counts.I + counts.T * attCfg.latePenaltyWeight) * 100) / 100;
@@ -2207,6 +2272,7 @@ export function processStaffMealAllowanceReport({
   rawEvents = [],
   calendarDays = [],
   holidaySchedules = [],
+  leaveBalances = [],
   existingReviews = [],
   mealOverrides = [],
   settings = DEFAULT_OPS_SETTINGS
@@ -2227,6 +2293,21 @@ export function processStaffMealAllowanceReport({
       .filter(m => m && m.work_date && m.employee_no)
       .map(m => [`${compactNik(m.employee_no)}|${m.work_date}`, m])
   );
+  const plannedLeaveDateSetByNik = new Map();
+  for (const lb of leaveBalances || []) {
+    if (!lb || !lb.employee_no) continue;
+    const nk = compactNik(lb.employee_no);
+    if (!nk) continue;
+    if (!plannedLeaveDateSetByNik.has(nk)) plannedLeaveDateSetByNik.set(nk, new Set());
+    const setRef = plannedLeaveDateSetByNik.get(nk);
+    for (const item of lb.diambil_dates || []) {
+      const iso = typeof item === 'string'
+        ? (parseExcelOrTextDate(item) || String(item).slice(0, 10))
+        : (parseExcelOrTextDate(item?.date || '') || String(item?.date || '').slice(0, 10));
+      const src = typeof item === 'object' && item ? String(item.source || 'CT').toUpperCase() : 'CT';
+      if (iso && /^\d{4}-\d{2}-\d{2}$/.test(iso) && src !== 'PC') setRef.add(iso);
+    }
+  }
   const holidayScheduleSet = new Set(
     holidaySchedules.map(h => `${compactNik(h.employee_no)}|${h.work_date}`)
   );
@@ -2252,6 +2333,7 @@ export function processStaffMealAllowanceReport({
     const nikKey = compactNik(emp.employee_no);
     const isReholzEmp = isReholzEmployeeRecord(emp, null);
     const mealEx = resolveEmployeeMealException(emp, cfg);
+    const empPlannedCt = plannedLeaveDateSetByNik.get(nikKey) || null;
     const days = [];
     let empEligibleDays = 0;
     let empTotalAmount = 0;
@@ -2270,9 +2352,10 @@ export function processStaffMealAllowanceReport({
       const ev = eventMap.get(`${nikKey}|${dateStr}`);
       const review = reviewMap.get(`${nikKey}|${dateStr}`);
       const override = mealOvMap.get(`${nikKey}|${dateStr}`) || null;
-      const checkIn = normalizeTimeString(review?.check_in_time || '') || ev?.check_in || '';
-      const checkOut = normalizeTimeString(review?.check_out_time || '') || ev?.check_out || '';
+      const checkIn = ev?.check_in || normalizeTimeString(review?.check_in_time || '') || '';
+      const checkOut = ev?.check_out || normalizeTimeString(review?.check_out_time || '') || '';
       const reholzOntime = (isReholzEmp || isReholzEmployeeRecord(emp, ev)) && isReholzKetOntime(ev);
+      const hasPlannedCt = Boolean(empPlannedCt && empPlannedCt.has(dateStr));
 
       let attCode = '';
       if (attCfg.preserveConfirmedReviews && review?.is_confirmed && review.final_code) {
@@ -2280,10 +2363,13 @@ export function processStaffMealAllowanceReport({
       } else if (ev) {
         const isReholz = isReholzEmp || isReholzEmployeeRecord(emp, ev);
         const rawNorm = normalizeStaffAttendanceCode(ev.source_status || ev.raw_code, { isReholz });
-        if (['S', 'I', 'A', 'CT', 'L', 'DS'].includes(rawNorm)) attCode = rawNorm;
+        if (['S', 'I', 'A', 'CT', 'CI', 'PC', 'L', 'DS'].includes(rawNorm)) attCode = rawNorm;
         else if (checkIn || checkOut) attCode = 'H';
+        else if (hasPlannedCt && !isOffDay) attCode = 'CT';
       } else if (review?.final_code) {
         attCode = normalizeStaffAttendanceCode(review.final_code, { isReholz: isReholzEmp });
+      } else if (hasPlannedCt && !isOffDay) {
+        attCode = 'CT';
       } else if (isOffDay) {
         attCode = 'L';
       }
@@ -2363,7 +2449,7 @@ export function processStaffMealAllowanceReport({
       const canGetOtMeal = !exBlocksEkstra &&
         hasCompletePunchForOt &&
         !(emp.join_date && dateStr < emp.join_date) &&
-        !['S', 'I', 'A', 'CT', 'DS'].includes(attCode);
+        !['S', 'I', 'A', 'CT', 'CI', 'PC', 'DS'].includes(attCode);
       const ekstraMealAmount = canGetOtMeal ? calculateEkstraMeal(staffOtHours, cfg) : 0;
 
       if (eligible) {
@@ -2838,7 +2924,7 @@ export function isEmployeeExcludedFromAttendance(employee = null, settingsOrAttC
   if (!employee) return false;
   if (!isEmployeeActive(employee)) return true;
   if (/ADMIN/i.test(String(employee.employee_no || ''))) return true;
-  const cfg = settingsOrAttCfg?.attendance ? normalizeOpsSettings(settingsOrAttCfg) : null;
+  const cfg = settingsOrAttCfg?.attendance ? normalizeSettingsFast(settingsOrAttCfg) : null;
   const att = cfg ? cfg.attendance : settingsOrAttCfg;
   const drv = cfg ? cfg.driver : settingsOrAttCfg?.driver;
 
@@ -2851,8 +2937,16 @@ export function isEmployeeExcludedFromAttendance(employee = null, settingsOrAttC
     return true;
   }
 
-  const list = Array.isArray(att?.mealExceptions) ? att.mealExceptions : [];
   const nikKey = compactNik(employee.employee_no || '');
+  const excludedAttList = Array.isArray(att?.excludedEmployees) ? att.excludedEmployees : [];
+  if (excludedAttList.some(ex =>
+    (nikKey && ex.employee_no && compactNik(ex.employee_no) === nikKey) ||
+    (nameKey && ex.full_name && normKey(ex.full_name) === nameKey)
+  )) {
+    return true;
+  }
+
+  const list = Array.isArray(att?.mealExceptions) ? att.mealExceptions : [];
   const exRow = list.find(ex =>
     (nikKey && ex.employee_no && compactNik(ex.employee_no) === nikKey) ||
     (nameKey && ex.full_name && normKey(ex.full_name) === nameKey)
@@ -2992,7 +3086,7 @@ export function resolveStaffDayMealEligibility({
     };
   }
 
-  if (['S', 'I', 'A', 'CT', 'DS'].includes(attCode)) {
+  if (['S', 'I', 'A', 'CT', 'CI', 'PC', 'DS'].includes(attCode)) {
     return { eligible: false, overridden: false, amount: 0, reason: `Status ${attCode}` };
   }
 
@@ -3300,6 +3394,354 @@ export function countPendingStaffForSelectedDate({
     }
   }
   return count;
+}
+
+// ============================================================================
+// ANNUAL LEAVE (1-YEAR SERVICE ACCRUAL, PC TWO-WAY SYNC & HRMS PULL)
+// ============================================================================
+function addYearsUtcIso(isoDate = '', deltaYears = 1) {
+  const clean = String(isoDate || '').trim().slice(0, 10);
+  const m = clean.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return '';
+  const y = Number(m[1]) + Math.trunc(Number(deltaYears) || 0);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  const maxDay = new Date(Date.UTC(y, mo, 0)).getUTCDate();
+  return `${y}-${pad2(mo)}-${pad2(Math.min(d, maxDay))}`;
+}
+
+export function normalizeLeaveDateEntries(rawDates = [], defaultSource = 'CT') {
+  const byDate = new Map();
+  for (const item of Array.isArray(rawDates) ? rawDates : []) {
+    if (!item) continue;
+    const rawDate = typeof item === 'string' ? item : (item.date || item.work_date || '');
+    const iso = (/^\d{4}-\d{2}-\d{2}$/.test(String(rawDate).trim())
+      ? String(rawDate).trim()
+      : parseExcelOrTextDate(rawDate)) || '';
+    if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) continue;
+    const src = typeof item === 'object' && item
+      ? (String(item.source || item.code || defaultSource).trim().toUpperCase() === 'PC' ? 'PC' : 'CT')
+      : (defaultSource === 'PC' ? 'PC' : 'CT');
+    const prev = byDate.get(iso);
+    if (!prev || src === 'PC') {
+      byDate.set(iso, {
+        date: iso,
+        source: src,
+        reason: typeof item === 'object' && item ? String(item.reason || '').trim() : ''
+      });
+    }
+  }
+  return [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+}
+
+export function computeOneYearLeaveEligibility(joinDateInput, asOfDateIso = '', settings = DEFAULT_OPS_SETTINGS) {
+  const cfg = normalizeSettingsFast(settings).cuti;
+  const refIso = /^\d{4}-\d{2}-\d{2}$/.test(String(asOfDateIso || '').trim())
+    ? String(asOfDateIso).trim()
+    : new Date().toISOString().slice(0, 10);
+  const joinIso = (/^\d{4}-\d{2}-\d{2}$/.test(String(joinDateInput || '').trim())
+    ? String(joinDateInput).trim()
+    : parseExcelOrTextDate(joinDateInput)) || '';
+
+  if (!joinIso) {
+    return {
+      hasJoinDate: false,
+      eligible: false,
+      joinDate: '',
+      serviceYears: 0,
+      serviceMonths: 0,
+      periodStart: '',
+      periodEnd: '',
+      renewalDate: '',
+      periodLabel: 'Tgl Masuk Belum Diisi',
+      annualQuota: 0,
+      cutiBersamaUsed: 0
+    };
+  }
+
+  const firstAnniv = addYearsUtcIso(joinIso, 1);
+  const jMs = Date.parse(`${joinIso}T00:00:00Z`);
+  const rMs = Date.parse(`${refIso}T00:00:00Z`);
+  const serviceMonths = Number.isFinite(jMs) && Number.isFinite(rMs) && rMs >= jMs
+    ? Math.max(0, Math.floor((rMs - jMs) / (30.4375 * 86400000)))
+    : 0;
+
+  if (refIso < firstAnniv) {
+    return {
+      hasJoinDate: true,
+      eligible: false,
+      joinDate: joinIso,
+      serviceYears: 0,
+      serviceMonths,
+      periodStart: joinIso,
+      periodEnd: shiftIsoDate(firstAnniv, -1),
+      renewalDate: firstAnniv,
+      periodLabel: `Masa Kerja < 1 Tahun (Timbul ${formatDmyDash(firstAnniv)})`,
+      annualQuota: 0,
+      cutiBersamaUsed: 0
+    };
+  }
+
+  let cycleYears = 1;
+  while (cycleYears < 60 && addYearsUtcIso(joinIso, cycleYears + 1) <= refIso) {
+    cycleYears += 1;
+  }
+  const cycleStart = addYearsUtcIso(joinIso, cycleYears);
+  const cycleNext = addYearsUtcIso(joinIso, cycleYears + 1);
+  const cycleEnd = shiftIsoDate(cycleNext, -1);
+
+  return {
+    hasJoinDate: true,
+    eligible: true,
+    joinDate: joinIso,
+    serviceYears: cycleYears,
+    serviceMonths,
+    periodStart: cycleStart,
+    periodEnd: cycleEnd,
+    renewalDate: cycleNext,
+    periodLabel: `${formatDmyDash(cycleStart)} s/d ${formatDmyDash(cycleEnd)}`,
+    annualQuota: Math.max(0, Number(cfg.defaultAnnualQuota ?? 12)),
+    cutiBersamaUsed: Math.max(0, Number(cfg.cutiBersamaDeduction ?? 6))
+  };
+}
+
+export function reconcileAnnualLeaveRecords({
+  employees = [],
+  existingBalances = [],
+  staffReviews = [],
+  settings = DEFAULT_OPS_SETTINGS,
+  asOfDate = ''
+} = {}) {
+  const cfg = normalizeSettingsFast(settings);
+  const refIso = /^\d{4}-\d{2}-\d{2}$/.test(String(asOfDate || '').trim())
+    ? String(asOfDate).trim()
+    : new Date().toISOString().slice(0, 10);
+
+  const existingByNik = new Map();
+  for (const row of existingBalances || []) {
+    if (!row) continue;
+    const nk = compactNik(row.employee_no || '');
+    if (nk && !existingByNik.has(nk)) existingByNik.set(nk, row);
+  }
+
+  const pcByNik = new Map();
+  for (const rev of staffReviews || []) {
+    if (!rev || rev.is_confirmed !== true) continue;
+    const code = normalizeStaffAttendanceCode(rev.final_code || '');
+    if (code !== 'PC') continue;
+    const wd = String(rev.work_date || '').slice(0, 10);
+    const nk = compactNik(rev.employee_no || '');
+    if (!nk || !wd) continue;
+    if (!pcByNik.has(nk)) pcByNik.set(nk, []);
+    pcByNik.get(nk).push({ date: wd, source: 'PC', reason: String(rev.reason || 'Potong Cuti (Absensi)').trim() });
+  }
+
+  const records = [];
+  const seenNiks = new Set();
+
+  const staffList = (employees || []).filter(emp => {
+    if (!emp || !isEmployeeActive(emp)) return false;
+    if (/ADMIN/i.test(String(emp.employee_no || ''))) return false;
+    if (/SOPIR|DRIVER/i.test(String(emp.position || '')) || /SOPIR|DRIVER/i.test(String(emp.department || ''))) return false;
+    return true;
+  });
+
+  for (const emp of staffList) {
+    const nk = compactNik(emp.employee_no || '');
+    if (!nk || seenNiks.has(nk)) continue;
+    seenNiks.add(nk);
+
+    const existing = existingByNik.get(nk) || null;
+    const joinDate = emp.join_date || existing?.join_date || '';
+    const elig = computeOneYearLeaveEligibility(joinDate, refIso, cfg);
+
+    const storedManualEntries = normalizeLeaveDateEntries(existing?.diambil_dates || [], 'CT')
+      .filter(e => e.source !== 'PC');
+    const allPcEntries = normalizeLeaveDateEntries(pcByNik.get(nk) || [], 'PC');
+    const activePcEntries = elig.eligible && elig.periodStart && elig.periodEnd
+      ? allPcEntries.filter(p => p.date >= elig.periodStart && p.date <= elig.periodEnd)
+      : allPcEntries;
+
+    const mergedMap = new Map();
+    for (const ct of storedManualEntries) {
+      mergedMap.set(ct.date, { ...ct, source: 'CT' });
+    }
+    for (const pc of activePcEntries) {
+      mergedMap.set(pc.date, { ...pc, source: 'PC' });
+    }
+    const mergedEntries = [...mergedMap.values()].sort((a, b) => a.date.localeCompare(b.date));
+    const ctCount = mergedEntries.filter(x => x.source === 'CT').length;
+    const pcCount = mergedEntries.filter(x => x.source === 'PC').length;
+
+    const annualQuota = elig.eligible
+      ? (existing && Number.isFinite(Number(existing.annual_quota)) && Number(existing.annual_quota) > 0 && existing.period_label === elig.periodLabel
+          ? Number(existing.annual_quota)
+          : elig.annualQuota)
+      : 0;
+    const cutiBersama = elig.eligible
+      ? (existing && Number.isFinite(Number(existing.cuti_bersama_used)) && existing.period_label === elig.periodLabel
+          ? Number(existing.cuti_bersama_used)
+          : elig.cutiBersamaUsed)
+      : 0;
+    const pendingEntries = normalizeLeaveDateEntries(existing?.pending_dates || [], 'CT');
+    const remainingLeave = elig.eligible
+      ? Math.max(0, annualQuota - cutiBersama - mergedEntries.length)
+      : 0;
+
+    records.push({
+      id: existing?.id || `cuti-${nk.toLowerCase()}`,
+      employee_id: emp.id || existing?.employee_id || null,
+      employee_no: emp.employee_no || existing?.employee_no || '',
+      employee_name: emp.full_name || existing?.employee_name || '',
+      pt_entity: normalizeCompanyEntity(emp.company_entity || existing?.pt_entity || 'MITRA'),
+      department: emp.department || '',
+      join_date: elig.joinDate || null,
+      service_years: elig.serviceYears,
+      service_months: elig.serviceMonths,
+      eligible_for_leave: elig.eligible,
+      period_label: elig.periodLabel,
+      period_start: elig.periodStart,
+      period_end: elig.periodEnd,
+      annual_quota: annualQuota,
+      cuti_bersama_used: cutiBersama,
+      diambil_dates: mergedEntries.filter(e => e.source === 'CT').map(e => e.date),
+      taken_entries: mergedEntries,
+      ct_count: ctCount,
+      pc_count: pcCount,
+      pending_dates: pendingEntries.map(e => e.date),
+      remaining_leave: remainingLeave,
+      renewal_date: elig.renewalDate || null,
+      unmatched_employee: false,
+      confirmation_required: Boolean(existing?.confirmation_required),
+      status: elig.eligible ? 'ACTIVE' : 'BELUM_1_TAHUN',
+      notes: existing?.notes || ''
+    });
+  }
+
+  // Keep any unmatched historical rows from existingBalances if present
+  for (const ex of existingBalances || []) {
+    const nk = compactNik(ex?.employee_no || '');
+    if (!nk || seenNiks.has(nk)) continue;
+    seenNiks.add(nk);
+    const taken = normalizeLeaveDateEntries(ex.diambil_dates || [], 'CT');
+    const elig = computeOneYearLeaveEligibility(ex.join_date || '', refIso, cfg);
+    const annualQuota = elig.eligible ? Number(ex.annual_quota ?? elig.annualQuota) : 0;
+    const cutiBersama = elig.eligible ? Number(ex.cuti_bersama_used ?? elig.cutiBersamaUsed) : 0;
+    const rem = elig.eligible ? Math.max(0, annualQuota - cutiBersama - taken.length) : 0;
+    records.push({
+      ...ex,
+      pt_entity: normalizeCompanyEntity(ex.pt_entity || 'MITRA'),
+      eligible_for_leave: elig.eligible,
+      service_years: elig.serviceYears,
+      service_months: elig.serviceMonths,
+      period_label: elig.periodLabel || ex.period_label || '',
+      annual_quota: annualQuota,
+      cuti_bersama_used: cutiBersama,
+      diambil_dates: taken.map(e => e.date),
+      taken_entries: taken,
+      ct_count: taken.filter(e => e.source === 'CT').length,
+      pc_count: taken.filter(e => e.source === 'PC').length,
+      remaining_leave: rem,
+      renewal_date: elig.renewalDate || ex.renewal_date || null,
+      unmatched_employee: true
+    });
+  }
+
+  return records.sort((a, b) =>
+    String(a.employee_no || '').localeCompare(String(b.employee_no || ''), 'id') ||
+    String(a.employee_name || '').localeCompare(String(b.employee_name || ''), 'id')
+  );
+}
+
+export function parseHrmsLeavePullRows(rawRows = [], employees = [], settings = DEFAULT_OPS_SETTINGS, asOfDate = '') {
+  const cfg = normalizeSettingsFast(settings);
+  const empByNik = new Map();
+  const empByName = new Map();
+  for (const emp of employees || []) {
+    if (!emp) continue;
+    const nk = compactNik(emp.employee_no || '');
+    if (nk && !empByNik.has(nk)) empByNik.set(nk, emp);
+    const nm = normKey(emp.full_name || '');
+    if (nm) {
+      if (!empByName.has(nm)) empByName.set(nm, []);
+      empByName.get(nm).push(emp);
+    }
+  }
+
+  const refIso = /^\d{4}-\d{2}-\d{2}$/.test(String(asOfDate || '').trim())
+    ? String(asOfDate).trim()
+    : new Date().toISOString().slice(0, 10);
+
+  const rows = [];
+  const unmatched = [];
+  let underOneYearCount = 0;
+
+  for (const raw of Array.isArray(rawRows) ? rawRows : []) {
+    if (!raw || typeof raw !== 'object') continue;
+    const rawNik = String(raw.NIK ?? raw.nik ?? raw.employee_no ?? raw.employeeNik ?? '').trim();
+    const rawName = String(raw.NAMA ?? raw.nama ?? raw.full_name ?? raw.employee_name ?? raw.name ?? '').trim();
+    const nk = compactNik(rawNik);
+    let emp = nk ? (empByNik.get(nk) || null) : null;
+    if (!emp && !nk && rawName) {
+      const nameHits = empByName.get(normKey(rawName)) || [];
+      if (nameHits.length === 1) emp = nameHits[0];
+    }
+
+    if (!emp && !nk) {
+      unmatched.push({ employee_no: rawNik, employee_name: rawName });
+      continue;
+    }
+
+    const joinRaw = emp?.join_date || raw.join_date || raw.tgl_masuk || raw['TGL MASUK'] || raw.tglMasuk || '';
+    const elig = computeOneYearLeaveEligibility(joinRaw, refIso, cfg);
+    if (!elig.eligible) underOneYearCount += 1;
+
+    const rawDatesList = [];
+    if (Array.isArray(raw.diambil_dates)) rawDatesList.push(...raw.diambil_dates);
+    if (Array.isArray(raw.dates)) rawDatesList.push(...raw.dates);
+    for (const k of ['Tgl 1', 'Tgl 2', 'Tgl 3', 'Tgl 4', 'Tgl 5', 'Tgl 6', 'tgl1', 'tgl2', 'tgl3', 'tgl4', 'tgl5', 'tgl6', 'tanggal_cuti', 'tanggal']) {
+      if (raw[k]) {
+        String(raw[k]).split(/[,;\n]+/).forEach(part => {
+          const t = part.trim();
+          if (t) rawDatesList.push(t);
+        });
+      }
+    }
+
+    const cleanCtDates = normalizeLeaveDateEntries(rawDatesList, 'CT').map(d => d.date);
+    const annualQuota = elig.eligible ? elig.annualQuota : 0;
+    const cutiBersama = elig.eligible
+      ? (Number.isFinite(Number(raw.cuti_bersama_used ?? raw.cuti_bersama ?? raw.bersama))
+          ? Math.max(0, Math.min(annualQuota, Number(raw.cuti_bersama_used ?? raw.cuti_bersama ?? raw.bersama)))
+          : elig.cutiBersamaUsed)
+      : 0;
+    const remaining = elig.eligible
+      ? Math.max(0, annualQuota - cutiBersama - cleanCtDates.length)
+      : 0;
+
+    const resolvedNik = emp?.employee_no || rawNik;
+    const resolvedNk = compactNik(resolvedNik);
+
+    rows.push({
+      id: `cuti-${resolvedNk.toLowerCase()}`,
+      employee_id: emp?.id || null,
+      employee_no: resolvedNik,
+      employee_name: emp?.full_name || rawName || resolvedNik,
+      pt_entity: normalizeCompanyEntity(emp?.company_entity || raw.pt_entity || raw.PERUSAHAAN || 'MITRA'),
+      join_date: elig.joinDate || null,
+      period_label: elig.periodLabel,
+      annual_quota: annualQuota,
+      cuti_bersama_used: cutiBersama,
+      diambil_dates: cleanCtDates,
+      pending_dates: [],
+      remaining_leave: remaining,
+      renewal_date: elig.renewalDate || null,
+      unmatched_employee: !emp,
+      notes: 'Tarik dari HRMS (NIK)'
+    });
+  }
+
+  return { rows, unmatched, underOneYearCount };
 }
 
 

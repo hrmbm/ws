@@ -773,3 +773,81 @@
 - [x] **Sub-Segment 1.2 (Frontend Danger Zone UI & Modal)**: Added `openDangerPasswordModal` (`assets/js/admin-modals.js`), Danger Zone card + `#ops-purge-uploaded-att-btn` + `purgeUploadedAttendanceData` (`assets/js/ops-views.js`), and `.ops-danger-card` styles (`assets/css/workspace.css`).
 - [x] **Sub-Segment 1.3 (Tests, Build & Lint)**: Added Phase 24 tests in `tests/perf-arch.test.mjs`; verified `node --check`, `node --test`, `compile_applet`, `lint_applet`, and `/healthz`.
 
+---
+
+## Phase 26 — Staff Attendance Priority & Punch-Lock, CI/PC Leave Codes, Sidebar Restructure, Two-Way Annual Leave & 1-Year HRMS Accrual, Flexible Exclusions, and Performance Architecture
+
+### Segment 0: System Reading, Live Database Audit & Plan
+- [x] **Sub-Segment 0.1 (Codebase & Live Supabase Audit Completed)**:
+  - **Staff Attendance Management (`assets/js/ops-views.js`, `assets/js/attendance-logic.js`, `assets/js/ops-settings-logic.js`)**:
+    - Mapped priority queue rendering in `renderStaffManagementView`: needs strict 1..5 HR adjustment priority sort (`1. Kosong Absen Keduanya` with yellow `.is-missing` border -> `2. Kosong Absen Salah Satu` -> `3. Terlambat` -> `4. Pulang Awal` -> `5. Hadir`), read-only punch lock on uploaded `check_in`/`check_out` values (only empty CI/CO editable), unconditional full-table `consolidateCrossSourceEvents` removed from mount for speed, and `CI` (*Cuti Istimewa*) + `PC` (*Potong Cuti*) added cleanly.
+    - Mapped ReHolz Time Off codes: `CBA, CH, CIH, CIM, CK, CKA, CKM, CKTN, CL, CM, CMA, CRM, CTPDP, CTSPB, DLKA1, DLKA2, DLKA3, DLKA4, OTL` -> **`CI`** (does NOT deduct annual leave), while **`PC`** deducts annual leave.
+  - **Navigation & Directory (`index.html`, `assets/js/workspace-logic.js`, `assets/js/admin.js`)**:
+    - `Employee Directory` (`renderEmployees`) still renders `Snapshot Delta Check` (`delta`) and `Saldo Cuti & Import Cuti.xlsx` (`cuti`) subtabs — must be removed.
+    - `Calendar Settings` (`attendanceCalendar`) and `Conditional Holiday Schedule` (`attendanceStaffHoliday`) must move from `Attendance Suite` into `SYSTEM SETTINGS`.
+    - `Attendance Suite` -> `Staff` must contain exactly 6 items: `Employee Directory`, `Contracts`, `Annual Leave` (`attendanceStaffLeave`), `Attendance Upload`, `Attendance Management`, `Reports`. `Drivers` stays unchanged.
+  - **Annual Leave, Two-Way Sync, Exclusions & Live Supabase (`osjikdsebniwnzancsjl`)**:
+    - Inspected live `public.employee_leave_balances` (`0` rows), `portal_settings` (`hrga_ops_settings_v1` lacks `CI`/`PC` in `codebook` & `staffReportTotalColumns`; `mealExceptions` holds `mexc-24` `TAN SYLVIA DEWI / ST 000000` `Direktur` with `excludeAttendance: false`), and `docs/hrms-sync-apps-script.gs` + `server.js` + `supabase/functions/hrms-proxy/index.ts`.
+    - Baseline tests (`node --test tests/*.mjs`): `126 pass / 6 fail` (all 6 pre-existing in `tests/logic.test.mjs`; `tests/ops-logic.test.mjs` and `tests/perf-arch.test.mjs` pass 100%).
+- [x] **Sub-Segment 0.2 (Implementation Plan — 6 Segments)**:
+  1. **Segment 1 (`ops-settings-logic.js`, `attendance-logic.js`)**: Add `CI` & `PC` codes + ReHolz `REHOLZ_CI_CODES` mapping, `getStaffAdjustmentPriorityRank` (1..5), flexible `excludedEmployees` check, Annual Leave <-> Attendance two-way date overlay (`CT` in Management, `PC` deduction + tagging in Annual Leave), and 1-year `join_date` accrual calculator.
+  2. **Segment 2 (`index.html`, `workspace-logic.js`, `admin.js`)**: Restructure sidebar (`Attendance Suite -> Staff` 6 items; `Calendar Settings` + `Conditional Holiday Schedule` in `SYSTEM SETTINGS`), wire `attendanceStaffLeave`, remove `delta` & `cuti` subtabs from `Employee Directory`.
+  3. **Segment 3 (`ops-views.js`, `workspace.css`)**: Implement Staff Attendance Management priority sort, yellow both-empty borders, uploaded punch locks, lightweight mount optimization, `CI`/`PC` in Staff Reports, and System Settings flexible Staff Attendance Exclusion Manager.
+  4. **Segment 4 (`ops-views.js`, `server.js`, `supabase/functions/hrms-proxy/index.ts`, `docs/hrms-sync-apps-script.gs`, `docs/HRMS_SYNC_GUIDE.md`)**: Build clean `Annual Leave` view (`NIK` first column, manual `CT` input, `PC` markers, HRMS pull keyed by `NIK`, 1-year `join_date` anniversary quota fix in GAS + client).
+  5. **Segment 5 (`database/migrations/20261218_hrga_v22_leave_ci_pc_exclusions.sql` + Live Supabase)**: Deploy v22 PostgreSQL engine (`CI`/`PC`, `uploaded_check_in`/`uploaded_check_out`, `CT` leave overlay, flexible exclusions across Management/Reports/Dashboard, `portal_settings` normalization).
+  6. **Segment 6 (Tests, Verification & Optimization Architecture Recommendation)**: Update tests, verify `node --check`, `node --test`, `compile_applet` + `lint_applet`, restart server, record final progress, and provide architecture optimization recommendation.
+
+### Segment 1: Settings, CI/PC Codes, Priority Sort, Exclusions & Annual Leave Engine (`ops-settings-logic.js`, `attendance-logic.js`)
+- [x] **Sub-Segment 1.1 (`assets/js/ops-settings-logic.js`)**:
+  - Updated `STAFF_ATTENDANCE_CODE_ORDER` (`['H', 'S', 'I', 'A', 'T', 'PA', 'CT', 'CI', 'PC', 'L', 'DS']`), `DEFAULT_STAFF_REPORT_TOTAL_COLUMNS`, and `DEFAULT_STAFF_CODEBOOK` with **`CI`** (*Cuti Istimewa*) and **`PC`** (*Potong Cuti*).
+  - Added `excludedEmployees` + `normalizeExcludedAttendanceEmployees` for flexible attendance exclusions in System Settings, and added automatic legacy `staffReportTotalColumns` upgrade in `normalizeOpsSettings` so saved configurations automatically surface `CI` and `PC`.
+- [x] **Sub-Segment 1.2 (`assets/js/attendance-logic.js`)**:
+  - Added `REHOLZ_CI_CODES` (`CI, CBA, CH, CIH, CIM, CK, CKA, CKM, CKTN, CL, CM, CMA, CRM, CTPDP, CTSPB, DLKA1, DLKA2, DLKA3, DLKA4, OTL`) mapping to **`CI`** (never cuts annual leave), while `'PC'` maps strictly to **`PC`** (cuts annual leave), and unknown ReHolz leave/izin codes route to `'CI'`.
+  - Exported `getStaffAdjustmentPriorityRank` implementing exact 1..5 HR adjustment priority (`1. Kosong Keduanya`, `2. Kosong Salah Satu`, `3. Terlambat`, `4. Pulang Awal`, `5. Hadir`).
+  - Updated `isEmployeeExcludedFromAttendance` to honor `attendance.excludedEmployees` alongside `mealExceptions[].excludeAttendance`, `driver.excludedDriverNames`, and `/ADMIN/`.
+  - Updated `processStaffAttendancePeriod` and `processStaffMealAllowanceReport` to track `uploaded_check_in` / `uploaded_check_out`, overlay `Annual Leave` (`CT`) dates automatically onto Staff Attendance & Reports, count `CI`/`PC`, and include `CI`/`PC` in meal/OT forfeit rules.
+  - Exported `normalizeLeaveDateEntries`, `computeOneYearLeaveEligibility`, `reconcileAnnualLeaveRecords`, and `parseHrmsLeavePullRows` implementing strict 1-year `join_date` service anniversary leave accrual, NIK-keyed HRMS leave matching, and two-way `PC` deduction tagging.
+
+### Segment 2: Sidebar Restructure & Employee Directory Cleanup (`index.html`, `workspace-logic.js`, `admin.js`)
+- [x] **Sub-Segment 2.1 (`index.html`, `workspace-logic.js`)**:
+  - Restructured `Attendance Suite` -> `Staff` subgroup strictly to 6 items: `Employee Directory` (`employees`), `Contracts` (`contracts`), `Annual Leave` (`attendanceStaffLeave`), `Attendance Upload` (`attendanceUpload`), `Attendance Management` (`attendanceStaffManagement`), and `Reports` (`attendanceStaffReports`). Kept `Drivers` unchanged.
+  - Moved `Calendar Settings` (`attendanceCalendar`) and `Conditional Holiday Schedule` (`attendanceStaffHoliday`) into `SYSTEM SETTINGS`.
+  - Synchronized `PORTAL_MENU_GROUPS` in `assets/js/workspace-logic.js`.
+- [x] **Sub-Segment 2.2 (`assets/js/admin.js`)**:
+  - Removed `Snapshot Delta Check` (`delta`) and `Saldo Cuti & Import Cuti.xlsx` (`cuti`) subtabs from `renderEmployees()` so Employee Directory loads directly into the clean 18-column directory.
+  - Registered `attendanceStaffLeave: 'Annual Leave'` in `TITLES`, `dataViews`, `opsCtx` (`getHrmsConfig`, `onSaveHrmsConfig`), and `loadView`.
+
+### Segment 3: Staff Attendance Overhaul, Reports & Flexible Exclusions (`ops-views.js`, `workspace.css`)
+- [x] **Sub-Segment 3.1 (`assets/css/workspace.css`)**:
+  - Added `.stf-code-ci` and `.stf-code-pc` styles, read-only locked punch input styles (`.is-locked-punch`, `:disabled`), intensified `.is-missing` yellow borders, and `.ops-leave-chip` / `.ops-leave-chip-pc` chip styles.
+- [x] **Sub-Segment 3.2 (`assets/js/ops-views.js` — Staff Attendance Management)**:
+  - Sorted HR adjustment rows strictly by `getStaffAdjustmentPriorityRank` (1. Both Empty -> 2. One Empty -> 3. Late `T` -> 4. Early Leave `PA` -> 5. Present `H`).
+  - Applied `.is-missing` yellow borders on both empty CI/CO inputs (as well as single empty CI or CO) whenever not an off/leave code (`S/I/A/CT/CI/L`).
+  - Locked uploaded attendance `check_in` / `check_out` timestamps as read-only while keeping empty CI/CO inputs editable (enforced both in UI and save handler).
+  - Optimized initial mount by removing unconditional full-history `consolidateCrossSourceEvents` evaluation in favor of lazy range-scoped lookup (`dateFrom..dateTo`).
+  - Wired two-way `PC` (Potong Cuti) balance synchronization (`syncPcLeaveAdjustmentsBatch`) on save and unsave.
+- [x] **Sub-Segment 3.3 (`assets/js/ops-views.js` — Staff Reports & System Settings)**:
+  - Updated `Staff Reports` legend, matrix badges, and `staffReportTotalColumns` save mapping to include `CI` and `PC`, and passed `leaveBalances` into `processStaffMealAllowanceReport` fallback.
+  - Added flexible **"Pengecualian Absensi Staff"** manager (`#att-excl-tbody`, `#att-excl-add`) in `Operations & Formulas` -> Tab `Jadwal Kerja & Staff`, persisted into `attendance.excludedEmployees`.
+
+### Segment 4: Annual Leave Module (`NIK` Primary Key, Two-Way `CT`/`PC` Sync & 1-Year HRMS Pull)
+- [x] **Sub-Segment 4.1 (`assets/js/ops-views.js` — Clean Annual Leave UI)**:
+  - Built `renderStaffLeaveView` displaying **`NIK` as Column 1**, entity/eligibility/search filters, 4 clean KPI cards, quick **`+ Input Cuti (CT)`** range entry (1–2 weeks in advance), **`Tarik Cuti HRMS`**, **`Import XLSX`**, **`PC` marker chips** (`.ops-leave-chip-tag`) synced from Attendance Management, and `CT` chip delete controls without noisy guide banners.
+  - Redirected legacy `renderEmployeeExtensionsView(..., 'cuti', ...)` callers cleanly to `renderStaffLeaveView`.
+- [x] **Sub-Segment 4.2 (`server.js`, `supabase/functions/hrms-proxy/index.ts`)**:
+  - Exported `pullLeavesViaGasRpc` and mounted `POST /api/hrms/pull-leave` in `server.js`; added `pull_leave` / `hrms_sync_pull_leave` proxy handling in `supabase/functions/hrms-proxy/index.ts`.
+- [x] **Sub-Segment 4.3 (`docs/hrms-sync-apps-script.gs`, `docs/HRMS_SYNC_GUIDE.md`)**:
+  - Fixed HRMS Apps Script with `parseHrgaDateIso_`, `addYearsIsoHrga_`, strict **1-year service anniversary quota rule** (`calculateAnnualLeaveEntitlement_`: `0` before 1 year from `Tgl Masuk`, auto-entitled starting at 1st anniversary), NIK-matched `getEmployeeLeaves(token)`, and `hrms_sync_pull_leave` action handler.
+
+### Segment 5: PostgreSQL Migration `v22` & Live Supabase Deployment
+- [x] **Sub-Segment 5.1 (Live Database Audit)**: Inspected `employee_leave_balances` constraints (`employee_leave_balances_employee_no_period_label_key` unique constraint confirmed), live `is_employee_active` RPC usage, and `portal_settings` JSONB shape.
+- [x] **Sub-Segment 5.2 (Migration & Live Verification)**: Created & deployed `database/migrations/20261218_hrga_v22_leave_ci_pc_exclusions.sql` (`HTTP 201`) updating `att_normalize_reholz_code`, `att_normalize_staff_code`, `get_staff_attendance_computed_rpc`, `get_staff_attendance_summary_rpc`, `get_workspace_dashboard_bundle`, and `portal_settings`. Live read-only checks confirmed `CBA`/`OTL` -> `CI`, `PC` -> `PC`, `uploaded_check_in`/`uploaded_check_out` fields, `CI`/`PC` counters, and `ST 000000` (`TAN SYLVIA DEWI`) excluded from Attendance Management, Reports, and Summary RPCs.
+
+### Segment 6: Automated Tests, Verification & Architecture Advice
+- [x] **Sub-Segment 6.1 (Test Alignment & Phase 26 Coverage)**: Updated legacy code-order & Reholz `CI` assertions in `tests/ops-logic.test.mjs`, fixed `isConfigured` import in `assets/js/ops-views.js` (`supabase.js`), and added comprehensive Phase 26 test suites in `tests/ops-logic.test.mjs` and `tests/perf-arch.test.mjs`.
+- [x] **Sub-Segment 6.2 (Full Verification)**:
+  - `node --check server.js sw.js assets/js/*.js`: PASS (0 syntax errors).
+  - `node --test tests/ops-logic.test.mjs tests/perf-arch.test.mjs`: PASS (`68 pass / 0 fail`).
+  - `compile_applet` + `lint_applet`: PASS.
+  - Secret-leak grep (`sbp_`, `service_role`, `DATABASE_URL`): CLEAN (0 leaks).
+  - Dev server restarted & verified HTTP 200 on `/healthz` and `/`.

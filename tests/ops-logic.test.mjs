@@ -75,7 +75,13 @@ import {
   foldDailyPunchTimes,
   mergePunchWindows,
   resolveAttendanceEmployeeFallback,
-  consolidateCrossSourceEvents
+  consolidateCrossSourceEvents,
+  REHOLZ_CI_CODES,
+  getStaffAdjustmentPriorityRank,
+  normalizeLeaveDateEntries,
+  computeOneYearLeaveEligibility,
+  reconcileAnnualLeaveRecords,
+  parseHrmsLeavePullRows
 } from '../assets/js/attendance-logic.js';
 import { normalizeTime24Hm, formatTime24Typing } from '../assets/js/common.js';
 import { buildDeptPdfSheetHtml, buildSummaryPdfSheetHtml, buildStaffMealDeptPrintBlockHtml, buildStaffMealGlobalPrintSheetHtml } from '../assets/js/driver-reports.js';
@@ -710,9 +716,9 @@ test('Driver Support/Indoor/Outdoor have independent 3-column signatories (inclu
   assert.ok(outHtml.includes('KEPALA OUTDOOR BARU'));
 });
 
-test('Staff PA (Pulang Awal) detection, 9-code Report Absensi totals, and Friday-Thursday Rp 10.000 Report Uang Makan', () => {
-  assert.deepEqual(STAFF_ATTENDANCE_CODE_ORDER, ['H', 'S', 'I', 'A', 'T', 'PA', 'CT', 'L', 'DS']);
-  assert.deepEqual(DEFAULT_STAFF_REPORT_TOTAL_COLUMNS, ['S', 'I', 'A', 'T', 'PA', 'CT', 'L', 'DS']);
+test('Staff PA (Pulang Awal) detection, 11-code Report Absensi totals, and Friday-Thursday Rp 10.000 Report Uang Makan', () => {
+  assert.deepEqual(STAFF_ATTENDANCE_CODE_ORDER, ['H', 'S', 'I', 'A', 'T', 'PA', 'CT', 'CI', 'PC', 'L', 'DS']);
+  assert.deepEqual(DEFAULT_STAFF_REPORT_TOTAL_COLUMNS, ['S', 'I', 'A', 'T', 'PA', 'CT', 'CI', 'PC', 'L', 'DS']);
 
   // Early departure >= 1 minute before schedule end -> PA
   const paHit = evaluateStaffDepartureStatus({ checkOutTime: '16:59:00', scheduleEnd: '17:00' });
@@ -3730,14 +3736,14 @@ test('Phase 22: Reholz code mapping + Ket=Ontime protection, >1000-row upload de
   assert.equal(normalizeReholzAttendanceCode('CT'), 'CT');
   assert.equal(normalizeReholzAttendanceCode('ITB'), 'I');
   for (const c of ['CM', 'CK', 'CS', 'CI', 'CUTI MENIKAH', 'IZIN KHUSUS']) {
-    assert.equal(normalizeReholzAttendanceCode(c), 'CT', `Reholz Cuti Istimewa code "${c}" must map to CT`);
-    assert.equal(normalizeStaffAttendanceCode(c, { isReholz: true }), 'CT');
+    assert.equal(normalizeReholzAttendanceCode(c), 'CI', `Reholz Cuti Istimewa code "${c}" must map to CI`);
+    assert.equal(normalizeStaffAttendanceCode(c, { isReholz: true }), 'CI');
   }
   // Dash / blank must NOT become CT
   assert.equal(normalizeReholzAttendanceCode(''), '');
   assert.equal(normalizeReholzAttendanceCode('-'), '');
-  // Mitra must NOT collapse arbitrary unknown strings like CM/IN/OUT into CT
-  assert.equal(normalizeStaffAttendanceCode('CM', { isReholz: false }), 'CM');
+  // Mitra must NOT collapse arbitrary unknown strings like IN/OUT into CT/CI
+  assert.equal(normalizeStaffAttendanceCode('CM', { isReholz: false }), 'CI');
   assert.equal(normalizeStaffAttendanceCode('IN', { isReholz: false }), 'IN');
   assert.equal(normalizeStaffAttendanceCode('OUT', { isReholz: false }), 'OUT');
 
@@ -3747,7 +3753,7 @@ test('Phase 22: Reholz code mapping + Ket=Ontime protection, >1000-row upload de
   assert.equal(isReholzEmployeeRecord(empReholzRd), true);
   assert.equal(isReholzEmployeeRecord(empMitraRd), false);
 
-  // Batch builder applies Cuti Istimewa -> CT for directory-matched REHOLZ on generic R & D dept
+  // Batch builder applies Cuti Istimewa -> CI for directory-matched REHOLZ on generic R & D dept
   const cutiIstimewaBatch = buildAttendanceBatchResult({
     filename: 'reholz_sync.xlsx',
     sourceType: 'laporan_absensi_sync',
@@ -3759,8 +3765,8 @@ test('Phase 22: Reholz code mapping + Ket=Ontime protection, >1000-row upload de
     employees: [empReholzRd, empMitraRd],
     settings: DEFAULT_OPS_SETTINGS
   });
-  assert.equal(cutiIstimewaBatch.accepted[0].raw_code, 'CT');
-  assert.equal(cutiIstimewaBatch.accepted[0].source_status, 'CT');
+  assert.equal(cutiIstimewaBatch.accepted[0].raw_code, 'CI');
+  assert.equal(cutiIstimewaBatch.accepted[0].source_status, 'CI');
 
   // 2. Reholz Ket = 'Ontime' overrides computed Late (T) / Early Leave (PA) in both Attendance & Meal reports
   assert.equal(isReholzKetOntime({ raw_payload: { ket: 'Ontime' } }), true);
@@ -4194,5 +4200,148 @@ test('Staff attendance and Uang Makan formulas completely exclude inactive emplo
   assert.ok(opsViewsJs.includes('if (!isEmployeeActive(e)) return false;'));
   assert.ok(opsViewsJs.includes('activeMealNiks'));
 });
+
+test('Phase 26: Priority 1..5 sort, CI/PC leave codes, Reholz CI mapping, 1-year accrual, two-way CT/PC sync, flexible exclusions & HRMS pull', () => {
+  // 1. All 19 Reholz Cuti Istimewa codes map cleanly to CI (never CT); PC maps to PC
+  const requiredReholzCi = [
+    'CBA', 'CH', 'CIH', 'CIM', 'CK', 'CKA', 'CKM', 'CKTN',
+    'CL', 'CM', 'CMA', 'CRM', 'CTPDP', 'CTSPB',
+    'DLKA1', 'DLKA2', 'DLKA3', 'DLKA4', 'OTL'
+  ];
+  for (const code of requiredReholzCi) {
+    assert.ok(REHOLZ_CI_CODES.has(code), `REHOLZ_CI_CODES missing ${code}`);
+    assert.equal(normalizeReholzAttendanceCode(code), 'CI', `${code} must normalize to CI`);
+  }
+  assert.equal(normalizeReholzAttendanceCode('CT'), 'CT');
+  assert.equal(normalizeReholzAttendanceCode('PC'), 'PC');
+  assert.equal(normalizeStaffAttendanceCode('PC'), 'PC');
+
+  // 2. Legacy settings auto-upgrade staffReportTotalColumns with CI & PC and preserve excludedEmployees
+  const upgradedSettings = normalizeOpsSettings({
+    attendance: {
+      staffReportTotalColumns: ['S', 'I', 'A', 'T', 'PA', 'CT', 'L', 'DS'],
+      excludedEmployees: [{ employee_no: 'ST 000000', full_name: 'TAN SYLVIA DEWI', reason: 'Direktur' }]
+    }
+  });
+  assert.ok(upgradedSettings.attendance.staffReportTotalColumns.includes('CI'));
+  assert.ok(upgradedSettings.attendance.staffReportTotalColumns.includes('PC'));
+  assert.equal(upgradedSettings.attendance.excludedEmployees.length, 1);
+  assert.equal(upgradedSettings.attendance.excludedEmployees[0].employee_no, 'ST 000000');
+
+  // 3. Strict 1..5 HR adjustment priority sort order
+  const ranks = [
+    getStaffAdjustmentPriorityRank({ check_in: '', check_out: '', code: 'PERLU_PEMERIKSAAN_HR' }),
+    getStaffAdjustmentPriorityRank({ check_in: '07:20:00', check_out: '', code: 'PERLU_PEMERIKSAAN_HR' }),
+    getStaffAdjustmentPriorityRank({ check_in: '07:50:00', check_out: '17:05:00', code: 'T', ruleFlags: ['T'] }),
+    getStaffAdjustmentPriorityRank({ check_in: '07:20:00', check_out: '16:30:00', code: 'PA', ruleFlags: ['PA'] }),
+    getStaffAdjustmentPriorityRank({ check_in: '07:20:00', check_out: '17:05:00', code: 'H' }),
+    getStaffAdjustmentPriorityRank({ check_in: '', check_out: '', code: 'PC' }),
+    getStaffAdjustmentPriorityRank({ check_in: '', check_out: '', code: 'CI' }),
+    getStaffAdjustmentPriorityRank({ check_in: '', check_out: '', code: 'L' })
+  ];
+  assert.deepEqual(ranks, [1, 2, 3, 4, 5, 6, 7, 8]);
+
+  // 4. Flexible exclusion filters Direktur (ST 000000); CT from Annual Leave overlays Attendance & PC deducts leave without touching CI
+  const dirEmp = { id: 'dir-1', employee_no: 'ST 000000', full_name: 'TAN SYLVIA DEWI', department: 'DIREKSI', company_entity: 'MITRA', employment_status: 'TETAP', join_date: '2020-01-01' };
+  const staffEmp = { id: 'st-2', employee_no: 'ST 240202', full_name: 'BUDI STAFF', department: 'FINANCE', home_base: 'PASURUAN', company_entity: 'MITRA', employment_status: 'TETAP', join_date: '2024-06-01' };
+  const newEmp = { id: 'st-3', employee_no: 'ST 260901', full_name: 'KARYAWAN BARU', department: 'FINANCE', home_base: 'PASURUAN', company_entity: 'MITRA', employment_status: 'KONTRAK', join_date: '2026-09-01' };
+
+  assert.equal(isEmployeeExcludedFromAttendance(dirEmp, upgradedSettings), true);
+  assert.equal(isEmployeeExcludedFromAttendance(staffEmp, upgradedSettings), false);
+
+  const eligVeteran = computeOneYearLeaveEligibility(staffEmp.join_date, '2026-12-10', upgradedSettings);
+  assert.equal(eligVeteran.eligible, true);
+  assert.equal(eligVeteran.annualQuota, 12);
+
+  const eligNewHire = computeOneYearLeaveEligibility(newEmp.join_date, '2026-12-10', upgradedSettings);
+  assert.equal(eligNewHire.eligible, false);
+  assert.equal(eligNewHire.annualQuota, 0);
+  assert.equal(eligNewHire.renewalDate, '2027-09-01');
+
+  const leaveRows = reconcileAnnualLeaveRecords({
+    employees: [staffEmp, newEmp],
+    existingBalances: [
+      {
+        id: 'cuti-st240202',
+        employee_no: 'ST 240202',
+        employee_name: 'BUDI STAFF',
+        annual_quota: 12,
+        cuti_bersama_used: 1,
+        period_label: eligVeteran.periodLabel,
+        diambil_dates: [{ date: '2026-12-10', source: 'CT', note: 'Cuti keluarga' }]
+      }
+    ],
+    staffReviews: [
+      { employee_no: 'ST 240202', work_date: '2026-12-11', final_code: 'PC', is_confirmed: true, reason: 'Potong cuti izin pribadi' },
+      { employee_no: 'ST 240202', work_date: '2026-12-12', final_code: 'CI', is_confirmed: true, reason: 'Cuti menikah' }
+    ],
+    settings: upgradedSettings,
+    asOfDate: '2026-12-10'
+  });
+  const budiLeave = leaveRows.find(r => r.employee_no === 'ST 240202');
+  const baruLeave = leaveRows.find(r => r.employee_no === 'ST 260901');
+  assert.equal(budiLeave.annual_quota, 12);
+  // 12 - 1 (cuti bersama) - 1 (CT 2026-12-10) - 1 (PC 2026-12-11) = 9 (CI 2026-12-12 must NOT deduct!)
+  assert.equal(budiLeave.remaining_leave, 9);
+  assert.ok(budiLeave.taken_entries.some(x => x.date === '2026-12-11' && x.source === 'PC'));
+  assert.ok(!budiLeave.taken_entries.some(x => x.date === '2026-12-12'));
+  assert.equal(baruLeave.annual_quota, 0);
+  assert.equal(baruLeave.remaining_leave, 0);
+
+  // HRMS pull normalizes by NIK and preserves 1-year rule
+  const hrmsPullOut = parseHrmsLeavePullRows([
+    { nik: 'ST 240202', full_name: 'BUDI STAFF', join_date: '2024-06-01', annual_quota: 12, diambil_dates: ['2026-12-10'], remaining_leave: 11 },
+    { employee_no: 'ST 260901', nama: 'KARYAWAN BARU', tgl_masuk: '2026-09-01', annual_quota: 12, diambil_dates: [] }
+  ], [staffEmp, newEmp], upgradedSettings, '2026-12-10');
+  assert.equal(hrmsPullOut.rows[0].employee_no, 'ST 240202');
+  assert.equal(hrmsPullOut.rows[0].annual_quota, 12);
+  assert.equal(hrmsPullOut.rows[1].annual_quota, 0, 'Pre-1-year HRMS row must enforce 0 quota');
+  assert.equal(hrmsPullOut.underOneYearCount, 1);
+
+  // Attendance period overlays CT from Annual Leave onto 2026-12-10, keeps uploaded_check_in immutable metadata, forfeits meal on CI/PC
+  const periodEval = processStaffAttendancePeriod({
+    periodKey: '2027-01',
+    employees: [staffEmp],
+    rawEvents: [
+      { employee_no: 'ST 240202', work_date: '2026-12-08', check_in: '07:20:00', check_out: '', source_type: 'mitra_transaksi' }
+    ],
+    existingReviews: [
+      { employee_no: 'ST 240202', work_date: '2026-12-11', final_code: 'PC', is_confirmed: true },
+      { employee_no: 'ST 240202', work_date: '2026-12-12', final_code: 'CI', is_confirmed: true }
+    ],
+    leaveBalances: [budiLeave],
+    settings: upgradedSettings,
+    dateRange: { startDate: '2026-12-08', endDate: '2026-12-12' }
+  });
+  const s = periodEval.summaries[0];
+  const d08 = s.days.find(d => d.work_date === '2026-12-08');
+  const d10 = s.days.find(d => d.work_date === '2026-12-10');
+  const d11 = s.days.find(d => d.work_date === '2026-12-11');
+  const d12 = s.days.find(d => d.work_date === '2026-12-12');
+  assert.equal(d08.uploaded_check_in, '07:20:00');
+  assert.equal(d08.uploaded_check_out, '');
+  assert.equal(d10.code, 'CT');
+  assert.equal(d11.code, 'PC');
+  assert.equal(d11.getsMealAllowance, false);
+  assert.equal(d12.code, 'CI');
+  assert.equal(d12.getsMealAllowance, false);
+  assert.equal(s.counts.CT, 1);
+  assert.equal(s.counts.PC, 1);
+  assert.equal(s.counts.CI, 1);
+
+  // 5. Server, Apps Script, and SQL v22 migration parity checks
+  const serverJs = fs.readFileSync('server.js', 'utf8');
+  const gasScript = fs.readFileSync('docs/hrms-sync-apps-script.gs', 'utf8');
+  const sqlV22 = fs.readFileSync('database/migrations/20261218_hrga_v22_leave_ci_pc_exclusions.sql', 'utf8');
+  assert.ok(serverJs.includes('/api/hrms/pull-leave'));
+  assert.ok(serverJs.includes('pullLeavesViaGasRpc'));
+  assert.ok(gasScript.includes('calculateAnnualLeaveEntitlement_'));
+  assert.ok(gasScript.includes('getEmployeeLeaves'));
+  assert.ok(gasScript.includes('hrms_sync_pull_leave'));
+  assert.ok(sqlV22.includes('uploaded_check_in'));
+  assert.ok(sqlV22.includes('excludedEmployees'));
+  assert.ok(sqlV22.includes('CTPDP'));
+});
+
 
 

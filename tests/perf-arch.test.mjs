@@ -624,3 +624,40 @@ test('Phase 25: SQL v20 batch status constraint, reconciliation columns, chunked
   assert.ok(legacyBatchInsert && !('reconciliation' in legacyBatchInsert.payload) && !('error_message' in legacyBatchInsert.payload), 'Legacy REST fallback must strip v20 columns');
 });
 
+test('Phase 26: Restructured sidebar, clean Directory, Staff Management priority/punch-lock, Annual Leave NIK key & SQL v22', () => {
+  const indexHtml = readText('index.html');
+  const wsLogic = readText('assets/js/workspace-logic.js');
+  const adminJs = readText('assets/js/admin.js');
+  const opsViewsJs = readText('assets/js/ops-views.js');
+  const wsCss = readText('assets/css/workspace.css');
+
+  // 1. Attendance Suite -> Staff strictly contains 6 items; Calendar & Conditional Holiday live in SYSTEM SETTINGS
+  const staffSubMatch = indexHtml.match(/id="subgroup-staff"[\s\S]*?data-collapse-target="subgroup-drivers"/);
+  assert.ok(staffSubMatch, 'index.html must contain #subgroup-staff');
+  const staffViews = [...staffSubMatch[0].matchAll(/data-view="([^"]+)"/g)].map(m => m[1]);
+  assert.deepEqual(staffViews, [
+    'employees',
+    'contracts',
+    'attendanceStaffLeave',
+    'attendanceUpload',
+    'attendanceStaffManagement',
+    'attendanceStaffReports'
+  ]);
+  const sysGroupMatch = indexHtml.match(/id="group-access"[\s\S]*?<\/nav>/);
+  assert.ok(sysGroupMatch && sysGroupMatch[0].includes('data-view="attendanceCalendar"') && sysGroupMatch[0].includes('data-view="attendanceStaffHoliday"'));
+  assert.ok(wsLogic.includes("'attendanceStaffLeave'"));
+
+  // 2. Employee Directory removed Snapshot Delta Check and Saldo Cuti subtabs
+  assert.ok(!adminJs.includes('Snapshot Delta Check'));
+  assert.ok(!adminJs.includes('Saldo Cuti &amp; Import Cuti'));
+
+  // 3. Staff Management lazy punch lookup, priority sort, yellow empty border & read-only uploaded punches
+  assert.ok(opsViewsJs.includes('getStaffAdjustmentPriorityRank'));
+  assert.ok(opsViewsJs.includes('is-locked-punch'));
+  assert.ok(opsViewsJs.includes('syncPcLeaveAdjustmentsBatch'));
+  assert.ok(opsViewsJs.includes('renderStaffLeaveView'));
+  assert.ok(opsViewsJs.includes('att-excl-tbody'));
+  assert.ok(wsCss.includes('.stf-code-ci') && wsCss.includes('.stf-code-pc'));
+  assert.ok(wsCss.includes('.ops-leave-chip-pc'));
+});
+

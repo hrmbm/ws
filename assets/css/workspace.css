@@ -3694,6 +3694,18 @@ table th[data-no-sort="true"]::after {
   font-weight: 700;
 }
 
+.stf-code-ci {
+  background: #ecfeff !important;
+  color: #0e7490;
+  font-weight: 700;
+}
+
+.stf-code-pc {
+  background: #fff7ed !important;
+  color: #c2410c;
+  font-weight: 700;
+}
+
 .stf-code-off {
   color: #64748b;
   font-weight: 600;
@@ -3922,8 +3934,16 @@ table th[data-no-sort="true"]::after {
 }
 
 .ops-rev-time-pair .input.is-missing {
-  border-color: #d97706;
-  background-color: #fffbeb;
+  border-color: #d97706 !important;
+  background-color: #fffbeb !important;
+}
+
+.ops-rev-time-pair .input.is-locked-punch,
+.ops-rev-time-pair .input:disabled {
+  background-color: #f1f5f9;
+  color: #475569;
+  border-color: #cbd5e1;
+  cursor: not-allowed;
 }
 
 .ops-rev-time-pair .input.is-invalid-time {
@@ -3934,6 +3954,57 @@ table th[data-no-sort="true"]::after {
 .ops-rev-time-sep {
   color: var(--ink-muted, #64748b);
   font-weight: 600;
+}
+
+.ops-leave-dates {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+}
+
+.ops-leave-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  background: #f0f9ff;
+  color: #0369a1;
+  border: 1px solid #bae6fd;
+  white-space: nowrap;
+}
+
+.ops-leave-chip-pc {
+  background: #fff7ed;
+  color: #c2410c;
+  border-color: #fed7aa;
+}
+
+.ops-leave-chip-tag {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: #f97316;
+  color: #ffffff;
+}
+
+.ops-leave-chip-del {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 1px;
+  opacity: 0.72;
+}
+
+.ops-leave-chip-del:hover {
+  opacity: 1;
 }
 
 .btn.is-saved {

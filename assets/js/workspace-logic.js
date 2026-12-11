@@ -3325,11 +3325,10 @@ export const PORTAL_MENU_GROUPS = [
     id: 'attendance',
     label: 'Attendance & HR',
     items: [
-      { view: 'attendanceUpload', label: 'Attendance Upload' },
-      { view: 'attendanceCalendar', label: 'Calendar Settings' },
-      { view: 'employees', label: 'Employee Directory' },
-      { view: 'contracts', label: 'Contracts' },
-      { view: 'attendanceStaffHoliday', label: 'Staff · Holiday Schedule' },
+      { view: 'employees', label: 'Staff · Employee Directory' },
+      { view: 'contracts', label: 'Staff · Contracts' },
+      { view: 'attendanceStaffLeave', label: 'Staff · Annual Leave' },
+      { view: 'attendanceUpload', label: 'Staff · Attendance Upload' },
       { view: 'attendanceStaffManagement', label: 'Staff · Attendance Management' },
       { view: 'attendanceStaffReports', label: 'Staff · Reports' },
       { view: 'attendanceDriverSchedule', label: 'Drivers · Manual Schedule' },
@@ -3363,6 +3362,8 @@ export const PORTAL_MENU_GROUPS = [
       { view: 'recruitmentSettings', label: 'Recruitment Settings' },
       { view: 'opsSettings', label: 'Operations & Formulas' },
       { view: 'stationeryMaterials', label: 'Material Management' },
+      { view: 'attendanceCalendar', label: 'Calendar Settings' },
+      { view: 'attendanceStaffHoliday', label: 'Conditional Holiday Schedule' },
       { view: 'systemImport', label: 'Data Import' }
     ]
   }

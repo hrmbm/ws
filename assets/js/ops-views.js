@@ -66,7 +66,12 @@ import {
   isReholzSurabayaEmployee,
   buildDefaultReholzSurabayaMealExceptions,
   isReholzEmployeeRecord,
-  isReholzKetOntime
+  isReholzKetOntime,
+  getStaffAdjustmentPriorityRank,
+  normalizeLeaveDateEntries,
+  computeOneYearLeaveEligibility,
+  reconcileAnnualLeaveRecords,
+  parseHrmsLeavePullRows
 } from './attendance-logic.js?v=20261124-hrga-workspace-22';
 import {
   isEligibleDriver,
@@ -160,6 +165,13 @@ import {
   DEMO_HRMS_CONNECTOR_KEY,
   normalizeHrmsConnectorConfig
 } from './hrms-sync-logic.js?v=20261124-hrga-workspace-22';
+import {
+  SUPABASE_URL,
+  SUPABASE_PUBLISHABLE_KEY
+} from './config.js?v=20261124-hrga-workspace-22';
+import {
+  isConfigured as isSupabaseConfigured
+} from './supabase.js?v=20261124-hrga-workspace-22';
 
 const DEMO_OPS_STORAGE_KEY = 'hrga_demo_ops_v3';
 const OPS_SETTINGS_KEY = 'hrga_ops_settings_v1';
@@ -2144,86 +2156,479 @@ export async function renderEmployeeExtensionsView(host, tab, ctx) {
     return;
   }
 
-  // Cuti Tab
-  const refDate = '2026-11-23';
-  const cutiPage = Number(host.dataset.cutiPage || 1) || 1;
-  const cutiSizeRaw = host.dataset.cutiPageSize || 'all';
-  const cutiSize = cutiSizeRaw === 'all' ? 'all' : (Number(cutiSizeRaw) || 'all');
-  const cutiPaged = paginateRows(state.cutiBalances, cutiPage, cutiSize);
+  // Cuti Tab redirects to the dedicated Annual Leave view
+  return renderStaffLeaveView(host, ctx);
+}
+
+async function callHrmsLeavePullEndpoint(ctx, cfg) {
+  const webAppUrl = String(cfg?.webAppUrl || '').trim();
+  const email = String(cfg?.email || '').trim();
+  const password = String(cfg?.password || '');
+  if (!webAppUrl || !email || !password) {
+    throw new Error('Konfigurasi HRMS (URL, Email, Password) belum lengkap. Atur di System Settings → Operations & Formulas → Integrasi HRMS.');
+  }
+
+  const payload = { webAppUrl, email, password, action: 'pull_leave' };
+  const isStaticPagesHost = typeof window !== 'undefined' && /\.github\.io$/i.test(String(window.location?.hostname || ''));
+
+  if (!isStaticPagesHost) {
+    try {
+      const proxyUrl = new URL('/api/hrms/pull-leave', new URL('../../', import.meta.url)).href;
+      const resp = await fetch(proxyUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      if (resp.status !== 404 && resp.status !== 405) {
+        const rawText = await resp.text();
+        let json = null;
+        try { json = rawText ? JSON.parse(rawText) : null; } catch { json = null; }
+        if (!resp.ok || !json?.ok) {
+          throw new Error(json?.error || json?.message || `Server proxy HRMS merespon HTTP ${resp.status}.`);
+        }
+        return json;
+      }
+    } catch (err) {
+      if (!/404|405|Failed to fetch/i.test(String(err?.message || ''))) {
+        throw err;
+      }
+    }
+  }
+
+  if (isSupabaseConfigured && SUPABASE_URL && SUPABASE_PUBLISHABLE_KEY && ctx?.supabase?.auth) {
+    let token = '';
+    try {
+      const sess = await ctx.supabase.auth.getSession();
+      token = sess?.data?.session?.access_token || '';
+    } catch {}
+    if (token) {
+      const edgeUrl = `${String(SUPABASE_URL).replace(/\/$/, '')}/functions/v1/hrms-proxy`;
+      const resp = await fetch(edgeUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          apikey: SUPABASE_PUBLISHABLE_KEY,
+          Authorization: `Bearer ${token}`
+        },
+        body: JSON.stringify({ action: 'pull_leave', webAppUrl, email, password })
+      });
+      const rawText = await resp.text();
+      let json = null;
+      try { json = rawText ? JSON.parse(rawText) : null; } catch { json = null; }
+      if (!resp.ok || !json?.ok) {
+        throw new Error(json?.error || json?.message || `Cloud relay HRMS merespon HTTP ${resp.status}.`);
+      }
+      return json;
+    }
+  }
+
+  const directRes = await fetch(webAppUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify({ action: 'hrms_sync_pull_leave', email, password }),
+    redirect: 'follow'
+  });
+  const text = await directRes.text();
+  let parsed = null;
+  try { parsed = JSON.parse(text); } catch {
+    throw new Error('Endpoint tarik cuti HRMS belum tersedia. Pastikan HrgaSync.gs terbaru terpasang di Google Apps Script.');
+  }
+  if (!parsed || parsed.ok !== true) {
+    if (parsed && parsed.received === true && !Object.prototype.hasOwnProperty.call(parsed, 'ok')) {
+      throw new Error('HRMS belum memakai handler doPost sync terbaru (getEmployeeLeaves / hrms_sync_pull_leave).');
+    }
+    throw new Error(parsed?.error || parsed?.message || 'Gagal menarik data cuti dari HRMS.');
+  }
+  return parsed;
+}
+
+async function persistLeaveBalanceRows(ctx, state, rows = []) {
+  const cleanRows = (Array.isArray(rows) ? rows : []).map(r => ({
+    id: r.id,
+    employee_id: r.employee_id || null,
+    employee_no: r.employee_no,
+    employee_name: r.employee_name,
+    pt_entity: r.pt_entity || 'MITRA',
+    join_date: r.join_date || null,
+    period_label: r.period_label || '',
+    annual_quota: Number(r.annual_quota || 0),
+    cuti_bersama_used: Number(r.cuti_bersama_used || 0),
+    diambil_dates: Array.isArray(r.diambil_dates) ? r.diambil_dates : [],
+    pending_dates: Array.isArray(r.pending_dates) ? r.pending_dates : [],
+    remaining_leave: Number(r.remaining_leave || 0),
+    renewal_date: r.renewal_date || null,
+    unmatched_employee: Boolean(r.unmatched_employee),
+    confirmation_required: Boolean(r.confirmation_required),
+    status: r.status || 'ACTIVE',
+    notes: r.notes || '',
+    updated_at: new Date().toISOString()
+  }));
+
+  for (const row of cleanRows) {
+    const idx = (state.cutiBalances || []).findIndex(b => compactNik(b.employee_no) === compactNik(row.employee_no));
+    if (idx >= 0) state.cutiBalances[idx] = { ...state.cutiBalances[idx], ...row };
+    else (state.cutiBalances ||= []).push(row);
+  }
+
+  if (ctx.isDemoMode || !ctx.supabase) {
+    saveDemoOpsState(state);
+    return;
+  }
+
+  for (let i = 0; i < cleanRows.length; i += 100) {
+    const chunk = cleanRows.slice(i, i + 100);
+    const { error } = await ctx.supabase.from('employee_leave_balances').upsert(chunk, { onConflict: 'employee_no,period_label' });
+    if (error) {
+      const fb = await ctx.supabase.from('employee_leave_balances').upsert(chunk);
+      if (fb.error) throw fb.error;
+    }
+  }
+  syncOpsStateCache(state, ctx);
+}
+
+export async function renderStaffLeaveView(host, ctx) {
+  const state = await loadOpsState(ctx, false, { domain: 'attendance' });
+  const employees = getStaffEmployeesList(ctx, state.settings, 'ALL', false);
+  const todayIso = getLocalTodayIso();
+  const refDate = todayIso;
+
+  let entityFilter = host.dataset.leaveEntity || 'ALL';
+  let statusFilter = host.dataset.leaveStatus || 'ALL';
+  let query = host.dataset.leaveQuery || '';
+
+  const buildRecords = () => reconcileAnnualLeaveRecords({
+    employees,
+    existingBalances: state.cutiBalances || [],
+    staffReviews: state.staffReviews || [],
+    settings: state.settings,
+    asOfDate: refDate
+  });
+
+  let allRecords = buildRecords();
+
+  const empSelectOptsHtml = (() => {
+    const sorted = [...employees].sort((a, b) => String(a.full_name || '').localeCompare(String(b.full_name || ''), 'id'));
+    return '<option value="">-- Pilih Karyawan (NIK) --</option>' + sorted.map(e =>
+      `<option value="${esc(e.employee_no)}" data-name="${esc(e.full_name)}">${esc(e.employee_no)} — ${esc(e.full_name)}</option>`
+    ).join('');
+  })();
 
   host.innerHTML = `
-    <div class="card ops-card">
-      <div class="ops-head">
-        <div>
-          <h3>Manajemen Cuti Karyawan &amp; Import Cuti.xlsx</h3>
+    <div class="ops-stack">
+      <div class="card ops-card">
+        <div class="ops-head">
+          <div>
+            <h2>Annual Leave</h2>
+          </div>
+          <div class="ops-actions">
+            <button type="button" class="btn btn-secondary" id="ops-leave-add-toggle">+ Input Cuti (CT)</button>
+            <button type="button" class="btn btn-secondary" id="ops-leave-pull-hrms">Tarik Cuti HRMS</button>
+            <input id="ops-leave-file" type="file" accept=".xls,.xlsx" class="input" style="max-width:210px" aria-label="Import file Cuti.xlsx">
+            <button type="button" class="btn btn-primary" id="ops-leave-import">Import XLSX</button>
+          </div>
         </div>
-        <div class="ops-actions">
-          <input id="ops-cuti-file" type="file" accept=".xls,.xlsx" class="input" style="max-width:250px">
-          <button type="button" class="btn btn-primary" id="ops-cuti-import">Import Cuti.xlsx</button>
+        <div class="ops-staff-controls-row" style="margin-top:12px">
+          <label class="ops-field"><span>Perusahaan</span>
+            <select id="ops-leave-entity" class="input">
+              <option value="ALL" ${entityFilter === 'ALL' ? 'selected' : ''}>Semua Perusahaan</option>
+              <option value="MITRA" ${entityFilter === 'MITRA' ? 'selected' : ''}>PT. Mitra Binamandiri Makmur</option>
+              <option value="REHOLZ" ${entityFilter === 'REHOLZ' ? 'selected' : ''}>PT. Radin Mitra Lestari</option>
+            </select>
+          </label>
+          <label class="ops-field"><span>Hak Cuti</span>
+            <select id="ops-leave-status" class="input">
+              <option value="ALL" ${statusFilter === 'ALL' ? 'selected' : ''}>Semua Staff</option>
+              <option value="ELIGIBLE" ${statusFilter === 'ELIGIBLE' ? 'selected' : ''}>Sudah Hak Cuti (&ge; 1 Tahun)</option>
+              <option value="BELUM_1_TAHUN" ${statusFilter === 'BELUM_1_TAHUN' ? 'selected' : ''}>Belum 1 Tahun Kerja</option>
+            </select>
+          </label>
+          <label class="ops-field"><span>Cari NIK / Nama / Dept</span>
+            <input id="ops-leave-search" type="search" class="input" value="${esc(query)}" placeholder="Ketik NIK atau nama karyawan...">
+          </label>
         </div>
       </div>
-      <div class="table-wrap" style="margin-top:10px">
-        <table>
-          <thead>
-            <tr>
-              <th>NIK</th>
-              <th>Nama Karyawan</th>
-              <th>PT</th>
-              <th>Periode</th>
-              <th class="num">Hak</th>
-              <th class="num">Bersama</th>
-              <th class="num">Diambil</th>
-              <th class="num">Pending</th>
-              <th class="num">Sisa Cuti</th>
-              <th>Tgl Terbit Baru</th>
-              <th>Status Konfirmasi</th>
-              <th>Aksi</th>
-            </tr>
-          </thead>
-          <tbody id="ops-cuti-tbody"></tbody>
-        </table>
+
+      <div id="ops-leave-add-card" class="card ops-card hidden">
+        <div class="ops-head" style="margin-bottom:10px">
+          <h3>Input Cuti Tahunan (CT) Terencana</h3>
+          <button type="button" class="btn btn-sm btn-secondary" id="ops-leave-add-close">Tutup</button>
+        </div>
+        <div class="ops-form-grid">
+          <label class="ops-field"><span>Karyawan (NIK)</span>
+            <select id="ops-leave-add-emp" class="input">${empSelectOptsHtml}</select>
+          </label>
+          <label class="ops-field"><span>Tanggal Mulai Cuti (CT)</span>
+            <input id="ops-leave-add-from" type="date" class="input" value="${esc(todayIso)}">
+          </label>
+          <label class="ops-field"><span>Tanggal Selesai (Opsional)</span>
+            <input id="ops-leave-add-to" type="date" class="input" value="${esc(todayIso)}">
+          </label>
+          <label class="ops-field"><span>Catatan / Alasan</span>
+            <input id="ops-leave-add-note" type="text" class="input" placeholder="Contoh: Pengajuan cuti tahunan">
+          </label>
+          <div class="ops-field ops-field-end">
+            <button type="button" class="btn btn-primary" id="ops-leave-save-ct">Simpan Cuti (CT)</button>
+          </div>
+        </div>
       </div>
-      <div id="ops-cuti-pager">${buildOpsPaginationHtml(cutiPaged)}</div>
+
+      <div id="ops-leave-kpis" class="kpi-grid ops-kpi-4"></div>
+
+      <div class="card ops-card">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>NIK</th>
+                <th>Nama Karyawan</th>
+                <th>PT</th>
+                <th>Tgl Masuk</th>
+                <th>Masa Kerja / Periode</th>
+                <th class="num">Hak</th>
+                <th class="num">Bersama</th>
+                <th>Diambil (CT &amp; PC)</th>
+                <th class="num">Sisa Cuti</th>
+                <th data-no-filter="true">Aksi</th>
+              </tr>
+            </thead>
+            <tbody id="ops-leave-tbody"></tbody>
+          </table>
+        </div>
+        <div id="ops-leave-pager"></div>
+      </div>
     </div>
   `;
 
-  renderChunkedRows(
-    host.querySelector('#ops-cuti-tbody'),
-    cutiPaged.items,
-    c => {
-      const gate = evaluateCutiConfirmationGate(c, refDate, state.settings);
-      return `
-        <tr>
-          <td><code>${esc(c.employee_no || '-')}</code></td>
-          <td><b>${esc(c.employee_name)}</b></td>
-          <td>${esc(c.pt_entity)}</td>
-          <td><small>${esc(c.period_label || '-')}</small></td>
-          <td class="num">${c.annual_quota}</td>
-          <td class="num">${c.cuti_bersama_used}</td>
-          <td class="num">${(c.diambil_dates || []).length}</td>
-          <td class="num">${(c.pending_dates || []).length}</td>
-          <td class="num"><b>${c.remaining_leave}</b></td>
-          <td data-sort-value="${esc(c.renewal_date || '')}">${esc(c.renewal_date || '-')}</td>
-          <td>${gate.requiresConfirmation ? `<span class="pill gold">Perlu Konfirmasi (${gate.daysUntilRenewal}h)</span>` : '<span class="pill green">Aktif</span>'}</td>
-          <td><button type="button" class="btn btn-sm btn-secondary ops-cuti-add-ct" data-id="${esc(c.id)}">+ Catat CT</button></td>
-        </tr>
-      `;
-    },
-    {
-      initialCount: 25,
-      chunkSize: 35,
-      emptyHtml: '<tr><td colspan="12" class="empty">Belum ada data cuti.</td></tr>'
-    }
-  );
+  const empPickSel = host.querySelector('#ops-leave-add-emp');
+  enhanceSearchableSelect(empPickSel, { placeholder: 'Cari NIK / nama karyawan…' });
 
-  bindOpsPagination(host.querySelector('#ops-cuti-pager'), cutiPaged, (nextPage, nextSize) => {
-    host.dataset.cutiPage = String(nextPage);
-    host.dataset.cutiPageSize = String(nextSize);
-    renderEmployeeExtensionsView(host, 'cuti', ctx);
+  const renderDateChipHtml = (nik, entry) => {
+    const isPc = entry.source === 'PC';
+    const label = formatDmyDash(entry.date);
+    if (isPc) {
+      return `<span class="ops-leave-chip ops-leave-chip-pc" title="${esc(entry.reason || 'Potong Cuti dari Attendance Management')}">${esc(label)} <span class="ops-leave-chip-tag">PC</span></span>`;
+    }
+    return `<span class="ops-leave-chip" title="Cuti Tahunan (CT) — otomatis CT di Attendance">${esc(label)} <button type="button" class="ops-leave-chip-del" data-nik="${esc(nik)}" data-date="${esc(entry.date)}" title="Hapus tanggal CT">&times;</button></span>`;
+  };
+
+  const paintLeaveTable = () => {
+    allRecords = buildRecords();
+    const qLower = (host.dataset.leaveQuery || '').trim().toLowerCase();
+    const ent = host.dataset.leaveEntity || 'ALL';
+    const st = host.dataset.leaveStatus || 'ALL';
+
+    let eligibleCount = 0;
+    let underOneYearCount = 0;
+    let totalPcCount = 0;
+    for (const r of allRecords) {
+      if (r.eligible_for_leave) eligibleCount++;
+      else underOneYearCount++;
+      totalPcCount += Number(r.pc_count || 0);
+    }
+
+    const kpiBox = host.querySelector('#ops-leave-kpis');
+    if (kpiBox) {
+      kpiBox.innerHTML = `
+        <div class="card kpi-card"><div class="kpi-label">Total Staff</div><div class="kpi-val">${allRecords.length}</div></div>
+        <div class="card kpi-card"><div class="kpi-label">Hak Cuti Aktif (&ge; 1 Thn)</div><div class="kpi-val">${eligibleCount}</div></div>
+        <div class="card kpi-card"><div class="kpi-label">Belum 1 Tahun</div><div class="kpi-val">${underOneYearCount}</div></div>
+        <div class="card kpi-card"><div class="kpi-label">Potong Cuti (PC)</div><div class="kpi-val">${totalPcCount}</div></div>
+      `;
+    }
+
+    let list = allRecords;
+    if (ent !== 'ALL') {
+      list = list.filter(r => normalizeCompanyEntity(r.pt_entity || 'MITRA') === ent);
+    }
+    if (st === 'ELIGIBLE') list = list.filter(r => r.eligible_for_leave);
+    else if (st === 'BELUM_1_TAHUN') list = list.filter(r => !r.eligible_for_leave);
+    if (qLower) {
+      list = list.filter(r =>
+        String(r.employee_no || '').toLowerCase().includes(qLower) ||
+        String(r.employee_name || '').toLowerCase().includes(qLower) ||
+        String(r.department || '').toLowerCase().includes(qLower)
+      );
+    }
+
+    const page = Number(host.dataset.leavePage || 1) || 1;
+    const sizeRaw = host.dataset.leavePageSize || 'all';
+    const pageSize = sizeRaw === 'all' ? 'all' : (Number(sizeRaw) || 'all');
+    const paged = paginateRows(list, page, pageSize);
+
+    renderChunkedRows(
+      host.querySelector('#ops-leave-tbody'),
+      paged.items,
+      r => {
+        const yrs = Number(r.service_years || 0);
+        const mos = Number(r.service_months || 0);
+        const tenureStr = r.join_date
+          ? (yrs >= 1 ? `${yrs} thn (${mos} bln)` : `${mos} bln (< 1 thn)`)
+          : 'Tgl Masuk Kosong';
+        const entriesHtml = (r.taken_entries || []).length
+          ? `<div class="ops-leave-dates">${r.taken_entries.map(en => renderDateChipHtml(r.employee_no, en)).join('')}</div>`
+          : '<span class="stf-code-muted">-</span>';
+        const statusCell = r.eligible_for_leave
+          ? `<small>${esc(tenureStr)}</small><br><small class="stf-code-muted">${esc(r.period_label)}</small>`
+          : `<span class="pill gold">${esc(tenureStr)}</span><br><small class="stf-code-muted">${esc(r.period_label)}</small>`;
+        return `
+          <tr>
+            <td class="nowrap"><code>${esc(r.employee_no || '-')}</code></td>
+            <td><b>${esc(r.employee_name)}</b></td>
+            <td class="nowrap">${esc(r.pt_entity)}</td>
+            <td class="nowrap" data-sort-value="${esc(r.join_date || '')}">${esc(r.join_date ? formatDmyDash(r.join_date) : '-')}</td>
+            <td>${statusCell}</td>
+            <td class="num">${r.annual_quota}</td>
+            <td class="num">${r.cuti_bersama_used}</td>
+            <td>${entriesHtml}</td>
+            <td class="num"><b>${r.remaining_leave}</b></td>
+            <td class="nowrap">
+              <button type="button" class="btn btn-sm btn-secondary ops-leave-row-add" data-nik="${esc(r.employee_no)}">+ Input CT</button>
+            </td>
+          </tr>
+        `;
+      },
+      {
+        initialCount: 25,
+        chunkSize: 35,
+        emptyHtml: '<tr><td colspan="10" class="empty">Belum ada data cuti sesuai filter.</td></tr>'
+      }
+    );
+
+    const pagerEl = host.querySelector('#ops-leave-pager');
+    if (pagerEl) {
+      pagerEl.innerHTML = buildOpsPaginationHtml(paged);
+      bindOpsPagination(pagerEl, paged, (nextPage, nextSize) => {
+        host.dataset.leavePage = String(nextPage);
+        host.dataset.leavePageSize = String(nextSize);
+        paintLeaveTable();
+      });
+    }
+  };
+
+  paintLeaveTable();
+
+  const addCard = host.querySelector('#ops-leave-add-card');
+  const openAddCardForNik = (nik = '') => {
+    addCard?.classList.remove('hidden');
+    if (nik && empPickSel) {
+      empPickSel.value = nik;
+      empPickSel.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    addCard?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  };
+
+  host.querySelector('#ops-leave-add-toggle')?.addEventListener('click', () => {
+    if (addCard?.classList.contains('hidden')) openAddCardForNik('');
+    else addCard?.classList.add('hidden');
+  });
+  host.querySelector('#ops-leave-add-close')?.addEventListener('click', () => {
+    addCard?.classList.add('hidden');
   });
 
-  host.querySelector('#ops-cuti-import')?.addEventListener('click', async () => {
-    const file = host.querySelector('#ops-cuti-file')?.files?.[0];
+  host.querySelector('#ops-leave-entity')?.addEventListener('change', e => {
+    host.dataset.leaveEntity = e.target.value || 'ALL';
+    host.dataset.leavePage = '1';
+    paintLeaveTable();
+  });
+  host.querySelector('#ops-leave-status')?.addEventListener('change', e => {
+    host.dataset.leaveStatus = e.target.value || 'ALL';
+    host.dataset.leavePage = '1';
+    paintLeaveTable();
+  });
+  let searchTimer = null;
+  host.querySelector('#ops-leave-search')?.addEventListener('input', e => {
+    host.dataset.leaveQuery = e.target.value || '';
+    host.dataset.leavePage = '1';
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => paintLeaveTable(), 100);
+  });
+
+  const expandIsoDates = (fromIso, toIso) => {
+    const start = String(fromIso || '').slice(0, 10);
+    const end = String(toIso || fromIso || '').slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(start)) return [];
+    const safeEnd = /^\d{4}-\d{2}-\d{2}$/.test(end) && end >= start ? end : start;
+    const out = [];
+    let cur = start;
+    for (let i = 0; i < 31 && cur <= safeEnd; i++) {
+      const dt = new Date(`${cur}T00:00:00Z`);
+      if (dt.getUTCDay() !== 0) out.push(cur);
+      cur = shiftIsoDate(cur, 1);
+    }
+    return out.length ? out : [start];
+  };
+
+  host.querySelector('#ops-leave-save-ct')?.addEventListener('click', async () => {
+    const nik = empPickSel?.value || '';
+    const dFrom = host.querySelector('#ops-leave-add-from')?.value || '';
+    const dTo = host.querySelector('#ops-leave-add-to')?.value || dFrom;
+    const note = host.querySelector('#ops-leave-add-note')?.value?.trim() || '';
+    if (!nik || !dFrom) {
+      showInlineBanner(host, 'Pilih karyawan (NIK) dan tanggal cuti terlebih dahulu.', 'error');
+      return;
+    }
+    const targetRec = allRecords.find(r => compactNik(r.employee_no) === compactNik(nik));
+    if (!targetRec) {
+      showInlineBanner(host, `Karyawan dengan NIK ${nik} tidak ditemukan.`, 'error');
+      return;
+    }
+    if (!targetRec.eligible_for_leave) {
+      showInlineBanner(host, `${targetRec.employee_name} belum genap 1 tahun kerja (hak cuti belum timbul). Gunakan kode PC/I di Attendance jika perlu.`, 'warn');
+      return;
+    }
+    const datesToAdd = expandIsoDates(dFrom, dTo);
+    const mergedCt = [...new Set([...(targetRec.diambil_dates || []), ...datesToAdd])].sort();
+    const totalUsed = mergedCt.length + Number(targetRec.pc_count || 0);
+    const nextRemaining = Math.max(0, Number(targetRec.annual_quota || 0) - Number(targetRec.cuti_bersama_used || 0) - totalUsed);
+    const rowToSave = {
+      ...targetRec,
+      diambil_dates: mergedCt,
+      remaining_leave: nextRemaining,
+      notes: note || targetRec.notes || ''
+    };
+
+    try {
+      await persistLeaveBalanceRows(ctx, state, [rowToSave]);
+      addCard?.classList.add('hidden');
+      paintLeaveTable();
+      showInlineBanner(host, `Cuti (CT) ${targetRec.employee_name} (${datesToAdd.map(formatDmyDash).join(', ')}) tersimpan & otomatis masuk Attendance Management.`, 'ok');
+    } catch (err) {
+      showInlineBanner(host, `Gagal menyimpan cuti: ${formatAppError(err)}`, 'error');
+    }
+  });
+
+  host.querySelector('#ops-leave-tbody')?.addEventListener('click', async event => {
+    const rowAddBtn = event.target.closest('.ops-leave-row-add');
+    if (rowAddBtn) {
+      openAddCardForNik(rowAddBtn.dataset.nik || '');
+      return;
+    }
+    const delBtn = event.target.closest('.ops-leave-chip-del');
+    if (!delBtn) return;
+    const nik = delBtn.dataset.nik || '';
+    const dateIso = delBtn.dataset.date || '';
+    const rec = allRecords.find(r => compactNik(r.employee_no) === compactNik(nik));
+    if (!rec || !dateIso) return;
+    const nextCt = (rec.diambil_dates || []).filter(d => d !== dateIso);
+    const totalUsed = nextCt.length + Number(rec.pc_count || 0);
+    const nextRemaining = rec.eligible_for_leave
+      ? Math.max(0, Number(rec.annual_quota || 0) - Number(rec.cuti_bersama_used || 0) - totalUsed)
+      : 0;
+    try {
+      await persistLeaveBalanceRows(ctx, state, [{
+        ...rec,
+        diambil_dates: nextCt,
+        remaining_leave: nextRemaining
+      }]);
+      paintLeaveTable();
+      showInlineBanner(host, `Tanggal CT ${formatDmyDash(dateIso)} (${rec.employee_name}) dihapus.`, 'ok');
+    } catch (err) {
+      showInlineBanner(host, `Gagal menghapus tanggal CT: ${formatAppError(err)}`, 'error');
+    }
+  });
+
+  host.querySelector('#ops-leave-import')?.addEventListener('click', async () => {
+    const file = host.querySelector('#ops-leave-file')?.files?.[0];
     if (!file) {
       showInlineBanner(host, 'Pilih file Cuti.xlsx terlebih dahulu.', 'error');
       return;
@@ -2232,46 +2637,68 @@ export async function renderEmployeeExtensionsView(host, tab, ctx) {
     const wb = XLSX.read(await file.arrayBuffer());
     const sh = wb.Sheets[wb.SheetNames[0]];
     const aoa = XLSX.utils.sheet_to_json(sh, { header: 1, defval: '' });
-    const parsed = parseCutiSpreadsheetRows(aoa, employees, state.settings, sh);
-    if (ctx.isDemoMode) {
-      state.cutiBalances = parsed.rows;
-      saveDemoOpsState(state);
-    } else if (parsed.rows.length) {
-      const { error } = await ctx.supabase.from('employee_leave_balances').upsert(parsed.rows, { onConflict: 'employee_no,period_label' });
-      if (error) {
-        showInlineBanner(host, `Gagal menyimpan data cuti: ${formatAppError(error)}`, 'error');
-        return;
-      }
-      invalidateOpsStateCache();
+    const parsed = parseCutiSpreadsheetRows(aoa, getAllKnownEmployees(ctx), state.settings, sh);
+    const normalized = parsed.rows.map(r => {
+      const emp = employees.find(e => compactNik(e.employee_no) === compactNik(r.employee_no));
+      const elig = computeOneYearLeaveEligibility(emp?.join_date || r.join_date || '', refDate, state.settings);
+      const quota = elig.eligible ? (Number(r.annual_quota) > 0 ? Number(r.annual_quota) : elig.annualQuota) : 0;
+      const bersama = elig.eligible ? Number(r.cuti_bersama_used ?? elig.cutiBersamaUsed) : 0;
+      const diambil = normalizeLeaveDateEntries(r.diambil_dates || [], 'CT').filter(d => d.source !== 'PC').map(d => d.date);
+      return {
+        ...r,
+        id: `cuti-${compactNik(r.employee_no || emp?.employee_no || '').toLowerCase()}`,
+        employee_id: emp?.id || r.employee_id || null,
+        join_date: elig.joinDate || null,
+        period_label: elig.periodLabel || r.period_label,
+        annual_quota: quota,
+        cuti_bersama_used: bersama,
+        diambil_dates: diambil,
+        remaining_leave: elig.eligible ? Math.max(0, quota - bersama - diambil.length) : 0,
+        renewal_date: elig.renewalDate || r.renewal_date || null,
+        status: elig.eligible ? 'ACTIVE' : 'BELUM_1_TAHUN'
+      };
+    });
+    try {
+      await persistLeaveBalanceRows(ctx, state, normalized);
+      paintLeaveTable();
+      showInlineBanner(host, `Import ${normalized.length} baris Cuti selesai (${parsed.errors.length} baris error Excel dibersihkan).`, 'ok');
+    } catch (err) {
+      showInlineBanner(host, `Gagal menyimpan data cuti: ${formatAppError(err)}`, 'error');
     }
-    await renderEmployeeExtensionsView(host, 'cuti', ctx);
-    showInlineBanner(host, `Import ${parsed.rows.length} baris Cuti selesai (${parsed.errors.length} baris error Excel dibersihkan).`, 'ok');
   });
 
-  host.querySelector('#ops-cuti-tbody')?.addEventListener('click', async event => {
-    const btn = event.target.closest('.ops-cuti-add-ct');
-    if (!btn) return;
-    const idx = state.cutiBalances.findIndex(x => x.id === btn.dataset.id);
-    if (idx < 0) return;
-    const row = { ...state.cutiBalances[idx] };
-    if (Number(row.remaining_leave || 0) <= 0) {
-      showInlineBanner(host, `Sisa cuti ${row.employee_name} sudah 0.`, 'warn');
-      return;
-    }
-    const nextDate = new Date().toISOString().slice(0, 10);
-    row.diambil_dates = [...(row.diambil_dates || []), nextDate];
-    row.remaining_leave = Math.max(0, Number(row.annual_quota || 12) - Number(row.cuti_bersama_used || 6) - row.diambil_dates.length);
-    state.cutiBalances[idx] = row;
-    if (ctx.isDemoMode) saveDemoOpsState(state);
-    else {
-      const { error } = await ctx.supabase.from('employee_leave_balances').upsert(row);
-      if (error) {
-        showInlineBanner(host, `Gagal menyimpan pemakaian cuti: ${formatAppError(error)}`, 'error');
+  host.querySelector('#ops-leave-pull-hrms')?.addEventListener('click', async e => {
+    const btn = e.currentTarget;
+    if (!btn || btn.disabled) return;
+    btn.disabled = true;
+    const origText = btn.textContent;
+    btn.textContent = 'Menarik Cuti HRMS…';
+    try {
+      const cfg = (typeof ctx.getHrmsConfig === 'function' ? await ctx.getHrmsConfig() : null)
+        || state.hrmsConfig
+        || readStoredDemoHrmsConfig();
+      const res = await callHrmsLeavePullEndpoint(ctx, cfg);
+      const rawLeaves = Array.isArray(res?.leaves) ? res.leaves : (Array.isArray(res?.data) ? res.data : []);
+      if (!rawLeaves.length) {
+        showInlineBanner(host, 'Data cuti dari HRMS kosong.', 'warn');
         return;
       }
-      syncOpsStateCache(state, ctx);
+      const parsed = parseHrmsLeavePullRows(rawLeaves, getAllKnownEmployees(ctx), state.settings, refDate);
+      if (parsed.rows.length) {
+        await persistLeaveBalanceRows(ctx, state, parsed.rows);
+      }
+      paintLeaveTable();
+      showInlineBanner(
+        host,
+        `Tarik Cuti HRMS selesai: ${parsed.rows.length} karyawan disinkronkan berdasarkan NIK (${parsed.underOneYearCount} belum genap 1 tahun -> hak 0).`,
+        'ok'
+      );
+    } catch (err) {
+      showInlineBanner(host, formatAppError(err, 'Gagal menarik Annual Leave dari HRMS.'), 'error');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = origText;
     }
-    await renderEmployeeExtensionsView(host, 'cuti', ctx);
   });
 }
 
@@ -2296,8 +2723,64 @@ function getStaffCodeClass(code) {
   if (code === 'T' || code === 'PA' || code === 'DS') return 'stf-code-warn';
   if (code === 'A') return 'stf-code-danger';
   if (code === 'S' || code === 'I' || code === 'CT') return 'stf-code-info';
+  if (code === 'CI') return 'stf-code-ci';
+  if (code === 'PC') return 'stf-code-pc';
   if (code === 'L') return 'stf-code-off';
   return 'stf-code-muted';
+}
+
+async function syncPcLeaveAdjustmentsBatch(ctx, state, changes = []) {
+  if (!Array.isArray(changes) || !changes.length) return;
+  const employees = getAllKnownEmployees(ctx);
+  const reconciled = reconcileAnnualLeaveRecords({
+    employees,
+    existingBalances: state.cutiBalances || [],
+    staffReviews: state.staffReviews || [],
+    settings: state.settings
+  });
+  const recByNik = new Map(reconciled.map(r => [compactNik(r.employee_no), r]));
+  const touchedNiks = new Set(changes.map(c => compactNik(c.nik)).filter(Boolean));
+  const upserts = [];
+  for (const nk of touchedNiks) {
+    const rec = recByNik.get(nk);
+    if (!rec) continue;
+    const dbRow = {
+      id: rec.id,
+      employee_id: rec.employee_id || null,
+      employee_no: rec.employee_no,
+      employee_name: rec.employee_name,
+      pt_entity: rec.pt_entity,
+      join_date: rec.join_date || null,
+      period_label: rec.period_label,
+      annual_quota: rec.annual_quota,
+      cuti_bersama_used: rec.cuti_bersama_used,
+      diambil_dates: rec.diambil_dates || [],
+      pending_dates: rec.pending_dates || [],
+      remaining_leave: rec.remaining_leave,
+      renewal_date: rec.renewal_date || null,
+      unmatched_employee: Boolean(rec.unmatched_employee),
+      confirmation_required: Boolean(rec.confirmation_required),
+      status: rec.status || 'ACTIVE',
+      notes: rec.notes || '',
+      updated_at: new Date().toISOString()
+    };
+    const existIdx = (state.cutiBalances || []).findIndex(b => compactNik(b.employee_no) === nk);
+    if (existIdx >= 0) state.cutiBalances[existIdx] = { ...state.cutiBalances[existIdx], ...dbRow };
+    else (state.cutiBalances ||= []).push(dbRow);
+    upserts.push(dbRow);
+  }
+  if (!upserts.length) return;
+  if (ctx.isDemoMode || !ctx.supabase) {
+    saveDemoOpsState(state);
+    return;
+  }
+  try {
+    await ctx.supabase.from('employee_leave_balances').upsert(upserts, { onConflict: 'employee_no,period_label' });
+  } catch {
+    try {
+      await ctx.supabase.from('employee_leave_balances').upsert(upserts);
+    } catch {}
+  }
 }
 
 export async function renderStaffManagementView(host, ctx) {
@@ -2331,7 +2814,17 @@ export async function renderStaffManagementView(host, ctx) {
       .filter(m => m && m.employee_no && m.work_date)
       .map(m => [`${compactNik(m.employee_no)}|${m.work_date}`, m])
   );
-  const rawEventByKey = consolidateCrossSourceEvents(state.rawEvents || [], attCfg.sourcePriority);
+  // Lazy range-scoped raw punch lookup so initial mount stays super fast
+  let rawEventByKeyCache = null;
+  let rawEventCacheScope = '';
+  const getRawEventByKey = () => {
+    const scopeKey = `${dateFrom}|${dateTo}`;
+    if (!rawEventByKeyCache || rawEventCacheScope !== scopeKey) {
+      rawEventByKeyCache = consolidateCrossSourceEvents(state.rawEvents || [], attCfg.sourcePriority, dateFrom, dateTo);
+      rawEventCacheScope = scopeKey;
+    }
+    return rawEventByKeyCache;
+  };
 
   let employees = [];
   let empByNik = new Map();
@@ -2443,15 +2936,22 @@ export async function renderStaffManagementView(host, ctx) {
     computed = nextComputed;
     summaryByNik = new Map(computed.summaries.map(s => [compactNik(s.employee_no), s]));
     dayLookup = {};
+    const needsRawFallback = computed.summaries.some(sum => (sum.days || []).some(d => d && d.code !== '-' && !('uploaded_check_in' in d)));
+    const fallbackRawMap = needsRawFallback ? getRawEventByKey() : null;
     for (const sum of computed.summaries) {
       const nk = compactNik(sum.employee_no);
       dayLookup[nk] = {};
       for (const d of sum.days) {
         const ov = mealOvMap.get(`${nk}|${d.work_date}`);
+        const rawEv = fallbackRawMap ? fallbackRawMap.get(`${nk}|${d.work_date}`) : null;
+        const upIn = 'uploaded_check_in' in d ? String(d.uploaded_check_in || '').slice(0, 5) : String(rawEv?.check_in || '').slice(0, 5);
+        const upOut = 'uploaded_check_out' in d ? String(d.uploaded_check_out || '').slice(0, 5) : String(rawEv?.check_out || '').slice(0, 5);
         dayLookup[nk][d.work_date] = {
           code: d.code,
           check_in: d.check_in || '',
           check_out: d.check_out || '',
+          uploaded_check_in: upIn,
+          uploaded_check_out: upOut,
           ruleFlags: d.ruleFlags || [],
           is_confirmed: Boolean(d.is_confirmed),
           mealMode: ov ? (ov.eligible ? 'allow' : 'deny') : 'auto',
@@ -2613,20 +3113,50 @@ export async function renderStaffManagementView(host, ctx) {
   };
 
   const renderPunchEditorHtml = (nik, empName, dInfo, readOnly, pendingOverride = null) => {
-    const rawIn = pendingOverride ? pendingOverride.rawIn : String(dInfo?.check_in || '').slice(0, 5);
-    const rawOut = pendingOverride ? pendingOverride.rawOut : String(dInfo?.check_out || '').slice(0, 5);
+    const uploadedIn = normalizeTime24Hm(dInfo?.uploaded_check_in || '') || String(dInfo?.uploaded_check_in || '').slice(0, 5);
+    const uploadedOut = normalizeTime24Hm(dInfo?.uploaded_check_out || '') || String(dInfo?.uploaded_check_out || '').slice(0, 5);
+    const rawIn = uploadedIn || (pendingOverride ? pendingOverride.rawIn : String(dInfo?.check_in || '').slice(0, 5));
+    const rawOut = uploadedOut || (pendingOverride ? pendingOverride.rawOut : String(dInfo?.check_out || '').slice(0, 5));
     const inVal = normalizeTime24Hm(rawIn) || String(rawIn || '').slice(0, 5);
     const outVal = normalizeTime24Hm(rawOut) || String(rawOut || '').slice(0, 5);
-    const inMissing = Boolean(!inVal && outVal);
-    const outMissing = Boolean(inVal && !outVal);
+    const effCode = String(pendingOverride?.code || dInfo?.code || '').toUpperCase();
+    const skipMissingHighlight = ['S', 'I', 'A', 'CT', 'CI', 'L'].includes(effCode);
+    const inMissing = !skipMissingHighlight && !inVal;
+    const outMissing = !skipMissingHighlight && !outVal;
+    const inLocked = Boolean(readOnly || uploadedIn);
+    const outLocked = Boolean(readOnly || uploadedOut);
     return `
       <div class="ops-rev-time-pair">
-        <input type="text" inputmode="numeric" maxlength="5" placeholder="HH:mm" autocomplete="off" class="input ops-rev-in ${inMissing ? 'is-missing' : ''}" data-nik="${esc(nik)}" value="${esc(inVal)}" ${readOnly ? 'disabled' : ''} title="Jam Masuk 24 Jam (HH:mm)" aria-label="Jam Masuk ${esc(empName)}">
+        <input type="text" inputmode="numeric" maxlength="5" placeholder="HH:mm" autocomplete="off" class="input ops-rev-in ${inMissing ? 'is-missing' : ''} ${inLocked ? 'is-locked-punch' : ''}" data-nik="${esc(nik)}" value="${esc(inVal)}" ${inLocked ? 'disabled' : ''} title="${uploadedIn ? 'Jam Masuk dari Upload Attendance (Terkunci)' : 'Jam Masuk 24 Jam (HH:mm)'}" aria-label="Jam Masuk ${esc(empName)}">
         <span class="ops-rev-time-sep">–</span>
-        <input type="text" inputmode="numeric" maxlength="5" placeholder="HH:mm" autocomplete="off" class="input ops-rev-out ${outMissing ? 'is-missing' : ''}" data-nik="${esc(nik)}" value="${esc(outVal)}" ${readOnly ? 'disabled' : ''} title="Jam Pulang 24 Jam (HH:mm)" aria-label="Jam Pulang ${esc(empName)}">
+        <input type="text" inputmode="numeric" maxlength="5" placeholder="HH:mm" autocomplete="off" class="input ops-rev-out ${outMissing ? 'is-missing' : ''} ${outLocked ? 'is-locked-punch' : ''}" data-nik="${esc(nik)}" value="${esc(outVal)}" ${outLocked ? 'disabled' : ''} title="${uploadedOut ? 'Jam Pulang dari Upload Attendance (Terkunci)' : 'Jam Pulang 24 Jam (HH:mm)'}" aria-label="Jam Pulang ${esc(empName)}">
       </div>
       ${dInfo?.ruleFlags?.length ? `<div class="ops-meta-line">Aturan: ${esc(dInfo.ruleFlags.join(' + '))}</div>` : ''}
     `;
+  };
+
+  const pickEmployeePriorityDay = (row, mode) => {
+    const rangeValidDays = (row?.days || []).filter(d => d.code !== '-' && isDateInRange(d));
+    const validDays = rangeValidDays.length ? rangeValidDays : (row?.days || []).filter(d => d.code !== '-');
+    if (!validDays.length) return { validDays, defaultDay: null, priorityRank: 9 };
+    const candidates = mode === 'CONFIRMED'
+      ? (validDays.some(d => d.is_confirmed) ? validDays.filter(d => d.is_confirmed) : validDays)
+      : (mode === 'PENDING' && validDays.some(d => isStaffDayAttention(d)) ? validDays.filter(d => isStaffDayAttention(d)) : validDays);
+    let best = candidates[0];
+    let bestRank = getStaffAdjustmentPriorityRank(best);
+    for (let i = 1; i < candidates.length; i++) {
+      const cand = candidates[i];
+      const rank = getStaffAdjustmentPriorityRank(cand);
+      if (
+        rank < bestRank ||
+        (rank === bestRank && Boolean(cand.is_confirmed) < Boolean(best.is_confirmed)) ||
+        (rank === bestRank && Boolean(cand.is_confirmed) === Boolean(best.is_confirmed) && String(cand.work_date || '') < String(best.work_date || ''))
+      ) {
+        best = cand;
+        bestRank = rank;
+      }
+    }
+    return { validDays, defaultDay: best, priorityRank: bestRank };
   };
 
   const paintStaffRowsOnly = () => {
@@ -2653,22 +3183,28 @@ export async function renderStaffManagementView(host, ctx) {
       );
     }
 
+    const preparedEntries = filteredSummaries
+      .map(row => ({ row, ...pickEmployeePriorityDay(row, statusFilter) }))
+      .sort((a, b) =>
+        (a.priorityRank - b.priorityRank) ||
+        (Boolean(a.defaultDay?.is_confirmed) - Boolean(b.defaultDay?.is_confirmed)) ||
+        String(a.defaultDay?.work_date || '').localeCompare(String(b.defaultDay?.work_date || '')) ||
+        String(a.row.employee_name || '').localeCompare(String(b.row.employee_name || ''), 'id')
+      );
+
     updateKpiCards();
 
     const staffPage = Number(host.dataset.staffPage || 1) || 1;
     const staffSizeRaw = host.dataset.staffPageSize || 'all';
     const staffSize = staffSizeRaw === 'all' ? 'all' : (Number(staffSizeRaw) || 'all');
-    const staffPaged = paginateRows(filteredSummaries, staffPage, staffSize);
+    const staffPaged = paginateRows(preparedEntries, staffPage, staffSize);
     const tbody = host.querySelector('#ops-staff-tbody');
 
-    const buildStaffRowHtml = row => {
-      const rangeValidDays = row.days.filter(d => d.code !== '-' && isDateInRange(d));
-      const validDays = rangeValidDays.length ? rangeValidDays : row.days.filter(d => d.code !== '-');
-      const defaultDay = (statusFilter === 'CONFIRMED' ? validDays.find(d => d.is_confirmed) : null)
-        || validDays.find(d => isStaffDayAttention(d))
-        || validDays[0];
+    const buildStaffRowHtml = entry => {
+      const { row, validDays, defaultDay } = entry;
       const selDate = defaultDay?.work_date || dateFrom;
       const selDay = row.days.find(d => d.work_date === selDate) || {};
+      const dayRec = dayLookup[compactNik(row.employee_no)]?.[selDate] || selDay;
       const selOv = mealOvMap.get(`${compactNik(row.employee_no)}|${selDate}`);
       const pendingOv = pendingEditsByKey.get(`${compactNik(row.employee_no)}|${selDate}`) || null;
       const effectiveCode = pendingOv ? pendingOv.code : selDay.code;
@@ -2689,7 +3225,7 @@ export async function renderStaffManagementView(host, ctx) {
             </select>
           </td>
           <td class="nowrap ops-rev-punch" data-nik="${esc(row.employee_no)}" style="font-variant-numeric:tabular-nums">
-            ${renderPunchEditorHtml(row.employee_no, row.employee_name, selDay, rowReadOnly, pendingOv)}
+            ${renderPunchEditorHtml(row.employee_no, row.employee_name, dayRec, rowReadOnly, pendingOv)}
           </td>
           <td>
             <select class="input ops-rev-code" style="min-width:185px" data-nik="${esc(row.employee_no)}" ${rowReadOnly ? 'disabled' : ''} aria-label="Pilih kode kehadiran untuk ${esc(row.employee_name)}">
@@ -2792,7 +3328,7 @@ export async function renderStaffManagementView(host, ctx) {
   const inferCodeFromTimes = (nik, workDate, rawIn, rawOut) => {
     const emp = empByNik.get(compactNik(nik));
     if (!emp || !workDate || !rawIn || !rawOut) return '';
-    const ev = rawEventByKey.get(`${compactNik(nik)}|${workDate}`) || null;
+    const ev = getRawEventByKey().get(`${compactNik(nik)}|${workDate}`) || null;
     if (isReholzEmployeeRecord(emp, ev) && isReholzKetOntime(ev)) return 'H';
     const schedule = resolveStaffWorkSchedule(emp, workDate, state.settings);
     const arr = evaluateStaffArrivalStatus({ checkInTime: rawIn, scheduleStart: schedule.startTime, settings: state.settings });
@@ -2814,33 +3350,37 @@ export async function renderStaffManagementView(host, ctx) {
     const mealSel = tr.querySelector('.ops-rev-meal');
     const noteInp = tr.querySelector('.ops-rev-note');
 
-    const typedIn = inInp?.value?.trim() || '';
-    const typedOut = outInp?.value?.trim() || '';
+    const dInfo = dayLookup[compactNik(nik)]?.[workDate] || {};
+    const uploadedIn = normalizeTime24Hm(dInfo.uploaded_check_in || '') || String(dInfo.uploaded_check_in || '').slice(0, 5);
+    const uploadedOut = normalizeTime24Hm(dInfo.uploaded_check_out || '') || String(dInfo.uploaded_check_out || '').slice(0, 5);
+
+    const typedIn = uploadedIn || (inInp?.value?.trim() || '');
+    const typedOut = uploadedOut || (outInp?.value?.trim() || '');
     const normIn = normalizeTime24Hm(typedIn);
     const normOut = normalizeTime24Hm(typedOut);
     if (commitTimeFormat) {
       if (inInp) {
         if (normIn) inInp.value = normIn;
-        inInp.classList.toggle('is-invalid-time', Boolean(typedIn && !normIn));
+        inInp.classList.toggle('is-invalid-time', Boolean(!uploadedIn && typedIn && !normIn));
       }
       if (outInp) {
         if (normOut) outInp.value = normOut;
-        outInp.classList.toggle('is-invalid-time', Boolean(typedOut && !normOut));
+        outInp.classList.toggle('is-invalid-time', Boolean(!uploadedOut && typedOut && !normOut));
       }
     }
 
-    const rawIn = normIn || typedIn;
-    const rawOut = normOut || typedOut;
-    if (inInp) inInp.classList.toggle('is-missing', Boolean(!rawIn && rawOut));
-    if (outInp) outInp.classList.toggle('is-missing', Boolean(rawIn && !rawOut));
-
+    const rawIn = uploadedIn || normIn || typedIn;
+    const rawOut = uploadedOut || normOut || typedOut;
     if (codeSel && !codeSel.value && normIn && normOut) {
       const inferred = inferCodeFromTimes(nik, workDate, `${normIn}:00`, `${normOut}:00`);
       if (inferred) codeSel.value = inferred;
     }
 
-    const dInfo = dayLookup[compactNik(nik)]?.[workDate] || {};
     const code = codeSel?.value || '';
+    const skipMissingHighlight = ['S', 'I', 'A', 'CT', 'CI', 'L'].includes(String(code).toUpperCase());
+    if (inInp) inInp.classList.toggle('is-missing', !skipMissingHighlight && !rawIn);
+    if (outInp) outInp.classList.toggle('is-missing', !skipMissingHighlight && !rawOut);
+
     const mealMode = mealSel?.value || 'auto';
     const note = noteInp?.value?.trim() || '';
 
@@ -2860,7 +3400,7 @@ export async function renderStaffManagementView(host, ctx) {
         workDate,
         rawIn,
         rawOut,
-        invalidTime: Boolean((typedIn && !normIn) || (typedOut && !normOut)),
+        invalidTime: Boolean((!uploadedIn && typedIn && !normIn) || (!uploadedOut && typedOut && !normOut)),
         code,
         mealMode,
         note
@@ -2986,7 +3526,9 @@ export async function renderStaffManagementView(host, ctx) {
     unsaveBtn.textContent = 'Mengembalikan…';
 
     const revId = `rev-${compactNik(nik)}-${workDate}`;
-    const rawEv = rawEventByKey.get(`${compactNik(nik)}|${workDate}`);
+    const prevRec = dayLookup[compactNik(nik)]?.[workDate] || {};
+    const prevWasPc = normalizeStaffAttendanceCode(prevRec.code || '') === 'PC';
+    const rawEv = getRawEventByKey().get(`${compactNik(nik)}|${workDate}`);
     const revReset = {
       id: revId,
       period_key: getStaffPayrollPeriodKeyForDate(workDate, state.settings),
@@ -3013,8 +3555,8 @@ export async function renderStaffManagementView(host, ctx) {
         nik,
         workDate,
         nextCode: 'PERLU_PEMERIKSAAN_HR',
-        checkIn: rawEv?.check_in || '',
-        checkOut: rawEv?.check_out || '',
+        checkIn: rawEv?.check_in || prevRec.uploaded_check_in || '',
+        checkOut: rawEv?.check_out || prevRec.uploaded_check_out || '',
         isConfirmed: false,
         mealRow: null,
         reasonText: ''
@@ -3035,6 +3577,9 @@ export async function renderStaffManagementView(host, ctx) {
       await ctx.supabase.from('staff_meal_overrides').delete().eq('employee_no', nik).eq('work_date', workDate);
       applyUnsaveInMemory();
       syncOpsStateCache(state, ctx);
+    }
+    if (prevWasPc) {
+      await syncPcLeaveAdjustmentsBatch(ctx, state, [{ nik, workDate, action: 'remove' }]);
     }
 
     updateKpiCards();
@@ -3089,6 +3634,7 @@ export async function renderStaffManagementView(host, ctx) {
     const mealRowsToDelete = [];
     const invalidNames = [];
     const normalizedEntries = [];
+    const pcLeaveChanges = [];
 
     for (const entry of entries) {
       const empObj = empByNik.get(compactNik(entry.nik));
@@ -3096,9 +3642,14 @@ export async function renderStaffManagementView(host, ctx) {
         invalidNames.push(`${empObj?.full_name || entry.nik} (${formatDmyDash(entry.workDate)} — format jam 24j HH:mm)`);
         continue;
       }
-      const normIn = entry.rawIn ? normalizeTime24Hm(entry.rawIn) : '';
-      const normOut = entry.rawOut ? normalizeTime24Hm(entry.rawOut) : '';
-      if ((entry.rawIn && !normIn) || (entry.rawOut && !normOut)) {
+      const dInfo = dayLookup[compactNik(entry.nik)]?.[entry.workDate] || {};
+      const lockedIn = normalizeTime24Hm(dInfo.uploaded_check_in || '') || String(dInfo.uploaded_check_in || '').slice(0, 5);
+      const lockedOut = normalizeTime24Hm(dInfo.uploaded_check_out || '') || String(dInfo.uploaded_check_out || '').slice(0, 5);
+      const effInRaw = lockedIn || entry.rawIn;
+      const effOutRaw = lockedOut || entry.rawOut;
+      const normIn = effInRaw ? normalizeTime24Hm(effInRaw) : '';
+      const normOut = effOutRaw ? normalizeTime24Hm(effOutRaw) : '';
+      if ((effInRaw && !normIn) || (effOutRaw && !normOut)) {
         invalidNames.push(`${empObj?.full_name || entry.nik} (${formatDmyDash(entry.workDate)} — format jam 24j HH:mm)`);
         continue;
       }
@@ -3111,6 +3662,16 @@ export async function renderStaffManagementView(host, ctx) {
       if (!entry.workDate || !STAFF_ATTENDANCE_CODE_ORDER.includes(finalCode)) {
         invalidNames.push(`${empObj?.full_name || entry.nik} (${formatDmyDash(entry.workDate)})`);
         continue;
+      }
+
+      const prevCode = normalizeStaffAttendanceCode(dInfo.code || '');
+      if (finalCode === 'PC' || prevCode === 'PC') {
+        pcLeaveChanges.push({
+          nik: entry.nik,
+          workDate: entry.workDate,
+          action: finalCode === 'PC' ? 'add' : 'remove',
+          reason: entry.note || 'Potong Cuti (Absensi)'
+        });
       }
 
       const rev = {
@@ -3213,6 +3774,10 @@ export async function renderStaffManagementView(host, ctx) {
         reasonText: rev.reason
       });
       pendingEditsByKey.delete(`${nk}|${entry.workDate}`);
+    }
+
+    if (pcLeaveChanges.length) {
+      await syncPcLeaveAdjustmentsBatch(ctx, state, pcLeaveChanges);
     }
 
     if (ctx.isDemoMode) saveDemoOpsState(state);
@@ -3471,6 +4036,7 @@ export async function renderStaffReportsView(host, ctx) {
         rawEvents: state.rawEvents,
         calendarDays: state.calendarDays,
         holidaySchedules: state.conditionalHolidays,
+        leaveBalances: state.cutiBalances,
         existingReviews: state.staffReviews,
         mealOverrides: state.staffMealOverrides || [],
         settings: state.settings
@@ -3686,7 +4252,7 @@ export async function renderStaffReportsView(host, ctx) {
       btn.classList.toggle('is-active', btn.dataset.staffCard === activeCard);
     });
     const absMeta = host.querySelector('#ops-srep-meta-abs');
-    if (absMeta) absMeta.textContent = `Periode ${formatDmyDash(absWin.startDate)} s/d ${formatDmyDash(absWin.endDate)} · Kode H, S, I, A, T, PA, CT, L, DS`;
+    if (absMeta) absMeta.textContent = `Periode ${formatDmyDash(absWin.startDate)} s/d ${formatDmyDash(absWin.endDate)} · Kode H, S, I, A, T, PA, CT, CI, PC, L, DS`;
     const mealMeta = host.querySelector('#ops-srep-meta-meal');
     if (mealMeta) {
       mealMeta.textContent = mealWin.label;
@@ -8489,7 +9055,35 @@ export async function renderOpsSettingsView(host, ctx) {
             </div>
           </div>
           <div class="ops-subbox" style="margin-top:12px">
-            <h4>Kamus Kode Kehadiran Staff (9 Kode Standar)</h4>
+            <div class="ops-head" style="margin-bottom:8px">
+              <div>
+                <h4>Pengecualian Absensi Staff (Tidak Masuk Antrian Penyesuaian &amp; Rekap Absensi)</h4>
+              </div>
+              <button type="button" class="btn btn-sm btn-secondary" id="att-excl-add">+ Tambah Pengecualian Absensi</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Karyawan</th>
+                    <th>Alasan / Jabatan</th>
+                    <th>Aksi</th>
+                  </tr>
+                </thead>
+                <tbody id="att-excl-tbody">
+                  ${(s.attendance.excludedEmployees || []).length ? (s.attendance.excludedEmployees || []).map(ex => `
+                    <tr class="att-excl-row">
+                      <td><select class="input att-excl-emp">${empOptions(ex.employee_no || '')}</select></td>
+                      <td><input type="text" class="input att-excl-reason" value="${esc(ex.reason || '')}" placeholder="Contoh: Direktur / Penugasan Khusus"></td>
+                      <td><button type="button" class="btn btn-sm btn-secondary att-excl-del">Hapus</button></td>
+                    </tr>
+                  `).join('') : '<tr class="att-excl-empty"><td colspan="3" class="empty">Belum ada pengecualian khusus. Klik "+ Tambah Pengecualian Absensi".</td></tr>'}
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <div class="ops-subbox" style="margin-top:12px">
+            <h4>Kamus Kode Kehadiran Staff (11 Kode Standar)</h4>
             <div class="ops-form-grid" style="margin-top:10px">
               ${STAFF_ATTENDANCE_CODE_ORDER.map(c => `
                 <label class="ops-field"><span>Kode <code>${c}</code></span><input id="set-att-cb-${c}" type="text" class="input" value="${esc(s.attendance.codebook?.[c] || DEFAULT_STAFF_CODEBOOK[c])}"></label>
@@ -8889,10 +9483,35 @@ export async function renderOpsSettingsView(host, ctx) {
     });
     enhanceSearchableSelect(sel, { placeholder: 'Cari NIK / nama karyawan…' });
   });
-  host.querySelectorAll('.ws-kiln-emp, .ws-exc-emp, .meal-exc-emp').forEach(sel => {
+  host.querySelectorAll('.ws-kiln-emp, .ws-exc-emp, .meal-exc-emp, .att-excl-emp').forEach(sel => {
     enhanceSearchableSelect(sel, { placeholder: 'Ketik NIK / nama karyawan…' });
   });
   enhanceSearchableSelect(host.querySelector('#meal-ov-emp'), { placeholder: 'Ketik NIK / nama karyawan…' });
+
+  const bindAttExclDel = btn => {
+    btn?.addEventListener('click', () => {
+      const tbodyEl = btn.closest('#att-excl-tbody');
+      btn.closest('.att-excl-row')?.remove();
+      if (tbodyEl && !tbodyEl.querySelector('.att-excl-row')) {
+        tbodyEl.innerHTML = '<tr class="att-excl-empty"><td colspan="3" class="empty">Belum ada pengecualian khusus. Klik "+ Tambah Pengecualian Absensi".</td></tr>';
+      }
+    });
+  };
+  host.querySelectorAll('.att-excl-del').forEach(bindAttExclDel);
+  host.querySelector('#att-excl-add')?.addEventListener('click', () => {
+    const tbody = host.querySelector('#att-excl-tbody');
+    tbody?.querySelector('.att-excl-empty')?.remove();
+    const tr = document.createElement('tr');
+    tr.className = 'att-excl-row';
+    tr.innerHTML = `
+      <td><select class="input att-excl-emp">${empOptions('')}</select></td>
+      <td><input type="text" class="input att-excl-reason" placeholder="Contoh: Direktur / Penugasan Khusus"></td>
+      <td><button type="button" class="btn btn-sm btn-secondary att-excl-del">Hapus</button></td>
+    `;
+    bindAttExclDel(tr.querySelector('.att-excl-del'));
+    tbody?.appendChild(tr);
+    enhanceSearchableSelect(tr.querySelector('.att-excl-emp'), { placeholder: 'Ketik NIK / nama karyawan…' });
+  });
 
   // Repeater bindings for Kiln Dry, Manual Exceptions, Tariff tables
   host.querySelectorAll('.ws-kiln-del, .ws-exc-del, .drv-t-del').forEach(btn => {
@@ -9164,11 +9783,21 @@ export async function renderOpsSettingsView(host, ctx) {
       }
       const includeHInReportTotals = Boolean(host.querySelector('#set-att-rep-inc-h')?.checked);
       const staffReportTotalColumns = includeHInReportTotals
-        ? ['H', 'S', 'I', 'A', 'T', 'PA', 'CT', 'L', 'DS']
-        : ['S', 'I', 'A', 'T', 'PA', 'CT', 'L', 'DS'];
+        ? ['H', 'S', 'I', 'A', 'T', 'PA', 'CT', 'CI', 'PC', 'L', 'DS']
+        : ['S', 'I', 'A', 'T', 'PA', 'CT', 'CI', 'PC', 'L', 'DS'];
 
       const slocArr = host.querySelector('#set-stk-slocs').value.split(',').map(x => x.trim().toUpperCase()).filter(Boolean);
       const exclArr = host.querySelector('#set-drv-excl').value.split(',').map(x => x.trim().toUpperCase()).filter(Boolean);
+
+      const excludedEmployees = [...host.querySelectorAll('.att-excl-row')].map(tr => {
+        const sel = tr.querySelector('.att-excl-emp');
+        const opt = sel?.selectedOptions?.[0];
+        return {
+          employee_no: sel?.value || '',
+          full_name: opt?.dataset?.name || '',
+          reason: tr.querySelector('.att-excl-reason')?.value?.trim() || ''
+        };
+      }).filter(x => x.employee_no || x.full_name);
 
       const mealExceptions = [...host.querySelectorAll('.meal-exc-row')].map((tr, i) => {
         const sel = tr.querySelector('.meal-exc-emp');
@@ -9216,6 +9845,7 @@ export async function renderOpsSettingsView(host, ctx) {
           mealPeriodStartDay: host.querySelector('#set-att-meal-start').value,
           mealPeriodLengthDays: host.querySelector('#set-att-meal-len').value,
           mealAutoOnManualHadir: Boolean(host.querySelector('#set-att-meal-manual-h')?.checked),
+          excludedEmployees,
           mealExceptions,
           mealExceptionsManaged: true,
           exemptReholzSurabayaFromMeal: Boolean(host.querySelector('#set-att-exempt-reholz-sby')?.checked),

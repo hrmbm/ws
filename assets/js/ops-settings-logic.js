@@ -147,9 +147,9 @@ export const DEFAULT_WORK_SCHEDULES = {
   }
 };
 
-export const STAFF_ATTENDANCE_CODE_ORDER = ['H', 'S', 'I', 'A', 'T', 'PA', 'CT', 'L', 'DS'];
+export const STAFF_ATTENDANCE_CODE_ORDER = ['H', 'S', 'I', 'A', 'T', 'PA', 'CT', 'CI', 'PC', 'L', 'DS'];
 
-export const DEFAULT_STAFF_REPORT_TOTAL_COLUMNS = ['S', 'I', 'A', 'T', 'PA', 'CT', 'L', 'DS'];
+export const DEFAULT_STAFF_REPORT_TOTAL_COLUMNS = ['S', 'I', 'A', 'T', 'PA', 'CT', 'CI', 'PC', 'L', 'DS'];
 
 export const DEFAULT_STAFF_CODEBOOK = {
   H: 'Hadir',
@@ -159,6 +159,8 @@ export const DEFAULT_STAFF_CODEBOOK = {
   T: 'Terlambat',
   PA: 'Pulang Awal',
   CT: 'Cuti',
+  CI: 'Cuti Istimewa',
+  PC: 'Potong Cuti',
   L: 'LIBUR',
   DS: 'DATANG SIANG'
 };
@@ -298,6 +300,7 @@ export const DEFAULT_OPS_SETTINGS = {
     mealAutoOnManualHadir: false, // jika false, manual H tanpa jam masuk butuh override uang makan atau jam masuk <= batas
     mealExceptions: [], // pengecualian permanen per karyawan: tidak dapat (none) atau tarif nominal khusus (custom_amount)
     mealExceptionsManaged: false, // true setelah daftar pengecualian dikelola/disimpan eksplisit dari tabel Settings
+    excludedEmployees: [], // pengecualian staff dari antrian & rekap absensi (mis. Direktur)
     exemptReholzSurabayaFromMeal: true, // kecualikan seluruh karyawan PT Radin Mitra Lestari (ReHolz) Surabaya dari uang makan
     exemptDriverLateFlag: true,
     workingDaysBasis: 26,
@@ -502,6 +505,28 @@ export function normalizeMealExceptions(raw = []) {
     }));
 }
 
+export function normalizeExcludedAttendanceEmployees(raw = []) {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  const out = [];
+  raw.forEach((x, idx) => {
+    if (!x) return;
+    const empNo = typeof x === 'string' ? x.trim() : String(x.employee_no ?? x.employeeNo ?? '').trim();
+    const fullName = typeof x === 'string' ? '' : String(x.full_name ?? x.fullName ?? '').trim();
+    if (!empNo && !fullName) return;
+    const key = empNo.toUpperCase().replace(/[^A-Z0-9]/g, '') || fullName.toUpperCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({
+      id: String((typeof x === 'object' ? x.id : '') || `exatt-${idx + 1}`).trim(),
+      employee_no: empNo,
+      full_name: fullName,
+      reason: typeof x === 'object' ? String(x.reason || '').trim() : ''
+    });
+  });
+  return out;
+}
+
 function normalizeSignatories(raw = {}) {
   const src = raw && typeof raw === 'object' ? raw : {};
   const def = DEFAULT_SIGNATORIES;
@@ -584,9 +609,21 @@ export function normalizeOpsSettings(raw = {}) {
   const defaultCols = includeHInReportTotals
     ? ['H', ...DEFAULT_STAFF_REPORT_TOTAL_COLUMNS]
     : [...DEFAULT_STAFF_REPORT_TOTAL_COLUMNS];
-  const rawCols = Array.isArray(att.staffReportTotalColumns)
+  const rawColsInit = Array.isArray(att.staffReportTotalColumns)
     ? [...new Set(att.staffReportTotalColumns.map(c => String(c || '').trim().toUpperCase()).filter(c => STAFF_ATTENDANCE_CODE_ORDER.includes(c)))]
     : [];
+  let rawCols = rawColsInit;
+  if (rawCols.length && (!rawCols.includes('CI') || !rawCols.includes('PC'))) {
+    const withNewCodes = [...rawCols];
+    const insertAnchor = withNewCodes.indexOf('CT');
+    const missing = ['CI', 'PC'].filter(c => !withNewCodes.includes(c));
+    if (insertAnchor >= 0) {
+      withNewCodes.splice(insertAnchor + 1, 0, ...missing);
+    } else {
+      withNewCodes.push(...missing);
+    }
+    rawCols = withNewCodes;
+  }
 
   return {
     attendance: {
@@ -620,6 +657,7 @@ export function normalizeOpsSettings(raw = {}) {
       mealAutoOnManualHadir: Boolean(att.mealAutoOnManualHadir),
       mealExceptions: normalizeMealExceptions(att.mealExceptions),
       mealExceptionsManaged: Boolean(att.mealExceptionsManaged),
+      excludedEmployees: normalizeExcludedAttendanceEmployees(att.excludedEmployees),
       exemptReholzSurabayaFromMeal: att.exemptReholzSurabayaFromMeal !== false,
       exemptDriverLateFlag: att.exemptDriverLateFlag !== false,
       workingDaysBasis: sanitizeNum(att.workingDaysBasis, defAtt.workingDaysBasis, 1, 31),

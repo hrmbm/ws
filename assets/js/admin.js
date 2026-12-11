@@ -470,6 +470,7 @@ const TITLES = {
   attendanceSuite: 'Attendance Suite',
   attendanceUpload: 'Attendance Upload Center',
   attendanceCalendar: 'Calendar Settings',
+  attendanceStaffLeave: 'Annual Leave',
   attendanceStaffHoliday: 'Conditional Holiday Schedule',
   attendanceStaffManagement: 'Staff Attendance Management',
   attendanceStaffReports: 'Staff Reports',
@@ -5487,32 +5488,6 @@ function renderEmployees() {
     : employeesV8Missing
       ? `<div class="upload-preview-box" style="margin-bottom:14px;border-color:#fde68a;background:#fffbeb;color:#92400e">Kolom <code>home_base</code> dan <code>company_entity</code> belum dimigrasi di database. Jalankan <code>database/migrations/20261124_hrga_v8_dk_integration_and_clear_attendance.sql</code> di Supabase SQL Editor.</div>`
       : '';
-  const subTabsHtml = `
-    <div class="ops-subtab-bar" role="tablist" aria-label="Employee Directory Modes">
-      <button type="button" class="tab-btn ${employeeSubTab === 'directory' ? 'active' : ''}" data-emp-subtab="directory">Employee Directory (18 Kolom)</button>
-      <button type="button" class="tab-btn ${employeeSubTab === 'delta' ? 'active' : ''}" data-emp-subtab="delta">Snapshot Delta Check</button>
-      <button type="button" class="tab-btn ${employeeSubTab === 'cuti' ? 'active' : ''}" data-emp-subtab="cuti">Saldo Cuti &amp; Import Cuti.xlsx</button>
-    </div>
-  `;
-
-  if (employeeSubTab !== 'directory') {
-    content.innerHTML = header('Employee Directory', '', '<button id="add-employee" class="btn btn-secondary">+ Add Employee</button>') +
-      subTabsHtml + '<div id="emp-ext-host"></div>';
-    $$('[data-emp-subtab]').forEach(b => b.addEventListener('click', () => {
-      employeeSubTab = b.dataset.empSubtab || 'directory';
-      renderEmployees();
-    }));
-    $('#add-employee')?.addEventListener('click', () => openEmployeeEditor(null, null));
-    loadOpsViewsModule().then(opsMod => opsMod.renderEmployeeExtensionsView($('#emp-ext-host'), employeeSubTab, {
-      isDemoMode,
-      supabase,
-      profile: currentAdminProfile,
-      getEmployees: () => employees,
-      getLastDelta: () => lastEmployeeDelta,
-      setLastDelta: d => { lastEmployeeDelta = d; }
-    }));
-    return;
-  }
 
   const idx = getWorkspaceIndexes();
   const indexedEmployees = employees.map(e => {
@@ -5537,7 +5512,7 @@ function renderEmployees() {
     '<button id="add-employee" class="btn btn-secondary">+ Add Employee</button>' +
     '<button id="upload-employees" class="btn btn-secondary">Upload XLSX / CSV ↑</button>' +
     '<button id="export-employees" class="btn btn-primary">Download XLSX ↓</button>'
-  ) + migrationWarn + subTabsHtml + `
+  ) + migrationWarn + `
     <section class="panel table-panel">${tableToolbar('Search name / NIK / department / home base / company…', 'Employee Directory')}
       <div class="table-wrap recruitment-data-scroll">
         <table id="employee-table" class="data-table" data-custom-sort="true">
@@ -5546,11 +5521,6 @@ function renderEmployees() {
         </table>
       </div><div id="employee-pager"></div>
     </section>`;
-
-  $$('[data-emp-subtab]').forEach(b => b.addEventListener('click', () => {
-    employeeSubTab = b.dataset.empSubtab || 'directory';
-    renderEmployees();
-  }));
 
   let empQuery = '';
   let empPage = 1;
@@ -11578,7 +11548,7 @@ async function loadView(view, forceRefresh = false) {
   const dataViews = new Set([
     'dashboard', 'invited', 'stage1', 'stage2', 'stage3', 'interview', 'tracking',
     'employees', 'contracts', 'contractSettings', 'systemImport', 'print',
-    'opsSettings', 'attendanceUpload', 'attendanceCalendar', 'attendanceStaffHoliday',
+    'opsSettings', 'attendanceUpload', 'attendanceCalendar', 'attendanceStaffLeave', 'attendanceStaffHoliday',
     'attendanceStaffManagement', 'attendanceStaffReports', 'attendanceDriverSchedule',
     'attendanceDriverManagement', 'attendanceDriverReports', 'stationeryInput',
     'stationeryStock', 'stationeryReports', 'stationeryMaterials', 'vehicleReports'
@@ -11607,6 +11577,8 @@ async function loadView(view, forceRefresh = false) {
     getEmployees: () => employees,
     getLastDelta: () => lastEmployeeDelta,
     setLastDelta: d => { lastEmployeeDelta = d; },
+    getHrmsConfig: loadHrmsConnectorConfig,
+    onSaveHrmsConfig: saveHrmsConnectorConfig,
     onHrmsConfigUpdated: cfg => { hrmsConnectorConfig = cfg; }
   };
 
@@ -11650,6 +11622,7 @@ async function loadView(view, forceRefresh = false) {
     else if (view === 'opsSettings') await (await loadOpsViewsModule()).renderOpsSettingsView(content, opsCtx);
     else if (view === 'attendanceUpload') await (await loadOpsViewsModule()).renderAttendanceUploadView(content, opsCtx);
     else if (view === 'attendanceCalendar') await (await loadOpsViewsModule()).renderAttendanceCalendarView(content, opsCtx);
+    else if (view === 'attendanceStaffLeave') await (await loadOpsViewsModule()).renderStaffLeaveView(content, opsCtx);
     else if (view === 'attendanceStaffHoliday') await (await loadOpsViewsModule()).renderStaffHolidayView(content, opsCtx);
     else if (view === 'attendanceStaffManagement') await (await loadOpsViewsModule()).renderStaffManagementView(content, opsCtx);
     else if (view === 'attendanceStaffReports') await (await loadOpsViewsModule()).renderStaffReportsView(content, opsCtx);

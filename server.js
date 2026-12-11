@@ -507,6 +507,67 @@ export async function pullEmployeesViaGasRpc(webAppUrl, email, password, { rpcFn
   }
 }
 
+export async function pullLeavesViaGasRpc(webAppUrl, email, password, { rpcFn = invokeHrmsGasRpc } = {}) {
+  const loginRes = await rpcFn(webAppUrl, 'login', [email, password, { source: 'HRGA_WORKSPACE_SYNC' }]);
+  if (!loginRes.ok) {
+    return {
+      ok: false,
+      status: loginRes.status || 401,
+      code: loginRes.code || 'HRMS_AUTH_FAILED',
+      error: loginRes.error || 'Login ke HRMS gagal.'
+    };
+  }
+  const loginData = loginRes.result;
+  if (!loginData || !loginData.success || !loginData.token) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'HRMS_AUTH_FAILED',
+      error: loginData?.message || 'Email atau password HRMS salah.'
+    };
+  }
+  const token = loginData.token;
+  try {
+    const leaveRes = await rpcFn(webAppUrl, 'getEmployeeLeaves', [token]);
+    if (!leaveRes.ok) {
+      return {
+        ok: false,
+        status: leaveRes.status || 502,
+        code: leaveRes.code || 'HRMS_LEAVE_PULL_FAILED',
+        error: leaveRes.error || 'Fungsi getEmployeeLeaves belum terpasang di HRMS.'
+      };
+    }
+    const payload = leaveRes.result;
+    const rows = Array.isArray(payload)
+      ? payload
+      : (Array.isArray(payload?.data)
+        ? payload.data
+        : (Array.isArray(payload?.leaves)
+          ? payload.leaves
+          : (Array.isArray(payload?.rows) ? payload.rows : null)));
+    if (!rows) {
+      return {
+        ok: false,
+        status: 502,
+        code: 'HRMS_INVALID_PAYLOAD',
+        error: payload?.message || payload?.error || 'Format data cuti dari HRMS tidak dikenali.'
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      data: {
+        ok: true,
+        mode: 'gas_rpc_leave',
+        leaves: rows,
+        pulledAt: new Date().toISOString()
+      }
+    };
+  } finally {
+    await rpcFn(webAppUrl, 'logout', [token]).catch(() => {});
+  }
+}
+
 export async function postEmployeesViaGasRpc(webAppUrl, email, password, items = [], { rpcFn = invokeHrmsGasRpc } = {}) {
   const loginRes = await rpcFn(webAppUrl, 'login', [email, password, { source: 'HRGA_WORKSPACE_SYNC' }]);
   if (!loginRes.ok) {
@@ -743,6 +804,52 @@ export function createApp({ warmOnStart = true } = {}) {
         ok: false,
         code: rpcRes.code || 'HRMS_PULL_FAILED',
         error: rpcRes.error || fallback?.error || 'Gagal menarik data karyawan dari HRMS.'
+      });
+    } catch (err) {
+      return res.status(502).json({
+        ok: false,
+        code: 'HRMS_NETWORK_ERROR',
+        error: err?.name === 'TimeoutError'
+          ? 'Koneksi ke Google Apps Script HRMS timeout. Coba lagi.'
+          : (err?.message || 'Gagal menghubungi server HRMS.')
+      });
+    }
+  });
+
+  app.post('/api/hrms/pull-leave', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const webAppUrl = validateHrmsUrl(body.webAppUrl);
+    const email = String(body.email || process.env.HRMS_EMAIL || '').trim();
+    const password = String(body.password || process.env.HRMS_PASSWORD || '');
+
+    if (!webAppUrl) {
+      return res.status(400).json({ ok: false, error: 'URL Web App Google Apps Script HRMS tidak valid.' });
+    }
+    if (!email || !password) {
+      return res.status(400).json({ ok: false, error: 'Email dan password HRMS wajib diisi.' });
+    }
+
+    try {
+      const rpcRes = await pullLeavesViaGasRpc(webAppUrl, email, password);
+      if (rpcRes.ok) {
+        return res.json(rpcRes.data);
+      }
+      if (rpcRes.code === 'HRMS_AUTH_FAILED' || rpcRes.status === 401) {
+        return res.status(401).json({ ok: false, code: rpcRes.code, error: rpcRes.error });
+      }
+      const fallback = await forwardToHrms(webAppUrl, {
+        action: 'hrms_sync_pull_leave',
+        email,
+        password
+      }).catch(() => null);
+      if (fallback?.ok) {
+        return res.json(fallback.data);
+      }
+      return res.status(rpcRes.status || 502).json({
+        ok: false,
+        code: rpcRes.code || 'HRMS_LEAVE_PULL_FAILED',
+        error: rpcRes.error || fallback?.error || 'Gagal menarik data cuti dari HRMS.'
       });
     } catch (err) {
       return res.status(502).json({

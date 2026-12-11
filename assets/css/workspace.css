@@ -7253,6 +7253,22 @@ thead th.th-has-filter {
   padding-top: 6px;
   border-top: 1px solid var(--line, #e2e8f0);
 }
+.ops-danger-card {
+  border-color: #fecaca;
+  background: linear-gradient(180deg, #fffafa 0%, #fef2f2 100%);
+}
+.ops-danger-card .ops-head {
+  align-items: center;
+  margin-bottom: 0;
+}
+.ops-danger-note {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: #7f1d1d;
+}
+.ops-danger-modal-card {
+  border-top: 4px solid var(--red, #b91c1c);
+}
 
 
 

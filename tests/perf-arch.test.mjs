@@ -394,3 +394,66 @@ test('Phase 23: SQL v18 backend attendance engine RPCs, alias table, 5 PM protec
     assert.ok(opsViewsJs.includes(rpcName), `ops-views.js must wire ${rpcName}`);
   }
 });
+
+test('Phase 24: System Settings danger purge uploaded attendance RPC, password gate, and HR lock preservation', async () => {
+  const sqlV19 = readText('database/migrations/20261215_hrga_v19_purge_uploaded_attendance.sql');
+  assert.ok(sqlV19.includes('FUNCTION public.purge_uploaded_attendance_rpc'));
+  assert.ok(sqlV19.includes('SELECT public.is_portal_admin() INTO v_allowed;'));
+  assert.ok(sqlV19.includes('sha256('));
+  assert.ok(!sqlV19.includes('8karakterH!'), 'SQL migration must verify SHA-256 hash rather than storing plaintext password literal');
+  assert.ok(sqlV19.includes('DELETE FROM public.attendance_raw_events WHERE true;'));
+  assert.ok(sqlV19.includes('DELETE FROM public.attendance_upload_batches WHERE true;'));
+  assert.ok(sqlV19.includes('DELETE FROM public.staff_attendance_reviews WHERE is_confirmed = false;'));
+
+  const opsViewsJs = readText('assets/js/ops-views.js');
+  const modalsJs = readText('assets/js/admin-modals.js');
+  const workspaceCss = readText('assets/css/workspace.css');
+  assert.ok(opsViewsJs.includes('id="ops-purge-uploaded-att-btn"'));
+  assert.ok(opsViewsJs.includes('ops-danger-card'));
+  assert.ok(opsViewsJs.includes('purge_uploaded_attendance_rpc'));
+  assert.ok(modalsJs.includes('export function openDangerPasswordModal'));
+  assert.ok(modalsJs.includes('verifyPinRevealPassword'));
+  assert.ok(workspaceCss.includes('.ops-danger-card'));
+
+  const ops = await import('../assets/js/ops-views.js');
+  ops.invalidateOpsStateCache();
+  const rpcMock = makeMockSupabase({
+    rpcImpl: async (fn, params) => {
+      if (fn === 'list_ops_domain_bundle') {
+        return {
+          data: {
+            settingsRows: [],
+            rawEvents: [{ id: 'ev-1', employee_no: 'ST 1', work_date: '2026-12-08' }],
+            uploadBatches: [{ id: 'b-1', filename: 'test.xlsx' }],
+            staffReviews: [
+              { id: 'r-confirmed', is_confirmed: true, employee_no: 'ST 1', work_date: '2026-12-08', final_code: 'CT' },
+              { id: 'r-pending', is_confirmed: false, employee_no: 'ST 2', work_date: '2026-12-08', final_code: 'PERLU_PEMERIKSAAN_HR' }
+            ]
+          },
+          error: null
+        };
+      }
+      if (fn === 'purge_uploaded_attendance_rpc') {
+        assert.equal(params.p_password, '8karakterH!');
+        return {
+          data: { ok: true, deleted_events: 1, deleted_batches: 1, deleted_unconfirmed_reviews: 1 },
+          error: null
+        };
+      }
+      return { data: null, error: { code: '42883', message: 'missing' } };
+    }
+  });
+
+  await assert.rejects(
+    () => ops.purgeUploadedAttendanceData({ isDemoMode: false, supabase: rpcMock.client }, 'salah'),
+    /Password otorisasi salah/
+  );
+  assert.ok(!rpcMock.rpcCalls.some(c => c.fn === 'purge_uploaded_attendance_rpc'), 'Wrong password must fail before invoking backend purge RPC');
+
+  const purged = await ops.purgeUploadedAttendanceData({ isDemoMode: false, supabase: rpcMock.client }, '8karakterH!');
+  assert.equal(purged.ok, true);
+  assert.equal(purged.deleted_events, 1);
+  assert.equal(purged.deleted_batches, 1);
+  assert.ok(rpcMock.rpcCalls.some(c => c.fn === 'purge_uploaded_attendance_rpc'));
+});
+

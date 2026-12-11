@@ -754,3 +754,22 @@
 - [x] **Sub-Segment 2.1 (Tests, Syntax, Build, Lint & Live Server Verification)**:
   - Added Phase 23 unit & integration tests in `tests/ops-logic.test.mjs` and `tests/perf-arch.test.mjs` (`62/62` passing across ops & perf-arch suites).
   - Verified `node --check` on every `assets/js/*.js` module, `compile_applet`, `lint_applet`, live Supabase RPC outputs (`get_staff_attendance_computed_rpc`, `get_staff_meal_report_rpc`, `get_workspace_dashboard_bundle`), and local server `/healthz` + `/`.
+
+---
+
+## Phase 24 — System Settings Danger Zone: Password-Protected Purge of Uploaded Attendance
+
+### Sub-Segment 0.1: Implementation Plan
+1. **Server-Side RPC (`database/migrations/20261215_hrga_v19_purge_uploaded_attendance.sql` + Live Supabase)**:
+   - Add `public.purge_uploaded_attendance_rpc(p_password text)` (`SECURITY DEFINER`, `is_portal_admin()`) verifying authorization via built-in `sha256` digest before clearing `attendance_raw_events`, `attendance_upload_batches`, and unconfirmed `staff_attendance_reviews` (`is_confirmed = false`), while preserving confirmed HR adjustments and NIK aliases.
+2. **Danger Modal & System Settings UI (`assets/js/admin-modals.js`, `assets/js/ops-views.js`, `assets/css/workspace.css`)**:
+   - Export `openDangerPasswordModal` (XSS-safe `.textContent` bindings, password prompt, inline error & loading lock).
+   - Add `.ops-danger-card` + `#ops-purge-uploaded-att-btn` at the bottom of `renderOpsSettingsView` (`Operations & Formulas` under System Settings) wired to `purgeUploadedAttendanceData(ctx, pwd)` (live RPC + demo/fallback + dashboard/IDB cache invalidation).
+3. **Verification (`tests/perf-arch.test.mjs`, Live RPC Rejection Check, Build & Lint)**:
+   - Add Phase 24 automated tests, verify live DB rejects unauthorized/wrong-password callers cleanly without altering production rows, and run full test + build + lint checks.
+
+### Segment 1: Progress
+- [x] **Sub-Segment 1.1 (Backend RPC & Live Verification)**: Created & deployed `20261215_hrga_v19_purge_uploaded_attendance.sql` to live Supabase (`HTTP 201`), verified non-admin & wrong-password rejection (`42501`), and verified transactional rollback delete integrity without modifying production records.
+- [x] **Sub-Segment 1.2 (Frontend Danger Zone UI & Modal)**: Added `openDangerPasswordModal` (`assets/js/admin-modals.js`), Danger Zone card + `#ops-purge-uploaded-att-btn` + `purgeUploadedAttendanceData` (`assets/js/ops-views.js`), and `.ops-danger-card` styles (`assets/css/workspace.css`).
+- [x] **Sub-Segment 1.3 (Tests, Build & Lint)**: Added Phase 24 tests in `tests/perf-arch.test.mjs`; verified `node --check`, `node --test`, `compile_applet`, `lint_applet`, and `/healthz`.
+

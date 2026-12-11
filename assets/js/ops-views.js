@@ -136,7 +136,8 @@ import {
   getLocalCurrentMonthKey,
   getCurrentDriverHalfPeriod,
   isRootAdminAccount,
-  formatDmyDash
+  formatDmyDash,
+  verifyPinRevealPassword
 } from './workspace-logic.js?v=20261124-hrga-workspace-22';
 import {
   formatAppError,
@@ -8565,6 +8566,19 @@ export async function renderOpsSettingsView(host, ctx) {
           </div>
         </div>
       </div>
+
+      <!-- DANGER ZONE: PURGE UPLOADED ATTENDANCE -->
+      <div class="card ops-card ops-danger-card">
+        <div class="ops-head">
+          <div>
+            <h3 class="text-danger">Zona Berbahaya &mdash; Hapus Semua Data Upload Attendance</h3>
+            <p class="ops-danger-note">Menghapus permanen seluruh riwayat batch upload dan log absensi mentah (penyesuaian manual HR terkonfirmasi tetap dipertahankan).</p>
+          </div>
+          <div class="ops-actions">
+            <button type="button" class="btn btn-danger" id="ops-purge-uploaded-att-btn">Hapus Semua Upload Attendance</button>
+          </div>
+        </div>
+      </div>
     </div>
   `;
 
@@ -9140,6 +9154,83 @@ export async function renderOpsSettingsView(host, ctx) {
       showInlineBanner(host, formatAppError(err, 'Periksa input pengaturan sebelum menyimpan.'), 'error');
     }
   });
+
+  host.querySelector('#ops-purge-uploaded-att-btn')?.addEventListener('click', async () => {
+    const { openDangerPasswordModal } = await import('./admin-modals.js?v=20261124-hrga-workspace-22');
+    openDangerPasswordModal({
+      kicker: 'ZONA BERBAHAYA · VERIFIKASI PASSWORD',
+      title: 'Hapus Semua Data Upload Attendance?',
+      message: 'Seluruh riwayat batch upload, log mentah absensi, dan antrean pengecualian akan dihapus permanen. Penyesuaian manual HR yang terkonfirmasi dan pemetaan alias NIK tetap dipertahankan. Masukkan password otorisasi untuk melanjutkan.',
+      confirmLabel: 'Hapus Semua Upload Attendance',
+      onConfirm: async pwd => {
+        const res = await purgeUploadedAttendanceData(ctx, pwd);
+        await renderOpsSettingsView(host, ctx);
+        showInlineBanner(
+          host,
+          `Semua data upload attendance berhasil dihapus (${Number(res?.deleted_events || 0)} log absensi & ${Number(res?.deleted_batches || 0)} batch upload).`,
+          'ok'
+        );
+      }
+    });
+  });
+}
+
+export async function purgeUploadedAttendanceData(ctx, password = '') {
+  if (!verifyPinRevealPassword(password)) {
+    throw new Error('Password otorisasi salah.');
+  }
+  const state = await loadOpsState(ctx, false, { domain: 'attendance' });
+  const prevEvents = Array.isArray(state.rawEvents) ? state.rawEvents.length : 0;
+  const prevBatches = Array.isArray(state.uploadBatches) ? state.uploadBatches.length : 0;
+  const prevUnconfirmed = (state.staffReviews || []).filter(r => r && !r.is_confirmed).length;
+
+  try {
+    localStorage.removeItem('hrga_ops_dash_summary_v2');
+  } catch {}
+
+  if (ctx?.isDemoMode || !ctx?.supabase) {
+    state.rawEvents = [];
+    state.uploadBatches = [];
+    state.staffReviews = (state.staffReviews || []).filter(r => r && r.is_confirmed === true);
+    saveDemoOpsState(state);
+    syncOpsStateCache(state, ctx);
+    return {
+      ok: true,
+      deleted_events: prevEvents,
+      deleted_batches: prevBatches,
+      deleted_unconfirmed_reviews: prevUnconfirmed
+    };
+  }
+
+  let result = null;
+  if (typeof ctx.supabase.rpc === 'function') {
+    const rpcRes = await ctx.supabase.rpc('purge_uploaded_attendance_rpc', { p_password: String(password || '') });
+    if (!rpcRes?.error && rpcRes?.data?.ok) {
+      result = rpcRes.data;
+    } else if (rpcRes?.error && !isMissingOpsRpcError(rpcRes.error)) {
+      throw new Error(formatAppError(rpcRes.error, 'Gagal menghapus data upload attendance.'));
+    }
+  }
+
+  if (!result) {
+    const { error: evErr } = await ctx.supabase.from('attendance_raw_events').delete().not('id', 'is', null);
+    if (evErr) throw new Error(formatAppError(evErr, 'Gagal menghapus log absensi.'));
+    const { error: batErr } = await ctx.supabase.from('attendance_upload_batches').delete().not('id', 'is', null);
+    if (batErr) throw new Error(formatAppError(batErr, 'Gagal menghapus batch upload attendance.'));
+    await ctx.supabase.from('staff_attendance_reviews').delete().eq('is_confirmed', false);
+    result = {
+      ok: true,
+      deleted_events: prevEvents,
+      deleted_batches: prevBatches,
+      deleted_unconfirmed_reviews: prevUnconfirmed
+    };
+  }
+
+  state.rawEvents = [];
+  state.uploadBatches = [];
+  state.staffReviews = (state.staffReviews || []).filter(r => r && r.is_confirmed === true);
+  invalidateOpsStateCache();
+  return result;
 }
 
 // ============================================================================

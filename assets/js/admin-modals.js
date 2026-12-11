@@ -1975,6 +1975,85 @@ export function openPinRevealPrompt({ label = '', onUnlocked }) {
   pwdInput.focus();
 }
 
+export function openDangerPasswordModal({
+  kicker = 'ZONA BERBAHAYA · VERIFIKASI PASSWORD',
+  title = 'Konfirmasi Hapus Data',
+  message = '',
+  confirmLabel = 'Hapus Permanen',
+  cancelLabel = 'Batal',
+  onConfirm
+} = {}) {
+  let modal = $('#danger-password-modal');
+  if (!modal) {
+    modal = document.createElement('div');
+    modal.id = 'danger-password-modal';
+    modal.className = 'modal-backdrop hidden';
+    modal.style.zIndex = '1460';
+    modal.innerHTML = `<section class="employee-modal-card ops-danger-modal-card" style="width:min(460px,100%)" role="dialog" aria-modal="true" aria-labelledby="danger-auth-title">
+      <div class="employee-modal-head">
+        <div><small id="danger-auth-kicker" class="text-danger"></small><h2 id="danger-auth-title"></h2></div>
+        <button type="button" class="modal-close" id="danger-auth-close" aria-label="Close">×</button>
+      </div>
+      <form id="danger-auth-form">
+        <p class="subtle" id="danger-auth-desc" style="margin:0 0 12px;line-height:1.5"></p>
+        <label class="field-label" for="danger-auth-password" style="margin-top:0">Password Otorisasi</label>
+        <input id="danger-auth-password" class="input" type="password" required autocomplete="off" placeholder="Masukkan password konfirmasi">
+        <div id="danger-auth-error" class="form-error" role="alert"></div>
+        <div class="employee-modal-actions">
+          <button type="button" class="btn btn-secondary" id="danger-auth-cancel"></button>
+          <button type="submit" class="btn btn-danger" id="danger-auth-submit"></button>
+        </div>
+      </form>
+    </section>`;
+    document.body.append(modal);
+    const close = () => modal.classList.add('hidden');
+    $('#danger-auth-close', modal).addEventListener('click', close);
+    $('#danger-auth-cancel', modal).addEventListener('click', close);
+    bindSafeModalClose(modal, close, { closeOnBackdrop: false });
+  }
+
+  const form = $('#danger-auth-form', modal);
+  const pwdInput = $('#danger-auth-password', modal);
+  const errorBox = $('#danger-auth-error', modal);
+  const cancelBtn = $('#danger-auth-cancel', modal);
+  const submitBtn = $('#danger-auth-submit', modal);
+
+  $('#danger-auth-kicker', modal).textContent = kicker;
+  $('#danger-auth-title', modal).textContent = title;
+  $('#danger-auth-desc', modal).textContent = message;
+  cancelBtn.textContent = cancelLabel;
+  submitBtn.textContent = confirmLabel;
+  submitBtn.disabled = false;
+  pwdInput.value = '';
+  errorBox.textContent = '';
+
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const pwd = pwdInput.value;
+    if (!verifyPinRevealPassword(pwd)) {
+      errorBox.textContent = 'Password otorisasi salah.';
+      pwdInput.focus();
+      pwdInput.select?.();
+      return;
+    }
+    submitBtn.disabled = true;
+    submitBtn.textContent = 'Menghapus…';
+    errorBox.textContent = '';
+    try {
+      await onConfirm?.(pwd);
+      modal.classList.add('hidden');
+    } catch (err) {
+      errorBox.textContent = err?.message || 'Gagal menjalankan aksi.';
+    } finally {
+      submitBtn.disabled = false;
+      submitBtn.textContent = confirmLabel;
+    }
+  };
+
+  modal.classList.remove('hidden');
+  pwdInput.focus();
+}
+
 export function openConfirmDialog({
   title = 'Confirm Action',
   message = 'Proceed with this action?',

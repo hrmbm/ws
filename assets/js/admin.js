@@ -1674,9 +1674,15 @@ async function loadCachedWorkspaceSnapshot(targetView = null) {
     if (meta.schemaRev !== WORKSPACE_CACHE_SCHEMA_REV) {
       return { hit: false, stale: true, savedAt: 0 };
     }
-    const storedSlices = Array.isArray(meta.loadedSlices) && meta.loadedSlices.length
+    const hasMetaSlices = Array.isArray(meta.loadedSlices);
+    const candidateSlices = hasMetaSlices
       ? meta.loadedSlices
-      : ALL_RECRUIT_SLICES;
+      : (sliceEntries[WORKSPACE_SLICE_KEYS.applicants]?.value || sliceEntries[WORKSPACE_SLICE_KEYS.employees]?.value
+          ? ALL_RECRUIT_SLICES
+          : []);
+    const storedSlices = candidateSlices.filter(s =>
+      s === 'dismissed' || Boolean(sliceEntries[WORKSPACE_SLICE_KEYS[s]]?.value)
+    );
     const storedSet = new Set(storedSlices);
     const snapshot = {
       applicants: sliceEntries[WORKSPACE_SLICE_KEYS.applicants]?.value || [],
@@ -1706,8 +1712,9 @@ async function loadCachedWorkspaceSnapshot(targetView = null) {
       return { hit: true, stale, savedAt };
     }
     const required = targetView ? getRequiredSlicesForView(targetView) : ['applicants'];
-    const coversView = required.every(s => s === 'dismissed' || storedSet.has(s))
-      && (!required.includes('applicants') || hasSufficientApplicantHydration(targetView || 'stage2'));
+    const coversView = required.every(s =>
+      s === 'dismissed' || (storedSet.has(s) && Boolean(sliceEntries[WORKSPACE_SLICE_KEYS[s]]?.value))
+    ) && (!required.includes('applicants') || hasSufficientApplicantHydration(targetView || 'stage2'));
     return { hit: coversView, stale, savedAt };
   }
   const legacyCached = await cacheGet('workspace_snapshot', { maxAgeMs: SNAPSHOT_MAX_AGE_MS });

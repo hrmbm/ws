@@ -677,4 +677,83 @@ test('Phase 27: Cloud Relay parity across Directory & Annual Leave, Plant column
   assert.ok(!opsViewsJs.includes("'BELUM_1_TAHUN'") || opsViewsJs.includes('normalizeLeaveDbStatus'));
 });
 
+test('Phase 27B: Annual Leave UUID resolution guard (no emp-dk-001) & HRMS pull progress bar', async () => {
+  const opsViewsJs = readText('assets/js/ops-views.js');
+  const adminJs = readText('assets/js/admin.js');
+  const { persistLeaveBalanceRows } = await import('../assets/js/ops-views.js');
+
+  // 1. Progress bar markup & live employee UUID helpers exist in ops-views.js
+  assert.ok(opsViewsJs.includes('id="ops-leave-hrms-progress"'));
+  assert.ok(opsViewsJs.includes('id="ops-leave-progress-fill"'));
+  assert.ok(opsViewsJs.includes('id="ops-leave-modal-progress"'));
+  assert.ok(opsViewsJs.includes('setLeaveProgress('));
+  assert.ok(opsViewsJs.includes('ensureLiveEmployeesLoaded'));
+
+  // 2. admin.js loadCachedWorkspaceSnapshot never treats empty loadedSlices as all slices
+  assert.ok(adminJs.includes('const hasMetaSlices = Array.isArray(meta.loadedSlices);'));
+
+  // 3. persistLeaveBalanceRows resolves real UUID from Supabase employees table and never sends emp-dk-001
+  const realUuid = 'c78fd5d4-8f27-4f13-a37e-d0490a1a2420';
+  const upsertedBatches = [];
+  const fakeSb = {
+    from(table) {
+      if (table === 'employees') {
+        const res = Promise.resolve({
+          data: [{ id: realUuid, employee_no: 'ST 130117', full_name: 'ABDUL AJIS' }],
+          error: null
+        });
+        const q = {
+          select: () => q,
+          order: () => q,
+          range: () => res,
+          limit: () => res,
+          then: (resolve, reject) => res.then(resolve, reject)
+        };
+        return q;
+      }
+      if (table === 'employee_leave_balances') {
+        return {
+          async upsert(rows) {
+            upsertedBatches.push(rows);
+            return { error: null };
+          }
+        };
+      }
+      return { upsert: async () => ({ error: null }) };
+    }
+  };
+
+  await persistLeaveBalanceRows(
+    { isDemoMode: false, supabase: fakeSb, getEmployees: () => [] },
+    { cutiBalances: [] },
+    [
+      {
+        employee_id: 'emp-dk-001',
+        employee_no: 'ST 130117',
+        employee_name: 'ABDUL AJIS',
+        pt_entity: 'MITRA',
+        annual_quota: 12,
+        cuti_bersama_used: 6,
+        diambil_dates: ['2026-06-20'],
+        remaining_leave: 5
+      },
+      {
+        employee_id: 'emp-dk-999',
+        employee_no: 'ST 999999',
+        employee_name: 'UNMATCHED USER',
+        pt_entity: 'MITRA',
+        annual_quota: 0,
+        cuti_bersama_used: 0,
+        diambil_dates: [],
+        remaining_leave: 0
+      }
+    ]
+  );
+
+  assert.equal(upsertedBatches.length, 1);
+  const ajisDb = upsertedBatches[0].find(r => r.employee_no === 'ST 130117');
+  const unmatchedDb = upsertedBatches[0].find(r => r.employee_no === 'ST 999999');
+  assert.equal(ajisDb.employee_id, realUuid, 'Must resolve real Postgres UUID for matched employee');
+  assert.equal(unmatchedDb.employee_id, null, 'Must strip non-UUID seed ID to null rather than failing Postgres uuid cast');
+});
 

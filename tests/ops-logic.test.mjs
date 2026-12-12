@@ -4492,6 +4492,35 @@ test('Phase 27: Live HRMS getCutiKaryawan schema, __CUTI_DATE_ISO, PT->Plant map
   assert.equal(relayRes.ok, true);
   assert.equal(relayRes.leaves.length, 3);
   assert.ok(seenFetchUrls[1].endsWith('/functions/v1/hrms-proxy'));
+
+  // 4. normalizeUuidOrNull & non-UUID seed ID guard (emp-dk-001 must never leak into Postgres employee_id uuid)
+  const { normalizeUuidOrNull } = await import('../assets/js/attendance-logic.js');
+  const realUuid = 'c78fd5d4-8f27-4f13-a37e-d0490a1a2420';
+  assert.equal(normalizeUuidOrNull(realUuid), realUuid);
+  assert.equal(normalizeUuidOrNull('C78FD5D4-8F27-4F13-A37E-D0490A1A2420'), realUuid);
+  assert.equal(normalizeUuidOrNull('emp-dk-001'), null);
+  assert.equal(normalizeUuidOrNull(''), null);
+
+  const seedLeakedEmp = { ...empMitraPas, id: 'emp-dk-001' };
+  const realUuidEmp = { ...empRadinSby, id: realUuid };
+  const uuidSanitizedPull = parseHrmsLeavePullRows(
+    [liveHrmsRows[0], liveHrmsRows[1]],
+    [seedLeakedEmp, realUuidEmp],
+    {},
+    '2026-12-12'
+  );
+  assert.equal(uuidSanitizedPull.rows.find(r => r.employee_no === 'ST 130117').employee_id, null);
+  assert.equal(uuidSanitizedPull.rows.find(r => r.employee_no === 'ST 220801').employee_id, realUuid);
+
+  const uuidSanitizedRec = reconcileAnnualLeaveRecords({
+    employees: [seedLeakedEmp, realUuidEmp],
+    existingBalances: [{ employee_no: 'ST 130117', employee_id: 'emp-dk-001' }],
+    staffReviews: [],
+    settings: {},
+    asOfDate: '2026-12-12'
+  });
+  assert.equal(uuidSanitizedRec.find(r => r.employee_no === 'ST 130117').employee_id, null);
+  assert.equal(uuidSanitizedRec.find(r => r.employee_no === 'ST 220801').employee_id, realUuid);
 });
 
 

@@ -70,6 +70,7 @@ import {
   getStaffAdjustmentPriorityRank,
   normalizeLeaveDateEntries,
   normalizeLeaveDbStatus,
+  normalizeUuidOrNull,
   computeOneYearLeaveEligibility,
   reconcileAnnualLeaveRecords,
   parseHrmsLeavePullRows
@@ -998,9 +999,56 @@ export function preloadOpsState(ctx, options = {}) {
   return loadOpsState(ctx, false, options).catch(() => null);
 }
 
+let liveEmployeesCache = null;
+let liveEmployeesFetchPromise = null;
+
+async function ensureLiveEmployeesLoaded(ctx) {
+  const fromDir = Array.isArray(ctx?.getEmployees?.()) ? ctx.getEmployees() : [];
+  if (fromDir.some(e => Boolean(normalizeUuidOrNull(e?.id)))) {
+    liveEmployeesCache = fromDir;
+    return fromDir;
+  }
+  if (ctx?.isDemoMode || !ctx?.supabase) {
+    return fromDir.length ? fromDir : [...SEED_EMPLOYEES];
+  }
+  if (Array.isArray(liveEmployeesCache) && liveEmployeesCache.some(e => Boolean(normalizeUuidOrNull(e?.id)))) {
+    return liveEmployeesCache;
+  }
+  if (!liveEmployeesFetchPromise) {
+    liveEmployeesFetchPromise = (async () => {
+      try {
+        const all = [];
+        for (let offset = 0; offset < 5000; offset += 1000) {
+          let q = ctx.supabase
+            .from('employees')
+            .select('id,applicant_id,employee_no,full_name,department,position,employment_status,join_date,home_base,company_entity');
+          if (typeof q.order === 'function') q = q.order('created_at', { ascending: false }).order('id', { ascending: true });
+          if (typeof q.range === 'function') q = q.range(offset, offset + 999);
+          else if (typeof q.limit === 'function') q = q.limit(1000);
+          const res = await q;
+          if (res?.error || !Array.isArray(res?.data) || !res.data.length) break;
+          all.push(...res.data);
+          if (typeof q.range !== 'function' || res.data.length < 1000) break;
+        }
+        if (all.length) {
+          liveEmployeesCache = all;
+          return all;
+        }
+      } catch {}
+      return fromDir;
+    })().finally(() => {
+      liveEmployeesFetchPromise = null;
+    });
+  }
+  return liveEmployeesFetchPromise;
+}
+
 function getAllKnownEmployees(ctx) {
-  const fromDir = Array.isArray(ctx.getEmployees?.()) ? ctx.getEmployees() : [];
+  const fromDir = Array.isArray(ctx?.getEmployees?.()) ? ctx.getEmployees() : [];
   if (fromDir.length) return fromDir;
+  if (!ctx?.isDemoMode && ctx?.supabase) {
+    return Array.isArray(liveEmployeesCache) ? liveEmployeesCache : [];
+  }
   return [...SEED_EMPLOYEES];
 }
 
@@ -1803,7 +1851,7 @@ export async function renderAttendanceUploadView(host, ctx) {
       }
 
       const { error } = await ctx.supabase.from('attendance_raw_events').update({
-        employee_id: emp?.id || null,
+        employee_id: normalizeUuidOrNull(emp?.id) || null,
         employee_no: targetNik,
         employee_name: emp?.full_name || targetNik,
         is_exception: false,
@@ -2217,6 +2265,15 @@ function openHrmsLeaveCredsModal({ initialConfig = {}, errorMessage = '', onSubm
         <input type="checkbox" id="ops-leave-hrms-save" checked>
         <span>Simpan alamat &amp; akun HRMS di Settings untuk sinkronisasi berikutnya</span>
       </label>
+      <div id="ops-leave-modal-progress" class="hrms-progress-wrap hidden" role="status" aria-live="polite">
+        <div class="hrms-progress-head">
+          <span id="ops-leave-modal-progress-label" class="hrms-progress-label">Menghubungi Cloud Relay &amp; HRMS…</span>
+          <span id="ops-leave-modal-progress-pct" class="hrms-progress-pct">0%</span>
+        </div>
+        <div class="hrms-progress-track">
+          <div id="ops-leave-modal-progress-fill" class="hrms-progress-fill"></div>
+        </div>
+      </div>
       <div id="ops-leave-hrms-err" class="form-error">${esc(errorMessage || '')}</div>
       <div class="employee-modal-actions" style="justify-content:flex-end;margin-top:4px">
         <button type="button" class="btn btn-secondary" id="ops-leave-hrms-cancel">Batal</button>
@@ -2231,6 +2288,7 @@ function openHrmsLeaveCredsModal({ initialConfig = {}, errorMessage = '', onSubm
   const form = modal.querySelector('#ops-leave-hrms-form');
   const errBox = modal.querySelector('#ops-leave-hrms-err');
   const submitBtn = modal.querySelector('#ops-leave-hrms-submit');
+  const modalProgressBox = modal.querySelector('#ops-leave-modal-progress');
   form?.addEventListener('submit', async ev => {
     ev.preventDefault();
     const creds = {
@@ -2252,6 +2310,7 @@ function openHrmsLeaveCredsModal({ initialConfig = {}, errorMessage = '', onSubm
       if (typeof onSubmit === 'function') await onSubmit(creds);
       close();
     } catch (err) {
+      modalProgressBox?.classList.add('hidden');
       if (errBox) errBox.textContent = formatAppError(err, 'Gagal menarik Annual Leave dari HRMS.');
       if (submitBtn) {
         submitBtn.disabled = false;
@@ -2261,12 +2320,23 @@ function openHrmsLeaveCredsModal({ initialConfig = {}, errorMessage = '', onSubm
   });
 }
 
-async function persistLeaveBalanceRows(ctx, state, rows = []) {
+export async function persistLeaveBalanceRows(ctx, state, rows = []) {
   const existingByNik = new Map();
   for (const b of state.cutiBalances || []) {
     const nk = compactNik(b?.employee_no || '');
     if (nk && !existingByNik.has(nk)) existingByNik.set(nk, b);
   }
+  const isLiveDb = !ctx?.isDemoMode && Boolean(ctx?.supabase);
+  const liveEmpUuidByNik = new Map();
+  if (isLiveDb) {
+    const knownEmps = await ensureLiveEmployeesLoaded(ctx);
+    for (const e of knownEmps || []) {
+      const nk = compactNik(e?.employee_no || '');
+      const uuid = normalizeUuidOrNull(e?.id);
+      if (nk && uuid && !liveEmpUuidByNik.has(nk)) liveEmpUuidByNik.set(nk, uuid);
+    }
+  }
+
   const dedupedByNik = new Map();
   const nowIso = new Date().toISOString();
 
@@ -2276,21 +2346,30 @@ async function persistLeaveBalanceRows(ctx, state, rows = []) {
     const existing = nk ? existingByNik.get(nk) : null;
     const eligible = r?.eligible_for_leave ?? (Number(r?.annual_quota || 0) > 0);
     const rowId = String(existing?.id || r?.id || (nk ? `cuti-${nk.toLowerCase()}` : `cuti-${Date.now()}`));
+    const resolvedEmployeeId = isLiveDb
+      ? (normalizeUuidOrNull(r?.employee_id) || normalizeUuidOrNull(existing?.employee_id) || (nk ? liveEmpUuidByNik.get(nk) : null) || null)
+      : (r?.employee_id || existing?.employee_id || null);
+    const cleanJoinDate = /^\d{4}-\d{2}-\d{2}$/.test(String(r?.join_date || '').trim())
+      ? String(r.join_date).trim()
+      : null;
+    const cleanRenewalDate = /^\d{4}-\d{2}-\d{2}$/.test(String(r?.renewal_date || '').trim())
+      ? String(r.renewal_date).trim()
+      : null;
     const payload = {
       id: rowId,
-      employee_id: r?.employee_id || existing?.employee_id || null,
+      employee_id: resolvedEmployeeId,
       employee_no: empNo,
       employee_name: String(r?.employee_name || existing?.employee_name || empNo).trim(),
       pt_entity: normalizeCompanyEntity(r?.pt_entity || existing?.pt_entity || 'MITRA'),
-      join_date: r?.join_date || null,
+      join_date: cleanJoinDate,
       period_label: String(r?.period_label || ''),
       annual_quota: Number(r?.annual_quota || 0),
       cuti_bersama_used: Number(r?.cuti_bersama_used || 0),
       diambil_dates: Array.isArray(r?.diambil_dates) ? r.diambil_dates : [],
       pending_dates: Array.isArray(r?.pending_dates) ? r.pending_dates : [],
       remaining_leave: Number(r?.remaining_leave || 0),
-      renewal_date: r?.renewal_date || null,
-      unmatched_employee: Boolean(r?.unmatched_employee),
+      renewal_date: cleanRenewalDate,
+      unmatched_employee: isLiveDb ? (!resolvedEmployeeId || Boolean(r?.unmatched_employee)) : Boolean(r?.unmatched_employee),
       confirmation_required: Boolean(r?.confirmation_required),
       status: normalizeLeaveDbStatus(r?.status || '', eligible),
       notes: String(r?.notes || ''),
@@ -2306,7 +2385,7 @@ async function persistLeaveBalanceRows(ctx, state, rows = []) {
     else (state.cutiBalances ||= []).push(row);
   }
 
-  if (ctx.isDemoMode || !ctx.supabase) {
+  if (!isLiveDb) {
     saveDemoOpsState(state);
     return;
   }
@@ -2325,6 +2404,14 @@ async function persistLeaveBalanceRows(ctx, state, rows = []) {
 
 export async function renderStaffLeaveView(host, ctx) {
   const state = await loadOpsState(ctx, false, { domain: 'attendance' });
+  if (!ctx?.isDemoMode && ctx?.supabase) {
+    await ensureLiveEmployeesLoaded(ctx);
+    if (Array.isArray(state.cutiBalances) && state.cutiBalances.length) {
+      state.cutiBalances = state.cutiBalances.map(b => (
+        b && typeof b === 'object' ? { ...b, employee_id: normalizeUuidOrNull(b.employee_id) } : b
+      ));
+    }
+  }
   const employees = getStaffEmployeesList(ctx, state.settings, 'ALL', false);
   const todayIso = getLocalTodayIso();
   const refDate = todayIso;
@@ -2382,6 +2469,15 @@ export async function renderStaffLeaveView(host, ctx) {
           <label class="ops-field"><span>Cari NIK / Nama / Plant</span>
             <input id="ops-leave-search" type="search" class="input" value="${esc(query)}" placeholder="Ketik NIK, nama, atau plant...">
           </label>
+        </div>
+        <div id="ops-leave-hrms-progress" class="hrms-progress-wrap hidden" role="status" aria-live="polite">
+          <div class="hrms-progress-head">
+            <span id="ops-leave-progress-label" class="hrms-progress-label">Menghubungi Cloud Relay &amp; HRMS…</span>
+            <span id="ops-leave-progress-pct" class="hrms-progress-pct">0%</span>
+          </div>
+          <div class="hrms-progress-track">
+            <div id="ops-leave-progress-fill" class="hrms-progress-fill"></div>
+          </div>
         </div>
       </div>
 
@@ -2680,21 +2776,27 @@ export async function renderStaffLeaveView(host, ctx) {
       showInlineBanner(host, 'Pilih file Cuti.xlsx terlebih dahulu.', 'error');
       return;
     }
+    const isLiveDb = !ctx?.isDemoMode && Boolean(ctx?.supabase);
+    const knownForImport = isLiveDb ? await ensureLiveEmployeesLoaded(ctx) : getAllKnownEmployees(ctx);
     const XLSX = await loadXlsx();
     const wb = XLSX.read(await file.arrayBuffer());
     const sh = wb.Sheets[wb.SheetNames[0]];
     const aoa = XLSX.utils.sheet_to_json(sh, { header: 1, defval: '' });
-    const parsed = parseCutiSpreadsheetRows(aoa, getAllKnownEmployees(ctx), state.settings, sh);
+    const parsed = parseCutiSpreadsheetRows(aoa, knownForImport, state.settings, sh);
     const normalized = parsed.rows.map(r => {
-      const emp = employees.find(e => compactNik(e.employee_no) === compactNik(r.employee_no));
+      const emp = knownForImport.find(e => compactNik(e.employee_no) === compactNik(r.employee_no))
+        || employees.find(e => compactNik(e.employee_no) === compactNik(r.employee_no));
       const elig = computeOneYearLeaveEligibility(emp?.join_date || r.join_date || '', refDate, state.settings);
       const quota = elig.eligible ? (Number(r.annual_quota) > 0 ? Number(r.annual_quota) : elig.annualQuota) : 0;
       const bersama = elig.eligible ? Number(r.cuti_bersama_used ?? elig.cutiBersamaUsed) : 0;
       const diambil = normalizeLeaveDateEntries(r.diambil_dates || [], 'CT').filter(d => d.source !== 'PC').map(d => d.date);
+      const safeEmpId = isLiveDb
+        ? (normalizeUuidOrNull(emp?.id) || normalizeUuidOrNull(r.employee_id) || null)
+        : (emp?.id || r.employee_id || null);
       return {
         ...r,
         id: `cuti-${compactNik(r.employee_no || emp?.employee_no || '').toLowerCase()}`,
-        employee_id: emp?.id || r.employee_id || null,
+        employee_id: safeEmpId,
         join_date: elig.joinDate || null,
         period_label: elig.periodLabel || r.period_label,
         annual_quota: quota,
@@ -2717,23 +2819,113 @@ export async function renderStaffLeaveView(host, ctx) {
 
   warmHrmsCloudRelay(SUPABASE_URL, { isSupabaseConfigured });
 
+  let leaveProgressTimer = null;
+  let leaveProgressHideTimer = null;
+  let leaveProgressValue = 0;
+
+  const setLeaveProgress = (pct, label) => {
+    if (leaveProgressHideTimer) {
+      clearTimeout(leaveProgressHideTimer);
+      leaveProgressHideTimer = null;
+    }
+    leaveProgressValue = Math.max(0, Math.min(100, Math.round(pct)));
+    const targets = [
+      {
+        box: host.querySelector('#ops-leave-hrms-progress'),
+        labelEl: host.querySelector('#ops-leave-progress-label'),
+        pctEl: host.querySelector('#ops-leave-progress-pct'),
+        fillEl: host.querySelector('#ops-leave-progress-fill')
+      },
+      {
+        box: document.getElementById('ops-leave-modal-progress'),
+        labelEl: document.getElementById('ops-leave-modal-progress-label'),
+        pctEl: document.getElementById('ops-leave-modal-progress-pct'),
+        fillEl: document.getElementById('ops-leave-modal-progress-fill')
+      }
+    ];
+    for (const t of targets) {
+      if (!t.box) continue;
+      t.box.classList.remove('hidden');
+      if (t.labelEl && label) t.labelEl.textContent = label;
+      if (t.pctEl) t.pctEl.textContent = `${leaveProgressValue}%`;
+      if (t.fillEl) t.fillEl.style.setProperty('--hrms-progress', `${leaveProgressValue}%`);
+    }
+  };
+
+  const startLeaveProgressTicker = (maxPct, stepPct = 2, intervalMs = 450, labelFn = null) => {
+    if (leaveProgressTimer) clearInterval(leaveProgressTimer);
+    leaveProgressTimer = setInterval(() => {
+      if (leaveProgressValue < maxPct) {
+        const next = Math.min(maxPct, leaveProgressValue + stepPct);
+        setLeaveProgress(next, labelFn ? labelFn(next) : undefined);
+      }
+    }, intervalMs);
+  };
+
+  const stopLeaveProgressTicker = () => {
+    if (leaveProgressTimer) {
+      clearInterval(leaveProgressTimer);
+      leaveProgressTimer = null;
+    }
+  };
+
+  const hideLeaveProgress = (delayMs = 0) => {
+    stopLeaveProgressTicker();
+    if (leaveProgressHideTimer) {
+      clearTimeout(leaveProgressHideTimer);
+      leaveProgressHideTimer = null;
+    }
+    const doHide = () => {
+      host.querySelector('#ops-leave-hrms-progress')?.classList.add('hidden');
+      document.getElementById('ops-leave-modal-progress')?.classList.add('hidden');
+    };
+    if (delayMs > 0) leaveProgressHideTimer = setTimeout(doHide, delayMs);
+    else doHide();
+  };
+
   const executeHrmsLeavePull = async cfgToUse => {
-    const res = await callHrmsLeavePullEndpoint(ctx, cfgToUse);
-    const rawLeaves = Array.isArray(res?.leaves) ? res.leaves : (Array.isArray(res?.data) ? res.data : []);
-    if (!rawLeaves.length) {
-      showInlineBanner(host, 'Data cuti dari HRMS kosong.', 'warn');
-      return;
+    setLeaveProgress(10, 'Menghubungi Cloud Relay & login ke HRMS…');
+    startLeaveProgressTicker(52, 3, 450, pct => (
+      pct >= 26 ? 'Menarik data cuti karyawan dari HRMS…' : 'Menghubungi Cloud Relay & login ke HRMS…'
+    ));
+    try {
+      const res = await callHrmsLeavePullEndpoint(ctx, cfgToUse);
+      stopLeaveProgressTicker();
+      const rawLeaves = Array.isArray(res?.leaves) ? res.leaves : (Array.isArray(res?.data) ? res.data : []);
+      if (!rawLeaves.length) {
+        hideLeaveProgress(0);
+        showInlineBanner(host, 'Data cuti dari HRMS kosong.', 'warn');
+        return;
+      }
+
+      setLeaveProgress(60, 'Memastikan daftar karyawan & UUID database…');
+      const knownEmployees = (!ctx?.isDemoMode && ctx?.supabase)
+        ? await ensureLiveEmployeesLoaded(ctx)
+        : getAllKnownEmployees(ctx);
+
+      setLeaveProgress(72, `Memetakan ${rawLeaves.length} baris cuti berdasarkan NIK & Plant…`);
+      const parsed = parseHrmsLeavePullRows(rawLeaves, knownEmployees, state.settings, refDate);
+
+      if (parsed.rows.length) {
+        setLeaveProgress(82, `Menyimpan ${parsed.rows.length} saldo & riwayat cuti ke database…`);
+        startLeaveProgressTicker(95, 2, 350);
+        await persistLeaveBalanceRows(ctx, state, parsed.rows);
+        stopLeaveProgressTicker();
+      }
+
+      setLeaveProgress(98, 'Memuat ulang tabel Annual Leave…');
+      paintLeaveTable();
+      setLeaveProgress(100, `Sinkronisasi Cuti HRMS selesai (${parsed.rows.length} karyawan)!`);
+      hideLeaveProgress(2200);
+      showInlineBanner(
+        host,
+        `Tarik Cuti HRMS selesai: ${parsed.rows.length} karyawan disinkronkan via Cloud Relay berdasarkan NIK (${parsed.underOneYearCount} belum genap 1 tahun → hak 0).`,
+        'ok'
+      );
+    } catch (err) {
+      hideLeaveProgress(0);
+      throw err;
     }
-    const parsed = parseHrmsLeavePullRows(rawLeaves, getAllKnownEmployees(ctx), state.settings, refDate);
-    if (parsed.rows.length) {
-      await persistLeaveBalanceRows(ctx, state, parsed.rows);
-    }
-    paintLeaveTable();
-    showInlineBanner(
-      host,
-      `Tarik Cuti HRMS selesai: ${parsed.rows.length} karyawan disinkronkan via Cloud Relay berdasarkan NIK (${parsed.underOneYearCount} belum genap 1 tahun → hak 0).`,
-      'ok'
-    );
   };
 
   host.querySelector('#ops-leave-pull-hrms')?.addEventListener('click', async e => {
@@ -2748,6 +2940,7 @@ export async function renderStaffLeaveView(host, ctx) {
         || readStoredDemoHrmsConfig();
       const cfg = normalizeHrmsConnectorConfig(rawCfg || {});
       if (!hasCompleteHrmsConnectorConfig(cfg)) {
+        hideLeaveProgress(0);
         openHrmsLeaveCredsModal({
           initialConfig: cfg,
           onSubmit: async creds => {
@@ -2766,6 +2959,7 @@ export async function renderStaffLeaveView(host, ctx) {
       }
       await executeHrmsLeavePull(cfg);
     } catch (err) {
+      hideLeaveProgress(0);
       const msg = formatAppError(err, 'Gagal menarik Annual Leave dari HRMS.');
       if (/email|password|login|kredensial|konfigurasi hrms/i.test(msg)) {
         const rawCfg = (typeof ctx.getHrmsConfig === 'function' ? await ctx.getHrmsConfig().catch(() => null) : null)
@@ -2790,6 +2984,7 @@ export async function renderStaffLeaveView(host, ctx) {
         showInlineBanner(host, msg, 'error');
       }
     } finally {
+      stopLeaveProgressTicker();
       btn.disabled = false;
       btn.textContent = origText;
     }
@@ -2825,7 +3020,14 @@ function getStaffCodeClass(code) {
 
 async function syncPcLeaveAdjustmentsBatch(ctx, state, changes = []) {
   if (!Array.isArray(changes) || !changes.length) return;
-  const employees = getAllKnownEmployees(ctx);
+  const isLiveDb = !ctx?.isDemoMode && Boolean(ctx?.supabase);
+  const employees = isLiveDb ? await ensureLiveEmployeesLoaded(ctx) : getAllKnownEmployees(ctx);
+  const empUuidByNik = new Map();
+  for (const e of employees || []) {
+    const nk = compactNik(e?.employee_no || '');
+    const uuid = normalizeUuidOrNull(e?.id);
+    if (nk && uuid && !empUuidByNik.has(nk)) empUuidByNik.set(nk, uuid);
+  }
   const reconciled = reconcileAnnualLeaveRecords({
     employees,
     existingBalances: state.cutiBalances || [],
@@ -2838,9 +3040,12 @@ async function syncPcLeaveAdjustmentsBatch(ctx, state, changes = []) {
   for (const nk of touchedNiks) {
     const rec = recByNik.get(nk);
     if (!rec) continue;
+    const safeEmpId = isLiveDb
+      ? (normalizeUuidOrNull(rec.employee_id) || empUuidByNik.get(nk) || null)
+      : (rec.employee_id || null);
     const dbRow = {
       id: rec.id,
-      employee_id: rec.employee_id || null,
+      employee_id: safeEmpId,
       employee_no: rec.employee_no,
       employee_name: rec.employee_name,
       pt_entity: rec.pt_entity,

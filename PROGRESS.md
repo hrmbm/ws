@@ -887,4 +887,12 @@
 - [x] **Sub-Segment 4.1 (Live Pull & Parse Verification)**: Uji live `pullLeavesViaGasRpc` terhadap HRMS menghasilkan `130` baris (`unmatched: 0`, `under1yr: 1`), `status` valid `['active', 'pending_review']`, dan `plant` (`KILN DRY`, `PASURUAN`, `SURABAYA`); CORS preflight `hrms-proxy` HTTP `200` dan auth check `401` terverifikasi.
 - [x] **Sub-Segment 4.2 (Tests, Build, Lint & Restart)**: Ditambahkan unit & architecture test Phase 27 pada `tests/ops-logic.test.mjs` dan `tests/perf-arch.test.mjs` (`70 pass / 0 fail`).
 
-
+### Segment 5: Perbaikan Error `invalid input syntax for type uuid: "emp-dk-001"` & Progress Bar Tarik Cuti HRMS
+- [x] **Sub-Segment 5.1 (Audit Root Cause UUID & Cache)**:
+  - Menemukan penyebab error PostgreSQL `22P02: invalid input syntax for type uuid: "emp-dk-001"`: pada `assets/js/admin.js` (`loadCachedWorkspaceSnapshot`), jika `ws_v2_meta.loadedSlices` masih kosong (`[]` setelah membuka Dashboard), kondisi `meta.loadedSlices.length ? ... : ALL_RECRUIT_SLICES` menandai slice `employees` seolah sudah termuat padahal kosong (`[]`), sehingga `getAllKnownEmployees(ctx)` di `assets/js/ops-views.js` jatuh ke `SEED_EMPLOYEES` (`id: 'emp-dk-001'`) dan menuliskannya ke kolom `employee_id uuid` di tabel `employee_leave_balances`.
+  - **Plan**: Memperbaiki guard cache slice pada `admin.js`, menambahkan validasi ketat UUID (`normalizeUuidOrNull`), mengambil `employees` UUID langsung dari Supabase lewat `ensureLiveEmployeesLoaded(ctx)`, memblokir fallback `SEED_EMPLOYEES` pada mode live, serta menambahkan bar progress `.hrms-progress-wrap` di Annual Leave & modal kredensialnya.
+- [x] **Sub-Segment 5.2 (`assets/js/admin.js`, `assets/js/attendance-logic.js`, `assets/js/ops-views.js`)**:
+  - Memperbaiki `loadCachedWorkspaceSnapshot` (`admin.js`) agar tidak pernah menganggap slice kosong sebagai sudah termuat.
+  - Mengekspor `normalizeUuidOrNull` (`attendance-logic.js`) dan memvalidasi `employee_id` di `reconcileAnnualLeaveRecords` serta `parseHrmsLeavePullRows`.
+  - Menambahkan `ensureLiveEmployeesLoaded(ctx)` dan sanitasi `normalizeUuidOrNull` di `getAllKnownEmployees`, `persistLeaveBalanceRows`, `syncPcLeaveAdjustmentsBatch`, `#ops-leave-import`, dan `attendance_raw_events` (`ops-views.js`).
+  - Menambahkan progress bar animasi teal (`#ops-leave-hrms-progress` & `#ops-leave-modal-progress` memakai `.hrms-progress-wrap`, `.hrms-progress-fill`) yang menampilkan persentase & tahapan sinkronisasi (`10% -> 52% -> 60% -> 72% -> 82% -> 98% -> 100%`).

@@ -3505,6 +3505,14 @@ export function computeOneYearLeaveEligibility(joinDateInput, asOfDateIso = '', 
   };
 }
 
+const UUID_FORMAT_RX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function normalizeUuidOrNull(value) {
+  const s = String(value ?? '').trim();
+  if (!s) return null;
+  return UUID_FORMAT_RX.test(s) ? s.toLowerCase() : null;
+}
+
 export function normalizeLeaveDbStatus(status = '', eligible = true) {
   const s = String(status || '').trim().toLowerCase();
   if (s === 'active' || s === 'pending_review' || s === 'exception') return s;
@@ -3622,7 +3630,7 @@ export function reconcileAnnualLeaveRecords({
 
     records.push({
       id: existing?.id || `cuti-${nk.toLowerCase()}`,
-      employee_id: emp.id || existing?.employee_id || null,
+      employee_id: normalizeUuidOrNull(emp.id) || normalizeUuidOrNull(existing?.employee_id) || null,
       employee_no: emp.employee_no || existing?.employee_no || '',
       employee_name: emp.full_name || existing?.employee_name || '',
       pt_entity: ptEntity,
@@ -3666,6 +3674,7 @@ export function reconcileAnnualLeaveRecords({
     const plant = resolveLeavePlantDisplay(null, ex, ptEntity);
     records.push({
       ...ex,
+      employee_id: normalizeUuidOrNull(ex.employee_id) || null,
       pt_entity: ptEntity,
       plant,
       home_base: plant,
@@ -3807,7 +3816,7 @@ export function parseHrmsLeavePullRows(rawRows = [], employees = [], settings = 
 
     rows.push({
       id: `cuti-${resolvedNk.toLowerCase()}`,
-      employee_id: emp?.id || null,
+      employee_id: normalizeUuidOrNull(emp?.id) || null,
       employee_no: resolvedNik,
       employee_name: emp?.full_name || rawName || resolvedNik,
       pt_entity: ptEntity,

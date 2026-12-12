@@ -661,3 +661,20 @@ test('Phase 26: Restructured sidebar, clean Directory, Staff Management priority
   assert.ok(wsCss.includes('.ops-leave-chip-pc'));
 });
 
+test('Phase 27: Cloud Relay parity across Directory & Annual Leave, Plant column, and getCutiKaryawan proxy', () => {
+  const hrmsSyncJs = readText('assets/js/hrms-sync-logic.js');
+  const adminModalsJs = readText('assets/js/admin-modals.js');
+  const opsViewsJs = readText('assets/js/ops-views.js');
+  const edgeProxyTs = readText('supabase/functions/hrms-proxy/index.ts');
+  const serverJs = readText('server.js');
+
+  assert.ok(hrmsSyncJs.includes('export async function callHrmsCloudRelayEndpoint'));
+  assert.ok(adminModalsJs.includes('callHrmsCloudRelayEndpoint'));
+  assert.ok(opsViewsJs.includes('callHrmsCloudRelayEndpoint'));
+  assert.ok(edgeProxyTs.includes('getCutiKaryawan'));
+  assert.ok(serverJs.includes('getCutiKaryawan'));
+  assert.ok(opsViewsJs.includes('<th>Plant</th>') && !opsViewsJs.includes('<th>PT</th>'));
+  assert.ok(!opsViewsJs.includes("'BELUM_1_TAHUN'") || opsViewsJs.includes('normalizeLeaveDbStatus'));
+});
+
+

@@ -69,6 +69,7 @@ import {
   isReholzKetOntime,
   getStaffAdjustmentPriorityRank,
   normalizeLeaveDateEntries,
+  normalizeLeaveDbStatus,
   computeOneYearLeaveEligibility,
   reconcileAnnualLeaveRecords,
   parseHrmsLeavePullRows
@@ -161,9 +162,13 @@ import {
   cacheDelete
 } from './cache.js?v=20261124-hrga-workspace-22';
 import {
+  HRMS_DEFAULT_WEB_APP_URL,
   HRMS_CONNECTOR_SETTINGS_KEY,
   DEMO_HRMS_CONNECTOR_KEY,
-  normalizeHrmsConnectorConfig
+  normalizeHrmsConnectorConfig,
+  hasCompleteHrmsConnectorConfig,
+  callHrmsCloudRelayEndpoint,
+  warmHrmsCloudRelay
 } from './hrms-sync-logic.js?v=20261124-hrga-workspace-22';
 import {
   SUPABASE_URL,
@@ -2161,109 +2166,140 @@ export async function renderEmployeeExtensionsView(host, tab, ctx) {
 }
 
 async function callHrmsLeavePullEndpoint(ctx, cfg) {
-  const webAppUrl = String(cfg?.webAppUrl || '').trim();
-  const email = String(cfg?.email || '').trim();
-  const password = String(cfg?.password || '');
+  const norm = normalizeHrmsConnectorConfig(cfg || {});
+  const webAppUrl = String(norm.webAppUrl || '').trim();
+  const email = String(norm.email || '').trim();
+  const password = String(norm.password || '');
   if (!webAppUrl || !email || !password) {
-    throw new Error('Konfigurasi HRMS (URL, Email, Password) belum lengkap. Atur di System Settings → Operations & Formulas → Integrasi HRMS.');
+    throw new Error('Konfigurasi HRMS (URL, Email, Password) belum lengkap. Lengkapi kredensial HRMS terlebih dahulu.');
   }
 
-  const payload = { webAppUrl, email, password, action: 'pull_leave' };
-  const isStaticPagesHost = typeof window !== 'undefined' && /\.github\.io$/i.test(String(window.location?.hostname || ''));
-
-  if (!isStaticPagesHost) {
-    try {
-      const proxyUrl = new URL('/api/hrms/pull-leave', new URL('../../', import.meta.url)).href;
-      const resp = await fetch(proxyUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-      if (resp.status !== 404 && resp.status !== 405) {
-        const rawText = await resp.text();
-        let json = null;
-        try { json = rawText ? JSON.parse(rawText) : null; } catch { json = null; }
-        if (!resp.ok || !json?.ok) {
-          throw new Error(json?.error || json?.message || `Server proxy HRMS merespon HTTP ${resp.status}.`);
-        }
-        return json;
-      }
-    } catch (err) {
-      if (!/404|405|Failed to fetch/i.test(String(err?.message || ''))) {
-        throw err;
-      }
-    }
-  }
-
-  if (isSupabaseConfigured && SUPABASE_URL && SUPABASE_PUBLISHABLE_KEY && ctx?.supabase?.auth) {
-    let token = '';
-    try {
-      const sess = await ctx.supabase.auth.getSession();
-      token = sess?.data?.session?.access_token || '';
-    } catch {}
-    if (token) {
-      const edgeUrl = `${String(SUPABASE_URL).replace(/\/$/, '')}/functions/v1/hrms-proxy`;
-      const resp = await fetch(edgeUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          apikey: SUPABASE_PUBLISHABLE_KEY,
-          Authorization: `Bearer ${token}`
-        },
-        body: JSON.stringify({ action: 'pull_leave', webAppUrl, email, password })
-      });
-      const rawText = await resp.text();
-      let json = null;
-      try { json = rawText ? JSON.parse(rawText) : null; } catch { json = null; }
-      if (!resp.ok || !json?.ok) {
-        throw new Error(json?.error || json?.message || `Cloud relay HRMS merespon HTTP ${resp.status}.`);
-      }
-      return json;
-    }
-  }
-
-  const directRes = await fetch(webAppUrl, {
-    method: 'POST',
-    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-    body: JSON.stringify({ action: 'hrms_sync_pull_leave', email, password }),
-    redirect: 'follow'
+  return callHrmsCloudRelayEndpoint({
+    proxyPath: 'api/hrms/pull-leave',
+    action: 'pull_leave',
+    webAppUrl,
+    payload: {
+      action: 'hrms_sync_pull_leave',
+      email,
+      password
+    },
+    supabaseClient: ctx?.supabase || null,
+    supabaseUrl: SUPABASE_URL,
+    supabaseAnonKey: SUPABASE_PUBLISHABLE_KEY,
+    isSupabaseConfigured,
+    baseHref: new URL('../../', import.meta.url).href
   });
-  const text = await directRes.text();
-  let parsed = null;
-  try { parsed = JSON.parse(text); } catch {
-    throw new Error('Endpoint tarik cuti HRMS belum tersedia. Pastikan HrgaSync.gs terbaru terpasang di Google Apps Script.');
-  }
-  if (!parsed || parsed.ok !== true) {
-    if (parsed && parsed.received === true && !Object.prototype.hasOwnProperty.call(parsed, 'ok')) {
-      throw new Error('HRMS belum memakai handler doPost sync terbaru (getEmployeeLeaves / hrms_sync_pull_leave).');
+}
+
+function openHrmsLeaveCredsModal({ initialConfig = {}, errorMessage = '', onSubmit = null } = {}) {
+  const norm = normalizeHrmsConnectorConfig(initialConfig);
+  const existing = document.getElementById('ops-leave-hrms-modal');
+  if (existing) existing.remove();
+  const modal = document.createElement('div');
+  modal.id = 'ops-leave-hrms-modal';
+  modal.className = 'modal-backdrop';
+  modal.innerHTML = `<section class="employee-modal-card" style="max-width:480px" role="dialog" aria-modal="true" aria-labelledby="ops-leave-hrms-title">
+    <div class="employee-modal-head">
+      <div><h2 id="ops-leave-hrms-title">Tarik Annual Leave dari HRMS (Cloud Relay)</h2></div>
+      <button type="button" class="modal-close" id="ops-leave-hrms-close" aria-label="Close">&times;</button>
+    </div>
+    <form id="ops-leave-hrms-form" class="ops-stack" autocomplete="off">
+      <label class="ops-field"><span>Web App URL HRMS (/exec)</span>
+        <input id="ops-leave-hrms-url" class="input" type="url" required value="${esc(norm.webAppUrl || HRMS_DEFAULT_WEB_APP_URL)}">
+      </label>
+      <label class="ops-field"><span>Email Admin / HR HRMS</span>
+        <input id="ops-leave-hrms-email" class="input" type="email" required value="${esc(norm.email || '')}" placeholder="Email akun HRMS">
+      </label>
+      <label class="ops-field"><span>Password HRMS</span>
+        <input id="ops-leave-hrms-pass" class="input" type="password" required value="${esc(norm.password || '')}" placeholder="Password HRMS">
+      </label>
+      <label class="hrms-save-creds-toggle">
+        <input type="checkbox" id="ops-leave-hrms-save" checked>
+        <span>Simpan alamat &amp; akun HRMS di Settings untuk sinkronisasi berikutnya</span>
+      </label>
+      <div id="ops-leave-hrms-err" class="form-error">${esc(errorMessage || '')}</div>
+      <div class="employee-modal-actions" style="justify-content:flex-end;margin-top:4px">
+        <button type="button" class="btn btn-secondary" id="ops-leave-hrms-cancel">Batal</button>
+        <button type="submit" class="btn btn-primary" id="ops-leave-hrms-submit">Tarik Cuti HRMS</button>
+      </div>
+    </form>
+  </section>`;
+  document.body.append(modal);
+  const close = () => modal.remove();
+  modal.querySelector('#ops-leave-hrms-close')?.addEventListener('click', close);
+  modal.querySelector('#ops-leave-hrms-cancel')?.addEventListener('click', close);
+  const form = modal.querySelector('#ops-leave-hrms-form');
+  const errBox = modal.querySelector('#ops-leave-hrms-err');
+  const submitBtn = modal.querySelector('#ops-leave-hrms-submit');
+  form?.addEventListener('submit', async ev => {
+    ev.preventDefault();
+    const creds = {
+      webAppUrl: String(modal.querySelector('#ops-leave-hrms-url')?.value || '').trim(),
+      email: String(modal.querySelector('#ops-leave-hrms-email')?.value || '').trim(),
+      password: String(modal.querySelector('#ops-leave-hrms-pass')?.value || ''),
+      saveToSettings: Boolean(modal.querySelector('#ops-leave-hrms-save')?.checked)
+    };
+    if (!creds.webAppUrl || !creds.email || !creds.password) {
+      if (errBox) errBox.textContent = 'Lengkapi URL Web App, email, dan password HRMS.';
+      return;
     }
-    throw new Error(parsed?.error || parsed?.message || 'Gagal menarik data cuti dari HRMS.');
-  }
-  return parsed;
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = 'Menarik Cuti HRMS…';
+    }
+    if (errBox) errBox.textContent = '';
+    try {
+      if (typeof onSubmit === 'function') await onSubmit(creds);
+      close();
+    } catch (err) {
+      if (errBox) errBox.textContent = formatAppError(err, 'Gagal menarik Annual Leave dari HRMS.');
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = 'Tarik Cuti HRMS';
+      }
+    }
+  });
 }
 
 async function persistLeaveBalanceRows(ctx, state, rows = []) {
-  const cleanRows = (Array.isArray(rows) ? rows : []).map(r => ({
-    id: r.id,
-    employee_id: r.employee_id || null,
-    employee_no: r.employee_no,
-    employee_name: r.employee_name,
-    pt_entity: r.pt_entity || 'MITRA',
-    join_date: r.join_date || null,
-    period_label: r.period_label || '',
-    annual_quota: Number(r.annual_quota || 0),
-    cuti_bersama_used: Number(r.cuti_bersama_used || 0),
-    diambil_dates: Array.isArray(r.diambil_dates) ? r.diambil_dates : [],
-    pending_dates: Array.isArray(r.pending_dates) ? r.pending_dates : [],
-    remaining_leave: Number(r.remaining_leave || 0),
-    renewal_date: r.renewal_date || null,
-    unmatched_employee: Boolean(r.unmatched_employee),
-    confirmation_required: Boolean(r.confirmation_required),
-    status: r.status || 'ACTIVE',
-    notes: r.notes || '',
-    updated_at: new Date().toISOString()
-  }));
+  const existingByNik = new Map();
+  for (const b of state.cutiBalances || []) {
+    const nk = compactNik(b?.employee_no || '');
+    if (nk && !existingByNik.has(nk)) existingByNik.set(nk, b);
+  }
+  const dedupedByNik = new Map();
+  const nowIso = new Date().toISOString();
 
+  for (const r of Array.isArray(rows) ? rows : []) {
+    const empNo = String(r?.employee_no || '').trim();
+    const nk = compactNik(empNo);
+    const existing = nk ? existingByNik.get(nk) : null;
+    const eligible = r?.eligible_for_leave ?? (Number(r?.annual_quota || 0) > 0);
+    const rowId = String(existing?.id || r?.id || (nk ? `cuti-${nk.toLowerCase()}` : `cuti-${Date.now()}`));
+    const payload = {
+      id: rowId,
+      employee_id: r?.employee_id || existing?.employee_id || null,
+      employee_no: empNo,
+      employee_name: String(r?.employee_name || existing?.employee_name || empNo).trim(),
+      pt_entity: normalizeCompanyEntity(r?.pt_entity || existing?.pt_entity || 'MITRA'),
+      join_date: r?.join_date || null,
+      period_label: String(r?.period_label || ''),
+      annual_quota: Number(r?.annual_quota || 0),
+      cuti_bersama_used: Number(r?.cuti_bersama_used || 0),
+      diambil_dates: Array.isArray(r?.diambil_dates) ? r.diambil_dates : [],
+      pending_dates: Array.isArray(r?.pending_dates) ? r.pending_dates : [],
+      remaining_leave: Number(r?.remaining_leave || 0),
+      renewal_date: r?.renewal_date || null,
+      unmatched_employee: Boolean(r?.unmatched_employee),
+      confirmation_required: Boolean(r?.confirmation_required),
+      status: normalizeLeaveDbStatus(r?.status || '', eligible),
+      notes: String(r?.notes || ''),
+      updated_at: nowIso
+    };
+    dedupedByNik.set(nk || rowId, payload);
+  }
+
+  const cleanRows = [...dedupedByNik.values()];
   for (const row of cleanRows) {
     const idx = (state.cutiBalances || []).findIndex(b => compactNik(b.employee_no) === compactNik(row.employee_no));
     if (idx >= 0) state.cutiBalances[idx] = { ...state.cutiBalances[idx], ...row };
@@ -2277,9 +2313,10 @@ async function persistLeaveBalanceRows(ctx, state, rows = []) {
 
   for (let i = 0; i < cleanRows.length; i += 100) {
     const chunk = cleanRows.slice(i, i + 100);
-    const { error } = await ctx.supabase.from('employee_leave_balances').upsert(chunk, { onConflict: 'employee_no,period_label' });
+    const { error } = await ctx.supabase.from('employee_leave_balances').upsert(chunk, { onConflict: 'id' });
     if (error) {
-      const fb = await ctx.supabase.from('employee_leave_balances').upsert(chunk);
+      const noIdChunk = chunk.map(({ id: _omit, ...rest }) => rest);
+      const fb = await ctx.supabase.from('employee_leave_balances').upsert(noIdChunk, { onConflict: 'employee_no,period_label' });
       if (fb.error) throw fb.error;
     }
   }
@@ -2342,8 +2379,8 @@ export async function renderStaffLeaveView(host, ctx) {
               <option value="BELUM_1_TAHUN" ${statusFilter === 'BELUM_1_TAHUN' ? 'selected' : ''}>Belum 1 Tahun Kerja</option>
             </select>
           </label>
-          <label class="ops-field"><span>Cari NIK / Nama / Dept</span>
-            <input id="ops-leave-search" type="search" class="input" value="${esc(query)}" placeholder="Ketik NIK atau nama karyawan...">
+          <label class="ops-field"><span>Cari NIK / Nama / Plant</span>
+            <input id="ops-leave-search" type="search" class="input" value="${esc(query)}" placeholder="Ketik NIK, nama, atau plant...">
           </label>
         </div>
       </div>
@@ -2381,7 +2418,7 @@ export async function renderStaffLeaveView(host, ctx) {
               <tr>
                 <th>NIK</th>
                 <th>Nama Karyawan</th>
-                <th>PT</th>
+                <th>Plant</th>
                 <th>Tgl Masuk</th>
                 <th>Masa Kerja / Periode</th>
                 <th class="num">Hak</th>
@@ -2443,11 +2480,16 @@ export async function renderStaffLeaveView(host, ctx) {
     if (st === 'ELIGIBLE') list = list.filter(r => r.eligible_for_leave);
     else if (st === 'BELUM_1_TAHUN') list = list.filter(r => !r.eligible_for_leave);
     if (qLower) {
-      list = list.filter(r =>
-        String(r.employee_no || '').toLowerCase().includes(qLower) ||
-        String(r.employee_name || '').toLowerCase().includes(qLower) ||
-        String(r.department || '').toLowerCase().includes(qLower)
-      );
+      list = list.filter(r => {
+        const companyTag = normalizeCompanyEntity(r.pt_entity || 'MITRA') === 'REHOLZ' ? 'radin reholz' : 'mitra';
+        return (
+          String(r.employee_no || '').toLowerCase().includes(qLower) ||
+          String(r.employee_name || '').toLowerCase().includes(qLower) ||
+          String(r.department || '').toLowerCase().includes(qLower) ||
+          String(r.plant || r.home_base || '').toLowerCase().includes(qLower) ||
+          companyTag.includes(qLower)
+        );
+      });
     }
 
     const page = Number(host.dataset.leavePage || 1) || 1;
@@ -2470,11 +2512,16 @@ export async function renderStaffLeaveView(host, ctx) {
         const statusCell = r.eligible_for_leave
           ? `<small>${esc(tenureStr)}</small><br><small class="stf-code-muted">${esc(r.period_label)}</small>`
           : `<span class="pill gold">${esc(tenureStr)}</span><br><small class="stf-code-muted">${esc(r.period_label)}</small>`;
+        const plantLabel = String(r.plant || r.home_base || r.pt_entity || '-').trim();
+        const companyTag = normalizeCompanyEntity(r.pt_entity || 'MITRA') === 'REHOLZ' ? 'RADIN' : 'MITRA';
+        const plantCellHtml = plantLabel && plantLabel !== companyTag
+          ? `<b>${esc(plantLabel)}</b><br><small class="stf-code-muted">${esc(companyTag)}</small>`
+          : `<b>${esc(plantLabel)}</b>`;
         return `
           <tr>
             <td class="nowrap"><code>${esc(r.employee_no || '-')}</code></td>
             <td><b>${esc(r.employee_name)}</b></td>
-            <td class="nowrap">${esc(r.pt_entity)}</td>
+            <td class="nowrap">${plantCellHtml}</td>
             <td class="nowrap" data-sort-value="${esc(r.join_date || '')}">${esc(r.join_date ? formatDmyDash(r.join_date) : '-')}</td>
             <td>${statusCell}</td>
             <td class="num">${r.annual_quota}</td>
@@ -2655,7 +2702,8 @@ export async function renderStaffLeaveView(host, ctx) {
         diambil_dates: diambil,
         remaining_leave: elig.eligible ? Math.max(0, quota - bersama - diambil.length) : 0,
         renewal_date: elig.renewalDate || r.renewal_date || null,
-        status: elig.eligible ? 'ACTIVE' : 'BELUM_1_TAHUN'
+        eligible_for_leave: elig.eligible,
+        status: normalizeLeaveDbStatus('', elig.eligible)
       };
     });
     try {
@@ -2667,6 +2715,27 @@ export async function renderStaffLeaveView(host, ctx) {
     }
   });
 
+  warmHrmsCloudRelay(SUPABASE_URL, { isSupabaseConfigured });
+
+  const executeHrmsLeavePull = async cfgToUse => {
+    const res = await callHrmsLeavePullEndpoint(ctx, cfgToUse);
+    const rawLeaves = Array.isArray(res?.leaves) ? res.leaves : (Array.isArray(res?.data) ? res.data : []);
+    if (!rawLeaves.length) {
+      showInlineBanner(host, 'Data cuti dari HRMS kosong.', 'warn');
+      return;
+    }
+    const parsed = parseHrmsLeavePullRows(rawLeaves, getAllKnownEmployees(ctx), state.settings, refDate);
+    if (parsed.rows.length) {
+      await persistLeaveBalanceRows(ctx, state, parsed.rows);
+    }
+    paintLeaveTable();
+    showInlineBanner(
+      host,
+      `Tarik Cuti HRMS selesai: ${parsed.rows.length} karyawan disinkronkan via Cloud Relay berdasarkan NIK (${parsed.underOneYearCount} belum genap 1 tahun → hak 0).`,
+      'ok'
+    );
+  };
+
   host.querySelector('#ops-leave-pull-hrms')?.addEventListener('click', async e => {
     const btn = e.currentTarget;
     if (!btn || btn.disabled) return;
@@ -2674,27 +2743,52 @@ export async function renderStaffLeaveView(host, ctx) {
     const origText = btn.textContent;
     btn.textContent = 'Menarik Cuti HRMS…';
     try {
-      const cfg = (typeof ctx.getHrmsConfig === 'function' ? await ctx.getHrmsConfig() : null)
+      const rawCfg = (typeof ctx.getHrmsConfig === 'function' ? await ctx.getHrmsConfig() : null)
         || state.hrmsConfig
         || readStoredDemoHrmsConfig();
-      const res = await callHrmsLeavePullEndpoint(ctx, cfg);
-      const rawLeaves = Array.isArray(res?.leaves) ? res.leaves : (Array.isArray(res?.data) ? res.data : []);
-      if (!rawLeaves.length) {
-        showInlineBanner(host, 'Data cuti dari HRMS kosong.', 'warn');
+      const cfg = normalizeHrmsConnectorConfig(rawCfg || {});
+      if (!hasCompleteHrmsConnectorConfig(cfg)) {
+        openHrmsLeaveCredsModal({
+          initialConfig: cfg,
+          onSubmit: async creds => {
+            const nextCfg = normalizeHrmsConnectorConfig({
+              ...creds,
+              updatedAt: new Date().toISOString()
+            });
+            if (creds.saveToSettings && typeof ctx.onSaveHrmsConfig === 'function') {
+              await ctx.onSaveHrmsConfig(nextCfg).catch(() => {});
+              state.hrmsConfig = nextCfg;
+            }
+            await executeHrmsLeavePull(nextCfg);
+          }
+        });
         return;
       }
-      const parsed = parseHrmsLeavePullRows(rawLeaves, getAllKnownEmployees(ctx), state.settings, refDate);
-      if (parsed.rows.length) {
-        await persistLeaveBalanceRows(ctx, state, parsed.rows);
-      }
-      paintLeaveTable();
-      showInlineBanner(
-        host,
-        `Tarik Cuti HRMS selesai: ${parsed.rows.length} karyawan disinkronkan berdasarkan NIK (${parsed.underOneYearCount} belum genap 1 tahun -> hak 0).`,
-        'ok'
-      );
+      await executeHrmsLeavePull(cfg);
     } catch (err) {
-      showInlineBanner(host, formatAppError(err, 'Gagal menarik Annual Leave dari HRMS.'), 'error');
+      const msg = formatAppError(err, 'Gagal menarik Annual Leave dari HRMS.');
+      if (/email|password|login|kredensial|konfigurasi hrms/i.test(msg)) {
+        const rawCfg = (typeof ctx.getHrmsConfig === 'function' ? await ctx.getHrmsConfig().catch(() => null) : null)
+          || state.hrmsConfig
+          || readStoredDemoHrmsConfig();
+        openHrmsLeaveCredsModal({
+          initialConfig: rawCfg || {},
+          errorMessage: msg,
+          onSubmit: async creds => {
+            const nextCfg = normalizeHrmsConnectorConfig({
+              ...creds,
+              updatedAt: new Date().toISOString()
+            });
+            if (creds.saveToSettings && typeof ctx.onSaveHrmsConfig === 'function') {
+              await ctx.onSaveHrmsConfig(nextCfg).catch(() => {});
+              state.hrmsConfig = nextCfg;
+            }
+            await executeHrmsLeavePull(nextCfg);
+          }
+        });
+      } else {
+        showInlineBanner(host, msg, 'error');
+      }
     } finally {
       btn.disabled = false;
       btn.textContent = origText;
@@ -2760,7 +2854,7 @@ async function syncPcLeaveAdjustmentsBatch(ctx, state, changes = []) {
       renewal_date: rec.renewal_date || null,
       unmatched_employee: Boolean(rec.unmatched_employee),
       confirmation_required: Boolean(rec.confirmation_required),
-      status: rec.status || 'ACTIVE',
+      status: normalizeLeaveDbStatus(rec.status || '', rec.eligible_for_leave ?? (Number(rec.annual_quota || 0) > 0)),
       notes: rec.notes || '',
       updated_at: new Date().toISOString()
     };
@@ -2775,10 +2869,15 @@ async function syncPcLeaveAdjustmentsBatch(ctx, state, changes = []) {
     return;
   }
   try {
-    await ctx.supabase.from('employee_leave_balances').upsert(upserts, { onConflict: 'employee_no,period_label' });
+    const { error } = await ctx.supabase.from('employee_leave_balances').upsert(upserts, { onConflict: 'id' });
+    if (error) {
+      const noIdUpserts = upserts.map(({ id: _omit, ...rest }) => rest);
+      await ctx.supabase.from('employee_leave_balances').upsert(noIdUpserts, { onConflict: 'employee_no,period_label' });
+    }
   } catch {
     try {
-      await ctx.supabase.from('employee_leave_balances').upsert(upserts);
+      const noIdUpserts = upserts.map(({ id: _omit, ...rest }) => rest);
+      await ctx.supabase.from('employee_leave_balances').upsert(noIdUpserts, { onConflict: 'employee_no,period_label' });
     } catch {}
   }
 }

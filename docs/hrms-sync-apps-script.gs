@@ -485,6 +485,8 @@ function getEmployeeLeaves(token) {
     out.push({
       NIK: nikRaw,
       NAMA: String(emp.NAMA || emp.full_name || leaveRow.NAMA || ''),
+      PT: String(leaveRow.PT || emp.PERUSAHAAN || emp.company_entity || 'MITRA'),
+      PLANT: String(emp['HOME BASE'] || leaveRow.PLANT || ''),
       PERUSAHAAN: String(emp.PERUSAHAAN || emp.company_entity || 'MITRA'),
       'TGL MASUK': ent.joinDate,
       annual_quota: ent.annualQuota,

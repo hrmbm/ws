@@ -3505,6 +3505,36 @@ export function computeOneYearLeaveEligibility(joinDateInput, asOfDateIso = '', 
   };
 }
 
+export function normalizeLeaveDbStatus(status = '', eligible = true) {
+  const s = String(status || '').trim().toLowerCase();
+  if (s === 'active' || s === 'pending_review' || s === 'exception') return s;
+  return eligible ? 'active' : 'pending_review';
+}
+
+export function resolveLeavePlantDisplay(emp = null, raw = {}, ptEntity = 'MITRA') {
+  const normPt = normalizeCompanyEntity(
+    ptEntity ||
+    emp?.company_entity ||
+    raw?.PT ||
+    raw?.pt ||
+    raw?.pt_entity ||
+    raw?.PERUSAHAAN ||
+    'MITRA'
+  );
+  const rawPlant =
+    raw?.PLANT ??
+    raw?.plant ??
+    raw?.['HOME BASE'] ??
+    raw?.home_base ??
+    emp?.home_base ??
+    '';
+  const cleanPlant = String(rawPlant || '').trim();
+  if (cleanPlant) {
+    return normalizeHomeBase(cleanPlant) || cleanPlant.toUpperCase();
+  }
+  return normPt === 'REHOLZ' ? 'RADIN' : 'MITRA';
+}
+
 export function reconcileAnnualLeaveRecords({
   employees = [],
   existingBalances = [],
@@ -3587,13 +3617,17 @@ export function reconcileAnnualLeaveRecords({
     const remainingLeave = elig.eligible
       ? Math.max(0, annualQuota - cutiBersama - mergedEntries.length)
       : 0;
+    const ptEntity = normalizeCompanyEntity(emp.company_entity || existing?.pt_entity || 'MITRA');
+    const plant = resolveLeavePlantDisplay(emp, existing || {}, ptEntity);
 
     records.push({
       id: existing?.id || `cuti-${nk.toLowerCase()}`,
       employee_id: emp.id || existing?.employee_id || null,
       employee_no: emp.employee_no || existing?.employee_no || '',
       employee_name: emp.full_name || existing?.employee_name || '',
-      pt_entity: normalizeCompanyEntity(emp.company_entity || existing?.pt_entity || 'MITRA'),
+      pt_entity: ptEntity,
+      plant,
+      home_base: plant,
       department: emp.department || '',
       join_date: elig.joinDate || null,
       service_years: elig.serviceYears,
@@ -3613,7 +3647,7 @@ export function reconcileAnnualLeaveRecords({
       renewal_date: elig.renewalDate || null,
       unmatched_employee: false,
       confirmation_required: Boolean(existing?.confirmation_required),
-      status: elig.eligible ? 'ACTIVE' : 'BELUM_1_TAHUN',
+      status: normalizeLeaveDbStatus(existing?.status || '', elig.eligible),
       notes: existing?.notes || ''
     });
   }
@@ -3628,9 +3662,13 @@ export function reconcileAnnualLeaveRecords({
     const annualQuota = elig.eligible ? Number(ex.annual_quota ?? elig.annualQuota) : 0;
     const cutiBersama = elig.eligible ? Number(ex.cuti_bersama_used ?? elig.cutiBersamaUsed) : 0;
     const rem = elig.eligible ? Math.max(0, annualQuota - cutiBersama - taken.length) : 0;
+    const ptEntity = normalizeCompanyEntity(ex.pt_entity || 'MITRA');
+    const plant = resolveLeavePlantDisplay(null, ex, ptEntity);
     records.push({
       ...ex,
-      pt_entity: normalizeCompanyEntity(ex.pt_entity || 'MITRA'),
+      pt_entity: ptEntity,
+      plant,
+      home_base: plant,
       eligible_for_leave: elig.eligible,
       service_years: elig.serviceYears,
       service_months: elig.serviceMonths,
@@ -3643,7 +3681,8 @@ export function reconcileAnnualLeaveRecords({
       pc_count: taken.filter(e => e.source === 'PC').length,
       remaining_leave: rem,
       renewal_date: elig.renewalDate || ex.renewal_date || null,
-      unmatched_employee: true
+      unmatched_employee: true,
+      status: normalizeLeaveDbStatus(ex.status || '', false)
     });
   }
 
@@ -3674,12 +3713,13 @@ export function parseHrmsLeavePullRows(rawRows = [], employees = [], settings = 
 
   const rows = [];
   const unmatched = [];
+  const seenNiks = new Set();
   let underOneYearCount = 0;
 
   for (const raw of Array.isArray(rawRows) ? rawRows : []) {
     if (!raw || typeof raw !== 'object') continue;
     const rawNik = String(raw.NIK ?? raw.nik ?? raw.employee_no ?? raw.employeeNik ?? '').trim();
-    const rawName = String(raw.NAMA ?? raw.nama ?? raw.full_name ?? raw.employee_name ?? raw.name ?? '').trim();
+    const rawName = String(raw.NAMA ?? raw.nama ?? raw['NAMA KARYAWAN'] ?? raw['NAMA PEGAWAI'] ?? raw.full_name ?? raw.employee_name ?? raw.name ?? '').trim();
     const nk = compactNik(rawNik);
     let emp = nk ? (empByNik.get(nk) || null) : null;
     if (!emp && !nk && rawName) {
@@ -3688,18 +3728,56 @@ export function parseHrmsLeavePullRows(rawRows = [], employees = [], settings = 
     }
 
     if (!emp && !nk) {
-      unmatched.push({ employee_no: rawNik, employee_name: rawName });
+      if (rawName) unmatched.push({ employee_no: rawNik, employee_name: rawName });
       continue;
     }
 
-    const joinRaw = emp?.join_date || raw.join_date || raw.tgl_masuk || raw['TGL MASUK'] || raw.tglMasuk || '';
+    const resolvedNik = emp?.employee_no || rawNik;
+    const resolvedNk = compactNik(resolvedNik);
+    if (!resolvedNk || seenNiks.has(resolvedNk)) continue;
+    seenNiks.add(resolvedNk);
+
+    const joinRaw =
+      emp?.join_date ||
+      raw.join_date ||
+      raw.tgl_masuk ||
+      raw['TANGGAL MASUK'] ||
+      raw['TGL MASUK'] ||
+      raw.tglMasuk ||
+      '';
     const elig = computeOneYearLeaveEligibility(joinRaw, refIso, cfg);
     if (!elig.eligible) underOneYearCount += 1;
 
     const rawDatesList = [];
     if (Array.isArray(raw.diambil_dates)) rawDatesList.push(...raw.diambil_dates);
     if (Array.isArray(raw.dates)) rawDatesList.push(...raw.dates);
-    for (const k of ['Tgl 1', 'Tgl 2', 'Tgl 3', 'Tgl 4', 'Tgl 5', 'Tgl 6', 'tgl1', 'tgl2', 'tgl3', 'tgl4', 'tgl5', 'tgl6', 'tanggal_cuti', 'tanggal']) {
+
+    // Prefer HRMS authoritative __CUTI_DATE_ISO map per CT1..CT12 slot first, then fallback to display fields
+    const isoMap = raw.__CUTI_DATE_ISO && typeof raw.__CUTI_DATE_ISO === 'object' ? raw.__CUTI_DATE_ISO : null;
+    for (let slot = 1; slot <= 12; slot++) {
+      const isoSlotVal = isoMap
+        ? (isoMap[`CT${slot}`] || isoMap[`CT ${slot}`] || isoMap[`PENGAMBILAN ${slot}`] || isoMap[`PENGAMBILAN${slot}`] || '')
+        : '';
+      if (isoSlotVal) {
+        rawDatesList.push(isoSlotVal);
+        continue;
+      }
+      const slotRaw =
+        raw[`CT${slot}`] ??
+        raw[`CT ${slot}`] ??
+        raw[`PENGAMBILAN ${slot}`] ??
+        raw[`PENGAMBILAN${slot}`] ??
+        raw[`Tgl ${slot}`] ??
+        raw[`tgl${slot}`] ??
+        '';
+      if (slotRaw) {
+        String(slotRaw).split(/[,;\n]+/).forEach(part => {
+          const t = part.trim();
+          if (t) rawDatesList.push(t);
+        });
+      }
+    }
+    for (const k of ['tanggal_cuti', 'tanggal']) {
       if (raw[k]) {
         String(raw[k]).split(/[,;\n]+/).forEach(part => {
           const t = part.trim();
@@ -3709,39 +3787,49 @@ export function parseHrmsLeavePullRows(rawRows = [], employees = [], settings = 
     }
 
     const cleanCtDates = normalizeLeaveDateEntries(rawDatesList, 'CT').map(d => d.date);
-    const annualQuota = elig.eligible ? elig.annualQuota : 0;
+    const rawQuotaNum = Number(raw.annual_quota ?? raw['JUMLAH CUTI'] ?? raw['Jumlah Cuti'] ?? raw['HAK CUTI'] ?? raw['Hak Cuti']);
+    const annualQuota = elig.eligible
+      ? (Number.isFinite(rawQuotaNum) && rawQuotaNum > 0 ? rawQuotaNum : elig.annualQuota)
+      : 0;
+    const rawBersama = Number(raw.cuti_bersama_used ?? raw['CUTI BERSAMA'] ?? raw['Cuti Bersama'] ?? raw.cuti_bersama ?? raw.bersama);
     const cutiBersama = elig.eligible
-      ? (Number.isFinite(Number(raw.cuti_bersama_used ?? raw.cuti_bersama ?? raw.bersama))
-          ? Math.max(0, Math.min(annualQuota, Number(raw.cuti_bersama_used ?? raw.cuti_bersama ?? raw.bersama)))
+      ? (Number.isFinite(rawBersama) && rawBersama >= 0
+          ? Math.max(0, Math.min(annualQuota, rawBersama))
           : elig.cutiBersamaUsed)
       : 0;
     const remaining = elig.eligible
       ? Math.max(0, annualQuota - cutiBersama - cleanCtDates.length)
       : 0;
 
-    const resolvedNik = emp?.employee_no || rawNik;
-    const resolvedNk = compactNik(resolvedNik);
+    const rawPtVal = raw.pt_entity ?? raw.PT ?? raw.pt ?? raw.PERUSAHAAN ?? raw.DEPARTEMENT ?? raw.DEPARTMENT ?? '';
+    const ptEntity = normalizeCompanyEntity(emp?.company_entity || rawPtVal || 'MITRA');
+    const plant = resolveLeavePlantDisplay(emp, raw, ptEntity);
 
     rows.push({
       id: `cuti-${resolvedNk.toLowerCase()}`,
       employee_id: emp?.id || null,
       employee_no: resolvedNik,
       employee_name: emp?.full_name || rawName || resolvedNik,
-      pt_entity: normalizeCompanyEntity(emp?.company_entity || raw.pt_entity || raw.PERUSAHAAN || 'MITRA'),
+      pt_entity: ptEntity,
+      plant,
+      home_base: plant,
       join_date: elig.joinDate || null,
-      period_label: elig.periodLabel,
+      eligible_for_leave: elig.eligible,
+      period_label: elig.periodLabel || String(raw['PERIODE CUTI'] || raw['Periode Cuti'] || raw.period_label || '').trim(),
       annual_quota: annualQuota,
       cuti_bersama_used: cutiBersama,
       diambil_dates: cleanCtDates,
       pending_dates: [],
       remaining_leave: remaining,
-      renewal_date: elig.renewalDate || null,
+      renewal_date: elig.renewalDate || parseExcelOrTextDate(raw['TERBIT CUTI BARU'] || raw['Terbit Cuti Baru'] || raw.renewal_date) || null,
       unmatched_employee: !emp,
+      status: normalizeLeaveDbStatus('', elig.eligible && Boolean(emp)),
       notes: 'Tarik dari HRMS (NIK)'
     });
   }
 
   return { rows, unmatched, underOneYearCount };
 }
+
 
 

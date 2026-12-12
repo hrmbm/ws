@@ -528,13 +528,17 @@ export async function pullLeavesViaGasRpc(webAppUrl, email, password, { rpcFn = 
   }
   const token = loginData.token;
   try {
-    const leaveRes = await rpcFn(webAppUrl, 'getEmployeeLeaves', [token]);
+    let leaveRes = await rpcFn(webAppUrl, 'getCutiKaryawan', [token, {}]);
+    if (!leaveRes.ok) {
+      const legacyRes = await rpcFn(webAppUrl, 'getEmployeeLeaves', [token]).catch(() => null);
+      if (legacyRes?.ok) leaveRes = legacyRes;
+    }
     if (!leaveRes.ok) {
       return {
         ok: false,
         status: leaveRes.status || 502,
         code: leaveRes.code || 'HRMS_LEAVE_PULL_FAILED',
-        error: leaveRes.error || 'Fungsi getEmployeeLeaves belum terpasang di HRMS.'
+        error: leaveRes.error || 'Fungsi getCutiKaryawan / getEmployeeLeaves belum merespon di HRMS.'
       };
     }
     const payload = leaveRes.result;
@@ -544,7 +548,9 @@ export async function pullLeavesViaGasRpc(webAppUrl, email, password, { rpcFn = 
         ? payload.data
         : (Array.isArray(payload?.leaves)
           ? payload.leaves
-          : (Array.isArray(payload?.rows) ? payload.rows : null)));
+          : (Array.isArray(payload?.cuti)
+            ? payload.cuti
+            : (Array.isArray(payload?.rows) ? payload.rows : null))));
     if (!rows) {
       return {
         ok: false,
@@ -560,6 +566,8 @@ export async function pullLeavesViaGasRpc(webAppUrl, email, password, { rpcFn = 
         ok: true,
         mode: 'gas_rpc_leave',
         leaves: rows,
+        headers: !Array.isArray(payload) && Array.isArray(payload?.headers) ? payload.headers : null,
+        user: loginData.user || null,
         pulledAt: new Date().toISOString()
       }
     };

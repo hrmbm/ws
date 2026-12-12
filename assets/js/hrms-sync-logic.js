@@ -595,3 +595,189 @@ export function buildHrmsFullReplacePlan(hrmsRawRows = [], workspaceEmployees = 
   };
 }
 
+export async function getHrmsWorkspaceAccessToken(supabaseClient, forceRefresh = false) {
+  if (!supabaseClient?.auth) return '';
+  if (!forceRefresh && typeof supabaseClient.auth.getSession === 'function') {
+    const { data } = await supabaseClient.auth.getSession().catch(() => ({ data: null }));
+    const token = data?.session?.access_token || '';
+    if (token) return token;
+  }
+  if (typeof supabaseClient.auth.refreshSession === 'function') {
+    const refreshed = await supabaseClient.auth.refreshSession().catch(() => null);
+    return refreshed?.data?.session?.access_token || '';
+  }
+  return '';
+}
+
+export async function invokeEdgeHrmsProxy({
+  supabaseClient = null,
+  supabaseUrl = '',
+  supabaseAnonKey = '',
+  action = 'pull',
+  webAppUrl = '',
+  payload = {},
+  retryAuth = true,
+  fetchFn = fetch
+} = {}) {
+  const cleanUrl = String(supabaseUrl || '').replace(/\/$/, '');
+  if (!cleanUrl || !supabaseAnonKey) {
+    throw new Error('Konfigurasi Cloud Relay Supabase belum lengkap.');
+  }
+  const edgeUrl = `${cleanUrl}/functions/v1/hrms-proxy`;
+  const token = await getHrmsWorkspaceAccessToken(supabaseClient, false);
+  if (!token) {
+    throw new Error('Sesi Workspace belum aktif atau telah berakhir. Silakan sign in ulang untuk menarik data HRMS.');
+  }
+  const resp = await fetchFn(edgeUrl, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      apikey: supabaseAnonKey,
+      Authorization: `Bearer ${token}`
+    },
+    body: JSON.stringify({ action, webAppUrl, ...(payload || {}) })
+  });
+  const rawText = await resp.text();
+  let json = null;
+  try {
+    json = rawText ? JSON.parse(rawText) : null;
+  } catch {
+    json = null;
+  }
+  if (resp.status === 401 && json?.code === 'UNAUTHORIZED' && retryAuth) {
+    const freshToken = await getHrmsWorkspaceAccessToken(supabaseClient, true);
+    if (freshToken && freshToken !== token) {
+      return invokeEdgeHrmsProxy({
+        supabaseClient,
+        supabaseUrl,
+        supabaseAnonKey,
+        action,
+        webAppUrl,
+        payload,
+        retryAuth: false,
+        fetchFn
+      });
+    }
+  }
+  if (!resp.ok || !json?.ok) {
+    const cleanText = rawText && !/^</.test(rawText.trim()) ? rawText.trim().slice(0, 180) : '';
+    throw new Error(
+      json?.error ||
+      json?.message ||
+      cleanText ||
+      `Cloud relay HRMS merespon HTTP ${resp.status}.`
+    );
+  }
+  return json;
+}
+
+export function warmHrmsCloudRelay(supabaseUrl = '', { isSupabaseConfigured = false, fetchFn = fetch } = {}) {
+  if (!isSupabaseConfigured || !supabaseUrl) return;
+  if (typeof window === 'undefined' || !/\.github\.io$/i.test(String(window.location?.hostname || ''))) return;
+  fetchFn(`${String(supabaseUrl).replace(/\/$/, '')}/functions/v1/hrms-proxy`, {
+    method: 'OPTIONS',
+    keepalive: true
+  }).catch(() => {});
+}
+
+export async function callHrmsCloudRelayEndpoint({
+  proxyPath = 'api/hrms/pull',
+  action = '',
+  webAppUrl = '',
+  payload = {},
+  supabaseClient = null,
+  supabaseUrl = '',
+  supabaseAnonKey = '',
+  isSupabaseConfigured = false,
+  baseHref = '',
+  fetchFn = fetch
+} = {}) {
+  const isStaticPagesHost = typeof window !== 'undefined' && /\.github\.io$/i.test(String(window.location?.hostname || ''));
+  const hasEdgeRelay = Boolean(isSupabaseConfigured && supabaseUrl && supabaseAnonKey);
+  const resolvedAction = action || (
+    String(proxyPath || '').includes('post')
+      ? 'post'
+      : (String(proxyPath || '').includes('pull-leave') ? 'pull_leave' : 'pull')
+  );
+
+  if (!isStaticPagesHost && proxyPath) {
+    let proxyUrl = '';
+    try {
+      const originBase = baseHref || (typeof window !== 'undefined' ? window.location.origin : '');
+      proxyUrl = originBase ? new URL(proxyPath, originBase).href : `/${String(proxyPath).replace(/^\/+/, '')}`;
+    } catch {
+      proxyUrl = `/${String(proxyPath).replace(/^\/+/, '')}`;
+    }
+    let fallbackToRelay = false;
+    try {
+      const resp = await fetchFn(proxyUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ webAppUrl, ...(payload || {}) })
+      });
+      if (resp.status === 404 || resp.status === 405) {
+        fallbackToRelay = true;
+      } else {
+        const rawText = await resp.text();
+        let json = null;
+        try {
+          json = rawText ? JSON.parse(rawText) : null;
+        } catch {
+          json = null;
+        }
+        if (!resp.ok || !json?.ok) {
+          const cleanText = rawText && !/^</.test(rawText.trim()) ? rawText.trim().slice(0, 180) : '';
+          throw new Error(
+            json?.error ||
+            json?.message ||
+            cleanText ||
+            `Server proxy HRMS merespon HTTP ${resp.status}.`
+          );
+        }
+        return json;
+      }
+    } catch (err) {
+      if (hasEdgeRelay && /404|405|Failed to fetch|NetworkError|fetch/i.test(String(err?.message || ''))) {
+        fallbackToRelay = true;
+      } else if (!fallbackToRelay) {
+        throw err;
+      }
+    }
+  }
+
+  if (hasEdgeRelay) {
+    return invokeEdgeHrmsProxy({
+      supabaseClient,
+      supabaseUrl,
+      supabaseAnonKey,
+      action: resolvedAction,
+      webAppUrl,
+      payload,
+      retryAuth: true,
+      fetchFn
+    });
+  }
+
+  const directRes = await fetchFn(webAppUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify(payload || {}),
+    redirect: 'follow'
+  });
+  const text = await directRes.text();
+  let parsed = null;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error(`Server proxy /${String(proxyPath || '').replace(/^\/+/, '')} tidak tersedia di hosting statis ini. Jalankan melalui server Workspace atau aktifkan Supabase Edge Function hrms-proxy.`);
+  }
+  if (!parsed || parsed.ok !== true) {
+    if (parsed && parsed.received === true && !Object.prototype.hasOwnProperty.call(parsed, 'ok')) {
+      throw new Error(`Server proxy /${String(proxyPath || '').replace(/^\/+/, '')} tidak aktif di alamat web ini dan HRMS belum memakai handler doPost sync.`);
+    }
+    throw new Error(parsed?.error || parsed?.message || 'Permintaan ke HRMS gagal diproses.');
+  }
+  return parsed;
+}
+
+

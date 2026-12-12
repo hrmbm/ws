@@ -40,7 +40,9 @@ import {
   HRMS_DEFAULT_WEB_APP_URL,
   normalizeHrmsConnectorConfig,
   hasCompleteHrmsConnectorConfig,
-  buildHrmsFullReplacePlan
+  buildHrmsFullReplacePlan,
+  callHrmsCloudRelayEndpoint,
+  warmHrmsCloudRelay
 } from './hrms-sync-logic.js?v=20261124-hrga-workspace-22';
 import { SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY } from './config.js?v=20261124-hrga-workspace-22';
 import { supabase, isConfigured as isSupabaseConfigured } from './supabase.js?v=20261124-hrga-workspace-22';
@@ -2422,125 +2424,17 @@ export function openHrmsSyncModal({
     renderResults();
   };
 
-  const getWorkspaceAccessToken = async (forceRefresh = false) => {
-    if (!supabase?.auth) return '';
-    if (!forceRefresh && typeof supabase.auth.getSession === 'function') {
-      const { data } = await supabase.auth.getSession().catch(() => ({ data: null }));
-      const token = data?.session?.access_token || '';
-      if (token) return token;
-    }
-    if (typeof supabase.auth.refreshSession === 'function') {
-      const refreshed = await supabase.auth.refreshSession().catch(() => null);
-      return refreshed?.data?.session?.access_token || '';
-    }
-    return '';
-  };
-
-  const invokeEdgeHrmsProxy = async (proxyPath, webAppUrl, payload, retryAuth = true) => {
-    const edgeUrl = `${String(SUPABASE_URL || '').replace(/\/$/, '')}/functions/v1/hrms-proxy`;
-    const token = await getWorkspaceAccessToken(false);
-    if (!token) {
-      throw new Error('Sesi Workspace belum aktif atau telah berakhir. Silakan sign in ulang untuk menarik data HRMS.');
-    }
-    const action = String(proxyPath || '').includes('/post') ? 'post' : 'pull';
-    const resp = await fetch(edgeUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        apikey: SUPABASE_PUBLISHABLE_KEY,
-        Authorization: `Bearer ${token}`
-      },
-      body: JSON.stringify({ action, webAppUrl, ...payload })
-    });
-    const rawText = await resp.text();
-    let json = null;
-    try {
-      json = rawText ? JSON.parse(rawText) : null;
-    } catch {
-      json = null;
-    }
-    if (resp.status === 401 && json?.code === 'UNAUTHORIZED' && retryAuth) {
-      const freshToken = await getWorkspaceAccessToken(true);
-      if (freshToken && freshToken !== token) {
-        return invokeEdgeHrmsProxy(proxyPath, webAppUrl, payload, false);
-      }
-    }
-    if (!resp.ok || !json?.ok) {
-      const cleanText = rawText && !/^</.test(rawText.trim()) ? rawText.trim().slice(0, 180) : '';
-      throw new Error(
-        json?.error ||
-        json?.message ||
-        cleanText ||
-        `Cloud relay HRMS merespon HTTP ${resp.status}.`
-      );
-    }
-    return json;
-  };
-
-  const callHrmsSyncEndpoint = async (proxyPath, webAppUrl, payload) => {
-    const isStaticPagesHost = typeof window !== 'undefined' && /\.github\.io$/i.test(String(window.location?.hostname || ''));
-    const hasEdgeRelay = Boolean(isSupabaseConfigured && SUPABASE_URL && SUPABASE_PUBLISHABLE_KEY);
-
-    if (!isStaticPagesHost) {
-      const proxyUrl = new URL(proxyPath, new URL('../../', import.meta.url)).href;
-      let fallbackToRelay = false;
-      try {
-        const resp = await fetch(proxyUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ webAppUrl, ...payload })
-        });
-        if (resp.status === 404 || resp.status === 405) {
-          fallbackToRelay = true;
-        } else {
-          const rawText = await resp.text();
-          let json = null;
-          try {
-            json = rawText ? JSON.parse(rawText) : null;
-          } catch {
-            json = null;
-          }
-          if (!resp.ok || !json?.ok) {
-            const cleanText = rawText && !/^</.test(rawText.trim()) ? rawText.trim().slice(0, 180) : '';
-            throw new Error(
-              json?.error ||
-              json?.message ||
-              cleanText ||
-              `Server proxy HRMS merespon HTTP ${resp.status}.`
-            );
-          }
-          return json;
-        }
-      } catch (err) {
-        if (!fallbackToRelay) throw err;
-      }
-    }
-
-    if (hasEdgeRelay) {
-      return invokeEdgeHrmsProxy(proxyPath, webAppUrl, payload);
-    }
-
-    const directRes = await fetch(webAppUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify(payload),
-      redirect: 'follow'
-    });
-    const text = await directRes.text();
-    let parsed = null;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      throw new Error('Server proxy /api/hrms/pull tidak tersedia di hosting statis ini. Jalankan melalui server Workspace atau aktifkan Supabase Edge Function hrms-proxy.');
-    }
-    if (!parsed || parsed.ok !== true) {
-      if (parsed && parsed.received === true && !Object.prototype.hasOwnProperty.call(parsed, 'ok')) {
-        throw new Error('Server proxy /api/hrms/pull tidak aktif di alamat web ini dan HRMS belum memakai handler doPost sync.');
-      }
-      throw new Error(parsed?.error || parsed?.message || 'Permintaan ke HRMS gagal diproses.');
-    }
-    return parsed;
-  };
+  const callHrmsSyncEndpoint = (proxyPath, webAppUrl, payload) => callHrmsCloudRelayEndpoint({
+    proxyPath,
+    action: String(proxyPath || '').includes('/post') ? 'post' : 'pull',
+    webAppUrl,
+    payload,
+    supabaseClient: supabase,
+    supabaseUrl: SUPABASE_URL,
+    supabaseAnonKey: SUPABASE_PUBLISHABLE_KEY,
+    isSupabaseConfigured,
+    baseHref: new URL('../../', import.meta.url).href
+  });
 
   let progressTimer = null;
   let progressValue = 0;
@@ -2689,12 +2583,7 @@ export function openHrmsSyncModal({
   };
 
   modal.classList.remove('hidden');
-  if (isSupabaseConfigured && SUPABASE_URL && /\.github\.io$/i.test(String(window.location?.hostname || ''))) {
-    fetch(`${String(SUPABASE_URL).replace(/\/$/, '')}/functions/v1/hrms-proxy`, {
-      method: 'OPTIONS',
-      keepalive: true
-    }).catch(() => {});
-  }
+  warmHrmsCloudRelay(SUPABASE_URL, { isSupabaseConfigured });
   if (hasSavedCreds) {
     void executeHrmsPull(normSaved.webAppUrl, normSaved.email, normSaved.password, { saveIfChecked: false });
   } else {

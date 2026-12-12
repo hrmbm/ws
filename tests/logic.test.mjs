@@ -3599,7 +3599,8 @@ test('HRMS unmodified GAS /callback RPC, 100% full-replace plan, active employee
   assert.ok(modalsJs.includes('onReplaceAll'));
   assert.ok(modalsJs.includes('id="hrms-sync-progress"'));
   assert.ok(modalsJs.includes('setProgress('));
-  assert.ok(modalsJs.includes('/functions/v1/hrms-proxy'), 'Static/GitHub Pages must route HRMS pull through Supabase Edge Function hrms-proxy');
+  const hrmsSyncJs = fs.readFileSync('assets/js/hrms-sync-logic.js', 'utf8');
+  assert.ok(modalsJs.includes('/functions/v1/hrms-proxy') || (modalsJs.includes('callHrmsCloudRelayEndpoint') && hrmsSyncJs.includes('/functions/v1/hrms-proxy')), 'Static/GitHub Pages must route HRMS pull through Supabase Edge Function hrms-proxy');
   assert.ok(!modalsJs.includes('id="hrms-post-btn"'), 'POST-to-HRMS button must not appear in UI');
   assert.ok(!modalsJs.includes('id="hrms-bulk-ws"'), 'Workspace-overwrite-HRMS bulk button must not appear in UI');
   assert.ok(!modalsJs.includes('id="hrms-bulk-hr"'));

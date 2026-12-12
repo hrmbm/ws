@@ -851,3 +851,40 @@
   - `compile_applet` + `lint_applet`: PASS.
   - Secret-leak grep (`sbp_`, `service_role`, `DATABASE_URL`): CLEAN (0 leaks).
   - Dev server restarted & verified HTTP 200 on `/healthz` and `/`.
+
+---
+
+## Phase 27: Perbaikan Tarik Cuti HRMS via Cloud Relay & Alignment Kolom Plant
+
+### Segment 0: Audit Root Cause Kegagalan Tarik Cuti HRMS, Bentuk Tabel HRMS & Schema DB
+- [x] **Sub-Segment 0.1 (Audit Cloud Relay & Edge Function `hrms-proxy`)**:
+  - Memeriksa fungsi Edge Function `hrms-proxy` live pada project Supabase `osjikdsebniwnzancsjl`: masih berstatus `version: 1` (belum dideploy ulang setelah penambahan rute `pull_leave`).
+  - Memeriksa kode Web App HRMS live melalui HTML `userHtml` dan uji RPC `/callback` read-only: HRMS **sudah memiliki fungsi native `getCutiKaryawan(token, {})`** (bukan `getEmployeeLeaves`), serta mengembalikan **130 baris data cuti** dengan `NIK` yang 100% cocok dengan `getEmployees`.
+- [x] **Sub-Segment 0.2 (Audit Bentuk Tabel HRMS vs Workspace & Schema PostgreSQL)**:
+  - Bentuk kolom HRMS `getCutiKaryawan`: `NO`, `NAMA`, `PT` (`MITRA` / `RADIN`), `TANGGAL MASUK`, `BULAN MASUK`, `Jumlah Cuti`, `Cuti Bersama`, `Cuti yang bisa diambil`, `CT1..CT6` (`PENGAMBILAN 1..6` + `__CUTI_DATE_ISO.CT1..CT6`), `SISA CUTI`, `Terbit Cuti Baru`, `Periode Cuti`, `NIK`.
+  - Di HRMS terdapat kolom **`PT`** (`MITRA` / `RADIN`), yang di Workspace Annual Leave perlu diubah penamaannya menjadi kolom **`Plant`** (menampilkan Plant/Home Base karyawan beserta identitas entitasnya, sambil tetap mendukung filter & sinkronisasi nilai `PT` dari HRMS).
+  - Menemukan bug constraint PostgreSQL pada tabel `public.employee_leave_balances`: kolom `status` dibatasi `CHECK (status IN ('active', 'pending_review', 'exception'))`, sedangkan client sebelumnya mengirim `'ACTIVE'` / `'BELUM_1_TAHUN'` (uppercase) yang akan gagal saat `upsert`.
+- [x] **Plan Perbaikan Phase 27**: Eksekusi selesai di seluruh 4 segmen di bawah ini.
+
+### Segment 1: Perbaikan Cloud Relay Backend & Deploy Edge Function (`supabase/functions/hrms-proxy/index.ts`, `server.js`)
+- [x] **Sub-Segment 1.1 (`supabase/functions/hrms-proxy/index.ts`, `server.js`)**: Mengubah `pullLeavesViaGasRpc` agar memanggil fungsi native HRMS `getCutiKaryawan(token, {})` terlebih dahulu (dengan fallback `getEmployeeLeaves`), serta membaca key `data | leaves | cuti | rows` dan `headers`.
+- [x] **Sub-Segment 1.2 (Live Supabase Deploy)**: Deploy `hrms-proxy` ke project `osjikdsebniwnzancsjl` (`version: 2`, status `ACTIVE`, HTTP `201`) dan memperbarui `docs/hrms-sync-apps-script.gs` untuk menyertakan field `PT` dan `PLANT`.
+
+### Segment 2: Cloud Relay Client Parity Employee Directory & Annual Leave (`assets/js/hrms-sync-logic.js`, `assets/js/admin-modals.js`, `assets/js/ops-views.js`)
+- [x] **Sub-Segment 2.1 (`assets/js/hrms-sync-logic.js`)**: Mengekspor helper Cloud Relay bersama (`getHrmsWorkspaceAccessToken`, `invokeEdgeHrmsProxy`, `callHrmsCloudRelayEndpoint`, `warmHrmsCloudRelay`) dengan refresh JWT otomatis pada `401 UNAUTHORIZED` dan fallback konsisten `/api/hrms/*` → Edge Function `hrms-proxy` → direct fallback.
+- [x] **Sub-Segment 2.2 (`assets/js/admin-modals.js` & `assets/js/ops-views.js`)**: Menyatukan Employee Directory dan Annual Leave ke `callHrmsCloudRelayEndpoint` + `warmHrmsCloudRelay`, serta menambahkan modal kredensial HRMS ringan (`openHrmsLeaveCredsModal`) jika konfigurasi HRMS belum lengkap atau gagal autentikasi.
+
+### Segment 3: Alignment Tabel Annual Leave (`PT` → `Plant`), `__CUTI_DATE_ISO`, & Fix DB `status` Constraint
+- [x] **Sub-Segment 3.1 (`assets/js/attendance-logic.js`)**:
+  - Menambahkan `normalizeLeaveDbStatus` sehingga kolom `status` ke PostgreSQL selalu `'active' | 'pending_review' | 'exception'` (tidak pernah `'ACTIVE'` atau `'BELUM_1_TAHUN'` yang melanggar `employee_leave_balances_status_check`).
+  - Menambahkan `resolveLeavePlantDisplay` dan memetakan kolom HRMS `PT` (`MITRA` / `RADIN`) serta `HOME BASE` / `PLANT` menjadi field `plant` (`PASURUAN`, `SURABAYA`, `KILN DRY`, atau `MITRA`/`RADIN`).
+  - Memperbarui `parseHrmsLeavePullRows` untuk membaca `__CUTI_DATE_ISO.CT1..CT12` terlebih dahulu per slot sebelum field teks (`CT1..CT6`, `PENGAMBILAN 1..6`, `Tgl 1..6`), serta membaca `JUMLAH CUTI`, `CUTI BERSAMA`, `TANGGAL MASUK`, `TERBIT CUTI BARU`, dan `PERIODE CUTI`.
+- [x] **Sub-Segment 3.2 (`assets/js/ops-views.js`)**:
+  - Mengubah header kolom `PT` pada tabel Annual Leave menjadi **`Plant`** (`<th>Plant</th>`), menampilkan lokasi Plant + tag entitas (`MITRA`/`RADIN`), dan memperluas pencarian `Cari NIK / Nama / Plant`.
+  - Memperbaiki deduplikasi `persistLeaveBalanceRows` dan `syncPcLeaveAdjustmentsBatch` dengan `onConflict: 'id'` (plus fallback `employee_no,period_label`).
+
+### Segment 4: Verifikasi Live Cloud Relay, Unit Test & Build
+- [x] **Sub-Segment 4.1 (Live Pull & Parse Verification)**: Uji live `pullLeavesViaGasRpc` terhadap HRMS menghasilkan `130` baris (`unmatched: 0`, `under1yr: 1`), `status` valid `['active', 'pending_review']`, dan `plant` (`KILN DRY`, `PASURUAN`, `SURABAYA`); CORS preflight `hrms-proxy` HTTP `200` dan auth check `401` terverifikasi.
+- [x] **Sub-Segment 4.2 (Tests, Build, Lint & Restart)**: Ditambahkan unit & architecture test Phase 27 pada `tests/ops-logic.test.mjs` dan `tests/perf-arch.test.mjs` (`70 pass / 0 fail`).
+
+

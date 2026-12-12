@@ -4343,5 +4343,157 @@ test('Phase 26: Priority 1..5 sort, CI/PC leave codes, Reholz CI mapping, 1-year
   assert.ok(sqlV22.includes('CTPDP'));
 });
 
+test('Phase 27: Live HRMS getCutiKaryawan schema, __CUTI_DATE_ISO, PT->Plant mapping, DB status constraint & pullLeavesViaGasRpc', async () => {
+  const { normalizeLeaveDbStatus, resolveLeavePlantDisplay } = await import('../assets/js/attendance-logic.js');
+  const { pullLeavesViaGasRpc } = await import('../server.js');
+  const { callHrmsCloudRelayEndpoint } = await import('../assets/js/hrms-sync-logic.js');
+
+  const empMitraPas = {
+    id: 'e-m-pas',
+    employee_no: 'ST 130117',
+    full_name: 'ABDUL AJIS',
+    department: 'PRODUKSI',
+    home_base: 'PASURUAN',
+    company_entity: 'MITRA',
+    employment_status: 'TETAP',
+    join_date: '2005-12-29'
+  };
+  const empRadinSby = {
+    id: 'e-r-sby',
+    employee_no: 'ST 220801',
+    full_name: 'STAFF RADIN SBY',
+    department: 'MARKETING',
+    home_base: 'SURABAYA',
+    company_entity: 'REHOLZ',
+    employment_status: 'KONTRAK',
+    join_date: '2022-08-08'
+  };
+  const empNewHire = {
+    id: 'e-new',
+    employee_no: 'ST 260901',
+    full_name: 'KARYAWAN BARU',
+    department: 'FINANCE',
+    home_base: 'PASURUAN',
+    company_entity: 'MITRA',
+    employment_status: 'KONTRAK',
+    join_date: '2026-09-01'
+  };
+
+  // 1. Live HRMS getCutiKaryawan payload shape
+  const liveHrmsRows = [
+    {
+      NO: '2',
+      NIK: 'ST 130117',
+      NAMA: 'ABDUL AJIS',
+      PT: 'MITRA',
+      'TANGGAL MASUK': '29/12/05',
+      'JUMLAH CUTI': '12',
+      'CUTI BERSAMA': '6',
+      CT1: '20/06/26',
+      CT2: '07/10/26',
+      __CUTI_DATE_ISO: { CT1: '2026-06-20', CT2: '2026-10-07', CT3: '' },
+      'SISA CUTI': '4',
+      'PERIODE CUTI': 'Desember 2025 - Desember 2026'
+    },
+    {
+      NO: '6',
+      NIK: 'ST 220801',
+      NAMA: 'STAFF RADIN SBY',
+      PT: 'RADIN',
+      'TANGGAL MASUK': '08/08/22',
+      'JUMLAH CUTI': '12',
+      'CUTI BERSAMA': '6',
+      'PENGAMBILAN 1': '18/08/26',
+      __CUTI_DATE_ISO: { CT1: '2026-08-18' },
+      'SISA CUTI': '5'
+    },
+    {
+      NO: '99',
+      NIK: 'ST 260901',
+      NAMA: 'KARYAWAN BARU',
+      PT: 'MITRA',
+      'TANGGAL MASUK': '01/09/26',
+      'JUMLAH CUTI': '12',
+      'CUTI BERSAMA': '6',
+      'SISA CUTI': '6'
+    }
+  ];
+
+  const parsed = parseHrmsLeavePullRows(liveHrmsRows, [empMitraPas, empRadinSby, empNewHire], {}, '2026-12-12');
+  assert.equal(parsed.rows.length, 3);
+  assert.equal(parsed.underOneYearCount, 1);
+
+  const ajis = parsed.rows.find(r => r.employee_no === 'ST 130117');
+  assert.deepEqual(ajis.diambil_dates, ['2026-06-20', '2026-10-07']);
+  assert.equal(ajis.annual_quota, 12);
+  assert.equal(ajis.cuti_bersama_used, 6);
+  assert.equal(ajis.remaining_leave, 4);
+  assert.equal(ajis.plant, 'PASURUAN');
+  assert.equal(ajis.pt_entity, 'MITRA');
+  assert.equal(ajis.status, 'active');
+
+  const radin = parsed.rows.find(r => r.employee_no === 'ST 220801');
+  assert.equal(radin.pt_entity, 'REHOLZ');
+  assert.equal(radin.plant, 'SURABAYA');
+  assert.deepEqual(radin.diambil_dates, ['2026-08-18']);
+  assert.equal(radin.remaining_leave, 5);
+  assert.equal(radin.status, 'active');
+
+  const newHire = parsed.rows.find(r => r.employee_no === 'ST 260901');
+  assert.equal(newHire.annual_quota, 0);
+  assert.equal(newHire.remaining_leave, 0);
+  assert.equal(newHire.status, 'pending_review');
+
+  // DB CHECK constraint helper strictly returns 'active' | 'pending_review' | 'exception'
+  assert.equal(normalizeLeaveDbStatus('ACTIVE', true), 'active');
+  assert.equal(normalizeLeaveDbStatus('BELUM_1_TAHUN', false), 'pending_review');
+  assert.equal(normalizeLeaveDbStatus('exception', true), 'exception');
+  assert.equal(resolveLeavePlantDisplay(null, { PT: 'RADIN' }, 'REHOLZ'), 'RADIN');
+  assert.equal(resolveLeavePlantDisplay(empRadinSby, { PT: 'RADIN' }, 'REHOLZ'), 'SURABAYA');
+
+  // 2. pullLeavesViaGasRpc invokes native getCutiKaryawan(token, {}) first, then falls back cleanly to getEmployeeLeaves
+  const calledFns = [];
+  const rpcOut = await pullLeavesViaGasRpc('https://script.google.com/macros/s/abc/exec', 'hr@test.local', 'pass', {
+    rpcFn: async (_url, fnName, args) => {
+      calledFns.push({ fnName, args });
+      if (fnName === 'login') return { ok: true, result: { success: true, token: 'tok-123', user: { email: 'hr@test.local' } } };
+      if (fnName === 'getCutiKaryawan') return { ok: true, result: { success: true, headers: ['NO', 'NAMA', 'PT'], data: liveHrmsRows } };
+      if (fnName === 'logout') return { ok: true, result: { success: true } };
+      return { ok: false, error: 'unexpected' };
+    }
+  });
+  assert.equal(rpcOut.ok, true);
+  assert.equal(rpcOut.data.leaves.length, 3);
+  assert.deepEqual(calledFns.map(c => c.fnName), ['login', 'getCutiKaryawan', 'logout']);
+
+  // 3. Shared Cloud Relay endpoint routes to Supabase Edge Function hrms-proxy with pull_leave when local proxy returns 404
+  const seenFetchUrls = [];
+  const relayRes = await callHrmsCloudRelayEndpoint({
+    proxyPath: 'api/hrms/pull-leave',
+    action: 'pull_leave',
+    webAppUrl: 'https://script.google.com/macros/s/abc/exec',
+    payload: { email: 'hr@test.local', password: 'secret' },
+    supabaseClient: { auth: { getSession: async () => ({ data: { session: { access_token: 'jwt-abc' } } }) } },
+    supabaseUrl: 'https://example.supabase.co',
+    supabaseAnonKey: 'anon-key',
+    isSupabaseConfigured: true,
+    baseHref: 'https://workspace.local/',
+    fetchFn: async url => {
+      seenFetchUrls.push(String(url));
+      if (String(url).includes('/api/hrms/pull-leave')) {
+        return new Response('Not Found', { status: 404 });
+      }
+      return new Response(JSON.stringify({ ok: true, leaves: liveHrmsRows }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      });
+    }
+  });
+  assert.equal(relayRes.ok, true);
+  assert.equal(relayRes.leaves.length, 3);
+  assert.ok(seenFetchUrls[1].endsWith('/functions/v1/hrms-proxy'));
+});
+
+
 
 

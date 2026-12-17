@@ -1679,37 +1679,58 @@ function computeSnapshotSignature() {
 
 function hydrateSnapshotIntoMemory(snapshot, savedAt) {
   if (!snapshot) return false;
-  if (Array.isArray(snapshot.applicants)) applicants = snapshot.applicants;
-  if (Array.isArray(snapshot.employees)) employees = snapshot.employees;
-  if (Array.isArray(snapshot.stage1Leads)) stage1Leads = snapshot.stage1Leads;
-  if (Array.isArray(snapshot.interviews)) interviews = snapshot.interviews;
-  if (Array.isArray(snapshot.invitedCandidates)) invitedCandidates = snapshot.invitedCandidates;
-  if (Array.isArray(snapshot.dismissedInvitedKeys)) dismissedInvitedKeys = snapshot.dismissedInvitedKeys;
-  if (Array.isArray(snapshot.cvScreenings)) cvScreenings = snapshot.cvScreenings;
-  interviewsTableMissing = Boolean(snapshot.interviewsTableMissing);
-  invitedTableMissing = Boolean(snapshot.invitedTableMissing);
-  cvScreeningsTableMissing = Boolean(snapshot.cvScreeningsTableMissing);
-  stage1HasRecommendationCol = snapshot.stage1HasRecommendationCol !== false;
-  employeesExtendedMissing = Boolean(snapshot.employeesExtendedMissing);
-  if (Array.isArray(snapshot.loadedSlices) && snapshot.loadedSlices.length) {
-    loadedSlices = new Set(snapshot.loadedSlices);
-  } else {
-    loadedSlices = new Set(ALL_RECRUIT_SLICES);
+  const hasExplicitSlices = Array.isArray(snapshot.loadedSlices);
+  const snapSlices = hasExplicitSlices ? new Set(snapshot.loadedSlices) : new Set();
+  if (!hasExplicitSlices) {
+    if (Array.isArray(snapshot.applicants) && snapshot.applicants.length) snapSlices.add('applicants');
+    if (Array.isArray(snapshot.employees) && snapshot.employees.length) snapSlices.add('employees');
+    if (Array.isArray(snapshot.stage1Leads) && snapshot.stage1Leads.length) snapSlices.add('stage1');
+    if (Array.isArray(snapshot.interviews) && snapshot.interviews.length) snapSlices.add('interviews');
+    if (Array.isArray(snapshot.invitedCandidates) && snapshot.invitedCandidates.length) snapSlices.add('invited');
+    if (Array.isArray(snapshot.dismissedInvitedKeys) && snapshot.dismissedInvitedKeys.length) snapSlices.add('dismissed');
+    if (Array.isArray(snapshot.cvScreenings) && snapshot.cvScreenings.length) snapSlices.add('screenings');
   }
-  if (snapshot.applicantsHydrationLevel) {
-    applicantsHydrationLevel = snapshot.applicantsHydrationLevel;
-  } else if (applicants.length) {
-    applicantsHydrationLevel = 'all';
+  const canHydrate = (slice, arr) => Array.isArray(arr) && snapSlices.has(slice) && !loadedSlices.has(slice);
+  const didHydrateApplicants = canHydrate('applicants', snapshot.applicants);
+  if (didHydrateApplicants) applicants = snapshot.applicants;
+  if (canHydrate('employees', snapshot.employees)) employees = snapshot.employees;
+  if (canHydrate('stage1', snapshot.stage1Leads)) stage1Leads = snapshot.stage1Leads;
+  if (canHydrate('interviews', snapshot.interviews)) interviews = snapshot.interviews;
+  if (canHydrate('invited', snapshot.invitedCandidates)) invitedCandidates = snapshot.invitedCandidates;
+  if (canHydrate('dismissed', snapshot.dismissedInvitedKeys)) dismissedInvitedKeys = snapshot.dismissedInvitedKeys;
+  if (canHydrate('screenings', snapshot.cvScreenings)) cvScreenings = snapshot.cvScreenings;
+  if (snapSlices.has('interviews')) interviewsTableMissing = Boolean(snapshot.interviewsTableMissing);
+  if (snapSlices.has('invited')) invitedTableMissing = Boolean(snapshot.invitedTableMissing);
+  if (snapSlices.has('screenings')) cvScreeningsTableMissing = Boolean(snapshot.cvScreeningsTableMissing);
+  if (snapSlices.has('stage1')) stage1HasRecommendationCol = snapshot.stage1HasRecommendationCol !== false;
+  if (snapSlices.has('employees')) employeesExtendedMissing = Boolean(snapshot.employeesExtendedMissing);
+  for (const s of snapSlices) loadedSlices.add(s);
+  if (didHydrateApplicants) {
+    if (snapshot.applicantsHydrationLevel) {
+      applicantsHydrationLevel = snapshot.applicantsHydrationLevel;
+    } else if (applicants.length) {
+      applicantsHydrationLevel = 'all';
+    }
   }
-  if (snapshot.watermarks) lastWatermarks = snapshot.watermarks;
-  if (snapshot.dashboardBundleSnapshot) {
+  if (snapshot.watermarks && !lastWatermarks) lastWatermarks = snapshot.watermarks;
+  if (snapshot.dashboardBundleSnapshot && !dashboardBundleSnapshot) {
     dashboardBundleSnapshot = snapshot.dashboardBundleSnapshot;
     dashboardBundleFetchedAt = snapshot.dashboardBundleFetchedAt || savedAt || Date.now();
   }
   const sigMap = getSliceStateMap();
-  lastSavedSliceSigs = Object.fromEntries(Object.entries(sigMap).map(([k, v]) => [k, v.sig]));
-  bumpDataRevision();
-  lastDataFetchedAt = savedAt || Date.now();
+  const nextSavedSigs = { ...lastSavedSliceSigs };
+  for (const [k, v] of Object.entries(sigMap)) {
+    if (k === 'meta') {
+      if (!snapshot._hadStaleSliceMeta && !loadedSlices.size) nextSavedSigs.meta = v.sig;
+    } else if (snapSlices.has(k)) {
+      nextSavedSigs[k] = v.sig;
+    }
+  }
+  lastSavedSliceSigs = nextSavedSigs;
+  if (snapSlices.size || snapshot.dashboardBundleSnapshot) {
+    bumpDataRevision();
+    if (!lastDataFetchedAt) lastDataFetchedAt = savedAt || Date.now();
+  }
   return true;
 }
 
@@ -1727,10 +1748,13 @@ async function loadCachedWorkspaceSnapshot(targetView = null) {
       : (sliceEntries[WORKSPACE_SLICE_KEYS.applicants]?.value || sliceEntries[WORKSPACE_SLICE_KEYS.employees]?.value
           ? ALL_RECRUIT_SLICES
           : []);
-    const storedSlices = candidateSlices.filter(s =>
-      s === 'dismissed' || Boolean(sliceEntries[WORKSPACE_SLICE_KEYS[s]]?.value)
-    );
-    const storedSet = new Set(storedSlices);
+    const storedSlices = candidateSlices.filter(s => {
+      if (s === 'dismissed') return true;
+      const val = sliceEntries[WORKSPACE_SLICE_KEYS[s]]?.value;
+      if (!Array.isArray(val)) return false;
+      if ((s === 'employees' || s === 'interviews') && val.length === 0) return false;
+      return true;
+    });
     const snapshot = {
       applicants: sliceEntries[WORKSPACE_SLICE_KEYS.applicants]?.value || [],
       employees: sliceEntries[WORKSPACE_SLICE_KEYS.employees]?.value || [],
@@ -1739,6 +1763,7 @@ async function loadCachedWorkspaceSnapshot(targetView = null) {
       invitedCandidates: sliceEntries[WORKSPACE_SLICE_KEYS.invited]?.value || [],
       cvScreenings: sliceEntries[WORKSPACE_SLICE_KEYS.screenings]?.value || [],
       loadedSlices: storedSlices,
+      _hadStaleSliceMeta: storedSlices.length !== candidateSlices.length,
       applicantsHydrationLevel: meta.applicantsHydrationLevel || (sliceEntries[WORKSPACE_SLICE_KEYS.applicants]?.value ? 'slim' : 'none'),
       watermarks: meta.watermarks || null,
       dashboardBundleSnapshot: meta.dashboardBundleSnapshot || null,
@@ -1759,16 +1784,19 @@ async function loadCachedWorkspaceSnapshot(targetView = null) {
       return { hit: true, stale, savedAt };
     }
     const required = targetView ? getRequiredSlicesForView(targetView) : ['applicants'];
-    const coversView = required.every(s =>
-      s === 'dismissed' || (storedSet.has(s) && Boolean(sliceEntries[WORKSPACE_SLICE_KEYS[s]]?.value))
-    ) && (!required.includes('applicants') || hasSufficientApplicantHydration(targetView || 'stage2'));
+    const coversView = required.every(s => s === 'dismissed' || loadedSlices.has(s))
+      && (!required.includes('applicants') || hasSufficientApplicantHydration(targetView || 'stage2'));
     return { hit: coversView, stale, savedAt };
   }
   const legacyCached = await cacheGet('workspace_snapshot', { maxAgeMs: SNAPSHOT_MAX_AGE_MS });
   if (legacyCached?.value && hydrateSnapshotIntoMemory(legacyCached.value, legacyCached.savedAt)) {
     lastSavedSliceSigs = {};
     void syncWorkspaceSliceCache().then(() => cacheDelete('workspace_snapshot')).catch(() => {});
-    return { hit: true, stale: Boolean(legacyCached.stale), savedAt: legacyCached.savedAt };
+    const req = targetView ? getRequiredSlicesForView(targetView) : ['applicants'];
+    const legacyHit = (targetView === 'dashboard' && Boolean(dashboardBundleSnapshot))
+      || (req.every(s => s === 'dismissed' || loadedSlices.has(s))
+        && (!req.includes('applicants') || hasSufficientApplicantHydration(targetView || 'stage2')));
+    return { hit: legacyHit, stale: Boolean(legacyCached.stale), savedAt: legacyCached.savedAt };
   }
   return { hit: false, stale: true, savedAt: 0 };
 }
@@ -6796,8 +6824,12 @@ async function openPkwtForRecord(record, existingWorkflow = null) {
   }
 }
 
-async function renderContractsView() {
-  await loadContractWorkspaceState(false);
+async function renderContractsView(forceRefresh = false) {
+  if (!isDemoMode && supabase && (!loadedSlices.has('employees') || !loadedSlices.has('interviews'))) {
+    const missing = ['employees', 'interviews', 'applicants'].filter(s => !loadedSlices.has(s));
+    if (missing.length) await refreshWorkspaceSlices(missing);
+  }
+  await loadContractWorkspaceState(Boolean(forceRefresh));
   const mod = await loadAdminContractsModule();
   const rootAdmin = isRootAdminAccount(currentAdminProfile);
   await mod.renderContractsViewModule(content, {
@@ -8221,7 +8253,7 @@ async function loadView(view, forceRefresh = false) {
     else if (view === 'interview') renderInterviewView();
     else if (view === 'tracking') renderTrackingView();
     else if (view === 'employees') renderEmployees();
-    else if (view === 'contracts') await renderContractsView();
+    else if (view === 'contracts') await renderContractsView(forceRefresh);
     else if (view === 'contractSettings') await renderContractSettings(forceRefresh);
     else if (view === 'recruitmentSettings') await renderRecruitmentSettings(forceRefresh);
     else if (view === 'opsSettings') await (await loadOpsViewsModule()).renderOpsSettingsView(content, opsCtx);

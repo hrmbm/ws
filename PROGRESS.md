@@ -1700,3 +1700,12 @@
 ### Segment 5: Pengujian, Audit Keamanan, Double-Stamp & Verifikasi Akhir
 - [x] **Sub-Segment 5.1**: Menambahkan uji unit & kontrak Phase 42 di `tests/perf-arch.test.mjs` serta menyelaraskan 2 ekspektasi modul kontrak pada `tests/ops-logic.test.mjs` & `tests/logic.test.mjs`; hasil `ops-logic` + `pa-logic` + `perf-arch` = `105/105` lulus, `logic.test.mjs` = `60/67` (hanya 7 kegagalan pra-ada akibat fixture/migrasi lama yang tidak ada di repo), `node --check` & sintaks modul `apply/index.html` lolos, 5 bundle `esbuild` lolos, dan pemindaian secret & `.catch()` Supabase bersih.
 - [x] **Sub-Segment 5.2**: Menandai seluruh checklist Phase 42 `[x]` di `/PROGRESS.md`, menjalankan double-stamp `node scripts/stamp-version.mjs`, `compile_applet` + `lint_applet`, `restart_dev_server`, dan verifikasi HTTP + ukuran `admin.js` < 390 KB (`382.967` byte) serta `ops-views.js` < 8 KB (`4.621` byte, 35 ekspor).
+
+## Phase 42B: Perbaikan Antrean `Draft PKWT` (Kontrak Habis & Final Interview + Tombol `Configure PKWT`)
+- [x] **Akar Masalah**: `hydrateSnapshotIntoMemory` (`assets/js/admin.js`) mengubah `snapshot.loadedSlices = []` (dari cache metadata ringkas Dashboard `fetchDashboardBundleRpc`) menjadi `new Set(ALL_RECRUIT_SLICES)` sehingga `employees` dan `interviews` dilewati saat membuka `Contracts` dan hanya baris `Posted` dari `contract_workflow_records` yang tampil.
+- [x] **Perbaikan**:
+  - Memperbarui `hydrateSnapshotIntoMemory` (`assets/js/admin.js`) agar tidak pernah memperluas `loadedSlices` kosong menjadi `ALL_RECRUIT_SLICES`, hanya menghidrasi slice yang benar-benar ada di snapshot tanpa menimpa slice aktif di memori maupun menurunkan `applicantsHydrationLevel`, serta menyinkronkan `lastSavedSliceSigs` secara akurat.
+  - Memperbarui `loadCachedWorkspaceSnapshot` (`assets/js/admin.js`) untuk menyaring cache `employees`/`interviews` kosong agar cache lama yang sempat teracuni pulih otomatis, tetap mempertahankan `const hasMetaSlices = Array.isArray(meta.loadedSlices);`, dan memvalidasi `coversView` untuk cache v2 maupun legacy.
+  - Menambahkan guard slice `employees`/`interviews` di `renderContractsView(forceRefresh = false)` serta meneruskan `forceRefresh` dari `loadView` agar tombol `Refresh ↻` juga memuat ulang status workflow kontrak.
+  - Memastikan modal PKWT (`assets/js/contract-modal.js`) tetap menampilkan pesan error bila penyimpanan draft pasca-cetak gagal.
+  - Menambahkan uji regresi Phase 42B pada `tests/perf-arch.test.mjs`.

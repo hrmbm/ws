@@ -1641,6 +1641,85 @@ test('Phase 42: Final Interview dates, Draft/Posted PKWT workflow, Tracking Kont
   assert.equal(Object.keys(opsMod).length, 35, 'ops-views.js must keep exact 35 exports');
 });
 
+test('Phase 42B: Contracts Draft PKWT queue hydration, cache self-heal, Refresh reload & Configure PKWT -> Drafted flow', async () => {
+  const adminJs = readText('assets/js/admin.js');
+  const contractsViewJs = readText('assets/js/views/admin-contracts.js');
+  const modalJs = readText('assets/js/contract-modal.js');
+  const { buildContractWorkspaceQueue } = await import('../assets/js/contract-logic.js');
+  const { persistContractDraft } = await import('../assets/js/views/admin-contracts.js');
+
+  // 1. hydrateSnapshotIntoMemory must never expand empty loadedSlices ([]) into ALL_RECRUIT_SLICES
+  const hydrateStart = adminJs.indexOf('function hydrateSnapshotIntoMemory(');
+  const loadCacheStart = adminJs.indexOf('async function loadCachedWorkspaceSnapshot(');
+  assert.ok(hydrateStart > 0 && loadCacheStart > hydrateStart);
+  const hydrateBody = adminJs.slice(hydrateStart, loadCacheStart);
+  assert.ok(!hydrateBody.includes('new Set(ALL_RECRUIT_SLICES)'), 'hydrateSnapshotIntoMemory must never poison loadedSlices with ALL_RECRUIT_SLICES');
+  assert.ok(hydrateBody.includes('Array.isArray(snapshot.loadedSlices)'));
+  assert.ok(hydrateBody.includes('!loadedSlices.has(slice)'), 'hydrateSnapshotIntoMemory must not overwrite already-loaded in-memory slices');
+  assert.ok(hydrateBody.includes('didHydrateApplicants'), 'hydrateSnapshotIntoMemory must not downgrade applicantsHydrationLevel for already-loaded applicants');
+
+  // 2. loadCachedWorkspaceSnapshot keeps Phase 27B meta check, discards empty employees/interviews cache, and validates coversView via loadedSlices
+  const loadCacheEnd = adminJs.indexOf('async function refreshWorkspaceSlices(', loadCacheStart);
+  const loadCacheBody = adminJs.slice(loadCacheStart, loadCacheEnd);
+  assert.ok(loadCacheBody.includes('const hasMetaSlices = Array.isArray(meta.loadedSlices);'));
+  assert.ok(loadCacheBody.includes("(s === 'employees' || s === 'interviews') && val.length === 0"), 'Must skip poisoned empty employees/interviews cache arrays');
+  assert.ok(loadCacheBody.includes('required.every(s => s === \'dismissed\' || loadedSlices.has(s))'));
+  assert.ok(loadCacheBody.includes('legacyHit'), 'Legacy cache must verify required slices before returning hit: true');
+
+  // 3. renderContractsView guards missing employees/interviews slices and forwards forceRefresh from loadView
+  assert.ok(adminJs.includes('async function renderContractsView(forceRefresh = false)'));
+  assert.ok(adminJs.includes("(!loadedSlices.has('employees') || !loadedSlices.has('interviews'))"));
+  assert.ok(adminJs.includes('await loadContractWorkspaceState(Boolean(forceRefresh));'));
+  assert.ok(adminJs.includes("else if (view === 'contracts') await renderContractsView(forceRefresh);"));
+
+  // 4. Queue includes both expiring contracts and accepted Final Interview rows; unconfigured shows Configure PKWT, Save Draft/Print flips to Drafted (Edit + Post)
+  const queue = buildContractWorkspaceQueue({
+    referenceDate: new Date('2026-12-17T08:00:00Z'),
+    employees: [
+      { id: 'emp-1', full_name: 'BUDI SANTOSO', employee_no: 'ST 1001', position: 'Operator', department: 'Produksi', employment_status: 'KONTRAK', contract_start_date: '2026-06-20', contract_end_date: '2026-12-20', is_active: true },
+      { id: 'emp-2', full_name: 'SITI AMINAH', employee_no: 'ST 1002', position: 'QC', department: 'QA', employment_status: 'KONTRAK', contract_start_date: '2026-07-15', contract_end_date: '2027-01-15', is_active: true }
+    ],
+    interviews: [
+      { id: 'int-1', interview_stage: 'Final Interview', decision: 'Accepted', candidate_name: 'ANDI WIJAYA', official_position: 'Staff PPC', official_department: 'PPIC', work_start_date: '2026-12-22', contract_duration_months: 6 }
+    ],
+    applicants: []
+  });
+  assert.equal(queue.rows.length, 3);
+  assert.ok(queue.rows.some(r => r.queueKey === 'exp:emp-1' && r.sourceType === 'expiring_contract'));
+  assert.ok(queue.rows.some(r => r.queueKey === 'exp:emp-2' && r.sourceType === 'expiring_contract'));
+  assert.ok(queue.rows.some(r => r.queueKey === 'intv:int-1' && r.sourceType === 'final_interview'));
+
+  assert.ok(contractsViewJs.includes('data-configure-pkwt=') && contractsViewJs.includes('Configure PKWT'));
+  assert.ok(contractsViewJs.includes('data-edit-pkwt=') && contractsViewJs.includes('data-post-pkwt='));
+  assert.ok(modalJs.includes("modal.classList.remove('hidden');\n      errorBox.textContent"));
+
+  const wfMap = new Map();
+  const draftedBySave = await persistContractDraft({
+    isDemoMode: true,
+    supabase: null,
+    workflowMap: wfMap,
+    record: queue.rows[0],
+    config: { employeeName: 'BUDI SANTOSO', employeeNik: 'ST 1001', docSequence: '195', signingDate: '2026-12-21', endDate: '2027-06-20', durationMonths: 6, pkwtType: 'pkwt' },
+    payload: { no_pkwt: '195/PKWT/XII/2026', docSequence: '195', signingDate: '2026-12-21', endDate: '2027-06-20' },
+    printed: false
+  });
+  assert.equal(draftedBySave.workflowStatus, 'drafted');
+  assert.equal(draftedBySave.docStatus.printed, false);
+
+  const draftedByPrint = await persistContractDraft({
+    isDemoMode: true,
+    supabase: null,
+    workflowMap: wfMap,
+    record: queue.rows.find(r => r.queueKey === 'intv:int-1'),
+    config: { employeeName: 'ANDI WIJAYA', employeeNik: '', docSequence: '196', signingDate: '2026-12-22', endDate: '2027-06-21', durationMonths: 6, pkwtType: 'pkwt' },
+    payload: { no_pkwt: '196/PKWT/XII/2026', docSequence: '196', signingDate: '2026-12-22', endDate: '2027-06-21' },
+    printed: true
+  });
+  assert.equal(draftedByPrint.workflowStatus, 'drafted');
+  assert.equal(draftedByPrint.docStatus.printed, true);
+  assert.ok(fs.statSync(path.join(ROOT, 'assets/js/admin.js')).size < 390 * 1024, 'admin.js must stay < 390 KB');
+});
+
 
 
 

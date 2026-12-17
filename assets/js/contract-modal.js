@@ -770,6 +770,7 @@ export async function openPkwtConfigModal({
       if (printTab && !printTab.closed) {
         try { printTab.close(); } catch {}
       }
+      modal.classList.remove('hidden');
       errorBox.textContent = formatAppError(err, 'Failed to prepare agreement package for printing.');
     } finally {
       targetBtn.disabled = false;

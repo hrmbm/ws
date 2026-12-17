@@ -660,7 +660,7 @@ function populatePaSheetXml(templateSheetXml, record = {}, styleCtx = null) {
   xml = setCellValueInSheetXml(xml, 'K58', { value: zeroOrNum(att.terlambat), type: 'number', styleResolver: centerResolver });
   xml = setCellValueInSheetXml(xml, 'L58', { value: zeroOrNum(att.mangkir), type: 'number', styleResolver: centerResolver });
   xml = setCellValueInSheetXml(xml, 'M58', { value: zeroOrNum(att.sdr), type: 'number', styleResolver: centerResolver });
-  xml = setCellValueInSheetXml(xml, 'N58', { value: zeroOrNum(att.p_gaji), type: 'number', styleResolver: centerResolver });
+  xml = setCellValueInSheetXml(xml, 'N58', { value: numOrBlank(att.p_gaji), type: 'number', styleResolver: centerResolver });
   xml = setCellValueInSheetXml(xml, 'O58', { value: zeroOrNum(att.p_cuti), type: 'number', styleResolver: centerResolver });
   xml = setCellValueInSheetXml(xml, 'P58', { value: zeroOrNum(att.pulang_awal), type: 'number' });
   xml = setCellValueInSheetXml(xml, 'R58', { value: zeroOrNum(att.cuti), type: 'number', styleResolver: centerResolver });

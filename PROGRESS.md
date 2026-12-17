@@ -1551,3 +1551,56 @@
   - Menjalankan audit ringan/AR (`ops-views.js` tetap `< 8 KB` / `35` ekspor, `admin.js` terpangkas menjadi `~372 KB`, lazy module `ops-assistance-views.js`, nol secret token bocor).
   - Menjalankan double-stamp `node scripts/stamp-version.mjs` (`20261124-hrga-workspace-22-9ff77a83ba`), `npm run build`, `compile_applet` + `lint_applet`, dan pengecekan server port `3000`.
 
+
+---
+
+## Phase 39: Koreksi Mapping Absensi 1 Tahun PA (`vs Report`), Rumus Disiplin 3 Kategori (`1–4`, `9–12`, `17–20`), & Dropdown Penilaian `/PA` + Editor HR
+
+### Segment 0: Hasil Reading, Audit Data 207 Karyawan, & Plan Eksekusi
+- [x] **Sub-Segment 0.1 (Hasil Reading Kode & Audit Data `v30` / Master `Form (2).xlsx`)**:
+  1. **Mapping Absensi 1 Tahun PA (`assets/js/pa-logic.js`)**:
+     - `p_gaji` sebelumnya membaca `rec.i_days` (Jan–Nov) dan `c.I` (Desember), padahal di Report tidak ada kolom `PG` sehingga `P. Gaji` harus **dikosongkan (`null`)** dan baru terisi otomatis jika suatu saat kolom sumber `PG` (`pg_days` / `c.PG`) ditambahkan.
+     - `pulang_awal` sebelumnya menjumlahkan `pa_days + ds_days` dan `c.PA + c.DS`. Diperbaiki agar hanya membaca **`pa_days` / `c.PA` saja**.
+     - `terlambat` (`T`), `mangkir` (`A`), `sdr` (`S`), `p_cuti` (`PC`), `cuti` (`CT`) dikonfirmasi selaras dengan kolom Report Januari–Desember.
+     - Record PA berstatus belum final (`draft`/`submitted`) di `/PA` dan HR Conclusion/Editor masih berisiko membawa snapshot lama `attendance_1yr`/`aspect_6` tersimpan sebelum koreksi jika tidak disegarkan dari agregasi Report live.
+  2. **Skoring 3 Kategori Resmi Master Form PA (`Master Form PA/Form (2).xlsx` Sheet `Baru`)**:
+     - Master Form PA hanya memakai **3 kategori (`Kurang`, `Cukup`, `Baik`)** tanpa skor transisi/jeda (`(+)`):
+       - Aspek 1 & 2: `1–5`, `11–15`, `21–25` (tidak ada `6–10` maupun `16–20`).
+       - Aspek 3, 4, 5: `1–2`, `5–6`, `9–10` (tidak ada `3–4` maupun `7–8`).
+       - Aspek 6 (`Disiplin`): `1–4`, `9–12`, `17–20` (tidak ada `5–8` maupun `13–16`).
+     - `calculateDisciplineScore()` sebelumnya memakai pengurangan kontinu yang menghasilkan nilai di luar pita kategori (seperti `13` untuk SP2, atau `5–8` dan `14–16`), serta `PA_ASPECTS` di `/PA` masih merender 5 kartu tier (`Kurang (+)`, `Cukup (+)`) dan input angka bebas (`<input type="number">` + tombol `+/-`).
+- [x] **Sub-Segment 0.2 (Plan Eksekusi Phase 39)**:
+  1. **Segment 1 — Logika Inti PA (`assets/js/pa-logic.js`)**:
+     - Perbaiki `aggregateOneYearAttendanceForEmployee` & `normalizeMonthlyRecapRow` (`p_gaji: null` default dan hanya baca kolom `PG` opsional, `pulang_awal: PA` saja), serta pertahankan `p_gaji: null` di `buildPaRecordSummary`.
+     - Perbarui `PA_ASPECTS` menjadi tepat 3 kategori resmi Master Form PA, tambah `getAllowedAspectScores()`, perketat `clampAspectScore()` agar menempel hanya ke angka valid Form PA, dan tulis ulang `calculateDisciplineScore()` agar menghasilkan skor **eksklusif pada `1–4`, `9–12`, `17–20`**.
+  2. **Segment 2 — Portal `/PA` & Editor HR + Master Excel (`pa-portal.js`, `pa.css`, `ops-pa-views.js`, `pa-xlsx-client.js`, `scripts/pa-xlsx-exporter.mjs`)**:
+     - Ubah `/PA` dan Editor HR menjadi 3 kategori (`Kurang`, `Cukup`, `Baik`) dengan kontrol **dropdown `<select>`** berisi angka-angka valid Form PA (`optgroup` per kategori), sementara Aspek 6 tetap read-only.
+     - Pastikan `P. Gaji` kosong dirender kosong bersih di preview/print/Master Excel (`N58` dibiarkan kosong saat `null`) serta segarkan record non-final dari data Report live.
+  3. **Segment 3 — Tes Regresi, Progress, Version Stamp & Verifikasi Akhir**:
+     - Perbarui dan tambah uji unit + kontrak di `tests/pa-logic.test.mjs`, update `PROGRESS.md`, jalankan double-stamp, `npm run build`, `compile_applet`, `lint_applet`, dan cek port `3000`.
+
+### Segment 1: Koreksi Logika Inti PA (`assets/js/pa-logic.js`)
+- [x] **Sub-Segment 1.1 (Mapping Absensi 1 Tahun vs Report)**:
+  - Mengubah default `totals.p_gaji` pada `aggregateOneYearAttendanceForEmployee()` menjadi `null` dan **berhenti** mengambil kolom `I` (`i_days` / `c.I`). Menambahkan dukungan opsional `pg_days` / `PG` (`normalizeMonthlyRecapRow` & agregasi Jan–Des) agar ketika kolom `PG` ditambahkan nanti di sumber Report/rekap, nilainya otomatis terisi ke `P. Gaji`.
+  - Memperbaiki `totals.pulang_awal` agar hanya menjumlahkan kolom `PA` (`pa_days` & `c.PA`) tanpa `DS` (`ds_days` / `c.DS`).
+  - Memastikan `buildPaRecordSummary()` mempertahankan `p_gaji: null` saat kosong dan otomatis membaca `oneYearAttendance.p_gaji` bila kolom `PG` kelak tersedia.
+- [x] **Sub-Segment 1.2 (Skoring Resmi 3 Kategori & Rumus Disiplin `1–4`, `9–12`, `17–20`)**:
+  - Menyesuaikan seluruh 6 aspek pada `PA_ASPECTS` menjadi tepat 3 kategori resmi Master Form PA (`Kurang`, `Cukup`, `Baik`: `1–5 / 11–15 / 21–25`, `1–2 / 5–6 / 9–10`, dan `1–4 / 9–12 / 17–20`) tanpa kategori `(+)` maupun celah angka.
+  - Menambahkan helper `getAllowedAspectScores()` dan memperketat `clampAspectScore()` agar menempel hanya pada angka valid Master Form PA.
+  - Menulis ulang `calculateDisciplineScore()` dengan pemetaan langsung ke 3 kategori (`Baik: 17–20`, `Cukup: 9–12`, `Kurang: 1–4`) berdasarkan frekuensi `Terlambat (T)`, `Mangkir (A)`, `P. Cuti (PC)`, `P. Gaji (PG)`, `Plg Awal (PA)`, dan teguran/SP (`TgrnTertulis`, `SP1`–`SP3`) yang dinormalisasi per bulan aktif (`1..12`), sehingga skor `5–8` dan `13–16` tidak mungkin muncul.
+
+### Segment 2: Penyelarasan Portal `/PA`, Editor HR & Master Excel
+- [x] **Sub-Segment 2.1 (Portal `/PA` — `assets/js/pa-portal.js`, `assets/css/pa.css`)**:
+  - Menampilkan grid **3 kategori (`Kurang`, `Cukup`, `Baik`)** (`.pa-tiers-grid` desktop `3` kolom) serta mengganti input angka bebas + stepper `+/-` pada Aspek 1–5 menjadi **dropdown `<select data-score-input>`** dengan `<optgroup>` per kategori yang hanya memuat angka valid Master Form PA. Aspek 6 tetap read-only (`Kurang 1–4`, `Cukup 9–12`, `Baik 17–20`).
+  - Menyegarkan `attendance_1yr` dan menghitung ulang `aspect_6` pada record belum final (`draft` / `submitted`) dari agregasi Report live serta menampilkan `—` pada `P. Gaji` saat kosong.
+- [x] **Sub-Segment 2.2 (HR Workspace & Master Excel — `ops-pa-views.js`, `pa-xlsx-client.js`, `scripts/pa-xlsx-exporter.mjs`)**:
+  - Mengganti input skor Aspek 1–6 pada Editor HR Penyesuaian Manual menjadi **dropdown `<select data-pa-field>`** berdasar 3 kategori valid Master Form PA, mempertahankan input `P. Gaji` kosong (`placeholder="-"`, tersimpan `null` jika kosong), serta menyegarkan `attendance_1yr` & `aspect_6` record non-final saat memuat `PA Conclusion` & `Editor`.
+  - Membiarkan sel `P. Gaji` (`N58`) pada preview HTML, print PDF, serta exporter Excel (`pa-xlsx-client.js` & `scripts/pa-xlsx-exporter.mjs`) tetap kosong saat `null` (mengganti `zeroOrNum(att.p_gaji)` menjadi `numOrBlank(att.p_gaji)`).
+
+### Segment 3: Pengujian Regresi, Stamp Version, Build & Verifikasi Akhir
+- [x] **Sub-Segment 3.1 (Unit & Contract Tests Phase 39, Double-Stamp & Build Verification)**:
+  - Memperbarui & menambah tes regresi Phase 39 pada `tests/pa-logic.test.mjs` (`100/100` tes lulus di `tests/ops-logic.test.mjs`, `tests/pa-logic.test.mjs`, `tests/perf-arch.test.mjs`), membuktikan nol output di rentang celah `5–8` dan `13–16` across seluruh kombinasi beban absensi + SP, mapping `PG` opsional, dropdown `/PA` + Editor, dan sel Excel `N58` kosong vs terisi.
+  - Menjalankan double-stamp `node scripts/stamp-version.mjs`, `npm run build`, `compile_applet` + `lint_applet`, audit 207 NIK live, dan pengecekan server port `3000`.
+
+
+

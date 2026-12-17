@@ -5,6 +5,8 @@ import path from 'node:path';
 import { read } from '../node_modules/xlsx/xlsx.mjs';
 import {
   PA_ASPECTS,
+  getAllowedAspectScores,
+  clampAspectScore,
   parseIndonesianMonthIndex,
   normalizeMonthlyRecapList,
   calculateDisciplineScore,
@@ -69,27 +71,27 @@ test('aggregateOneYearAttendanceForEmployee merges Jan-Nov HRMS recaps and Dec d
   assert.equal(agg.terlambat, 6); // 2 + 1 + 3
   assert.equal(agg.mangkir, 1);
   assert.equal(agg.sdr, 2); // 1 + 1
-  assert.equal(agg.p_gaji, 1);
+  assert.equal(agg.p_gaji, null); // Blank until PG source column is added (never pulls from I)
   assert.equal(agg.p_cuti, 1);
-  assert.equal(agg.pulang_awal, 3); // 1 PA + (1 PA + 1 DS)
+  assert.equal(agg.pulang_awal, 2); // 1 PA (Feb) + 1 PA (Dec) only (DS excluded)
   assert.equal(agg.cuti, 2);
 });
 
-test('calculateDisciplineScore aligns with Master Form PA Aspect 6 rubric and SP penalties', () => {
-  const perfect = calculateDisciplineScore({ terlambat: 0, mangkir: 0, p_gaji: 0, p_cuti: 0, pulang_awal: 0 }, { monthsWithData: 12 });
+test('calculateDisciplineScore aligns with Master Form PA Aspect 6 3-category rubric (1-4, 9-12, 17-20) and SP penalties', () => {
+  const perfect = calculateDisciplineScore({ terlambat: 0, mangkir: 0, p_gaji: null, p_cuti: 0, pulang_awal: 0 }, { monthsWithData: 12 });
   assert.equal(perfect, 20);
 
   const moderate = calculateDisciplineScore({ terlambat: 18, mangkir: 1, p_gaji: 2, pulang_awal: 4 }, { monthsWithData: 12 });
-  assert.ok(moderate >= 9 && moderate <= 15, `expected moderate score 9..15, got ${moderate}`);
+  assert.ok(moderate >= 9 && moderate <= 12, `expected Cukup score 9..12, got ${moderate}`);
 
   const severe = calculateDisciplineScore({ terlambat: 65, mangkir: 10, p_gaji: 6, pulang_awal: 12 }, { monthsWithData: 12 });
-  assert.ok(severe >= 1 && severe <= 5, `expected severe score 1..5, got ${severe}`);
+  assert.ok(severe >= 1 && severe <= 4, `expected Kurang score 1..4, got ${severe}`);
 
   const withSp2 = calculateDisciplineScore(
-    { terlambat: 0, mangkir: 0, p_gaji: 0, p_cuti: 0, pulang_awal: 0 },
+    { terlambat: 0, mangkir: 0, p_gaji: null, p_cuti: 0, pulang_awal: 0 },
     { monthsWithData: 12, warnings: { sp2: 1 } }
   );
-  assert.equal(withSp2, 13);
+  assert.ok(withSp2 >= 1 && withSp2 <= 4, `expected SP2 Kurang score 1..4, got ${withSp2}`);
 });
 
 test('buildPaRecordSummary aggregates Aspects 1-5 + Auto Aspect 6 and suggests step', () => {
@@ -155,11 +157,11 @@ test('buildPaWorkbookBuffer preserves Master Form PA sheet structure and Legal L
       position: 'Leader Finishing',
       aspect_1: 22,
       aspect_2: 21,
-      aspect_3: 8,
+      aspect_3: 9,
       aspect_4: 9,
-      aspect_5: 8,
+      aspect_5: 9,
       aspect_6: 18,
-      total_score: 86,
+      total_score: 88,
       step_plus: '+2',
       penilai_1: 'Hendra Wijaya',
       penilai_2: 'Rudy Santoso',
@@ -168,7 +170,7 @@ test('buildPaWorkbookBuffer preserves Master Form PA sheet structure and Legal L
       prev_year_score: '82',
       prev_year_step: '+1',
       warnings: { tgrn_tertulis: 0, sp1: 1, sp2: 0, sp3: 0 },
-      attendance_1yr: { terlambat: 3, mangkir: 0, sdr: 2, p_gaji: 0, p_cuti: 1, pulang_awal: 1, cuti: 4 }
+      attendance_1yr: { terlambat: 3, mangkir: 0, sdr: 2, p_gaji: null, p_cuti: 1, pulang_awal: 1, cuti: 4 }
     }
   );
 
@@ -183,9 +185,10 @@ test('buildPaWorkbookBuffer preserves Master Form PA sheet structure and Legal L
   assert.equal(baruWs['F7']?.v, '2401001');
   assert.equal(baruWs['T16']?.v, 22);
   assert.equal(baruWs['T48']?.v, 18);
-  assert.equal(baruWs['T53']?.v, 86);
+  assert.equal(baruWs['T53']?.v, 88);
   assert.equal(baruWs['T56']?.v, '+2');
   assert.equal(baruWs['K58']?.v, 3);
+  assert.equal(baruWs['N58']?.v, undefined);
   assert.equal(baruWs['M54']?.v, 1);
   assert.equal(baruWs['K54']?.v, '-');
 
@@ -568,6 +571,88 @@ test('Phase 38: PA Disiplin rubric text clean & Master Form PA exporter dynamica
   assert.ok(paClientJs.includes("cache: 'no-store'") && !paClientJs.includes("cache: 'force-cache'"));
   assert.ok(paClientJs.includes('resolveTargetWorksheetMeta') && paClientJs.includes('ensureCentered'));
 });
+
+test('Phase 39: Strict 3-category Form PA scoring (no gap numbers), future PG column support, and dropdown alignment across /PA & Editor', () => {
+  const root = process.cwd();
+
+  // 1. All 6 PA_ASPECTS strictly match Form PA's 3 categories
+  for (const asp of PA_ASPECTS) {
+    assert.equal(asp.tiers.length, 3, `${asp.key} must have exactly 3 Form PA tiers`);
+    assert.deepEqual(asp.tiers.map(t => t.label), ['Kurang', 'Cukup', 'Baik']);
+  }
+  assert.deepEqual(getAllowedAspectScores('aspect_1'), [1, 2, 3, 4, 5, 11, 12, 13, 14, 15, 21, 22, 23, 24, 25]);
+  assert.deepEqual(getAllowedAspectScores('aspect_3'), [1, 2, 5, 6, 9, 10]);
+  assert.deepEqual(getAllowedAspectScores('aspect_6'), [1, 2, 3, 4, 9, 10, 11, 12, 17, 18, 19, 20]);
+
+  // Gap snapping on clampAspectScore
+  assert.equal(clampAspectScore('aspect_6', 6), 4);
+  assert.equal(clampAspectScore('aspect_6', 7), 9);
+  assert.equal(clampAspectScore('aspect_6', 14), 12);
+  assert.equal(clampAspectScore('aspect_6', 15), 17);
+  assert.equal(clampAspectScore('aspect_3', 4), 5);
+  assert.equal(clampAspectScore('aspect_1', 10), 11);
+
+  // 2. Exhaustive calculateDisciplineScore test guarantees ZERO outputs in 5..8 or 13..16
+  const validA6 = new Set([1, 2, 3, 4, 9, 10, 11, 12, 17, 18, 19, 20]);
+  for (const t of [0, 1, 6, 12, 18, 30, 48, 72]) {
+    for (const a of [0, 1, 2, 4]) {
+      for (const pc of [0, 2, 8, 24]) {
+        for (const pa of [0, 3, 15, 40]) {
+          for (const warn of [{}, { tgrn_tertulis: 1 }, { sp1: 1 }, { sp2: 1 }, { sp3: 1 }]) {
+            const sc = calculateDisciplineScore({ terlambat: t, mangkir: a, p_gaji: null, p_cuti: pc, pulang_awal: pa }, { monthsWithData: 12, warnings: warn });
+            assert.ok(validA6.has(sc), `Invalid Aspect 6 score ${sc} for T=${t}, A=${a}, PC=${pc}, PA=${pa}`);
+          }
+        }
+      }
+    }
+  }
+
+  // 3. Optional future PG column seamlessly flows into p_gaji & N58 when present, while staying null when absent
+  const emp = { employee_no: 'ST 24099', full_name: 'Rani', department: 'FINISHING' };
+  const recapsNoPg = normalizeMonthlyRecapList([
+    { year: 2026, month: 1, employee_no: 'ST 24099', T: 1, A: 0, S: 2, I: 5, PC: 1, PA: 2, DS: 4, CT: 3 }
+  ]);
+  const aggNoPg = aggregateOneYearAttendanceForEmployee({
+    employee: emp,
+    year: 2026,
+    monthlyRecaps: recapsNoPg,
+    decemberSummaryRow: { employee_no: 'ST 24099', counts: { T: 1, A: 1, S: 1, I: 3, PC: 1, PA: 1, DS: 2, CT: 1 } }
+  });
+  assert.equal(aggNoPg.terlambat, 2);
+  assert.equal(aggNoPg.mangkir, 1);
+  assert.equal(aggNoPg.sdr, 3);
+  assert.equal(aggNoPg.p_gaji, null);
+  assert.equal(aggNoPg.p_cuti, 2);
+  assert.equal(aggNoPg.pulang_awal, 3); // 2 + 1 PA only
+  assert.equal(aggNoPg.cuti, 4);
+
+  const recapsWithPg = normalizeMonthlyRecapList([
+    { year: 2026, month: 1, employee_no: 'ST 24099', T: 1, PG: 2 }
+  ]);
+  const aggWithPg = aggregateOneYearAttendanceForEmployee({
+    employee: emp,
+    year: 2026,
+    monthlyRecaps: recapsWithPg,
+    decemberSummaryRow: { employee_no: 'ST 24099', counts: { PG: 1 } }
+  });
+  assert.equal(aggWithPg.p_gaji, 3);
+  const wbWithPg = read(buildPaWorkbookBuffer([buildPaRecordSummary({}, emp, aggWithPg)], { rootDir: root }));
+  assert.equal(wbWithPg.Sheets['Baru']['N58']?.v, 3);
+
+  // 4. /PA portal & HR Editor dropdown + 3-column grid contracts
+  const paPortalSrc = fs.readFileSync(path.join(root, 'assets', 'js', 'pa-portal.js'), 'utf8');
+  assert.match(paPortalSrc, /<select[^>]+data-score-input=/);
+  assert.doesNotMatch(paPortalSrc, /data-step-aspect/);
+  assert.match(paPortalSrc, /<optgroup label=/);
+
+  const paCssSrc = fs.readFileSync(path.join(root, 'assets', 'css', 'pa.css'), 'utf8');
+  assert.match(paCssSrc, /grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)/);
+
+  const opsPaSrc = fs.readFileSync(path.join(root, 'assets', 'js', 'views', 'ops-pa-views.js'), 'utf8');
+  assert.match(opsPaSrc, /<select[^>]+data-pa-field=/);
+  assert.match(opsPaSrc, /att\.p_gaji === null \|\| att\.p_gaji === undefined \|\| att\.p_gaji === '' \? ''/);
+});
+
 
 
 

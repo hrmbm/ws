@@ -202,7 +202,8 @@ function loadDraftForSelected() {
     existing
       ? {
           ...existing,
-          aspect_6: existing.status === 'finalized' ? existing.aspect_6 : null
+          aspect_6: existing.status === 'finalized' ? existing.aspect_6 : null,
+          attendance_1yr: existing.status === 'finalized' ? existing.attendance_1yr : oneYearAtt
         }
       : {},
     emp,
@@ -344,6 +345,14 @@ function renderPortal() {
     const aspectCardsHtml = PA_SUBJECTIVE_ASPECTS.map(asp => {
       const val = draftState[asp.key];
       const numVal = val === null || val === undefined || val === '' ? '' : Number(val);
+      const optionGroupsHtml = asp.tiers.map(t => {
+        const opts = [];
+        for (let sc = t.min; sc <= t.max; sc++) {
+          const sel = Number.isFinite(numVal) && numVal === sc ? 'selected' : '';
+          opts.push(`<option value="${sc}" ${sel}>${sc} — ${esc(t.label)}</option>`);
+        }
+        return `<optgroup label="${esc(t.label)} (${t.min}–${t.max})">${opts.join('')}</optgroup>`;
+      }).join('');
       return `
         <article class="pa-aspect-card" data-aspect-card="${esc(asp.key)}">
           <div class="pa-aspect-head">
@@ -372,11 +381,12 @@ function renderPortal() {
             }).join('')}
           </div>
           <div class="pa-score-stepper">
-            <label for="pa-input-${esc(asp.key)}">Nilai Aspek ${asp.number} (${asp.min}–${asp.max})</label>
+            <label for="pa-input-${esc(asp.key)}">Nilai Aspek ${asp.number}</label>
             <div class="pa-stepper-controls">
-              <button type="button" class="pa-step-btn" data-step-aspect="${esc(asp.key)}" data-step-delta="-1" aria-label="Kurangi nilai" ${isFinalized ? 'disabled' : ''}>−</button>
-              <input id="pa-input-${esc(asp.key)}" type="number" inputmode="numeric" class="input pa-score-input" min="${asp.min}" max="${asp.max}" data-score-input="${esc(asp.key)}" value="${esc(numVal)}" placeholder="—" ${isFinalized ? 'readonly' : ''}>
-              <button type="button" class="pa-step-btn" data-step-aspect="${esc(asp.key)}" data-step-delta="1" aria-label="Tambah nilai" ${isFinalized ? 'disabled' : ''}>+</button>
+              <select id="pa-input-${esc(asp.key)}" class="select pa-score-select" data-score-input="${esc(asp.key)}" ${isFinalized ? 'disabled' : ''}>
+                <option value="">Pilih nilai…</option>
+                ${optionGroupsHtml}
+              </select>
             </div>
           </div>
         </article>
@@ -384,6 +394,7 @@ function renderPortal() {
     }).join('');
 
     const att = draftState.attendance_1yr || {};
+    const formatMiniAtt = v => (v === null || v === undefined || v === '' ? '—' : Number(v));
     const aspect6CardHtml = `
       <article class="pa-aspect-card is-locked" data-aspect-card="aspect_6" aria-label="Aspek 6 Disiplin (Read-Only)">
         <div class="pa-aspect-head">
@@ -414,7 +425,7 @@ function renderPortal() {
           ${PA_ABSENCE_FIELDS.map(f => `
             <div class="pa-att-mini-cell">
               <span>${esc(f.label)}</span>
-              <b>${esc(Number(att[f.key] || 0))}</b>
+              <b>${esc(formatMiniAtt(att[f.key]))}</b>
             </div>
           `).join('')}
         </div>
@@ -481,7 +492,7 @@ function syncScoreDomOnly(aspectKey) {
   const val = draftState[aspectKey];
   const numVal = val === null || val === undefined || val === '' ? '' : Number(val);
   const inputEl = $(`[data-score-input="${aspectKey}"]`);
-  if (inputEl && document.activeElement !== inputEl) {
+  if (inputEl) {
     inputEl.value = numVal === '' ? '' : String(numVal);
   }
   const card = $(`[data-aspect-card="${aspectKey}"]`);
@@ -604,22 +615,8 @@ function bindPortalEvents() {
     });
   });
 
-  document.querySelectorAll('[data-step-aspect]').forEach(btn => {
-    btn.addEventListener('click', () => {
-      if (!draftState) return;
-      const key = btn.dataset.stepAspect;
-      const delta = Number(btn.dataset.stepDelta || 0);
-      const asp = PA_SUBJECTIVE_ASPECTS.find(a => a.key === key);
-      if (!asp) return;
-      const cur = Number(draftState[key]);
-      const base = Number.isFinite(cur) && draftState[key] !== null ? cur : Math.ceil((asp.min + asp.max) / 2);
-      draftState[key] = clampAspectScore(key, base + delta);
-      syncScoreDomOnly(key);
-    });
-  });
-
   document.querySelectorAll('[data-score-input]').forEach(inp => {
-    inp.addEventListener('input', () => {
+    inp.addEventListener('change', () => {
       if (!draftState) return;
       const key = inp.dataset.scoreInput;
       if (inp.value === '') {

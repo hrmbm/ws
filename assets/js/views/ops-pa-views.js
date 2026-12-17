@@ -281,7 +281,7 @@ export function buildMasterPaSheetHtml(record = {}) {
                 <td>${esc(fmtAttVal(att.terlambat))}</td>
                 <td>${esc(fmtAttVal(att.mangkir))}</td>
                 <td>${esc(fmtAttVal(att.sdr))}</td>
-                <td>${esc(fmtAttVal(att.p_gaji))}</td>
+                <td>${att.p_gaji === null || att.p_gaji === undefined || att.p_gaji === '' ? '' : esc(fmtAttVal(att.p_gaji))}</td>
                 <td>${esc(fmtAttVal(att.p_cuti))}</td>
                 <td>${esc(fmtAttVal(att.pulang_awal))}</td>
                 <td>${esc(fmtAttVal(att.cuti))}</td>
@@ -691,8 +691,16 @@ async function fetchCompiledPaDataset(ctx, year) {
       conditionalHolidays: state?.conditionalHolidays || [],
       opsSettings: state?.settings || null
     });
+    const hasLiveMonths = Array.isArray(oneYearAtt?.months_covered) && oneYearAtt.months_covered.length > 0;
+    const isFinal = saved?.status === 'finalized';
     const summary = buildPaRecordSummary(
-      saved ? { ...saved, appraisal_year: year } : { appraisal_year: year, status: 'empty' },
+      saved
+        ? {
+            ...saved,
+            appraisal_year: year,
+            ...(hasLiveMonths && !isFinal ? { attendance_1yr: oneYearAtt, aspect_6: null } : {})
+          }
+        : { appraisal_year: year, status: 'empty' },
       emp,
       oneYearAtt,
       evaluatorMappings
@@ -1171,7 +1179,12 @@ export async function renderStaffPerformanceAppraisalView(host, ctx) {
       if (recalcAutoA6 && a6Inp) {
         const att = {};
         form.querySelectorAll('[data-pa-att]').forEach(inp => {
-          att[inp.getAttribute('data-pa-att')] = Math.max(0, Number(inp.value || 0));
+          const attKey = inp.getAttribute('data-pa-att');
+          if (attKey === 'p_gaji' && String(inp.value ?? '').trim() === '') {
+            att[attKey] = null;
+          } else {
+            att[attKey] = Math.max(0, Number(inp.value || 0));
+          }
         });
         const warnings = {};
         form.querySelectorAll('[data-pa-warn]').forEach(inp => {
@@ -1342,11 +1355,22 @@ function renderPaDetailPaneHtml(entry) {
         <div class="pa-hr-scores-grid">
           ${PA_ASPECTS.map(spec => {
             const val = s[spec.key];
+            const numVal = val !== null && val !== undefined && val !== '' ? Number(val) : null;
+            const optsHtml = (spec.tiers || []).map(t => {
+              const items = [];
+              for (let sc = t.min; sc <= t.max; sc++) {
+                items.push(`<option value="${sc}" ${numVal === sc ? 'selected' : ''}>${sc} — ${esc(t.label)}</option>`);
+              }
+              return `<optgroup label="${esc(t.label)} (${t.min}–${t.max})">${items.join('')}</optgroup>`;
+            }).join('');
             return `
               <label class="ops-field">
                 <span>${spec.number}. ${esc(spec.title)} (${spec.min}–${spec.max})</span>
                 <div class="pa-score-input-row">
-                  <input type="number" class="input pa-score-num" data-pa-field="${spec.key}" min="${spec.min}" max="${spec.max}" value="${val !== null && val !== undefined ? val : ''}" placeholder="-">
+                  <select class="select pa-score-num" data-pa-field="${spec.key}">
+                    <option value="">—</option>
+                    ${optsHtml}
+                  </select>
                   ${spec.isDiscipline ? `<button type="button" class="btn btn-ghost btn-sm" id="paResetAutoA6Btn" title="Reset ke perhitungan otomatis absensi 1 tahun">Auto (${s.auto_aspect_6})</button>` : ''}
                 </div>
               </label>
@@ -1356,12 +1380,16 @@ function renderPaDetailPaneHtml(entry) {
 
         <div class="pa-hr-section-title">2. Absensi 1 Tahun, Teguran/SP, Penilai &amp; Total Nilai</div>
         <div class="pa-hr-meta-grid">
-          ${PA_ABSENCE_FIELDS.map(f => `
-            <label class="ops-field">
-              <span>${esc(f.label)}</span>
-              <input type="number" step="0.5" min="0" class="input" data-pa-att="${f.key}" value="${Number(att[f.key] || 0)}">
-            </label>
-          `).join('')}
+          ${PA_ABSENCE_FIELDS.map(f => {
+            const rawAtt = att[f.key];
+            const inputVal = (rawAtt === null || rawAtt === undefined || rawAtt === '') ? '' : Number(rawAtt);
+            return `
+              <label class="ops-field">
+                <span>${esc(f.label)}</span>
+                <input type="number" step="0.5" min="0" class="input" data-pa-att="${f.key}" value="${inputVal}" ${f.key === 'p_gaji' ? 'placeholder="-"' : ''}>
+              </label>
+            `;
+          }).join('')}
           ${PA_WARNING_TYPES.map(w => `
             <label class="ops-field">
               <span>${esc(w.label)}</span>
@@ -1443,7 +1471,11 @@ function collectPaDraftFromDetailPane(detailPane, baseEntry, evaluatorMappings =
   });
   form.querySelectorAll('[data-pa-att]').forEach(inp => {
     const k = inp.getAttribute('data-pa-att');
-    next.attendance_1yr[k] = Math.max(0, Number(inp.value || 0));
+    if (k === 'p_gaji' && String(inp.value ?? '').trim() === '') {
+      next.attendance_1yr[k] = null;
+    } else {
+      next.attendance_1yr[k] = Math.max(0, Number(inp.value || 0));
+    }
   });
   form.querySelectorAll('[data-pa-warn]').forEach(inp => {
     const k = inp.getAttribute('data-pa-warn');

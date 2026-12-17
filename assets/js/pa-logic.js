@@ -87,9 +87,7 @@ export const PA_ASPECTS = [
     owner: 'user',
     tiers: [
       { key: 'kurang', label: 'Kurang', min: 1, max: 5, text: 'Tidak pernah bisa mencapai target outup yang telah ditetapkan baik terget individu maupun target kelompok yang dipimpinnya' },
-      { key: 'kurang_plus', label: 'Kurang (+)', min: 6, max: 10, text: 'Jarang mencapai target output sesuai standar tepat waktu dan jumlah' },
       { key: 'cukup', label: 'Cukup', min: 11, max: 15, text: 'Mencapai target output yang telah ditetpkan baik target individu maupun target kelompok yang dipimpinnya' },
-      { key: 'cukup_plus', label: 'Cukup (+)', min: 16, max: 20, text: 'Sering melampaui target output tepat waktu secara konsisten' },
       { key: 'baik', label: 'Baik', min: 21, max: 25, text: 'Mencapai output melebihi target yang telah ditetapkan baik target individu maupun target kelompok yang dipimpinnya' }
     ],
     excelGroups: [
@@ -109,9 +107,7 @@ export const PA_ASPECTS = [
     owner: 'user',
     tiers: [
       { key: 'kurang', label: 'Kurang', min: 1, max: 5, text: 'Kualitas output jelek sampai mendapatkan komplain dari pihak buyer atau customer (*customer = pihak lain yang menggunakan hasil kerja kita)' },
-      { key: 'kurang_plus', label: 'Kurang (+)', min: 6, max: 10, text: 'Kualitas output sering memerlukan perbaikan ulang agar memenuhi standar' },
       { key: 'cukup', label: 'Cukup', min: 11, max: 15, text: 'Kualitas output terkadang tidak sesuai standard dan mendapatkan komplain dari QC inspector di sectionnya' },
-      { key: 'cukup_plus', label: 'Cukup (+)', min: 16, max: 20, text: 'Kualitas output umumnya baik dan minim koreksi dari atasan/QC' },
       { key: 'baik', label: 'Baik', min: 21, max: 25, text: 'Kualitas output sesuai dengan standard kualitas yang telah ditetapkan' }
     ],
     excelGroups: [
@@ -131,9 +127,7 @@ export const PA_ASPECTS = [
     owner: 'user',
     tiers: [
       { key: 'kurang', label: 'Kurang', min: 1, max: 2, text: 'Tidak pernah menawarkan alternatif solusi atau menyelesaikan persoalan pekerjaannya secara mandiri dan lebih cenderung untuk menyalahkan keadaan atau pihak lain ketika menemui persoalan' },
-      { key: 'kurang_plus', label: 'Kurang (+)', min: 3, max: 4, text: 'Memerlukan arahan penuh untuk mengidentifikasi alternatif penyelesaian masalah' },
       { key: 'cukup', label: 'Cukup', min: 5, max: 6, text: 'Mampu menemukan alternatif solusi atas persoalan pekerjaan yang dihadapi sehari - hari walaupun kadang masih ragu mengambil keputusan' },
-      { key: 'cukup_plus', label: 'Cukup (+)', min: 7, max: 8, text: 'Cukup inisiatif mencari solusi dan berani mengambil keputusan terukur' },
       { key: 'baik', label: 'Baik', min: 9, max: 10, text: 'Mampu menemukan alternatif solusi atas persoalan pekerjaan yang dihadapi sehari - hari dan berani mengambil keputusan solusi secara mandiri' }
     ],
     excelGroups: [
@@ -153,9 +147,7 @@ export const PA_ASPECTS = [
     owner: 'user',
     tiers: [
       { key: 'kurang', label: 'Kurang', min: 1, max: 2, text: 'Sering melanggar SOP dan melanggar standard kerja dengan alasan yang tidak bisa dipertanggung jawabkan' },
-      { key: 'kurang_plus', label: 'Kurang (+)', min: 3, max: 4, text: 'Perlu pengawasan berulang agar mengikuti SOP dan standar kerja' },
       { key: 'cukup', label: 'Cukup', min: 5, max: 6, text: 'Terkadang melangar SOP dan atau standard kerja dalam kondisi terpaksa dengan alasan yang bisa dipertanggung jawabkan' },
-      { key: 'cukup_plus', label: 'Cukup (+)', min: 7, max: 8, text: 'Umumnya patuh terhadap SOP dan instruksi standar kerja' },
       { key: 'baik', label: 'Baik', min: 9, max: 10, text: 'Taat SOP dan standard kerja yang telah ditetapkan' }
     ],
     excelGroups: [
@@ -175,9 +167,7 @@ export const PA_ASPECTS = [
     owner: 'user',
     tiers: [
       { key: 'kurang', label: 'Kurang', min: 1, max: 2, text: 'Sulit menjalin kolaborasi dan kerja sama dengan rekan kerja baik dibagiannya maupun karyawan dibagian lain' },
-      { key: 'kurang_plus', label: 'Kurang (+)', min: 3, max: 4, text: 'Koordinasi lintas bagian masih pasif dan perlu dimediasi atasan' },
       { key: 'cukup', label: 'Cukup', min: 5, max: 6, text: 'Mampu berkolaborasi dan berkomunikasi dengan baik baik dengan rekan kerja di bagainnya maupun di bagian lain' },
-      { key: 'cukup_plus', label: 'Cukup (+)', min: 7, max: 8, text: 'Aktif menjaga komunikasi harmonis serta kooperatif antar tim' },
       { key: 'baik', label: 'Baik', min: 9, max: 10, text: 'Tidak hanya mampu berkolaborasi dan berkomunikasi dengan rekan kerja tetapi mampu menjadi jembatan kolaborasi lintas bagian' }
     ],
     excelGroups: [
@@ -197,9 +187,7 @@ export const PA_ASPECTS = [
     owner: 'hr_auto',
     tiers: [
       { key: 'kurang', label: 'Kurang', min: 1, max: 4, text: 'Datang terlambat 5x atau lebih didalam 1 bulan / Izin tidak bekerja 3x atau lebih didalam 1 bulan / Izin datang siang atau pulang lebih cepat 3x atau lebih didalam 1 bulan' },
-      { key: 'kurang_plus', label: 'Kurang (+)', min: 5, max: 8, text: 'Frekuensi keterlambatan atau ketidakhadiran masih cukup sering terjadi' },
       { key: 'cukup', label: 'Cukup', min: 9, max: 12, text: 'Datang terlambat maksimal 3x didalam 1 bulan / Izin tidak bekerja maksimal 2x didalam 1 bulan / Izin datang siang atau pulang lebih cepat maksimal 2x didalam 1 bulan' },
-      { key: 'cukup_plus', label: 'Cukup (+)', min: 13, max: 16, text: 'Kehadiran terjaga baik dengan sedikit keterlambatan/izin' },
       { key: 'baik', label: 'Baik', min: 17, max: 20, text: 'Datang terlambat hanya 1x didalam 1 bulan atau tidak pernah sama sekali / Tidak pernah mengajukan izin tidak bekerja didalam 1 bulan / Izin datang siang atau pulang lebih cepat hanya 1x didalam 1 bulan' }
     ],
     excelGroups: [
@@ -216,7 +204,7 @@ export const PA_ABSENCE_FIELDS = [
   { key: 'sdr', label: 'SDR' },
   { key: 'p_gaji', label: 'P. Gaji' },
   { key: 'p_cuti', label: 'P. Cuti' },
-  { key: 'pulang_awal', label: 'Plg awal / Stgh hari' },
+  { key: 'pulang_awal', label: 'Plg Awal' },
   { key: 'cuti', label: 'Cuti' }
 ];
 
@@ -265,6 +253,8 @@ export function normalizeMonthlyRecapRow(raw = {}, fallbackMeta = {}) {
     const n = Number(v);
     return Number.isFinite(n) && n >= 0 ? Math.round(n * 100) / 100 : 0;
   };
+  const rawPg = safe.pg_days ?? safe.PG ?? safe.pg;
+  const pgNum = (rawPg === null || rawPg === undefined || rawPg === '') ? null : toNum(rawPg);
   return {
     year,
     month,
@@ -283,6 +273,7 @@ export function normalizeMonthlyRecapRow(raw = {}, fallbackMeta = {}) {
     pc_days: toNum(safe.pc_days ?? safe.PC ?? safe.pc ?? 0),
     l_days: toNum(safe.l_days ?? safe.L ?? safe.l ?? 0),
     ds_days: toNum(safe.ds_days ?? safe.DS ?? safe.ds ?? 0),
+    pg_days: pgNum,
     keterangan: String(safe.keterangan ?? safe.KETERANGAN ?? '').trim(),
     source: String(safe.source || fallbackMeta.source || 'hrms_getAbsensi').trim(),
     synced_at: safe.synced_at || new Date().toISOString()
@@ -302,13 +293,39 @@ export function normalizeMonthlyRecapList(rows = [], fallbackMeta = {}) {
   );
 }
 
+export function getAllowedAspectScores(aspectOrKey = '') {
+  const spec = typeof aspectOrKey === 'object' && aspectOrKey
+    ? aspectOrKey
+    : PA_ASPECTS.find(a => a.key === aspectOrKey);
+  if (!spec) return [];
+  const allowed = [];
+  for (const tier of (spec.tiers || [])) {
+    for (let v = Number(tier.min); v <= Number(tier.max); v++) {
+      allowed.push(v);
+    }
+  }
+  return allowed;
+}
+
 export function clampAspectScore(aspectKey = '', val) {
   const spec = PA_ASPECTS.find(a => a.key === aspectKey);
   if (!spec) return null;
   if (val === null || val === undefined || val === '') return null;
-  const n = Math.round(Number(val));
-  if (!Number.isFinite(n)) return null;
-  return Math.max(spec.min, Math.min(spec.max, n));
+  const raw = Math.round(Number(val));
+  if (!Number.isFinite(raw)) return null;
+  const bounded = Math.max(spec.min, Math.min(spec.max, raw));
+  const allowed = getAllowedAspectScores(spec);
+  if (!allowed.length || allowed.includes(bounded)) return bounded;
+  let best = allowed[0];
+  let bestDist = Math.abs(best - bounded);
+  for (let i = 1; i < allowed.length; i++) {
+    const d = Math.abs(allowed[i] - bounded);
+    if (d < bestDist || (d === bestDist && allowed[i] > best)) {
+      best = allowed[i];
+      bestDist = d;
+    }
+  }
+  return best;
 }
 
 export function suggestPaStepFromScore(totalScore = 0) {
@@ -324,46 +341,66 @@ export function suggestPaStepFromScore(totalScore = 0) {
 export function calculateDisciplineScore(att1Yr = {}, { monthsWithData = 12, warnings = {} } = {}) {
   const t = Math.max(0, Number(att1Yr?.terlambat || 0));
   const a = Math.max(0, Number(att1Yr?.mangkir || 0));
-  const pg = Math.max(0, Number(att1Yr?.p_gaji || 0));
+  const pgRaw = att1Yr?.p_gaji;
+  const pg = pgRaw === null || pgRaw === undefined || pgRaw === '' ? 0 : Math.max(0, Number(pgRaw) || 0);
   const pc = Math.max(0, Number(att1Yr?.p_cuti || 0));
   const pa = Math.max(0, Number(att1Yr?.pulang_awal || 0));
 
   const w = warnings && typeof warnings === 'object' ? warnings : {};
-  const spPenalty = (Number(w.sp3 || 0) > 0 ? 10 : 0)
-    + (Number(w.sp2 || 0) > 0 ? 7 : 0)
-    + (Number(w.sp1 || 0) > 0 ? 4 : 0)
-    + (Number(w.tgrn_tertulis || 0) > 0 ? 2 : 0);
+  const hasSp3 = Number(w.sp3 || 0) > 0;
+  const hasSp2 = Number(w.sp2 || 0) > 0;
+  const hasSp1 = Number(w.sp1 || 0) > 0;
+  const hasTgrn = Number(w.tgrn_tertulis || 0) > 0;
 
-  // Aligns directly with Master Form PA Aspect 6 rubric:
-  // Baik (17-20): <=1x T/bulan (~<=12/yr), 0 izin tidak bekerja, <=1x PA/DS/bulan
-  // Cukup (9-12): <=3x T/bulan (~<=36/yr), <=2x izin/bulan, <=2x PA/DS/bulan
-  // Kurang (1-4): >=5x T/bulan or >=3x izin/bulan or >=3x PA/DS/bulan
+  // Resmi mengikuti 3 kategori skor Master Form PA Aspect 6:
+  // - Kurang (1 - 4): >=5x T/bulan (atau >3x/bln), izin tidak bekerja >=3x/bln, PA >=3x/bln, mangkir berat, atau SP2/SP3
+  // - Cukup (9 - 12): T <=3x/bln, izin tidak bekerja <=2x/bln, PA <=2x/bln, atau TgrnTertulis / SP1 ringan
+  // - Baik (17 - 20): T <=1x/bln, tanpa mangkir/PG & izin minimal (<=0.25/bln), PA <=1x/bln, tanpa surat teguran/SP
   const normMonths = Math.max(1, Math.min(12, Number(monthsWithData || 12)));
-  const scale = 12 / normMonths;
-  const eqT = t * scale;
-  const eqIzin = (a * 2 + pg + pc * 0.5) * scale;
-  const eqPa = pa * scale;
+  const tRate = t / normMonths;
+  const paRate = pa / normMonths;
+  const izinCountRate = (a + pg + pc) / normMonths;
+  const weightedIzinRate = (a * 2 + pg + pc * 0.5) / normMonths;
 
-  let score = 20;
-  // Keterlambatan penalty
-  if (eqT > 0) {
-    if (eqT <= 6) score -= eqT * 0.25;
-    else if (eqT <= 12) score -= 1.5 + (eqT - 6) * 0.35;
-    else if (eqT <= 36) score -= 3.6 + (eqT - 12) * 0.28;
-    else score -= 10.3 + (eqT - 36) * 0.2;
+  const isKurang = hasSp3
+    || hasSp2
+    || a >= 3
+    || tRate > 3.5
+    || izinCountRate >= 3
+    || paRate >= 3
+    || (hasSp1 && (tRate > 2 || a >= 1 || paRate > 1.5));
+
+  if (isKurang) {
+    const load = Math.max(0, (tRate - 3.5) / 2.5)
+      + Math.max(0, (paRate - 2.5) / 2)
+      + Math.max(0, (izinCountRate - 2.5) / 2)
+      + (a >= 3 ? (a - 2) * 0.35 : 0)
+      + (hasSp2 ? 1.2 : 0)
+      + (hasSp3 ? 2.5 : 0);
+    return Math.max(1, Math.min(4, 4 - Math.min(3, Math.round(load))));
   }
-  // Izin tidak bekerja / Mangkir / Potong Gaji
-  if (eqIzin > 0) {
-    score -= Math.min(12, eqIzin * 0.65);
+
+  const isBaik = !hasSp1
+    && !hasTgrn
+    && a === 0
+    && pg === 0
+    && tRate <= 1.05
+    && paRate <= 1.05
+    && weightedIzinRate <= 0.25;
+
+  if (isBaik) {
+    if (t === 0 && pg === 0 && pc === 0 && pa === 0) return 20;
+    const rawPen = (tRate * 1.6) + (paRate * 1.4) + (weightedIzinRate * 4.0);
+    return Math.max(17, Math.min(20, 20 - Math.min(3, Math.ceil(rawPen))));
   }
-  // Pulang awal / datang siang
-  if (eqPa > 0) {
-    if (eqPa <= 12) score -= eqPa * 0.2;
-    else if (eqPa <= 24) score -= 2.4 + (eqPa - 12) * 0.35;
-    else score -= 6.6 + (eqPa - 24) * 0.35;
-  }
-  score -= spPenalty;
-  return Math.max(1, Math.min(20, Math.round(score)));
+
+  const cukupLoad = (tRate / 3.5)
+    + (paRate / 3)
+    + (izinCountRate / 3)
+    + (a * 0.45)
+    + (hasTgrn ? 0.35 : 0)
+    + (hasSp1 ? 0.65 : 0);
+  return Math.max(9, Math.min(12, 12 - Math.min(3, Math.floor(cukupLoad * 1.35))));
 }
 
 export function indexMonthlyRecapsByNik(monthlyRecaps = [], year = 2026) {
@@ -419,7 +456,7 @@ export function aggregateOneYearAttendanceForEmployee(arg1 = {}, arg2 = null) {
     terlambat: 0,
     mangkir: 0,
     sdr: 0,
-    p_gaji: 0,
+    p_gaji: null,
     p_cuti: 0,
     pulang_awal: 0,
     cuti: 0,
@@ -427,6 +464,9 @@ export function aggregateOneYearAttendanceForEmployee(arg1 = {}, arg2 = null) {
     off_days: 0,
     months_covered: []
   };
+
+  let hasPgData = false;
+  let pgTotal = 0;
 
   const monthMap = new Map();
   if (recapsIndex && Number(recapsIndex.year) === numYear && recapsIndex.byNik instanceof Map) {
@@ -459,9 +499,16 @@ export function aggregateOneYearAttendanceForEmployee(arg1 = {}, arg2 = null) {
     totals.terlambat += Number(rec.t_days || 0);
     totals.mangkir += Number(rec.a_days || 0);
     totals.sdr += Number(rec.s_days || 0);
-    totals.p_gaji += Number(rec.i_days || 0);
+    const recPg = rec.pg_days ?? rec.PG ?? rec.pg;
+    if (recPg !== null && recPg !== undefined && recPg !== '') {
+      const nPg = Number(recPg);
+      if (Number.isFinite(nPg)) {
+        hasPgData = true;
+        pgTotal += Math.max(0, nPg);
+      }
+    }
     totals.p_cuti += Number(rec.pc_days || 0);
-    totals.pulang_awal += Number(rec.pa_days || 0) + Number(rec.ds_days || 0);
+    totals.pulang_awal += Number(rec.pa_days || 0);
     totals.cuti += Number(rec.ct_days || 0);
     totals.present_days += Number(rec.h_days || 0);
     totals.off_days += Number(rec.l_days || 0);
@@ -491,17 +538,25 @@ export function aggregateOneYearAttendanceForEmployee(arg1 = {}, arg2 = null) {
     totals.terlambat += Number(c.T || 0);
     totals.mangkir += Number(c.A || 0);
     totals.sdr += Number(c.S || 0);
-    totals.p_gaji += Number(c.I || 0);
+    const decPg = c.PG ?? c.pg ?? c.P_GAJI;
+    if (decPg !== null && decPg !== undefined && decPg !== '') {
+      const nDecPg = Number(decPg);
+      if (Number.isFinite(nDecPg)) {
+        hasPgData = true;
+        pgTotal += Math.max(0, nDecPg);
+      }
+    }
     totals.p_cuti += Number(c.PC || 0);
-    totals.pulang_awal += Number(c.PA || 0) + Number(c.DS || 0);
+    totals.pulang_awal += Number(c.PA || 0);
     totals.cuti += Number(c.CT || 0);
     totals.present_days += Number(c.H || 0);
     totals.off_days += Number(c.L || 0);
   }
 
-  for (const k of ['terlambat', 'mangkir', 'sdr', 'p_gaji', 'p_cuti', 'pulang_awal', 'cuti', 'present_days', 'off_days']) {
+  for (const k of ['terlambat', 'mangkir', 'sdr', 'p_cuti', 'pulang_awal', 'cuti', 'present_days', 'off_days']) {
     totals[k] = Math.round((Number(totals[k]) || 0) * 100) / 100;
   }
+  totals.p_gaji = hasPgData ? Math.round(pgTotal * 100) / 100 : null;
 
   return totals;
 }
@@ -514,11 +569,19 @@ export function buildPaRecordSummary(record = {}, employee = {}, oneYearAttendan
   const a4 = clampAspectScore('aspect_4', record?.aspect_4 ?? scores.aspect_4);
   const a5 = clampAspectScore('aspect_5', record?.aspect_5 ?? scores.aspect_5);
 
+  const recPg = record?.attendance_1yr?.p_gaji;
+  const rawPg = (recPg !== null && recPg !== undefined && recPg !== '')
+    ? recPg
+    : oneYearAttendance?.p_gaji;
+  const pgVal = (rawPg === null || rawPg === undefined || rawPg === '')
+    ? null
+    : (Number.isFinite(Number(rawPg)) ? Number(rawPg) : null);
+
   const att = {
     terlambat: Number(record?.attendance_1yr?.terlambat ?? oneYearAttendance?.terlambat ?? 0),
     mangkir: Number(record?.attendance_1yr?.mangkir ?? oneYearAttendance?.mangkir ?? 0),
     sdr: Number(record?.attendance_1yr?.sdr ?? oneYearAttendance?.sdr ?? 0),
-    p_gaji: Number(record?.attendance_1yr?.p_gaji ?? oneYearAttendance?.p_gaji ?? 0),
+    p_gaji: pgVal,
     p_cuti: Number(record?.attendance_1yr?.p_cuti ?? oneYearAttendance?.p_cuti ?? 0),
     pulang_awal: Number(record?.attendance_1yr?.pulang_awal ?? oneYearAttendance?.pulang_awal ?? 0),
     cuti: Number(record?.attendance_1yr?.cuti ?? oneYearAttendance?.cuti ?? 0)

@@ -1401,6 +1401,51 @@ test('Phase 38: formatDmyFast hoist, Recruitment Settings cleanup, Employee Asis
   assert.ok(sqlV33.includes('Sakit >= 3 Hari') && sqlV33.includes('Mangkir (A) >= 1 Hari'));
 });
 
+test('Phase 40: SQL v34 PG code & PA cleanup migration, module size budgets, and safe view contracts', async () => {
+  const facadeText = readText('assets/js/ops-views.js');
+  assert.ok(Buffer.byteLength(facadeText, 'utf8') < 8 * 1024, 'ops-views.js facade must remain < 8 KB');
+  const opsMod = await import('../assets/js/ops-views.js');
+  assert.equal(Object.keys(opsMod).length, 35, 'ops-views.js facade must preserve exact 35 public exports');
+  assert.ok(fs.statSync(path.join(ROOT, 'assets/js/admin.js')).size < 390 * 1024, 'admin.js must stay < 390 KB');
+
+  const sqlV34 = readText('database/migrations/20261230_hrga_v34_pg_code_and_pa_clean.sql');
+  assert.ok(sqlV34.includes('pg_days numeric DEFAULT NULL'), 'v34 must add nullable pg_days column on monthly recaps');
+  assert.ok(sqlV34.includes('CREATE OR REPLACE FUNCTION public.att_normalize_staff_code'));
+  assert.ok(sqlV34.includes('CREATE OR REPLACE FUNCTION public.upsert_staff_monthly_recaps'));
+  assert.ok(sqlV34.includes('CREATE OR REPLACE FUNCTION public.get_staff_attendance_computed_rpc'));
+  assert.ok(sqlV34.includes('CREATE OR REPLACE FUNCTION public.get_staff_meal_report_rpc'));
+  assert.ok(sqlV34.includes('SELECT public.is_portal_admin() INTO v_allowed;'));
+  assert.ok(sqlV34.includes('GRANT EXECUTE ON FUNCTION public.get_staff_attendance_computed_rpc'));
+  assert.ok(sqlV34.includes('GRANT EXECUTE ON FUNCTION public.get_staff_meal_report_rpc'));
+  assert.ok(sqlV34.includes('SET penilai_1 = \'\'') && sqlV34.includes('Administrator'));
+
+  // Verify no raw .rpc(...).catch or .from(...).catch or window.alert/open across view modules touched in Phase 40
+  const phase40Files = [
+    'assets/js/admin.js',
+    'assets/js/views/ops-pa-views.js',
+    'assets/js/views/ops-assistance-views.js',
+    'assets/js/views/ops-att-views.js',
+    'assets/js/views/ops-staff-views.js',
+    'assets/js/views/ops-driver-views.js',
+    'assets/js/driver-reports.js',
+    'assets/js/views/ops-stationery-views.js',
+    'assets/js/views/ops-settings-views.js',
+    'assets/js/views/admin-contract-settings.js',
+    'assets/js/views/admin-recruitment-settings.js',
+    'assets/js/views/admin-system-import.js',
+    'assets/js/pa-portal.js'
+  ];
+  for (const rel of phase40Files) {
+    const src = readText(rel);
+    assert.ok(!/\.\s*(?:rpc|from)\s*\([^)]*\)\s*\.\s*catch\s*\(/m.test(src), `Unsafe .catch() on Supabase builder in ${rel}`);
+    assert.ok(!src.includes('window.alert'), `Avoid window.alert in ${rel}`);
+    if (rel !== 'assets/js/admin.js' && rel !== 'assets/js/driver-reports.js') {
+      assert.ok(!src.includes('window.open'), `Avoid window.open in ${rel}`);
+    }
+  }
+});
+
+
 
 
 

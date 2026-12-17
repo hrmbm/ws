@@ -750,8 +750,8 @@ test('Driver Support/Indoor/Outdoor have independent 3-column signatories (inclu
   assert.ok(outHtml.includes('KEPALA OUTDOOR BARU'));
 });
 
-test('Staff PA (Pulang Awal) detection, 11-code Report Absensi totals, and Friday-Thursday Rp 10.000 Report Uang Makan', () => {
-  assert.deepEqual(STAFF_ATTENDANCE_CODE_ORDER, ['H', 'S', 'I', 'A', 'T', 'PA', 'CT', 'CI', 'PC', 'L', 'DS']);
+test('Staff PA (Pulang Awal) detection, 12-code Report Absensi totals (including PG), and Friday-Thursday Rp 10.000 Report Uang Makan', () => {
+  assert.deepEqual(STAFF_ATTENDANCE_CODE_ORDER, ['H', 'S', 'I', 'A', 'T', 'PA', 'CT', 'CI', 'PC', 'L', 'DS', 'PG']);
   assert.deepEqual(DEFAULT_STAFF_REPORT_TOTAL_COLUMNS, ['S', 'I', 'A', 'T', 'PA', 'CT', 'CI', 'PC', 'L', 'DS']);
 
   // Early departure >= 1 minute before schedule end -> PA
@@ -5093,7 +5093,7 @@ test('Phase 33: formatAppError distinguishes database/gateway timeouts (57014/52
   assert.match(netErr, /koneksi internet/i);
 });
 
-test('Phase 38: Report Absensi Staff rightmost H / POT / Total columns & flexible Settings', async () => {
+test('Phase 38 + Phase 40: Report Absensi Staff rightmost PG / Total POT columns & flexible Settings', async () => {
   const {
     normalizeOpsSettings,
     resolveStaffReportSummaryColumns,
@@ -5102,34 +5102,50 @@ test('Phase 38: Report Absensi Staff rightmost H / POT / Total columns & flexibl
   } = await import('../assets/js/ops-settings-logic.js');
 
   const def = normalizeOpsSettings({});
-  assert.equal(def.attendance.reportSummaryShowH, true);
+  assert.equal(def.attendance.reportSummaryShowPg, true);
+  assert.equal(def.attendance.reportSummaryShowH, false);
   assert.equal(def.attendance.reportSummaryShowPot, true);
-  assert.equal(def.attendance.reportSummaryShowTotal, true);
+  assert.equal(def.attendance.reportSummaryShowTotal, false);
   assert.equal(def.attendance.reportPotMultiplier, 0.5);
+  assert.equal(def.attendance.reportPotPgMultiplier, 1);
 
   const colsDefault = resolveStaffReportSummaryColumns(def);
-  assert.deepEqual(colsDefault.columns.map(c => c.key), ['H', 'POT', 'TOTAL']);
+  assert.deepEqual(colsDefault.columns.map(c => c.key), ['PG', 'TOTAL_POT']);
+  assert.deepEqual(colsDefault.columns.map(c => c.label), ['PG', 'Total POT']);
 
-  const metrics = computeStaffReportSummaryMetrics({ H: 20, L: 3 }, def);
-  assert.equal(metrics.H, 20);
-  assert.equal(metrics.POT, 1.5);
-  assert.equal(metrics.TOTAL, 21.5);
-  assert.equal(formatReportMetricNumber(metrics.POT), '1.5');
-  assert.equal(formatReportMetricNumber(metrics.H), '20');
+  const metrics = computeStaffReportSummaryMetrics({ H: 20, L: 3, PG: 2 }, def);
+  assert.equal(metrics.PG, 2);
+  assert.equal(metrics.POT, 3.5);
+  assert.equal(metrics.TOTAL_POT, 3.5);
+  assert.equal(formatReportMetricNumber(metrics.TOTAL_POT), '3.5');
+  assert.equal(formatReportMetricNumber(metrics.PG), '2');
 
-  // Custom flexible multiplier & column toggles
-  const custom = normalizeOpsSettings({
+  // Legacy stored v32/v38 settings without v34 schema keys cleanly upgrade default summary columns to PG & Total POT
+  const legacyUpgraded = normalizeOpsSettings({
     attendance: {
       reportSummaryShowH: true,
       reportSummaryShowPot: true,
-      reportSummaryShowTotal: false,
-      reportPotMultiplier: 1
+      reportSummaryShowTotal: true,
+      reportPotMultiplier: 0.5
     }
   });
-  assert.deepEqual(resolveStaffReportSummaryColumns(custom).columns.map(c => c.key), ['H', 'POT']);
-  const customMetrics = computeStaffReportSummaryMetrics({ H: 22, L: 2 }, custom);
-  assert.equal(customMetrics.POT, 2);
-  assert.equal(customMetrics.TOTAL, 24);
+  assert.deepEqual(resolveStaffReportSummaryColumns(legacyUpgraded).columns.map(c => c.key), ['PG', 'TOTAL_POT']);
+
+  // Custom v34+ flexible multiplier & column toggles remain editable
+  const custom = normalizeOpsSettings({
+    attendance: {
+      reportSummaryShowPg: true,
+      reportSummaryShowH: true,
+      reportSummaryShowPot: true,
+      reportSummaryShowTotal: false,
+      reportPotMultiplier: 1,
+      reportPotPgMultiplier: 1.5
+    }
+  });
+  assert.deepEqual(resolveStaffReportSummaryColumns(custom).columns.map(c => c.key), ['PG', 'H', 'TOTAL_POT']);
+  const customMetrics = computeStaffReportSummaryMetrics({ H: 22, L: 2, PG: 2 }, custom);
+  assert.equal(customMetrics.TOTAL_POT, 5); // 2*1 + 2*1.5 = 5
+  assert.equal(customMetrics.TOTAL, 27);
 });
 
 test('Phase 38: Employee Asistance auto-detection (S >= 3, A >= 1), multi follow-ups, merge & export', async () => {
@@ -5248,6 +5264,104 @@ test('Phase 38: Employee Asistance auto-detection (S >= 3, A >= 1), multi follow
   assert.deepEqual(aoa[0], ['No', 'Nama', 'NIK', 'Jenis Alert', 'Jenis Tindak lanjut / tanggal', 'Feed back / tanggal', 'Keterangan']);
   assert.equal(aoa.length, 4);
 });
+
+test('Phase 40: PG code support, 13-code Petunjuk legend, Total POT formula & Server Refresh buttons across all menus', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const root = process.cwd();
+  const settingsMod = await import('../assets/js/ops-settings-logic.js');
+  const attMod = await import('../assets/js/attendance-logic.js');
+
+  // 1. Exact 13 Petunjuk labels & codebook migration
+  assert.deepEqual(Object.keys(settingsMod.DEFAULT_STAFF_CODEBOOK), [
+    'H', 'S', 'I', 'A', 'T', 'PA', 'CT', 'CI', 'PC', 'L', 'OFF', 'DS', 'PG'
+  ]);
+  assert.equal(settingsMod.DEFAULT_STAFF_CODEBOOK.H, 'Hadir');
+  assert.equal(settingsMod.DEFAULT_STAFF_CODEBOOK.I, 'Ijin Tidak Masuk Kerja');
+  assert.equal(settingsMod.DEFAULT_STAFF_CODEBOOK.CT, 'Cuti Tahunan');
+  assert.equal(settingsMod.DEFAULT_STAFF_CODEBOOK.DS, 'Datang Siang');
+  assert.equal(settingsMod.DEFAULT_STAFF_CODEBOOK.PG, 'Potong Gaji');
+
+  const upgradedCb = settingsMod.normalizeOpsSettings({
+    attendance: {
+      codebook: {
+        I: 'Ijin tidak masuk kerja',
+        CT: 'Cuti',
+        DS: 'DATANG SIANG'
+      }
+    }
+  }).attendance.codebook;
+  assert.equal(upgradedCb.I, 'Ijin Tidak Masuk Kerja');
+  assert.equal(upgradedCb.CT, 'Cuti Tahunan');
+  assert.equal(upgradedCb.DS, 'Datang Siang');
+  assert.equal(upgradedCb.PG, 'Potong Gaji');
+
+  // 2. PG code normalization & staff attendance counting
+  assert.equal(attMod.normalizeStaffAttendanceCode('PG'), 'PG');
+  assert.equal(attMod.normalizeStaffAttendanceCode('potong gaji'), 'PG');
+  assert.equal(attMod.normalizeReholzAttendanceCode('POTONG GAJI'), 'PG');
+  assert.equal(attMod.normalizeReholzAttendanceCode('PG'), 'PG');
+
+  const pgReport = attMod.processStaffAttendancePeriod({
+    periodKey: '2026-12',
+    employees: [{ id: 'emp-pg', employee_no: 'ST 9001', full_name: 'BUDI PG', department: 'PRODUKSI', employment_status: 'Aktif' }],
+    rawEvents: [],
+    existingReviews: [
+      { employee_no: 'ST 9001', work_date: '2026-12-07', final_code: 'PG', reason: 'Potong gaji test', is_confirmed: true },
+      { employee_no: 'ST 9001', work_date: '2026-12-08', final_code: 'L', reason: 'Diliburkan test', is_confirmed: true },
+      { employee_no: 'ST 9001', work_date: '2026-12-09', final_code: 'L', reason: 'Diliburkan test', is_confirmed: true }
+    ],
+    calendarDays: [],
+    dateRange: { startDate: '2026-12-07', endDate: '2026-12-09' },
+    settings: settingsMod.DEFAULT_OPS_SETTINGS
+  });
+  assert.equal(pgReport.summaries.length, 1);
+  assert.equal(pgReport.summaries[0].counts.PG, 1);
+  assert.equal(pgReport.summaries[0].counts.L, 2);
+  const pgMetrics = settingsMod.computeStaffReportSummaryMetrics(pgReport.summaries[0].counts, settingsMod.DEFAULT_OPS_SETTINGS);
+  assert.equal(pgMetrics.PG, 1);
+  assert.equal(pgMetrics.TOTAL_POT, 2); // 0.5*2 + 1*1 = 2
+
+  // 3. UI strings for Petunjuk & Settings formula controls
+  const staffViewsSrc = fs.readFileSync(path.join(root, 'assets/js/views/ops-staff-views.js'), 'utf8');
+  assert.ok(staffViewsSrc.includes("const legendCodes = ['H', 'S', 'I', 'A', 'T', 'PA', 'CT', 'CI', 'PC', 'L', 'OFF', 'DS', 'PG']"));
+  assert.ok(staffViewsSrc.includes('<b>Total POT</b> = ') && staffViewsSrc.includes('(L), ') && staffViewsSrc.includes('(PG)'));
+  assert.ok(staffViewsSrc.includes("c.key === 'TOTAL_POT'") && staffViewsSrc.includes("c.key === 'PG'") && staffViewsSrc.includes("'Potong Gaji'"));
+
+  const settingsViewsSrc = fs.readFileSync(path.join(root, 'assets/js/views/ops-settings-views.js'), 'utf8');
+  assert.ok(
+    settingsViewsSrc.includes('set-att-rep-sum-pg')
+    && settingsViewsSrc.includes('set-att-rep-sum-pot')
+    && settingsViewsSrc.includes('set-att-pot-mult')
+    && settingsViewsSrc.includes('set-att-pot-pg-mult')
+    && settingsViewsSrc.includes('set-att-cb-${c}')
+  );
+
+  // 4. Server Refresh buttons present across every menu / view module
+  const viewRefreshChecks = [
+    ['assets/js/admin.js', ['refresh-dashboard', 'refresh-stage1', 'refresh-stage2', 'refresh-stage3', 'refresh-invited', 'refresh-interview', 'refresh-tracking', 'refresh-employees', 'refresh-contracts', 'refresh-users', 'refresh-print']],
+    ['assets/js/views/admin-contract-settings.js', ['refresh-contract-settings']],
+    ['assets/js/views/admin-recruitment-settings.js', ['refresh-recruitment-settings']],
+    ['assets/js/views/admin-system-import.js', ['refresh-system-import']],
+    ['assets/js/views/ops-att-views.js', ['ops-att-upload-refresh', 'ops-cal-refresh', 'ops-ch-refresh', 'ops-delta-refresh', 'ops-leave-refresh']],
+    ['assets/js/views/ops-staff-views.js', ['ops-staff-refresh', 'ops-srep-refresh']],
+    ['assets/js/views/ops-assistance-views.js', ['ast-refresh-btn']],
+    ['assets/js/views/ops-pa-views.js', ['paRefreshBtn']],
+    ['assets/js/views/ops-driver-views.js', ['ops-ds-refresh', 'ops-drv-rec-refresh', 'ops-veh-refresh']],
+    ['assets/js/driver-reports.js', ['drv-rep-refresh']],
+    ['assets/js/views/ops-stationery-views.js', ['ops-atk-input-refresh', 'ops-atk-stock-refresh', 'ops-atk-rep-refresh', 'ops-mat-refresh']],
+    ['assets/js/views/ops-settings-views.js', ['ops-set-refresh']],
+    ['pa/index.html', ['pa-refresh-btn']],
+    ['assets/js/pa-portal.js', ['pa-refresh-btn']]
+  ];
+  for (const [relPath, ids] of viewRefreshChecks) {
+    const src = fs.readFileSync(path.join(root, relPath), 'utf8');
+    for (const id of ids) {
+      assert.ok(src.includes(id), `Expected server refresh control "${id}" in ${relPath}`);
+    }
+  }
+});
+
 
 
 

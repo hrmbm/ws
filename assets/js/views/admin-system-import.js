@@ -173,7 +173,7 @@ export async function renderSystemImportView(content, ctx, opsCtx = null) {
     parseDriverScheduleImportRows
   } = driverMod;
 
-  content.innerHTML = `<div class="import-cards-grid">
+  content.innerHTML = `<div class="ops-actions" style="justify-content:flex-end;margin-bottom:12px"><button type="button" class="btn btn-secondary" id="refresh-system-import">Refresh &#8635;</button></div><div class="import-cards-grid">
     <section class="panel" id="card-import-recruitment">
       <div class="panel-head">
         <h3>/apply Vacancies, Scoring &amp; Branching Import</h3>
@@ -365,6 +365,10 @@ export async function renderSystemImportView(content, ctx, opsCtx = null) {
       </div>
     </section>
   </div>`;
+
+  $('#refresh-system-import', content)?.addEventListener('click', () => {
+    void ctx.loadView('systemImport', true);
+  });
 
   const xlsxOpts = { loadXlsxLib, say };
 

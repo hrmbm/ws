@@ -1370,9 +1370,14 @@ export async function renderRecruitmentSettingsView(content, ctx, force = false)
   content.innerHTML = `
     <div class="recruit-settings-tabs" role="tablist" aria-label="Recruitment Settings Sections">
       ${tabs.map(t => `<button type="button" class="recruit-tab-btn ${activeTab === t.id ? 'is-active' : ''}" data-recruit-tab="${esc(t.id)}" role="tab" aria-selected="${activeTab === t.id}">${esc(t.label)}</button>`).join('')}
+      <button type="button" class="btn btn-secondary btn-xs" id="refresh-recruitment-settings" style="margin-left:auto">Refresh &#8635;</button>
     </div>
     <div id="recruit-tab-host"></div>
   `;
+
+  $('#refresh-recruitment-settings', content)?.addEventListener('click', () => {
+    void renderRecruitmentSettingsView(content, ctx, true);
+  });
 
   $$('[data-recruit-tab]', content).forEach(btn => {
     btn.addEventListener('click', () => {

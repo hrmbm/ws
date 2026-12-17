@@ -1118,6 +1118,7 @@ export async function renderDriverReportsView(host, ctx, helpers) {
   const {
     loadOpsState,
     saveDemoOpsState,
+    invalidateOpsDomain,
     invalidateOpsStateCache,
     syncOpsStateCache,
     getAllKnownEmployees,
@@ -1126,7 +1127,9 @@ export async function renderDriverReportsView(host, ctx, helpers) {
     DRIVER_ADJUSTMENTS_KEY
   } = helpers;
 
-  const state = await loadOpsState(ctx);
+  const forceRefresh = host.dataset.drvForceRefresh === '1';
+  delete host.dataset.drvForceRefresh;
+  const state = await loadOpsState(ctx, forceRefresh);
   const allEmployees = getAllKnownEmployees(ctx);
   const eligibleDrivers = getEligibleDrivers(allEmployees, state.settings);
   const monthKey = host.dataset.drvRepMonth || getLocalCurrentMonthKey();
@@ -1274,6 +1277,7 @@ export async function renderDriverReportsView(host, ctx, helpers) {
             <h2>Laporan Driver</h2>
           </div>
           <div class="ops-actions">
+            <button type="button" class="btn btn-secondary" id="drv-rep-refresh">&#8635; Refresh</button>
             <input type="month" id="drv-rep-month" class="input" value="${esc(monthKey)}" aria-label="Pilih bulan laporan driver">
             <select id="drv-rep-half" class="input" aria-label="Pilih periode payroll driver">
               <option value="P1" ${halfPeriod === 'P1' ? 'selected' : ''}>1 – 15 (Non BPJS)</option>
@@ -1349,6 +1353,24 @@ export async function renderDriverReportsView(host, ctx, helpers) {
       }
     );
   }
+
+  host.querySelector('#drv-rep-refresh')?.addEventListener('click', async ev => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    btn.textContent = 'Memuat...';
+    try {
+      invalidateOpsDomain?.('driver');
+      invalidateOpsStateCache?.();
+      host.dataset.drvForceRefresh = '1';
+      await renderDriverReportsView(host, ctx, helpers);
+    } catch (err) {
+      showInlineBanner(host, `Gagal memperbarui laporan driver: ${err?.message || 'Error server'}`, 'error');
+      if (btn.isConnected) {
+        btn.disabled = false;
+        btn.textContent = '↻ Refresh';
+      }
+    }
+  });
 
   host.querySelector('#drv-rep-month')?.addEventListener('change', e => {
     host.dataset.drvRepMonth = e.target.value || getLocalCurrentMonthKey();

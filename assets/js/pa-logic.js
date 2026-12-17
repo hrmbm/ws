@@ -615,7 +615,7 @@ export function buildPaRecordSummary(record = {}, employee = {}, oneYearAttendan
     },
     evaluatorMappings
   );
-  const rawP1 = String(record?.penilai_1 ?? record?.evaluator_name ?? '').trim();
+  const rawP1 = String(record?.penilai_1 ?? '').trim();
   const rawP2 = String(record?.penilai_2 ?? '').trim();
   const rawHrd = String(record?.hrd_reviewer ?? '').trim();
 

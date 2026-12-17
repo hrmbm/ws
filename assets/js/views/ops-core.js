@@ -1693,6 +1693,7 @@ export const STAFF_CODE_CLASS_MAP = {
   CT: 'stf-code-info',
   CI: 'stf-code-ci',
   PC: 'stf-code-pc',
+  PG: 'stf-code-pg',
   L: 'stf-code-off',
   OFF: 'stf-code-off'
 };

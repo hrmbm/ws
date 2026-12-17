@@ -28,6 +28,7 @@ import {
   loadStationeryLogicModule,
   loadDriverReportsModule,
   loadOpsState,
+  invalidateOpsDomain,
   invalidateOpsStateCache,
   saveDemoOpsState,
   syncOpsStateCache,
@@ -53,6 +54,13 @@ const _atkOrdersMemo = new Map();
 const _atkReportMemo = new Map();
 const _atkPeriodikMemo = new Map();
 const _atkPlanMemo = new Map();
+
+function clearStationeryMemos() {
+  _atkOrdersMemo.clear();
+  _atkReportMemo.clear();
+  _atkPeriodikMemo.clear();
+  _atkPlanMemo.clear();
+}
 
 function getOrdersMemoized({ movements, drafts, settings, normalizeStationeryOrders }) {
   const key = `${getOpsDataRevision()}|${movements?.length || 0}|${drafts?.length || 0}`;
@@ -266,6 +274,7 @@ export async function renderStationeryInputView(host, ctx) {
             <h2>Stock Movement Input</h2>
           </div>
           <div class="ops-actions">
+            <button type="button" class="btn btn-secondary" id="ops-atk-input-refresh">&#8635; Refresh</button>
             <button type="button" class="btn btn-primary" id="ops-atk-open-modal">+ Tambah Transaksi</button>
           </div>
         </div>
@@ -288,6 +297,24 @@ export async function renderStationeryInputView(host, ctx) {
       host.dataset.atkInputCard = btn.dataset.atkInputCard || 'orders';
       renderStationeryInputView(host, ctx);
     });
+  });
+
+  host.querySelector('#ops-atk-input-refresh')?.addEventListener('click', async ev => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    btn.textContent = 'Memuat...';
+    try {
+      clearStationeryMemos();
+      invalidateOpsDomain('stationery');
+      await loadOpsState(ctx, true, { domain: 'stationery' });
+      await renderStationeryInputView(host, ctx);
+    } catch (err) {
+      showInlineBanner(host, `Gagal memperbarui data ATK: ${formatAppError(err)}`, 'error');
+      if (btn.isConnected) {
+        btn.disabled = false;
+        btn.textContent = '↻ Refresh';
+      }
+    }
   });
 
   const mvTbody = host.querySelector('#ops-atk-mv-tbody');
@@ -1531,6 +1558,9 @@ export async function renderStationeryStockView(host, ctx) {
           <div>
             <h2>Report ATK</h2>
           </div>
+          <div class="ops-actions">
+            <button type="button" class="btn btn-secondary" id="ops-atk-stock-refresh">&#8635; Refresh</button>
+          </div>
         </div>
         <div class="tab-bar" role="tablist" style="margin-top:10px">
           <button type="button" class="tab-btn ${activeTab === 'periodik' ? 'active' : ''}" data-atk-tab="periodik">1. Report Stock Periodik</button>
@@ -1572,6 +1602,24 @@ export async function renderStationeryStockView(host, ctx) {
       host.dataset.atkPage = '1';
       renderStationeryStockView(host, ctx);
     });
+  });
+
+  host.querySelector('#ops-atk-stock-refresh')?.addEventListener('click', async ev => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    btn.textContent = 'Memuat...';
+    try {
+      clearStationeryMemos();
+      invalidateOpsDomain('stationery');
+      await loadOpsState(ctx, true, { domain: 'stationery' });
+      await renderStationeryStockView(host, ctx);
+    } catch (err) {
+      showInlineBanner(host, `Gagal memperbarui Report ATK: ${formatAppError(err)}`, 'error');
+      if (btn.isConnected) {
+        btn.disabled = false;
+        btn.textContent = '↻ Refresh';
+      }
+    }
   });
 
   host.querySelector('#ops-atk-rep-month')?.addEventListener('change', e => {
@@ -2121,6 +2169,7 @@ export async function renderStationeryReportsView(host, ctx) {
               </div>
             </div>
             <div class="ops-actions">
+              <button type="button" class="btn btn-secondary" id="ops-atk-rep-refresh">&#8635; Refresh</button>
               ${editorButtonsHtml}
             </div>
           </div>
@@ -2283,6 +2332,7 @@ export async function renderStationeryReportsView(host, ctx) {
               <h2>Purchase Plan Suggestion</h2>
             </div>
             <div class="ops-actions">
+              <button type="button" class="btn btn-secondary" id="ops-atk-rep-refresh">&#8635; Refresh</button>
               <button type="button" class="btn btn-primary" id="ops-pr-create-btn">+ Buat Plan Purchase Requisition</button>
             </div>
           </div>
@@ -2306,6 +2356,24 @@ export async function renderStationeryReportsView(host, ctx) {
       host.dataset.atkPlanCard = btn.dataset.atkPlanCard === 'history' ? 'history' : 'suggestion';
       renderStationeryReportsView(host, ctx);
     });
+  });
+
+  host.querySelector('#ops-atk-rep-refresh')?.addEventListener('click', async ev => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    btn.textContent = 'Memuat...';
+    try {
+      clearStationeryMemos();
+      invalidateOpsDomain('stationery');
+      await loadOpsState(ctx, true, { domain: 'stationery' });
+      await renderStationeryReportsView(host, ctx);
+    } catch (err) {
+      showInlineBanner(host, `Gagal memperbarui Purchase Plan ATK: ${formatAppError(err)}`, 'error');
+      if (btn.isConnected) {
+        btn.disabled = false;
+        btn.textContent = '↻ Refresh';
+      }
+    }
   });
 
   if (mode === 'requisition' && !isWorkingPosted) {
@@ -3084,6 +3152,7 @@ export async function renderStationeryMaterialsView(host, ctx) {
             <h2>Material Management</h2>
           </div>
           <div class="ops-actions">
+            <button type="button" class="btn btn-secondary" id="ops-mat-refresh">&#8635; Refresh</button>
             <button type="button" class="btn btn-secondary" id="mat-reset-stock-btn">Reset Stok &amp; Transaksi ATK (0)</button>
           </div>
         </div>
@@ -3248,6 +3317,24 @@ export async function renderStationeryMaterialsView(host, ctx) {
       host.dataset.matTab = btn.dataset.matTab;
       renderStationeryMaterialsView(host, ctx);
     });
+  });
+
+  host.querySelector('#ops-mat-refresh')?.addEventListener('click', async ev => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    btn.textContent = 'Memuat...';
+    try {
+      clearStationeryMemos();
+      invalidateOpsDomain('stationery');
+      await loadOpsState(ctx, true, { domain: 'stationery' });
+      await renderStationeryMaterialsView(host, ctx);
+    } catch (err) {
+      showInlineBanner(host, `Gagal memperbarui Material ATK: ${formatAppError(err)}`, 'error');
+      if (btn.isConnected) {
+        btn.disabled = false;
+        btn.textContent = '↻ Refresh';
+      }
+    }
   });
 
   host.querySelector('#mat-reset-stock-btn')?.addEventListener('click', async () => {

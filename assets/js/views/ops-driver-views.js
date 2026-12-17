@@ -17,6 +17,7 @@ import {
   OPS_SETTINGS_KEY,
   DRIVER_ADJUSTMENTS_KEY,
   loadOpsState,
+  invalidateOpsDomain,
   invalidateOpsStateCache,
   saveDemoOpsState,
   syncOpsStateCache,
@@ -103,6 +104,7 @@ export async function renderDriverScheduleView(host, ctx) {
             <h2>Daftar Jadwal Manual Driver (${state.driverSchedules.length})</h2>
           </div>
           <div class="ops-actions">
+            <button type="button" class="btn btn-secondary" id="ops-ds-refresh">&#8635; Refresh</button>
             <button type="button" class="btn btn-primary" id="ops-ds-open-modal">+ Tambah Jadwal</button>
           </div>
         </div>
@@ -151,6 +153,24 @@ export async function renderDriverScheduleView(host, ctx) {
       emptyHtml: '<tr><td colspan="5" class="empty">Belum ada jadwal driver tersimpan.</td></tr>'
     }
   );
+
+  host.querySelector('#ops-ds-refresh')?.addEventListener('click', async ev => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    btn.textContent = 'Memuat...';
+    try {
+      _driverRecMemo.clear();
+      invalidateOpsDomain('driver');
+      await loadOpsState(ctx, true, { domain: 'driver_schedule' });
+      await renderDriverScheduleView(host, ctx);
+    } catch (err) {
+      showInlineBanner(host, `Gagal memperbarui jadwal driver: ${formatAppError(err)}`, 'error');
+      if (btn.isConnected) {
+        btn.disabled = false;
+        btn.textContent = '↻ Refresh';
+      }
+    }
+  });
 
   const buildTime24Html = (prefix, label, val = '') => {
     const parts = String(val || '').match(/^(\d{1,2}):(\d{2})$/);
@@ -548,6 +568,7 @@ export async function renderDriverManagementView(host, ctx) {
             <h2>Cocokan Dengan Absensi &amp; Penanganan Case Abnormal Driver</h2>
           </div>
           <div class="ops-actions">
+            <button type="button" class="btn btn-secondary" id="ops-drv-rec-refresh">&#8635; Refresh</button>
             <input type="month" id="ops-drv-rec-month" class="input" value="${esc(monthKey)}" aria-label="Pilih bulan rekonsiliasi driver">
             <select id="ops-drv-rec-half" class="input" aria-label="Pilih periode rekonsiliasi">
               <option value="P1" ${halfPeriod === 'P1' ? 'selected' : ''}>Periode 1 – 15</option>
@@ -664,6 +685,24 @@ export async function renderDriverManagementView(host, ctx) {
       emptyHtml: '<tr><td colspan="10" class="empty">Belum ada jadwal maupun data absensi driver pada periode ini.</td></tr>'
     }
   );
+
+  host.querySelector('#ops-drv-rec-refresh')?.addEventListener('click', async ev => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    btn.textContent = 'Memuat...';
+    try {
+      _driverRecMemo.clear();
+      invalidateOpsDomain('driver');
+      await loadOpsState(ctx, true, { domain: 'driver' });
+      await renderDriverManagementView(host, ctx);
+    } catch (err) {
+      showInlineBanner(host, `Gagal memperbarui data driver: ${formatAppError(err)}`, 'error');
+      if (btn.isConnected) {
+        btn.disabled = false;
+        btn.textContent = '↻ Refresh';
+      }
+    }
+  });
 
   host.querySelector('#ops-drv-rec-month')?.addEventListener('change', e => {
     host.dataset.drvRecMonth = e.target.value || getLocalCurrentMonthKey();
@@ -784,6 +823,7 @@ export async function renderDriverReportsView(host, ctx) {
   return renderDriverReportsModule(host, ctx, {
     loadOpsState: (reportCtx, forceFlag = false) => loadOpsState(reportCtx, forceFlag, { domain: 'driver' }),
     saveDemoOpsState,
+    invalidateOpsDomain,
     invalidateOpsStateCache,
     syncOpsStateCache,
     getAllKnownEmployees,
@@ -814,6 +854,7 @@ export async function renderVehicleReportsView(host, ctx) {
             <h2>Vehicle Reports</h2>
           </div>
           <div class="ops-actions">
+            <button type="button" class="btn btn-secondary" id="ops-veh-refresh">&#8635; Refresh</button>
             <button type="button" class="btn btn-primary" id="ops-veh-xlsx">Export Excel</button>
           </div>
         </div>
@@ -864,6 +905,24 @@ export async function renderVehicleReportsView(host, ctx) {
       emptyHtml: '<tr><td colspan="5" class="empty">Belum ada data perjalanan kendaraan tercatat.</td></tr>'
     }
   );
+
+  host.querySelector('#ops-veh-refresh')?.addEventListener('click', async ev => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    btn.textContent = 'Memuat...';
+    try {
+      _driverRecMemo.clear();
+      invalidateOpsDomain(['driver', 'vehicle']);
+      await loadOpsState(ctx, true, { domain: 'vehicle' });
+      await renderVehicleReportsView(host, ctx);
+    } catch (err) {
+      showInlineBanner(host, `Gagal memperbarui laporan kendaraan: ${formatAppError(err)}`, 'error');
+      if (btn.isConnected) {
+        btn.disabled = false;
+        btn.textContent = '↻ Refresh';
+      }
+    }
+  });
 
   host.querySelector('#ops-veh-xlsx')?.addEventListener('click', async () => {
     const aoa = [

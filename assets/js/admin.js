@@ -2295,6 +2295,7 @@ async function renderDashboard(opsCtx = null) {
           </div>
         </div>
         <div class="atelier-hero-actions">
+          <button type="button" id="refresh-dashboard" class="atelier-reset-btn">Refresh &#8635;</button>
           <button
             type="button"
             id="dashboard-hard-reset-btn"
@@ -2342,6 +2343,11 @@ async function renderDashboard(opsCtx = null) {
   `;
 
   $$('#admin-content [data-view]').forEach(button => button.addEventListener('click', () => loadView(button.dataset.view)));
+  $('#refresh-dashboard')?.addEventListener('click', () => {
+    invalidateDataCache();
+    opsViewsModuleRef?.invalidateOpsStateCache?.();
+    void loadView('dashboard', true);
+  });
   $('#dashboard-hard-reset-btn')?.addEventListener('click', async event => {
     const resetBtn = event.currentTarget;
     const { openConfirmDialog } = await loadAdminModalsModule();
@@ -4044,11 +4050,12 @@ function renderStage3() {
     return item._search;
   };
   const monthFilterHtml = buildMonthPeriodSelectHtml('stage3-month-filter', stage3PeriodMonth, availableMonths, 'Periode DISC Assessment');
-  content.innerHTML = header('DISC Assessment', '') +
+  content.innerHTML = header('DISC Assessment', '', '<button class="btn btn-secondary" id="refresh-stage3">Refresh &#8635;</button>') +
     `<section class="panel table-panel">${tableToolbar('Search candidates…', 'DISC Assessment', monthFilterHtml)}<div class="table-wrap recruitment-data-scroll"><table class="data-table recruitment-wide-table disc-assessment-table">
       <thead><tr><th>APPLICANT / NIK</th><th>POSITION</th><th>AGE</th><th>STATUS</th><th>DISC GRAPHS (G1 · G2 · G3)</th><th>PERSONALITY / NATURAL PATTERN</th><th>ACTIONS</th></tr></thead>
       <tbody id="candidate-rows"></tbody></table></div><div id="stage3-pager"></div></section>`;
 
+  $('#refresh-stage3')?.addEventListener('click', () => loadView('stage3', true));
   $('#stage3-month-filter')?.addEventListener('change', e => {
     stage3PeriodMonth = e.target.value || 'all';
     renderStage3();
@@ -5551,6 +5558,7 @@ function renderEmployees() {
   };
 
   content.innerHTML = header('Employee Directory', '',
+    '<button id="refresh-employees" class="btn btn-secondary">Refresh &#8635;</button>' +
     '<button id="sync-hrms-employees" class="btn btn-secondary">Sinkronkan dengan HRMS</button>' +
     '<button id="post-hrms-employees" class="btn btn-secondary hidden">Post Directory ke HRMS</button>' +
     '<button id="add-employee" class="btn btn-secondary">+ Add Employee</button>' +
@@ -5660,6 +5668,7 @@ function renderEmployees() {
     paintEmployees();
   });
 
+  $('#refresh-employees')?.addEventListener('click', () => loadView('employees', true));
   $('#add-employee').addEventListener('click', () => openEmployeeEditor(null, null));
   $('#upload-employees').addEventListener('click', async () => {
     const { openEmployeeUploadModal } = await loadAdminModalsModule();
@@ -6872,7 +6881,7 @@ async function saveContractTemplateOverridesState(nextOverrides) {
   if (error) throw error;
 }
 
-async function renderContractSettings() {
+async function renderContractSettings(force = false) {
   const mod = await loadAdminContractSettingsModule();
   await mod.renderContractSettingsView(content, {
     loadContractWorkspaceState,
@@ -6884,7 +6893,7 @@ async function renderContractSettings() {
     loadAdminModalsModule,
     loadContractModalModule,
     say
-  });
+  }, force);
 }
 
 /* ============================================================================
@@ -7422,7 +7431,9 @@ async function renderUserManagement() {
     ? '<button id="add-portal-user" class="btn btn-primary">+ Add User</button>'
     : '';
 
-  content.innerHTML = header('User Management', '', addButtonHtml) +
+  const userHeaderActions = '<button id="refresh-users" class="btn btn-secondary">Refresh &#8635;</button>' + addButtonHtml;
+
+  content.innerHTML = header('User Management', '', userHeaderActions) +
     migrationNotice +
     accessNotice +
     `<section class="panel table-panel">${tableToolbar('Search NIK / employee name…', 'Workspace Users')}
@@ -7430,6 +7441,8 @@ async function renderUserManagement() {
         <thead><tr><th>NIK</th><th>EMPLOYEE NAME</th><th>ROLE</th><th>MENU ACCESS</th><th>PIN</th><th>LAST LOGIN</th><th>ACTIONS</th></tr></thead>
         <tbody id="user-rows"></tbody>
       </table></div></section>`;
+
+  $('#refresh-users')?.addEventListener('click', () => loadView('userManagement', true));
 
   const saveUserWithPermissions = async (fields, targetUser = null) => {
     const permKey = getUserMenuPermissionKey(targetUser || { employee_nik: fields.nik, username: fields.nik });
@@ -7771,12 +7784,13 @@ function renderPrint() {
   };
 
   const monthFilterHtml = buildMonthPeriodSelectHtml('print-month-filter', printPeriodMonth, availableMonths, 'Periode Application Print');
-  content.innerHTML = header('Application Print', '') + `
+  content.innerHTML = header('Application Print', '', '<button class="btn btn-secondary" id="refresh-print">Refresh &#8635;</button>') + `
     <section class="panel table-panel">${tableToolbar('Search candidates…', 'Application Print', monthFilterHtml)}<div class="table-wrap"><table class="data-table">
       <thead><tr><th>APPLICANT</th><th>POSITION</th><th>STAGE</th><th>DOCUMENTS</th></tr></thead>
       <tbody id="candidate-rows"></tbody>
     </table></div><div id="print-pager"></div></section>`;
 
+  $('#refresh-print')?.addEventListener('click', () => loadView('print', true));
   $('#print-month-filter')?.addEventListener('change', e => {
     printPeriodMonth = e.target.value || 'all';
     renderPrint();
@@ -8191,7 +8205,8 @@ async function loadView(view, forceRefresh = false) {
   const needsOpsModule = view.startsWith('attendance') || view.startsWith('stationery') || view === 'opsSettings' || view === 'vehicleReports' || view === 'performanceAppraisal';
   const prewarmOpsPromise = needsOpsModule
     ? loadOpsViewsModule().then(mod => {
-        if (!forceRefresh) void mod?.preloadOpsState?.(opsCtx, { domain: resolveOpsDomainForView(view), view });
+        if (forceRefresh) mod?.invalidateOpsDomain?.(resolveOpsDomainForView(view));
+        else void mod?.preloadOpsState?.(opsCtx, { domain: resolveOpsDomainForView(view), view });
         return mod;
       }).catch(() => null)
     : null;
@@ -8215,7 +8230,7 @@ async function loadView(view, forceRefresh = false) {
     else if (view === 'tracking') renderTrackingView();
     else if (view === 'employees') renderEmployees();
     else if (view === 'contracts') await renderContractsView();
-    else if (view === 'contractSettings') await renderContractSettings();
+    else if (view === 'contractSettings') await renderContractSettings(forceRefresh);
     else if (view === 'recruitmentSettings') await renderRecruitmentSettings(forceRefresh);
     else if (view === 'opsSettings') await (await loadOpsViewsModule()).renderOpsSettingsView(content, opsCtx);
     else if (view === 'attendanceUpload') await (await loadOpsViewsModule()).renderAttendanceUploadView(content, opsCtx);

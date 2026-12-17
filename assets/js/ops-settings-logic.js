@@ -147,23 +147,24 @@ export const DEFAULT_WORK_SCHEDULES = {
   }
 };
 
-export const STAFF_ATTENDANCE_CODE_ORDER = ['H', 'S', 'I', 'A', 'T', 'PA', 'CT', 'CI', 'PC', 'L', 'DS'];
+export const STAFF_ATTENDANCE_CODE_ORDER = ['H', 'S', 'I', 'A', 'T', 'PA', 'CT', 'CI', 'PC', 'L', 'DS', 'PG'];
 
 export const DEFAULT_STAFF_REPORT_TOTAL_COLUMNS = ['S', 'I', 'A', 'T', 'PA', 'CT', 'CI', 'PC', 'L', 'DS'];
 
 export const DEFAULT_STAFF_CODEBOOK = {
   H: 'Hadir',
   S: 'Sakit',
-  I: 'Ijin tidak masuk kerja',
+  I: 'Ijin Tidak Masuk Kerja',
   A: 'Mangkir',
   T: 'Terlambat',
   PA: 'Pulang Awal',
-  CT: 'Cuti',
+  CT: 'Cuti Tahunan',
   CI: 'Cuti Istimewa',
   PC: 'Potong Cuti',
   L: 'Diliburkan',
   OFF: 'Off / Hari Libur',
-  DS: 'DATANG SIANG'
+  DS: 'Datang Siang',
+  PG: 'Potong Gaji'
 };
 
 export const DEFAULT_SIGNATORIES = {
@@ -316,10 +317,12 @@ export const DEFAULT_OPS_SETTINGS = {
     preserveConfirmedReviews: true,
     includeHInReportTotals: false,
     staffReportTotalColumns: [...DEFAULT_STAFF_REPORT_TOTAL_COLUMNS],
-    reportSummaryShowH: true,
+    reportSummaryShowPg: true,
+    reportSummaryShowH: false,
     reportSummaryShowPot: true,
-    reportSummaryShowTotal: true,
+    reportSummaryShowTotal: false,
     reportPotMultiplier: 0.5,
+    reportPotPgMultiplier: 1,
     sourcePriority: ['mitra_transaksi', 'laporan_absensi_sync', 'mitra_presensi', 'radin_xlsx'],
     workSchedules: structuredClone(DEFAULT_WORK_SCHEDULES),
     codebook: { ...DEFAULT_STAFF_CODEBOOK }
@@ -610,9 +613,16 @@ export function normalizeOpsSettings(raw = {}) {
   const weekdayNormalHours = sanitizeNum(drv.weekdayNormalHours ?? drv.normalWorkHours, defDrv.weekdayNormalHours, 1, 16);
 
   const normalizedCodebook = {};
-  for (const code of STAFF_ATTENDANCE_CODE_ORDER) {
-    normalizedCodebook[code] = String(att.codebook?.[code] || DEFAULT_STAFF_CODEBOOK[code]).trim() || DEFAULT_STAFF_CODEBOOK[code];
+  const legacyLabelUpgrades = {
+    I: { 'Ijin tidak masuk kerja': DEFAULT_STAFF_CODEBOOK.I },
+    CT: { Cuti: DEFAULT_STAFF_CODEBOOK.CT },
+    DS: { 'DATANG SIANG': DEFAULT_STAFF_CODEBOOK.DS }
+  };
+  for (const code of [...STAFF_ATTENDANCE_CODE_ORDER, 'OFF']) {
+    const rawLbl = String(att.codebook?.[code] || DEFAULT_STAFF_CODEBOOK[code] || '').trim();
+    normalizedCodebook[code] = legacyLabelUpgrades[code]?.[rawLbl] || rawLbl || DEFAULT_STAFF_CODEBOOK[code];
   }
+  const hasV34SummarySchema = att.reportSummaryShowPg !== undefined || att.reportPotPgMultiplier !== undefined;
   const includeHInReportTotals = Boolean(att.includeHInReportTotals);
   const defaultCols = includeHInReportTotals
     ? ['H', ...DEFAULT_STAFF_REPORT_TOTAL_COLUMNS]
@@ -691,10 +701,12 @@ export function normalizeOpsSettings(raw = {}) {
       preserveConfirmedReviews: att.preserveConfirmedReviews !== false,
       includeHInReportTotals,
       staffReportTotalColumns: rawCols.length ? rawCols : defaultCols,
-      reportSummaryShowH: att.reportSummaryShowH !== false,
+      reportSummaryShowPg: hasV34SummarySchema ? att.reportSummaryShowPg !== false : true,
+      reportSummaryShowH: hasV34SummarySchema ? Boolean(att.reportSummaryShowH) : false,
       reportSummaryShowPot: att.reportSummaryShowPot !== false,
-      reportSummaryShowTotal: att.reportSummaryShowTotal !== false,
+      reportSummaryShowTotal: hasV34SummarySchema ? Boolean(att.reportSummaryShowTotal) : false,
       reportPotMultiplier: sanitizeNum(att.reportPotMultiplier, defAtt.reportPotMultiplier, 0, 5),
+      reportPotPgMultiplier: sanitizeNum(att.reportPotPgMultiplier, defAtt.reportPotPgMultiplier, 0, 5),
       sourcePriority: Array.isArray(att.sourcePriority) && att.sourcePriority.length
         ? att.sourcePriority.map(s => String(s || '').trim()).filter(Boolean)
         : [...defAtt.sourcePriority],
@@ -898,39 +910,40 @@ export function formatReportMetricNumber(val = 0) {
 export function resolveStaffReportSummaryColumns(settingsOrAttCfg = DEFAULT_OPS_SETTINGS) {
   const att = settingsOrAttCfg?.attendance
     ? normalizeOpsSettings(settingsOrAttCfg).attendance
-    : {
-        ...DEFAULT_OPS_SETTINGS.attendance,
-        ...(settingsOrAttCfg && typeof settingsOrAttCfg === 'object' ? settingsOrAttCfg : {})
-      };
+    : normalizeOpsSettings({ attendance: settingsOrAttCfg && typeof settingsOrAttCfg === 'object' ? settingsOrAttCfg : {} }).attendance;
   const cols = [];
-  if (att.reportSummaryShowH !== false) cols.push({ key: 'H', label: 'H' });
-  if (att.reportSummaryShowPot !== false) cols.push({ key: 'POT', label: 'POT' });
-  if (att.reportSummaryShowTotal !== false) cols.push({ key: 'TOTAL', label: 'Total' });
+  if (att.reportSummaryShowPg !== false) cols.push({ key: 'PG', label: 'PG' });
+  if (att.reportSummaryShowH === true) cols.push({ key: 'H', label: 'H' });
+  if (att.reportSummaryShowPot !== false) cols.push({ key: 'TOTAL_POT', label: 'Total POT' });
+  if (att.reportSummaryShowTotal === true) cols.push({ key: 'TOTAL', label: 'Total' });
   return {
     columns: cols,
     multiplier: sanitizeNum(att.reportPotMultiplier, 0.5, 0, 5),
-    showH: att.reportSummaryShowH !== false,
+    pgMultiplier: sanitizeNum(att.reportPotPgMultiplier, 1, 0, 5),
+    showPg: att.reportSummaryShowPg !== false,
+    showH: Boolean(att.reportSummaryShowH),
     showPot: att.reportSummaryShowPot !== false,
-    showTotal: att.reportSummaryShowTotal !== false
+    showTotal: Boolean(att.reportSummaryShowTotal)
   };
 }
 
 export function computeStaffReportSummaryMetrics(countsOrRow = {}, settingsOrAttCfg = DEFAULT_OPS_SETTINGS) {
   const att = settingsOrAttCfg?.attendance
     ? normalizeOpsSettings(settingsOrAttCfg).attendance
-    : {
-        ...DEFAULT_OPS_SETTINGS.attendance,
-        ...(settingsOrAttCfg && typeof settingsOrAttCfg === 'object' ? settingsOrAttCfg : {})
-      };
+    : normalizeOpsSettings({ attendance: settingsOrAttCfg && typeof settingsOrAttCfg === 'object' ? settingsOrAttCfg : {} }).attendance;
   const mult = sanitizeNum(att.reportPotMultiplier, 0.5, 0, 5);
+  const pgMult = sanitizeNum(att.reportPotPgMultiplier, 1, 0, 5);
   const src = countsOrRow && typeof countsOrRow === 'object'
     ? (countsOrRow.counts && typeof countsOrRow.counts === 'object' ? countsOrRow.counts : countsOrRow)
     : {};
   const hRaw = Number(src.H ?? src.h_days ?? 0);
   const lRaw = Number(src.L ?? src.l_days ?? 0);
+  const pgRaw = Number(src.PG ?? src.pg_days ?? src.pg ?? src.p_gaji ?? 0);
   const H = Number.isFinite(hRaw) ? Math.round(hRaw * 100) / 100 : 0;
-  const POT = Number.isFinite(lRaw) ? Math.round(lRaw * mult * 100) / 100 : 0;
+  const PG = Number.isFinite(pgRaw) ? Math.round(pgRaw * 100) / 100 : 0;
+  const L = Number.isFinite(lRaw) ? lRaw : 0;
+  const POT = Math.round(((L * mult) + (PG * pgMult)) * 100) / 100;
   const TOTAL = Math.round((H + POT) * 100) / 100;
-  return { H, POT, TOTAL, multiplier: mult };
+  return { H, PG, POT, TOTAL_POT: POT, TOTAL, multiplier: mult, pgMultiplier: pgMult };
 }
 

@@ -27,7 +27,10 @@ import {
   loadMonthlyAttendanceRecaps,
   loadPerformanceAppraisals,
   savePerformanceAppraisal,
-  loadPaEvaluatorMappings
+  loadPaEvaluatorMappings,
+  invalidatePaWorkspaceCaches,
+  invalidatePaEvaluatorMappingsCache,
+  invalidateStaffRpcCaches
 } from './views/ops-core.js?v=20261124-hrga-workspace-22';
 import { SEED_EMPLOYEES } from './ops-seed-data.js?v=20261124-hrga-workspace-22';
 
@@ -125,7 +128,7 @@ async function loadPermissionsAndScopes() {
   return { menuPerms, paScopes };
 }
 
-async function loadScopedEmployeesAndPa() {
+async function loadScopedEmployeesAndPa(force = false) {
   if (isDemoMode || !supabase) {
     allEmployees = SEED_EMPLOYEES.map(e => ({ ...e }));
   } else {
@@ -140,15 +143,16 @@ async function loadScopedEmployeesAndPa() {
   const useLiveRpc = !isDemoMode && Boolean(supabase);
   const decWindow = getStaffPayrollPeriodWindow(`${selectedYear}-12`);
   const [loadedMappings, paRows, recapsRes, decRpcRes] = await Promise.all([
-    loadPaEvaluatorMappings({ isDemoMode, supabase }),
-    loadPerformanceAppraisals({ isDemoMode, supabase, profile: currentProfile }, { year: selectedYear }),
-    Promise.resolve(loadMonthlyAttendanceRecaps({ isDemoMode, supabase }, { year: selectedYear })).then(r => r, () => []),
+    loadPaEvaluatorMappings({ isDemoMode, supabase }, force),
+    loadPerformanceAppraisals({ isDemoMode, supabase, profile: currentProfile }, { year: selectedYear, force }),
+    Promise.resolve(loadMonthlyAttendanceRecaps({ isDemoMode, supabase }, { year: selectedYear, force })).then(r => r, () => []),
     useLiveRpc
       ? Promise.resolve(callStaffComputedRpc(supabase, {
           startDate: decWindow.startDate,
           endDate: decWindow.endDate,
           entity: 'ALL',
-          mode: 'report'
+          mode: 'report',
+          force
         })).then(r => r, () => null)
       : Promise.resolve(null)
   ]);
@@ -156,9 +160,13 @@ async function loadScopedEmployeesAndPa() {
   evaluatorMappings = loadedMappings || { byDept: {}, byEmployeeNik: {} };
   monthlyRecaps = Array.isArray(recapsRes) ? recapsRes : [];
   decRowByNik = new Map();
-  const decRows = Array.isArray(decRpcRes?.rows)
-    ? decRpcRes.rows
-    : (Array.isArray(decRpcRes?.data?.rows) ? decRpcRes.data.rows : []);
+  const decRows = Array.isArray(decRpcRes?.summaries)
+    ? decRpcRes.summaries
+    : (Array.isArray(decRpcRes?.rows)
+        ? decRpcRes.rows
+        : (Array.isArray(decRpcRes?.data?.summaries)
+            ? decRpcRes.data.summaries
+            : (Array.isArray(decRpcRes?.data?.rows) ? decRpcRes.data.rows : [])));
   for (const r of decRows) {
     const nk = compactNik(r?.employee_no || r?.norm_nik || '');
     if (nk) decRowByNik.set(nk, r);
@@ -220,7 +228,7 @@ function loadDraftForSelected() {
     aspect_6: summary.aspect_6,
     attendance_1yr: summary.attendance_1yr,
     months_covered: oneYearAtt.months_covered || [],
-    penilai_1: toProperCaseName(summary.penilai_1 || currentProfile?.displayName || ''),
+    penilai_1: toProperCaseName(summary.penilai_1 || ''),
     penilai_2: summary.penilai_2 || '',
     hrd_reviewer: summary.hrd_reviewer || PA_DEFAULT_HRD_REVIEWER,
     status: summary.status || 'draft'
@@ -548,7 +556,7 @@ async function handleSavePa(targetStatus) {
         aspect_5: draftState.aspect_5,
         aspect_6: existing.status === 'finalized' ? (existing.aspect_6 ?? draftState.aspect_6) : draftState.aspect_6,
         attendance_1yr: existing.status === 'finalized' ? (existing.attendance_1yr ?? draftState.attendance_1yr) : draftState.attendance_1yr,
-        penilai_1: toProperCaseName(draftState.penilai_1 || currentProfile?.displayName || ''),
+        penilai_1: toProperCaseName(draftState.penilai_1 || ''),
         penilai_2: existing.penilai_2 || draftState.penilai_2 || '',
         hrd_reviewer: existing.hrd_reviewer || draftState.hrd_reviewer || PA_DEFAULT_HRD_REVIEWER,
         evaluator_nik: currentProfile?.employeeNik || currentProfile?.username || '',
@@ -720,6 +728,26 @@ function bindAuthEvents() {
       if (errBox) errBox.textContent = formatAppError(err, 'Login Portal /PA gagal.');
     } finally {
       if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = 'Masuk ke Portal /PA'; }
+    }
+  });
+
+  $('#pa-refresh-btn')?.addEventListener('click', async ev => {
+    const btn = ev.currentTarget;
+    const prev = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = 'Memuat...';
+    try {
+      invalidatePaWorkspaceCaches();
+      invalidatePaEvaluatorMappingsCache();
+      invalidateStaffRpcCaches();
+      await loadScopedEmployeesAndPa(true);
+      renderPortal();
+      showPaToast('Data Portal /PA diperbarui dari server.');
+    } catch (err) {
+      showPaToast(formatAppError(err, 'Gagal memperbarui data dari server.'), true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = prev;
     }
   });
 

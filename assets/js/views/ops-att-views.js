@@ -426,6 +426,7 @@ export async function renderAttendanceUploadView(host, ctx) {
             <h2>Attendance Upload Center</h2>
           </div>
           <div class="ops-actions">
+            <button type="button" class="btn btn-secondary" id="ops-att-upload-refresh">&#8635; Refresh</button>
             ${ctx.isDemoMode ? '<button type="button" class="btn btn-secondary" id="ops-att-demo-sample">Simulasi Upload Ulang (Dedup Check)</button>' : ''}
           </div>
         </div>
@@ -579,6 +580,24 @@ export async function renderAttendanceUploadView(host, ctx) {
       }
     }
   );
+
+  host.querySelector('#ops-att-upload-refresh')?.addEventListener('click', async ev => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    btn.textContent = 'Memuat...';
+    try {
+      invalidateOpsDomain('attendance');
+      invalidateStaffRpcCaches();
+      await loadOpsState(ctx, true, { domain: 'attendance_upload' });
+      await renderAttendanceUploadView(host, ctx);
+    } catch (err) {
+      showInlineBanner(host, `Gagal memperbarui data upload absensi: ${formatAppError(err)}`, 'error');
+      if (btn.isConnected) {
+        btn.disabled = false;
+        btn.textContent = '↻ Refresh';
+      }
+    }
+  });
 
   const setUploadButtonBusy = (busy, labelText = 'Memproses & Simpan Batch…') => {
     const runBtn = host.querySelector('#ops-upload-run');
@@ -1006,6 +1025,7 @@ export async function renderAttendanceCalendarView(host, ctx) {
             <h2>Calendar Settings &amp; Hari Besar Nasional</h2>
           </div>
           <div class="ops-actions">
+            <button type="button" class="btn btn-secondary" id="ops-cal-refresh">&#8635; Refresh</button>
             <input type="month" id="ops-cal-month" class="input" value="${esc(currentMonth)}" aria-label="Pilih bulan kalender">
             <button type="button" class="btn btn-secondary" id="ops-cal-preset">Import Libur Nasional ${yr}</button>
             <button type="button" class="btn btn-primary" id="ops-cal-save">Simpan Kalender Bulan Ini</button>
@@ -1032,6 +1052,23 @@ export async function renderAttendanceCalendarView(host, ctx) {
       </div>
     </div>
   `;
+
+  host.querySelector('#ops-cal-refresh')?.addEventListener('click', async ev => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    btn.textContent = 'Memuat...';
+    try {
+      invalidateOpsDomain('attendance');
+      await loadOpsState(ctx, true, { domain: 'attendance' });
+      await renderAttendanceCalendarView(host, ctx);
+    } catch (err) {
+      showInlineBanner(host, `Gagal memperbarui kalender: ${formatAppError(err)}`, 'error');
+      if (btn.isConnected) {
+        btn.disabled = false;
+        btn.textContent = '↻ Refresh';
+      }
+    }
+  });
 
   host.querySelector('#ops-cal-month')?.addEventListener('change', e => {
     host.dataset.calMonth = e.target.value || getLocalCurrentMonthKey();
@@ -1118,6 +1155,9 @@ export async function renderStaffHolidayView(host, ctx) {
         <div>
           <h2>Conditional Holiday Schedule (Staff)</h2>
         </div>
+        <div class="ops-actions">
+          <button type="button" class="btn btn-secondary" id="ops-ch-refresh">&#8635; Refresh</button>
+        </div>
       </div>
       <div class="ops-form-grid">
         <label class="ops-field"><span>Tanggal Libur</span><input id="ops-ch-date" type="date" class="input" value="2026-11-10"></label>
@@ -1157,6 +1197,24 @@ export async function renderStaffHolidayView(host, ctx) {
     }
   );
   enhanceSearchableSelect(host.querySelector('#ops-ch-nik'), { placeholder: 'Ketik NIK / nama karyawan…' });
+
+  host.querySelector('#ops-ch-refresh')?.addEventListener('click', async ev => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    btn.textContent = 'Memuat...';
+    try {
+      invalidateOpsDomain('attendance');
+      invalidateStaffRpcCaches();
+      await loadOpsState(ctx, true, { domain: 'attendance' });
+      await renderStaffHolidayView(host, ctx);
+    } catch (err) {
+      showInlineBanner(host, `Gagal memperbarui libur kondisional: ${formatAppError(err)}`, 'error');
+      if (btn.isConnected) {
+        btn.disabled = false;
+        btn.textContent = '↻ Refresh';
+      }
+    }
+  });
 
   host.querySelector('#ops-ch-add')?.addEventListener('click', async () => {
     const workDate = host.querySelector('#ops-ch-date')?.value;
@@ -1228,6 +1286,7 @@ export async function renderEmployeeExtensionsView(host, tab, ctx) {
             <h3>Rekonsiliasi Snapshot Direktori Karyawan (Delta Check)</h3>
           </div>
           <div class="ops-actions">
+            <button type="button" class="btn btn-secondary" id="ops-delta-refresh">&#8635; Refresh</button>
             ${ctx.isDemoMode ? '<button type="button" class="btn btn-secondary" id="ops-delta-demo">Simulasi Snapshot Baru</button>' : ''}
             <input id="ops-delta-file" type="file" accept=".xls,.xlsx" class="input" style="max-width:260px">
             <button type="button" class="btn btn-primary" id="ops-delta-scan">Analisa Delta</button>
@@ -1270,6 +1329,23 @@ export async function renderEmployeeExtensionsView(host, tab, ctx) {
         }
       );
     }
+
+    host.querySelector('#ops-delta-refresh')?.addEventListener('click', async ev => {
+      const btn = ev.currentTarget;
+      btn.disabled = true;
+      btn.textContent = 'Memuat...';
+      try {
+        invalidateOpsDomain('attendance');
+        await loadOpsState(ctx, true, { domain: 'attendance' });
+        await renderEmployeeExtensionsView(host, 'delta', ctx);
+      } catch (err) {
+        showInlineBanner(host, `Gagal memperbarui data direktori: ${formatAppError(err)}`, 'error');
+        if (btn.isConnected) {
+          btn.disabled = false;
+          btn.textContent = '↻ Refresh';
+        }
+      }
+    });
 
     host.querySelector('#ops-delta-demo')?.addEventListener('click', () => {
       const sample = employees.slice(0, 5).map((e, i) => (
@@ -1584,6 +1660,7 @@ export async function renderStaffLeaveView(host, ctx) {
             <h2>Annual Leave</h2>
           </div>
           <div class="ops-actions">
+            <button type="button" class="btn btn-secondary" id="ops-leave-refresh">&#8635; Refresh</button>
             <button type="button" class="btn btn-secondary" id="ops-leave-add-toggle">+ Input Cuti (CT)</button>
             <button type="button" class="btn btn-secondary" id="ops-leave-pull-hrms">Tarik Cuti HRMS</button>
             ${canPostLeave ? '<button type="button" class="btn btn-secondary" id="ops-leave-post-hrms">Post Cuti HRMS</button>' : ''}
@@ -1674,6 +1751,24 @@ export async function renderStaffLeaveView(host, ctx) {
 
   const empPickSel = host.querySelector('#ops-leave-add-emp');
   enhanceSearchableSelect(empPickSel, { placeholder: 'Cari NIK / nama karyawan…' });
+
+  host.querySelector('#ops-leave-refresh')?.addEventListener('click', async ev => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    btn.textContent = 'Memuat...';
+    try {
+      invalidateOpsDomain('attendance');
+      invalidateStaffRpcCaches();
+      await loadOpsState(ctx, true, { domain: 'attendance' });
+      await renderStaffLeaveView(host, ctx);
+    } catch (err) {
+      showInlineBanner(host, `Gagal memperbarui data Annual Leave: ${formatAppError(err)}`, 'error');
+      if (btn.isConnected) {
+        btn.disabled = false;
+        btn.textContent = '↻ Refresh';
+      }
+    }
+  });
 
   const renderDateChipHtml = (nik, entry) => {
     const isPc = entry.source === 'PC';

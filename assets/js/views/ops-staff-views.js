@@ -63,7 +63,10 @@ import {
   callStaffComputedRpc,
   callStaffMealRpc,
   hydrateStaffMealRpcPayload,
+  invalidateStaffRpcCaches,
   invalidateStaffReportAndMealCaches,
+  invalidateOpsDomain,
+  invalidatePaWorkspaceCaches,
   syncOpsStateCache,
   saveDemoOpsState,
   loadMonthlyAttendanceRecaps,
@@ -371,6 +374,7 @@ export async function renderStaffManagementView(host, ctx) {
               <option value="MITRA" ${entityFilter === 'MITRA' ? 'selected' : ''}>PT. Mitra Binamandiri Makmur</option>
               <option value="REHOLZ" ${entityFilter === 'REHOLZ' ? 'selected' : ''}>PT. Radin Mitra Lestari</option>
             </select>
+            <button type="button" class="btn btn-secondary" id="ops-staff-refresh">↻ Refresh</button>
             <button type="button" class="btn btn-primary" id="ops-staff-save-all" disabled>Simpan Penyesuaian</button>
           </div>
         </div>
@@ -506,7 +510,7 @@ export async function renderStaffManagementView(host, ctx) {
     const inVal = normalizeTime24Hm(rawIn) || String(rawIn || '').slice(0, 5);
     const outVal = normalizeTime24Hm(rawOut) || String(rawOut || '').slice(0, 5);
     const effCode = String(pendingOverride?.code || dInfo?.code || '').toUpperCase();
-    const skipMissingHighlight = ['S', 'I', 'A', 'CT', 'CI', 'L', 'OFF'].includes(effCode);
+    const skipMissingHighlight = ['S', 'I', 'A', 'CT', 'CI', 'PC', 'L', 'OFF', 'PG'].includes(effCode);
     const inMissing = !skipMissingHighlight && !inVal;
     const outMissing = !skipMissingHighlight && !outVal;
     const inLocked = Boolean(readOnly || uploadedIn);
@@ -781,7 +785,7 @@ export async function renderStaffManagementView(host, ctx) {
     }
 
     const code = codeSel?.value || '';
-    const skipMissingHighlight = ['S', 'I', 'A', 'CT', 'CI', 'L', 'OFF'].includes(String(code).toUpperCase());
+    const skipMissingHighlight = ['S', 'I', 'A', 'CT', 'CI', 'PC', 'L', 'OFF', 'PG'].includes(String(code).toUpperCase());
     if (inInp) inInp.classList.toggle('is-missing', !skipMissingHighlight && !rawIn);
     if (outInp) outInp.classList.toggle('is-missing', !skipMissingHighlight && !rawOut);
 
@@ -1075,6 +1079,20 @@ export async function renderStaffManagementView(host, ctx) {
       summary: `Membuka kembali kunci absensi ${dispName} (${formatDmyDash(workDate)})`
     });
     showInlineBanner(host, `${dispName} (${formatDmyDash(workDate)}) dikembalikan ke Perlu Penyesuaian HR.`, 'ok');
+  });
+
+  host.querySelector('#ops-staff-refresh')?.addEventListener('click', async e => {
+    const btn = e.currentTarget;
+    if (btn) btn.disabled = true;
+    try {
+      invalidateOpsDomain(['attendance']);
+      invalidateStaffRpcCaches();
+      await loadOpsState(ctx, true, { domain: 'attendance' });
+      await renderStaffManagementView(host, ctx);
+    } finally {
+      const nb = host.querySelector('#ops-staff-refresh');
+      if (nb) nb.disabled = false;
+    }
   });
 
   host.querySelector('#ops-staff-save-all')?.addEventListener('click', async e => {
@@ -1379,10 +1397,12 @@ export async function renderStaffReportsView(host, ctx) {
 
   const attCfg = state.settings.attendance;
   const codebook = attCfg.codebook || DEFAULT_STAFF_CODEBOOK;
-  const legendCodes = ['H', 'S', 'I', 'A', 'T', 'PA', 'CT', 'CI', 'PC', 'L', 'OFF', 'DS'];
+  const legendCodes = ['H', 'S', 'I', 'A', 'T', 'PA', 'CT', 'CI', 'PC', 'L', 'OFF', 'DS', 'PG'];
+  const summaryColsBoot = resolveStaffReportSummaryColumns(state.settings);
   const legendHtml = legendCodes
     .map(c => `<span><b>${c}</b> = ${esc(codebook[c] || DEFAULT_STAFF_CODEBOOK[c] || c)}</span>`)
-    .join('');
+    .join('')
+    + `<span><b>Total POT</b> = ${esc(formatReportMetricNumber(summaryColsBoot.multiplier))} (L), ${esc(formatReportMetricNumber(summaryColsBoot.pgMultiplier))} (PG)</span>`;
 
   host.innerHTML = `
     <div class="ops-stack">
@@ -1398,6 +1418,7 @@ export async function renderStaffReportsView(host, ctx) {
               <option value="REHOLZ" ${host.dataset.staffRepEntity === 'REHOLZ' ? 'selected' : ''}>PT. Radin Mitra Lestari</option>
             </select>
             <input id="ops-srep-search" type="search" class="input" value="${esc(host.dataset.staffRepQuery || '')}" placeholder="Cari Nama / NIK...">
+            <button type="button" class="btn btn-secondary" id="ops-srep-refresh">↻ Refresh</button>
             <span id="ops-srep-print-slot" class="ops-actions"></span>
             <button type="button" class="btn btn-primary" id="ops-srep-xlsx">Download Excel</button>
           </div>
@@ -1507,11 +1528,13 @@ export async function renderStaffReportsView(host, ctx) {
         L: monthRecaps.reduce((s, r) => s + Number(r.l_days || 0), 0),
         DS: monthRecaps.reduce((s, r) => s + Number(r.ds_days || 0), 0)
       };
-      const summaryTotals = { H: 0, POT: 0, TOTAL: 0 };
+      const summaryTotals = { PG: 0, H: 0, TOTAL_POT: 0, POT: 0, TOTAL: 0 };
       monthRecaps.forEach(r => {
         const sm = computeStaffReportSummaryMetrics(r, state.settings);
+        summaryTotals.PG = Math.round((summaryTotals.PG + sm.PG) * 100) / 100;
         summaryTotals.H = Math.round((summaryTotals.H + sm.H) * 100) / 100;
-        summaryTotals.POT = Math.round((summaryTotals.POT + sm.POT) * 100) / 100;
+        summaryTotals.TOTAL_POT = Math.round((summaryTotals.TOTAL_POT + sm.TOTAL_POT) * 100) / 100;
+        summaryTotals.POT = summaryTotals.TOTAL_POT;
         summaryTotals.TOTAL = Math.round((summaryTotals.TOTAL + sm.TOTAL) * 100) / 100;
       });
 
@@ -1572,11 +1595,13 @@ export async function renderStaffReportsView(host, ctx) {
         totalCols.forEach(c => {
           absTotalsVal[c] = filteredSummaries.reduce((s, r) => s + Number(r.counts?.[c] || 0), 0);
         });
-        const summaryTotalsVal = { H: 0, POT: 0, TOTAL: 0 };
+        const summaryTotalsVal = { PG: 0, H: 0, TOTAL_POT: 0, POT: 0, TOTAL: 0 };
         filteredSummaries.forEach(r => {
           const sm = computeStaffReportSummaryMetrics(r.counts, state.settings);
+          summaryTotalsVal.PG = Math.round((summaryTotalsVal.PG + sm.PG) * 100) / 100;
           summaryTotalsVal.H = Math.round((summaryTotalsVal.H + sm.H) * 100) / 100;
-          summaryTotalsVal.POT = Math.round((summaryTotalsVal.POT + sm.POT) * 100) / 100;
+          summaryTotalsVal.TOTAL_POT = Math.round((summaryTotalsVal.TOTAL_POT + sm.TOTAL_POT) * 100) / 100;
+          summaryTotalsVal.POT = summaryTotalsVal.TOTAL_POT;
           summaryTotalsVal.TOTAL = Math.round((summaryTotalsVal.TOTAL + sm.TOTAL) * 100) / 100;
         });
         const val = { computed: computedVal, absTotals: absTotalsVal, summaryTotals: summaryTotalsVal };
@@ -1602,11 +1627,13 @@ export async function renderStaffReportsView(host, ctx) {
       totalCols.forEach(c => {
         absTotalsFallback[c] = computedFallback.summaries.reduce((s, r) => s + Number(r.counts?.[c] || 0), 0);
       });
-      const summaryTotalsFallback = { H: 0, POT: 0, TOTAL: 0 };
+      const summaryTotalsFallback = { PG: 0, H: 0, TOTAL_POT: 0, POT: 0, TOTAL: 0 };
       computedFallback.summaries.forEach(r => {
         const sm = computeStaffReportSummaryMetrics(r.counts, state.settings);
+        summaryTotalsFallback.PG = Math.round((summaryTotalsFallback.PG + sm.PG) * 100) / 100;
         summaryTotalsFallback.H = Math.round((summaryTotalsFallback.H + sm.H) * 100) / 100;
-        summaryTotalsFallback.POT = Math.round((summaryTotalsFallback.POT + sm.POT) * 100) / 100;
+        summaryTotalsFallback.TOTAL_POT = Math.round((summaryTotalsFallback.TOTAL_POT + sm.TOTAL_POT) * 100) / 100;
+        summaryTotalsFallback.POT = summaryTotalsFallback.TOTAL_POT;
         summaryTotalsFallback.TOTAL = Math.round((summaryTotalsFallback.TOTAL + sm.TOTAL) * 100) / 100;
       });
       const val = { computed: computedFallback, absTotals: absTotalsFallback, summaryTotals: summaryTotalsFallback };
@@ -1809,8 +1836,8 @@ export async function renderStaffReportsView(host, ctx) {
         const sm = computeStaffReportSummaryMetrics(r.counts, state.settings);
         for (let k = 0; k < summaryCols.length; k++) {
           const sc = summaryCols[k];
-          const val = formatReportMetricNumber(sm[sc.key]);
-          totCells += `<td class="num stf-tot-td stf-summary-end-td">${sc.key === 'TOTAL' ? `<b>${val}</b>` : val}</td>`;
+          const val = formatReportMetricNumber(sm[sc.key] ?? 0);
+          totCells += `<td class="num stf-tot-td stf-summary-end-td">${sc.key === 'TOTAL_POT' || sc.key === 'TOTAL' ? `<b>${val}</b>` : val}</td>`;
         }
       }
       return `<tr><td class="${nameTd}"><b>${esc(r.employee_name)}</b></td><td class="${nikTd}"><code>${esc(r.employee_no)}</code></td>${dayCells}${totCells}</tr>`;
@@ -1819,7 +1846,7 @@ export async function renderStaffReportsView(host, ctx) {
     const buildAbsensiTableHtml = ({ forPrint = false } = {}) => {
       const absData = computed || getComputedAbsensi().computed;
       const totalsData = computed ? absTotals : getComputedAbsensi().absTotals;
-      const sumTotals = absCtx?.summaryTotals || getComputedAbsensi().summaryTotals || { H: 0, POT: 0, TOTAL: 0 };
+      const sumTotals = absCtx?.summaryTotals || getComputedAbsensi().summaryTotals || { PG: 0, H: 0, TOTAL_POT: 0, POT: 0, TOTAL: 0 };
       const colMeta = resolveAbsHolidayAndOffCols(absData);
       const cls = forPrint ? 'stf-print-table' : 'stf-matrix-table';
       const sunCls = forPrint ? 'stf-print-sun' : 'stf-col-sun';
@@ -1833,7 +1860,7 @@ export async function renderStaffReportsView(host, ctx) {
               <th rowspan="2" class="${forPrint ? '' : 'stf-sticky-nik'}">NIK</th>
               <th colspan="${absData.window.dayMeta.length}">Tanggal (${esc(formatDmyDash(absData.window.startDate))} s/d ${esc(formatDmyDash(absData.window.endDate))})</th>
               <th colspan="${totalCols.length}">Total</th>
-              ${summaryCols.map(c => `<th rowspan="2" class="num stf-tot-th stf-summary-end-th" title="${c.key === 'POT' ? `L x ${esc(formatReportMetricNumber(summaryColsMeta.multiplier))}` : (c.key === 'TOTAL' ? 'H + POT' : 'Jumlah Hadir')}">${esc(c.label)}</th>`).join('')}
+              ${summaryCols.map(c => `<th rowspan="2" class="num stf-tot-th stf-summary-end-th" title="${c.key === 'TOTAL_POT' ? `Total POT = ${esc(formatReportMetricNumber(summaryColsMeta.multiplier))}(L) + ${esc(formatReportMetricNumber(summaryColsMeta.pgMultiplier))}(PG)` : (c.key === 'PG' ? 'Potong Gaji' : (c.key === 'TOTAL' ? 'H + POT' : 'Jumlah Hadir'))}">${esc(c.label)}</th>`).join('')}
             </tr>
             <tr>
               ${absData.window.dayMeta.map(m => {
@@ -2052,7 +2079,7 @@ export async function renderStaffReportsView(host, ctx) {
       const hCtx = absCtx || {};
       const rows = hCtx.monthlyRows || [];
       const totals = hCtx.monthlyTotals || {};
-      const sumTotals = hCtx.summaryTotals || { H: 0, POT: 0, TOTAL: 0 };
+      const sumTotals = hCtx.summaryTotals || { PG: 0, H: 0, TOTAL_POT: 0, POT: 0, TOTAL: 0 };
       const cls = forPrint ? 'stf-print-table' : 'stf-matrix-table';
       const emptyMsg = rows.length
         ? ''
@@ -2075,7 +2102,7 @@ export async function renderStaffReportsView(host, ctx) {
               <th class="num stf-tot-th">L</th>
               <th class="num stf-tot-th">DS</th>
               <th class="l">Keterangan</th>
-              ${summaryCols.map(c => `<th class="num stf-tot-th stf-summary-end-th" title="${c.key === 'POT' ? `L x ${esc(formatReportMetricNumber(summaryColsMeta.multiplier))}` : (c.key === 'TOTAL' ? 'H + POT' : 'Jumlah Hadir')}">${esc(c.label)}</th>`).join('')}
+              ${summaryCols.map(c => `<th class="num stf-tot-th stf-summary-end-th" title="${c.key === 'TOTAL_POT' ? `Total POT = ${esc(formatReportMetricNumber(summaryColsMeta.multiplier))}(L) + ${esc(formatReportMetricNumber(summaryColsMeta.pgMultiplier))}(PG)` : (c.key === 'PG' ? 'Potong Gaji' : (c.key === 'TOTAL' ? 'H + POT' : 'Jumlah Hadir'))}">${esc(c.label)}</th>`).join('')}
             </tr>
           </thead>
           <tbody>
@@ -2097,7 +2124,7 @@ export async function renderStaffReportsView(host, ctx) {
                 <td class="num stf-tot-td">${r.l_days || 0}</td>
                 <td class="num stf-tot-td">${r.ds_days || 0}</td>
                 <td class="l">${esc(r.keterangan || '-')}</td>
-                ${summaryCols.map(c => `<td class="num stf-tot-td stf-summary-end-td">${c.key === 'TOTAL' ? `<b>${esc(formatReportMetricNumber(sm[c.key]))}</b>` : esc(formatReportMetricNumber(sm[c.key]))}</td>`).join('')}
+                ${summaryCols.map(c => `<td class="num stf-tot-td stf-summary-end-td">${c.key === 'TOTAL_POT' || c.key === 'TOTAL' ? `<b>${esc(formatReportMetricNumber(sm[c.key] ?? 0))}</b>` : esc(formatReportMetricNumber(sm[c.key] ?? 0))}</td>`).join('')}
               </tr>`;
             }).join('') : emptyMsg}
           </tbody>
@@ -2308,6 +2335,24 @@ export async function renderStaffReportsView(host, ctx) {
       host.dataset.staffRepCard = btn.dataset.staffCard;
       paintStaffReportResults();
     });
+  });
+
+  host.querySelector('#ops-srep-refresh')?.addEventListener('click', async e => {
+    const btn = e.currentTarget;
+    if (btn) btn.disabled = true;
+    try {
+      absReportMemo.clear();
+      mealReportMemo.clear();
+      invalidateOpsDomain(['settings', 'attendance']);
+      invalidateStaffRpcCaches();
+      invalidateStaffReportAndMealCaches();
+      invalidatePaWorkspaceCaches();
+      await loadOpsState(ctx, true, { domain: useLiveRpc ? 'settings' : 'attendance' });
+      await renderStaffReportsView(host, ctx);
+    } finally {
+      const nb = host.querySelector('#ops-srep-refresh');
+      if (nb) nb.disabled = false;
+    }
   });
 
   host.querySelector('#ops-srep-entity')?.addEventListener('change', e => {

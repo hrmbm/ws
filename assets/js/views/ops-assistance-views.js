@@ -24,6 +24,7 @@ import {
 } from '../common.js?v=20261124-hrga-workspace-22';
 import {
   loadOpsState,
+  invalidateOpsDomain,
   getAllKnownEmployees,
   loadXlsx,
   esc,
@@ -571,7 +572,7 @@ export async function renderEmployeeAssistanceView(host, ctx) {
             </div>
           </div>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-            <button type="button" class="btn btn-secondary" id="ast-refresh-btn">Muat Ulang</button>
+            <button type="button" class="btn btn-secondary" id="ast-refresh-btn">&#8635; Refresh</button>
             <button type="button" class="btn btn-secondary hidden" id="ast-sync-auto-btn">Simpan Auto-Alert</button>
             <button type="button" class="btn btn-secondary" id="ast-export-btn">Export Excel</button>
             <button type="button" class="btn btn-primary" id="ast-add-manual-btn">+ Tambah Manual</button>
@@ -765,6 +766,7 @@ export async function renderEmployeeAssistanceView(host, ctx) {
   });
 
   host.querySelector('#ast-refresh-btn')?.addEventListener('click', () => {
+    invalidateOpsDomain('attendance');
     void reloadData();
   });
 

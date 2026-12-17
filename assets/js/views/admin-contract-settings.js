@@ -27,8 +27,8 @@ function emptyRow(columns, message = 'No data available') {
   return `<tr><td colspan="${columns}" class="table-empty">${esc(message)}</td></tr>`;
 }
 
-export async function renderContractSettingsView(content, ctx) {
-  await ctx.loadContractWorkspaceState(false);
+export async function renderContractSettingsView(content, ctx, force = false) {
+  await ctx.loadContractWorkspaceState(force);
   const s = { ...DEFAULT_CONTRACT_SETTINGS, ...ctx.getContractSettings() };
   const contractHistory = ctx.getContractHistory() || [];
   let activeTemplateOverrides = normalizeContractTemplateOverrides(s.templateOverrides || {});
@@ -61,7 +61,10 @@ export async function renderContractSettingsView(content, ctx) {
     <section class="panel">
       <div class="panel-head">
         <h3>A. PKWT</h3>
-        <span class="status-pill blue">System Defaults</span>
+        <div class="row-actions">
+          <button type="button" class="btn btn-secondary btn-xs" id="refresh-contract-settings">Refresh &#8635;</button>
+          <span class="status-pill blue">System Defaults</span>
+        </div>
       </div>
       <div style="padding:20px">
         <form id="contract-settings-form">
@@ -198,6 +201,10 @@ export async function renderContractSettingsView(content, ctx) {
       </div>
     </section>
   </div>`;
+
+  $('#refresh-contract-settings', content)?.addEventListener('click', () => {
+    void renderContractSettingsView(content, ctx, true);
+  });
 
   const form = $('#contract-settings-form', content);
   ['prevUmkAmount', 'currUmkAmount', 'overtimeWeekdayRate', 'overtimeHolidayRate'].forEach(field => {

@@ -3716,6 +3716,12 @@ table th[data-no-sort="true"]::after {
   font-weight: 700;
 }
 
+.stf-code-pg {
+  background: #fef2f2 !important;
+  color: #991b1b;
+  font-weight: 700;
+}
+
 .stf-code-off {
   color: #64748b;
   font-weight: 600;

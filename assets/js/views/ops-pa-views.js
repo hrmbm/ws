@@ -29,6 +29,10 @@ import {
   savePerformanceAppraisal,
   getAllKnownEmployees,
   getOpsDataRevision,
+  invalidatePaWorkspaceCaches,
+  invalidatePaEvaluatorMappingsCache,
+  invalidateStaffRpcCaches,
+  invalidateOpsDomain,
   showInlineBanner,
   esc,
   loadDriverReportsModule
@@ -992,6 +996,7 @@ export async function renderStaffPerformanceAppraisalView(host, ctx) {
               <h2>Performance Appraisal (${currentYear})</h2>
             </div>
             <div class="ops-actions">
+              <button type="button" class="btn btn-secondary btn-sm" id="paRefreshBtn">&#8635; Refresh</button>
               <a class="btn btn-ghost btn-sm" href="./pa/" target="_blank" rel="noopener">Buka Portal /PA ↗</a>
               <button type="button" class="btn btn-primary btn-sm" id="paExportBatchBtn">Export Batch Excel (.xlsx)</button>
             </div>
@@ -1092,6 +1097,28 @@ export async function renderStaffPerformanceAppraisalView(host, ctx) {
         applyFiltersAndUpdateList();
         renderVisibleSection();
       }, 90);
+    });
+
+    rootEl?.querySelector('#paRefreshBtn')?.addEventListener('click', async ev => {
+      const btn = ev.currentTarget;
+      const prev = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = 'Memuat...';
+      try {
+        invalidatePaWorkspaceCaches();
+        invalidatePaEvaluatorMappingsCache();
+        invalidateStaffRpcCaches();
+        invalidateOpsDomain(['settings', 'attendance']);
+        await loadOpsState(ctx, true, { domain: ctx.isDemoMode ? 'attendance' : 'settings' });
+        host.__paCtrl = null;
+        await renderStaffPerformanceAppraisalView(host, ctx);
+      } catch (err) {
+        showInlineBanner(host, `Gagal memperbarui data PA: ${formatAppError(err)}`, 'error');
+        if (btn.isConnected) {
+          btn.disabled = false;
+          btn.textContent = prev;
+        }
+      }
     });
 
     rootEl?.querySelector('#paExportBatchBtn')?.addEventListener('click', async () => {

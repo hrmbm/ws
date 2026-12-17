@@ -653,6 +653,54 @@ test('Phase 39: Strict 3-category Form PA scoring (no gap numbers), future PG co
   assert.match(opsPaSrc, /att\.p_gaji === null \|\| att\.p_gaji === undefined \|\| att\.p_gaji === '' \? ''/);
 });
 
+test('Phase 40: Penilai I & Penilai II remain empty when unconfigured (no logged-in user or evaluator_name fallback) & /PA refresh control', () => {
+  const root = process.cwd();
+  const emp = { employee_no: 'ST 25001', full_name: 'Karyawan Uji', department: 'PRODUKSI', position: 'Operator' };
+
+  // When evaluatorMappings has no entry and record.penilai_1 / penilai_2 are blank,
+  // legacy record.evaluator_name ('Administrator') must NOT populate penilai_1.
+  const unmappedSummary = buildPaRecordSummary(
+    {
+      appraisal_year: 2026,
+      employee_no: 'ST 25001',
+      evaluator_name: 'Administrator',
+      penilai_1: '',
+      penilai_2: '',
+      status: 'empty'
+    },
+    emp,
+    { terlambat: 0, mangkir: 0, sdr: 0, p_gaji: 0, p_cuti: 0, pulang_awal: 0, cuti: 0, months_covered: [1] },
+    { byDepartment: {}, byEmployeeNik: {} }
+  );
+  assert.equal(unmappedSummary.penilai_1, '');
+  assert.equal(unmappedSummary.penilai_2, '');
+
+  // When evaluatorMappings defines Penilai I & II, resolved names populate cleanly in Proper Case
+  const mappedSummary = buildPaRecordSummary(
+    { appraisal_year: 2026, employee_no: 'ST 25001', evaluator_name: 'Administrator', status: 'draft' },
+    emp,
+    { terlambat: 0, mangkir: 0, sdr: 0, p_gaji: 0, p_cuti: 0, pulang_awal: 0, cuti: 0, months_covered: [1] },
+    { byDepartment: { PRODUKSI: { penilai_1: 'BUDI SANTOSO', penilai_2: 'HENDRA WIJAYA' } }, byEmployeeNik: {} }
+  );
+  assert.equal(mappedSummary.penilai_1, 'Budi Santoso');
+  assert.equal(mappedSummary.penilai_2, 'Hendra Wijaya');
+
+  // Guard source contracts so fallback bugs cannot regress
+  const paLogicSrc = fs.readFileSync(path.join(root, 'assets', 'js', 'pa-logic.js'), 'utf8');
+  assert.doesNotMatch(paLogicSrc, /record\?\.evaluator_name/);
+
+  const paPortalSrc = fs.readFileSync(path.join(root, 'assets', 'js', 'pa-portal.js'), 'utf8');
+  assert.doesNotMatch(paPortalSrc, /penilai_1:\s*toProperCaseName\([^)]*currentProfile\?\.displayName/);
+  assert.doesNotMatch(paPortalSrc, /penilai_1:\s*[^,\n]*currentProfile\?\.displayName/);
+  assert.ok(paPortalSrc.includes("penilai_1: toProperCaseName(draftState.penilai_1 || '')"));
+  assert.ok(paPortalSrc.includes('pa-refresh-btn'));
+  assert.ok(paPortalSrc.includes('decRpcRes?.summaries'));
+
+  const paHtmlSrc = fs.readFileSync(path.join(root, 'pa', 'index.html'), 'utf8');
+  assert.ok(paHtmlSrc.includes('id="pa-refresh-btn"'));
+});
+
+
 
 
 

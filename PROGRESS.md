@@ -1602,5 +1602,43 @@
   - Memperbarui & menambah tes regresi Phase 39 pada `tests/pa-logic.test.mjs` (`100/100` tes lulus di `tests/ops-logic.test.mjs`, `tests/pa-logic.test.mjs`, `tests/perf-arch.test.mjs`), membuktikan nol output di rentang celah `5–8` dan `13–16` across seluruh kombinasi beban absensi + SP, mapping `PG` opsional, dropdown `/PA` + Editor, dan sel Excel `N58` kosong vs terisi.
   - Menjalankan double-stamp `node scripts/stamp-version.mjs`, `npm run build`, `compile_applet` + `lint_applet`, audit 207 NIK live, dan pengecekan server port `3000`.
 
+---
 
+## Phase 40: Report Absensi (`PG`, Hapus `H` & `Total`, `Total POT = 0.5(L) + 1(PG)`, Petunjuk Lengkap), PA Penilai I/II Kosong Saat Belum Diatur, & Tombol Refresh Server di Semua Menu
+
+### Segment 0: Audit Kode & Database Live (`osjikdsebniwnzancsjl`)
+- [x] **Sub-Segment 0.1 (Audit Report Absensi Staff & Pengaturan Fleksibel)**:
+  - **Kolom Kanan Report Absensi Staff (`assets/js/ops-settings-logic.js`, `assets/js/views/ops-staff-views.js`, `assets/js/views/ops-settings-views.js`)**:
+    - Sebelumnya `resolveStaffReportSummaryColumns()` mengembalikan `['H', 'POT', 'TOTAL']`.
+    - Perubahan yang dibutuhkan: tambah kolom **`PG`** sebelum posisi kolom `H` sebelumnya, hapus kolom **`H`** dan **`Total`**, serta ganti **`POT`** menjadi **`Total POT`** (susunan akhir kolom paling kanan: **`PG`** lalu **`Total POT`** pada layar, Cetak/PDF, Export Excel, baik periode berjalan maupun rekap historis HRMS).
+  - **Kode Kehadiran & Petunjuk (`Petunjuk`)**:
+    - Menambahkan dukungan penuh kode **`PG`** (`Potong Gaji`) pada `STAFF_ATTENDANCE_CODE_ORDER`, `DEFAULT_STAFF_CODEBOOK`, `STAFF_CODE_CLASS_MAP`, `attendance-logic.js` (`normalizeReholzAttendanceCode`, `normalizeStaffAttendanceCode`, set non-punch, pengecualian uang makan, `getStaffAdjustmentPriorityRank`), serta SQL RPC (`att_normalize_staff_code`, `get_staff_attendance_computed_rpc`, `get_staff_meal_report_rpc`, kolom `pg_days` nullable di `staff_attendance_monthly_recaps`).
+    - Bagian **Petunjuk** menampilkan tepat 13 keterangan (`H`, `S`, `I`, `A`, `T`, `PA`, `CT`, `CI`, `PC`, `L`, `OFF`, `DS`, `PG`) plus keterangan rumus **`Total POT = 0.5 (L), 1 (PG)`** (fleksibel mengikuti pengali di Settings: `#set-att-pot-mult` untuk `L` dan `#set-att-pot-pg-mult` untuk `PG`).
+- [x] **Sub-Segment 0.2 (Audit PA Penilai I & II Belum Ditentukan)**:
+  - **Audit Database Live (`public.performance_appraisals` & `public.portal_settings`)**:
+    - Ditemukan `pa_evaluator_mappings_v1` masih `null`, namun 171 baris `performance_appraisals` terisi `penilai_1 = 'Administrator'` secara otomatis.
+  - **Audit Kode Frontend (`assets/js/pa-portal.js`, `assets/js/pa-logic.js`, `assets/js/views/ops-pa-views.js`)**:
+    - Ditemukan fallback `currentProfile?.displayName` pada `pa-portal.js` baris 223 & 551 serta fallback `record?.evaluator_name` pada `pa-logic.js` baris 618 yang menyebabkan nama akun login (`Administrator`) masuk ke kolom/field **Penilai I** meski penilai belum dikonfigurasi.
+- [x] **Sub-Segment 0.3 (Audit Tombol Refresh Server di Semua Menu / Tabel)**:
+  - Memetakan seluruh view & sub-tabel yang belum memiliki tombol **Refresh** ke server (di `admin.js`, `admin-contract-settings.js`, `admin-recruitment-settings.js`, `admin-recruit-vacancies.js`, `admin-system-import.js`, `ops-att-views.js`, `ops-staff-views.js`, `ops-pa-views.js`, `pa/index.html` + `pa-portal.js`, `ops-driver-views.js`, `ops-stationery-views.js`, `ops-settings-views.js`), sekaligus menjaga UI tetap bersih dan ukuran `admin.js` < 390 KB serta `ops-views.js` < 8 KB / 35 ekspor.
+
+### Segment 1: Migrasi Database `v34` & Pembersihan Data Live Supabase
+- [x] **Sub-Segment 1.1**: Membuat `database/migrations/20261230_hrga_v34_pg_code_and_pa_clean.sql` (`pg_days` nullable di `staff_attendance_monthly_recaps`, `att_normalize_staff_code` dengan `PG` / `POTONG GAJI`, `upsert_staff_monthly_recaps`, `get_staff_attendance_computed_rpc` & `get_staff_meal_report_rpc` mendukung `PG`, pembersihan `penilai_1 = 'Administrator'` saat `pa_evaluator_mappings_v1` kosong, serta penyelarasan key `hrga_ops_settings_v1` di `portal_settings` dengan 22 `mealExceptions` tetap terjaga).
+- [x] **Sub-Segment 1.2**: Eksekusi migrasi `v34` ke proyek Supabase live `osjikdsebniwnzancsjl` dan verifikasi SQL: `pa_total = 171`, `pa_p1_nonempty = 0`, `pa_p2_nonempty = 0`, `has_pg_days_col = 1`, `norm_pg_1/2 = PG`, `settings_pg = Potong Gaji`, `settings_pot_l = 0.5`, `settings_pot_pg = 1`, `settings_show_h = false`, `settings_show_total = false`, `meal_exc_len = 22`.
+
+### Segment 2: Staff >> Report (`PG`, Hapus `H` & `Total`, `Total POT`, Rumus & Petunjuk Fleksibel)
+- [x] **Sub-Segment 2.1**: Memperbarui `assets/js/ops-settings-logic.js` (`STAFF_ATTENDANCE_CODE_ORDER` + `'PG'`, `DEFAULT_STAFF_CODEBOOK` tepat 13 keterangan, `reportSummaryShowPg`, `reportPotPgMultiplier`, `resolveStaffReportSummaryColumns` menghasilkan `['PG', 'TOTAL_POT']`, `computeStaffReportSummaryMetrics` dengan `Total POT = L * reportPotMultiplier + PG * reportPotPgMultiplier`, migrasi aman label codebook lama & schema ringkasan).
+- [x] **Sub-Segment 2.2**: Memperbarui `assets/js/attendance-logic.js`, `assets/js/views/ops-core.js`, `assets/css/workspace.css`, dan `assets/js/views/ops-settings-views.js` untuk dukungan penuh kode `PG` + kontrol pengaturan `PG` & `Total POT` fleksibel (`L` & `PG`).
+- [x] **Sub-Segment 2.3**: Memperbarui `assets/js/views/ops-staff-views.js` (kolom `PG` & `Total POT` menggantikan `H`/`POT`/`Total` di layar, historis HRMS, Excel & Print, plus teks Petunjuk 13 kode lengkap & rumus `Total POT = 0.5 (L), 1 (PG)` serta tombol Refresh server).
+
+### Segment 3: PA Penilai I & II Kosong Saat Belum Diatur
+- [x] **Sub-Segment 3.1**: Menghapus fallback `currentProfile?.displayName` di `assets/js/pa-portal.js` & `record?.evaluator_name` di `assets/js/pa-logic.js` sehingga `penilai_1` & `penilai_2` kosong ketika belum dipetakan, serta memperbaiki pembacaan `decRpcRes?.summaries` pada `assets/js/pa-portal.js`.
+
+### Segment 4: Tombol Refresh Server di Semua Menu / Tabel (Clean UI)
+- [x] **Sub-Segment 4.1**: Tambahkan tombol Refresh server (`↻ Refresh` / `Refresh ↻`) dengan bypass cache & preservasi filter pada seluruh view `admin.js` (`#refresh-dashboard`, `#refresh-stage3`, `#refresh-employees`, `#refresh-users`, `#refresh-print` melengkapi `#refresh-stage1/2/invited/interview/tracking/contracts`) serta submodul `#refresh-contract-settings`, `#refresh-recruitment-settings`, dan `#refresh-system-import`.
+- [x] **Sub-Segment 4.2**: Tambahkan tombol Refresh server pada seluruh view `ops-att-views.js` (`#ops-att-upload-refresh`, `#ops-cal-refresh`, `#ops-ch-refresh`, `#ops-delta-refresh`, `#ops-leave-refresh`), `ops-staff-views.js` (`#ops-staff-refresh`, `#ops-srep-refresh`), `ops-assistance-views.js` (`#ast-refresh-btn`), `ops-pa-views.js` (`#paRefreshBtn`), `pa/index.html` + `pa-portal.js` (`#pa-refresh-btn`), `ops-driver-views.js` (`#ops-ds-refresh`, `#ops-drv-rec-refresh`, `#ops-veh-refresh`), `driver-reports.js` (`#drv-rep-refresh`), `ops-stationery-views.js` (`#ops-atk-input-refresh`, `#ops-atk-stock-refresh`, `#ops-atk-rep-refresh`, `#ops-mat-refresh`), dan `ops-settings-views.js` (`#ops-set-refresh`).
+
+### Segment 5: Pengujian Regresi, Update Progress, Stamp Version & Verifikasi Akhir
+- [x] **Sub-Segment 5.1**: Perbarui dan tambah unit + contract tests Phase 40 di `tests/ops-logic.test.mjs`, `tests/pa-logic.test.mjs`, dan `tests/perf-arch.test.mjs` (`103/103` tes lulus seluruhnya: dukungan `PG`, penghapusan `H`/`Total`, `Total POT = 0.5(L) + 1(PG)` fleksibel, 13 keterangan Petunjuk, PA Penilai I/II kosong bila belum diatur, serta tombol Refresh di seluruh menu).
+- [x] **Sub-Segment 5.2**: Perbarui status selesai di `/PROGRESS.md`, jalankan double-stamp `node scripts/stamp-version.mjs`, cek audit nol secret, lalu `compile_applet`, `lint_applet`, dan restart dev server port `3000`.
 

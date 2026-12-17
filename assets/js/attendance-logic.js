@@ -290,6 +290,7 @@ export function normalizeReholzAttendanceCode(raw = '') {
   if (REHOLZ_CI_CODES.has(code)) return 'CI';
   if (REHOLZ_I_CODES.has(code)) return 'I';
   if (code === 'PC') return 'PC';
+  if (code === 'PG' || code === 'POTONG GAJI' || code === 'POTONG_GAJI') return 'PG';
   if (code === 'A' || code === 'T' || code === 'PA' || code === 'DS' || code === 'PERLU_PEMERIKSAAN_HR') {
     return code;
   }
@@ -341,6 +342,7 @@ export function normalizeStaffAttendanceCode(raw = '', { isReholz = false } = {}
   if (REHOLZ_CI_CODES.has(code)) return 'CI';
   if (REHOLZ_I_CODES.has(code)) return 'I';
   if (code === 'PC') return 'PC';
+  if (code === 'PG' || code === 'POTONG GAJI' || code === 'POTONG_GAJI') return 'PG';
   if (code === 'OFF' || STAFF_ATTENDANCE_CODE_ORDER.includes(code)) return code;
   if (code === 'PERLU_PEMERIKSAAN_HR' || code === '-' || code === '—') return code;
   return isReholz ? 'CI' : code;
@@ -351,7 +353,7 @@ export function getStaffAdjustmentPriorityRank(dayInfo = {}, effectiveCode = nul
   const inVal = String(dayInfo?.check_in || '').trim();
   const outVal = String(dayInfo?.check_out || '').trim();
   const flags = Array.isArray(dayInfo?.ruleFlags) ? dayInfo.ruleFlags : [];
-  const nonPunchCodes = new Set(['OFF', 'L', 'S', 'I', 'A', 'CT', 'CI', 'PC', 'DS', '-']);
+  const nonPunchCodes = new Set(['OFF', 'L', 'S', 'I', 'A', 'CT', 'CI', 'PC', 'DS', 'PG', '-']);
 
   if (!inVal && !outVal && !nonPunchCodes.has(code)) {
     return 1; // 1. Kosong Absen Keduanya
@@ -363,7 +365,7 @@ export function getStaffAdjustmentPriorityRank(dayInfo = {}, effectiveCode = nul
   if (code === 'PA' || flags.includes('PA')) return 4; // 4. Pulang Awal
   if (code === 'H') return 5;                          // 5. Hadir
   if (code === 'PC' || code === 'DS') return 6;
-  if (code === 'CT' || code === 'CI' || code === 'S' || code === 'I' || code === 'A') return 7;
+  if (code === 'CT' || code === 'CI' || code === 'S' || code === 'I' || code === 'A' || code === 'PG') return 7;
   return 8;
 }
 
@@ -1566,7 +1568,7 @@ export function buildAttendanceBatchResult({
     const s = String(val || '').trim().toUpperCase();
     return !s || s === '-' || s === '—' || s === 'PERLU_PEMERIKSAAN_HR';
   };
-  const nonPunchStrongCodes = new Set(['S', 'I', 'A', 'CT', 'CI', 'PC', 'L', 'OFF', 'DS']);
+  const nonPunchStrongCodes = new Set(['S', 'I', 'A', 'CT', 'CI', 'PC', 'L', 'OFF', 'DS', 'PG']);
   const snapshotSources = new Set(['laporan_absensi_sync', 'radin_xlsx']);
   const empByNik = new Map();
   for (const e of employees || []) {
@@ -1855,7 +1857,7 @@ export function consolidateCrossSourceEvents(rawEvents = [], sourcePriority = []
     const s = String(val || '').trim().toUpperCase();
     return !s || s === '-' || s === '—' || s === 'PERLU_PEMERIKSAAN_HR';
   };
-  const nonPunchStrongCodes = new Set(['S', 'I', 'A', 'CT', 'CI', 'PC', 'L', 'OFF', 'DS']);
+  const nonPunchStrongCodes = new Set(['S', 'I', 'A', 'CT', 'CI', 'PC', 'L', 'OFF', 'DS', 'PG']);
 
   const buckets = new Map();
   for (const ev of rawEvents || []) {
@@ -2117,6 +2119,7 @@ export function processStaffAttendancePeriod({
       PC: 0,
       L: 0,
       DS: 0,
+      PG: 0,
       PENDING: 0
     };
     let scheduledWorkDays = 0;
@@ -2222,7 +2225,7 @@ export function processStaffAttendancePeriod({
       if (attCfg.preserveConfirmedReviews && review?.is_confirmed && review.final_code) {
         finalCode = normalizeStaffAttendanceCode(review.final_code, { isReholz: isReholzEmp });
         isConfirmed = true;
-      } else if (hasPlannedAnnualLeave && !isOffDay && !checkIn && !checkOut && !(ev && ['S', 'I', 'A', 'CT', 'CI', 'PC', 'L', 'OFF', 'DS'].includes(isAutoDayOffEvent(ev) ? 'OFF' : normalizeStaffAttendanceCode(ev.source_status || ev.raw_code, { isReholz: isReholzEmp })))) {
+      } else if (hasPlannedAnnualLeave && !isOffDay && !checkIn && !checkOut && !(ev && ['S', 'I', 'A', 'CT', 'CI', 'PC', 'L', 'OFF', 'DS', 'PG'].includes(isAutoDayOffEvent(ev) ? 'OFF' : normalizeStaffAttendanceCode(ev.source_status || ev.raw_code, { isReholz: isReholzEmp })))) {
         finalCode = 'CT';
         isConfirmed = false;
         needsReview = false;
@@ -2235,7 +2238,7 @@ export function processStaffAttendancePeriod({
         const rawNorm = isAutoDayOffEvent(ev)
           ? 'OFF'
           : normalizeStaffAttendanceCode(ev.source_status || ev.raw_code, { isReholz });
-        if (['S', 'I', 'A', 'CT', 'CI', 'PC', 'L', 'OFF', 'DS'].includes(rawNorm)) {
+        if (['S', 'I', 'A', 'CT', 'CI', 'PC', 'L', 'OFF', 'DS', 'PG'].includes(rawNorm)) {
           finalCode = rawNorm;
         } else if (checkIn && checkOut) {
           if (isOffDay || reholzOntime) {
@@ -2507,7 +2510,7 @@ export function processStaffMealAllowanceReport({
         const rawNorm = isAutoDayOffEvent(ev)
           ? 'OFF'
           : normalizeStaffAttendanceCode(ev.source_status || ev.raw_code, { isReholz });
-        if (['S', 'I', 'A', 'CT', 'CI', 'PC', 'L', 'OFF', 'DS'].includes(rawNorm)) attCode = rawNorm;
+        if (['S', 'I', 'A', 'CT', 'CI', 'PC', 'L', 'OFF', 'DS', 'PG'].includes(rawNorm)) attCode = rawNorm;
         else if (checkIn || checkOut) attCode = 'H';
         else if (isOffDay) attCode = 'OFF';
         else if (hasPlannedCt) attCode = 'CT';
@@ -2603,7 +2606,7 @@ export function processStaffMealAllowanceReport({
         !exBlocksEkstra &&
         hasCompletePunchForOt &&
         !(emp.join_date && dateStr < emp.join_date) &&
-        !['S', 'I', 'A', 'CT', 'CI', 'PC', 'DS', 'L', 'OFF'].includes(attCode);
+        !['S', 'I', 'A', 'CT', 'CI', 'PC', 'DS', 'PG', 'L', 'OFF'].includes(attCode);
       const ekstraMealAmount = canGetOtMeal ? calculateEkstraMeal(staffOtHours, cfg) : 0;
 
       if (eligible) {
@@ -3249,7 +3252,7 @@ export function resolveStaffDayMealEligibility({
     };
   }
 
-  if (['S', 'I', 'A', 'CT', 'CI', 'PC', 'DS'].includes(attCode)) {
+  if (['S', 'I', 'A', 'CT', 'CI', 'PC', 'DS', 'PG'].includes(attCode)) {
     return { eligible: false, overridden: false, amount: 0, reason: `Status ${attCode}` };
   }
 

@@ -1,12 +1,13 @@
 import { $, $$, esc, idDate, formatAppError } from '../common.js?v=20261124-hrga-workspace-22';
 import { formatDmyDash, preserveCaretCurrencyValue } from '../workspace-logic.js?v=20261124-hrga-workspace-22';
 import {
-  CONTRACT_DOCUMENTS,
+  MASTER_CONTRACT_DOCUMENTS,
   CONTRACT_TEMPLATE_PLACEHOLDERS,
   DEFAULT_CONTRACT_SETTINGS,
   adjustSignatureSpacingInHtml,
   extractContractTemplateParts,
   normalizeContractTemplateOverrides,
+  normalizePkwtType,
   getContractPackageInfo,
   parseNumericCurrency,
   rebuildContractTemplateHtml,
@@ -32,17 +33,19 @@ export async function renderContractSettingsView(content, ctx, force = false) {
   const s = { ...DEFAULT_CONTRACT_SETTINGS, ...ctx.getContractSettings() };
   const contractHistory = ctx.getContractHistory() || [];
   let activeTemplateOverrides = normalizeContractTemplateOverrides(s.templateOverrides || {});
-  let activeDocKey = CONTRACT_DOCUMENTS[0].key;
+  let activeDocKey = MASTER_CONTRACT_DOCUMENTS[0].key;
   let editorViewMode = 'visual';
   const baseHtmlCache = new Map();
 
   const historyRowsHtml = contractHistory.length
     ? contractHistory.map(h => {
         const isCancelled = h.status === 'cancelled';
-        const hPkg = getContractPackageInfo(h.salaryTier || '', h.salary, s.currUmkAmount);
+        const hPkwtType = normalizePkwtType(h.pkwtType || h.pkwt_type || '');
+        const hPkg = getContractPackageInfo(h.salaryTier || '', h.salary, s.currUmkAmount, hPkwtType);
+        const hPkwtPrefix = hPkg.pkwtType === 'pkwt_harian_lepas' ? `${hPkg.pkwtLabel} · ` : '';
         const hPkgText = hPkg.meetsUmk
-          ? `${hPkg.packageLabel} (UMK / Diatas UMK)`
-          : `${hPkg.packageLabel} · ${formatIdrShort(h.salary)}`;
+          ? `${hPkwtPrefix}${hPkg.packageLabel} (UMK / Diatas UMK)`
+          : `${hPkwtPrefix}${hPkg.packageLabel} · ${formatIdrShort(h.salary)}`;
         return `<tr>
           <td><b>${esc(h.fullName)}</b><small class="table-subline">${esc(h.employeeNik || '—')}</small></td>
           <td style="font-family:var(--font-mono)">${esc(h.contractNumber || '—')}</td>
@@ -145,7 +148,7 @@ export async function renderContractSettingsView(content, ctx, force = false) {
       </div>
       <div class="cme-body">
         <div class="cme-doc-tabs" id="cme-doc-tabs" role="tablist">
-          ${CONTRACT_DOCUMENTS.map(doc => `
+          ${MASTER_CONTRACT_DOCUMENTS.map(doc => `
             <button type="button" role="tab" class="cme-doc-tab ${doc.key === activeDocKey ? 'active' : ''}" data-cme-doc="${esc(doc.key)}">
               <span>${esc(doc.shortTitle)}</span>
               ${activeTemplateOverrides[doc.key] ? '<span class="cme-custom-dot" title="Custom Master">●</span>' : ''}
@@ -278,7 +281,7 @@ export async function renderContractSettingsView(content, ctx, force = false) {
   const statusPill = $('#cme-status-pill', content);
   const modeBtn = $('#cme-toggle-mode', content);
 
-  const getActiveDocMeta = () => CONTRACT_DOCUMENTS.find(d => d.key === activeDocKey) || CONTRACT_DOCUMENTS[0];
+  const getActiveDocMeta = () => MASTER_CONTRACT_DOCUMENTS.find(d => d.key === activeDocKey) || MASTER_CONTRACT_DOCUMENTS[0];
 
   const loadBaseTemplate = async docMeta => {
     if (baseHtmlCache.has(docMeta.key)) return baseHtmlCache.get(docMeta.key);
@@ -293,7 +296,7 @@ export async function renderContractSettingsView(content, ctx, force = false) {
       const k = btn.dataset.cmeDoc;
       const isActive = k === activeDocKey;
       btn.classList.toggle('active', isActive);
-      const docMeta = CONTRACT_DOCUMENTS.find(d => d.key === k);
+      const docMeta = MASTER_CONTRACT_DOCUMENTS.find(d => d.key === k);
       btn.innerHTML = `<span>${esc(docMeta?.shortTitle || k)}</span>${activeTemplateOverrides[k] ? '<span class="cme-custom-dot" title="Custom Master">●</span>' : ''}`;
     });
     const isCustom = Boolean(activeTemplateOverrides[activeDocKey]);

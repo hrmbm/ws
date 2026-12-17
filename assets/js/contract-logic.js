@@ -61,6 +61,86 @@ export const CONTRACT_DOCUMENTS = [
   }
 ];
 
+export const PKWT_HARIAN_LEPAS_DOC = {
+  key: '01-pkwt-harian-lepas',
+  code: '01B',
+  file: '01-pkwt-harian-lepas.html',
+  title: 'PKWT Harian Lepas',
+  shortTitle: '01B · PKWT Harian Lepas'
+};
+
+export const MASTER_CONTRACT_DOCUMENTS = [
+  CONTRACT_DOCUMENTS[0],
+  PKWT_HARIAN_LEPAS_DOC,
+  ...CONTRACT_DOCUMENTS.slice(1)
+];
+
+export const PKWT_TYPE_OPTIONS = [
+  { value: 'pkwt', label: 'PKWT Biasa', shortLabel: 'PKWT Biasa', docKey: '01-pkwt' },
+  { value: 'pkwt_harian_lepas', label: 'PKWT Harian Lepas', shortLabel: 'PKWT Harian Lepas', docKey: '01-pkwt-harian-lepas' }
+];
+
+export const PKWT_TYPE_SETTINGS_KEY = 'contract_pkwt_types_v1';
+export const DEMO_PKWT_TYPE_SETTINGS_KEY = 'hrga_demo_pkwt_types_v1';
+
+export function normalizePkwtType(value = '') {
+  const clean = String(value || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (clean === 'pkwt_harian_lepas' || clean === 'harian_lepas' || clean === '01_pkwt_harian_lepas') {
+    return 'pkwt_harian_lepas';
+  }
+  return 'pkwt';
+}
+
+export function getPkwtTypeLabel(pkwtType = 'pkwt') {
+  return normalizePkwtType(pkwtType) === 'pkwt_harian_lepas' ? 'PKWT Harian Lepas' : 'PKWT Biasa';
+}
+
+export function resolvePrimaryPkwtDocument(pkwtType = 'pkwt') {
+  return normalizePkwtType(pkwtType) === 'pkwt_harian_lepas'
+    ? PKWT_HARIAN_LEPAS_DOC
+    : CONTRACT_DOCUMENTS[0];
+}
+
+export function buildPkwtTypeLookupKeys({ interviewId = null, employeeId = null, applicantId = null, employeeNik = '' } = {}) {
+  const keys = [];
+  if (interviewId) keys.push(`intv:${String(interviewId).trim()}`);
+  if (employeeId) keys.push(`emp:${String(employeeId).trim()}`);
+  if (applicantId) keys.push(`app:${String(applicantId).trim()}`);
+  const dispNik = normalizeDisplayNik(employeeNik || '');
+  if (dispNik) {
+    const compactNik = dispNik.replace(/[\s-]+/g, '');
+    if (compactNik) keys.push(`nik:${compactNik}`);
+    if (dispNik !== compactNik) keys.push(`nik:${dispNik}`);
+  }
+  return keys;
+}
+
+export function resolveStoredPkwtType(pkwtTypesMap = {}, refs = {}) {
+  const map = pkwtTypesMap && typeof pkwtTypesMap === 'object' ? pkwtTypesMap : {};
+  const keys = buildPkwtTypeLookupKeys(refs);
+  for (const key of keys) {
+    if (Object.prototype.hasOwnProperty.call(map, key) && map[key]) {
+      return normalizePkwtType(map[key]);
+    }
+  }
+  if (refs.fallback) return normalizePkwtType(refs.fallback);
+  return 'pkwt';
+}
+
+export function applyPkwtTypeToMap(pkwtTypesMap = {}, { interviewId = null, employeeId = null, applicantId = null, employeeNik = '', pkwtType = 'pkwt' } = {}) {
+  const next = pkwtTypesMap && typeof pkwtTypesMap === 'object' ? { ...pkwtTypesMap } : {};
+  const cleanType = normalizePkwtType(pkwtType);
+  const keys = buildPkwtTypeLookupKeys({ interviewId, employeeId, applicantId, employeeNik });
+  for (const key of keys) {
+    if (cleanType === 'pkwt_harian_lepas') {
+      next[key] = 'pkwt_harian_lepas';
+    } else {
+      delete next[key];
+    }
+  }
+  return next;
+}
+
 export const DEFAULT_CONTRACT_SETTINGS = {
   companyId: 'comp-mbm',
   prevUmkYear: 2025,
@@ -188,17 +268,24 @@ export function parseNumericCurrency(value) {
   return digits ? Number(digits) : 0;
 }
 
-export function determineRequiredContractDocuments(cashWageAmount, currUmkAmount = DEFAULT_CONTRACT_SETTINGS.currUmkAmount) {
+export function determineRequiredContractDocuments(
+  cashWageAmount,
+  currUmkAmount = DEFAULT_CONTRACT_SETTINGS.currUmkAmount,
+  pkwtType = 'pkwt'
+) {
   const wage = parseNumericCurrency(cashWageAmount);
   const umk = parseNumericCurrency(currUmkAmount);
   const meetsUmk = umk > 0 ? wage >= umk : true;
   const shortfall = meetsUmk ? 0 : Math.max(0, umk - wage);
-  const documents = meetsUmk ? [CONTRACT_DOCUMENTS[0]] : [...CONTRACT_DOCUMENTS];
+  const normalizedType = normalizePkwtType(pkwtType);
+  const primaryDoc = resolvePrimaryPkwtDocument(normalizedType);
+  const documents = meetsUmk ? [primaryDoc] : [primaryDoc, ...CONTRACT_DOCUMENTS.slice(1)];
   return {
     wage,
     umk,
     meetsUmk,
     shortfall,
+    pkwtType: normalizedType,
     requiredCount: documents.length,
     documents
   };
@@ -222,14 +309,22 @@ export function resolveSalaryByTier({ salaryTier = 'umk_or_above', manualSalary 
   return parseNumericCurrency(currUmkAmount);
 }
 
-export function getContractPackageInfo(salaryTier = '', salary = null, currUmkAmount = DEFAULT_CONTRACT_SETTINGS.currUmkAmount) {
+export function getContractPackageInfo(
+  salaryTier = '',
+  salary = null,
+  currUmkAmount = DEFAULT_CONTRACT_SETTINGS.currUmkAmount,
+  pkwtType = 'pkwt'
+) {
   const tier = normalizeSalaryTier(salaryTier, salary, currUmkAmount);
   const resolvedWage = tier === 'below_umk' ? parseNumericCurrency(salary) : parseNumericCurrency(currUmkAmount);
-  const rule = determineRequiredContractDocuments(resolvedWage, currUmkAmount);
+  const normalizedType = normalizePkwtType(pkwtType);
+  const rule = determineRequiredContractDocuments(resolvedWage, currUmkAmount, normalizedType);
   const meetsUmk = tier === 'umk_or_above' || rule.meetsUmk;
   return {
     salaryTier: meetsUmk ? 'umk_or_above' : 'below_umk',
     meetsUmk,
+    pkwtType: normalizedType,
+    pkwtLabel: getPkwtTypeLabel(normalizedType),
     packageLabel: meetsUmk ? 'PKWT Only' : '5 Rangkap',
     documentCount: meetsUmk ? 1 : 5
   };
@@ -267,6 +362,7 @@ export function buildContractWorkspaceQueue({
   employees = [],
   interviews = [],
   applicants = [],
+  pkwtTypesMap = {},
   referenceDate = new Date()
 } = {}) {
   const appById = new Map((applicants || []).map(a => [a.id, a]));
@@ -334,6 +430,13 @@ export function buildContractWorkspaceQueue({
       phone: emp.phone || app?.application_data?.telepon || '',
       salary: emp.salary ?? matchedIntv?.salary ?? null,
       salaryTier: emp.salary_tier || matchedIntv?.salary_tier || '',
+      pkwtType: resolveStoredPkwtType(pkwtTypesMap, {
+        interviewId: matchedIntv?.id || null,
+        employeeId: emp.id,
+        applicantId: emp.applicant_id || null,
+        employeeNik: emp.employee_no || '',
+        fallback: emp.pkwt_type || matchedIntv?.pkwt_type || ''
+      }),
       contractStartDate: startDate,
       contractEndDate: endDate,
       durationMonths: inferDurationMonths(startDate, endDate, matchedIntv?.contract_duration_months || 12),
@@ -395,6 +498,13 @@ export function buildContractWorkspaceQueue({
       phone: intv.candidate_whatsapp || emp?.phone || app?.application_data?.telepon || '',
       salary: intv.salary ?? emp?.salary ?? null,
       salaryTier: intv.salary_tier || emp?.salary_tier || '',
+      pkwtType: resolveStoredPkwtType(pkwtTypesMap, {
+        interviewId: intv.id,
+        employeeId: emp?.id || null,
+        applicantId: intv.applicant_id || null,
+        employeeNik: intv.assigned_nik || emp?.employee_no || '',
+        fallback: intv.pkwt_type || emp?.pkwt_type || ''
+      }),
       contractStartDate: startDate,
       contractEndDate: endDate,
       durationMonths,
@@ -944,6 +1054,9 @@ export function buildDirectContractSyncPayloads({
   const address = String(config.employeeAddress || record.address || currentEmployee?.address || '').trim();
   const salary = parseNumericCurrency(config.cashWageAmount ?? currentEmployee?.salary ?? currentInterview?.salary);
   const salaryTier = normalizeSalaryTier(config.salaryTier || payload.salaryTier, salary, config.currUmkAmount);
+  const pkwtType = normalizePkwtType(
+    config.pkwtType || payload.pkwtType || record.pkwtType || record.pkwt_type || currentInterview?.pkwt_type || currentEmployee?.pkwt_type
+  );
   const startDate = toIsoDate(config.signingDate) || currentEmployee?.contract_start_date || currentEmployee?.join_date || toIsoDate(new Date());
   const durationMonths = Number(config.durationMonths) || Number(currentInterview?.contract_duration_months) || 6;
   const endDate = computeEndDate(startDate, durationMonths) || currentEmployee?.contract_end_date || null;
@@ -1024,6 +1137,7 @@ export function buildDirectContractSyncPayloads({
     durationMonths,
     salary,
     salaryTier,
+    pkwtType,
     packageLabel: salaryTier === 'below_umk' ? '5 Rangkap' : 'PKWT Only',
     appliedAt,
     appliedBy,
@@ -1035,6 +1149,7 @@ export function buildDirectContractSyncPayloads({
     employeePayload,
     interviewPatch,
     applicantId: record.applicantId || null,
+    pkwtType,
     historyEntry
   };
 }
@@ -1062,7 +1177,7 @@ export const CONTRACT_TEMPLATE_PLACEHOLDERS = [
   { token: '{{catatan_tambahan}}', label: 'Catatan Tambahan' }
 ];
 
-const VALID_TEMPLATE_KEYS = new Set(CONTRACT_DOCUMENTS.map(d => d.key));
+const VALID_TEMPLATE_KEYS = new Set(MASTER_CONTRACT_DOCUMENTS.map(d => d.key));
 
 export function normalizeContractTemplateOverrides(raw = {}) {
   if (!raw || typeof raw !== 'object') return {};

@@ -1642,3 +1642,30 @@
 - [x] **Sub-Segment 5.1**: Perbarui dan tambah unit + contract tests Phase 40 di `tests/ops-logic.test.mjs`, `tests/pa-logic.test.mjs`, dan `tests/perf-arch.test.mjs` (`103/103` tes lulus seluruhnya: dukungan `PG`, penghapusan `H`/`Total`, `Total POT = 0.5(L) + 1(PG)` fleksibel, 13 keterangan Petunjuk, PA Penilai I/II kosong bila belum diatur, serta tombol Refresh di seluruh menu).
 - [x] **Sub-Segment 5.2**: Perbarui status selesai di `/PROGRESS.md`, jalankan double-stamp `node scripts/stamp-version.mjs`, cek audit nol secret, lalu `compile_applet`, `lint_applet`, dan restart dev server port `3000`.
 
+---
+
+## Phase 41: Master Template `PKWT Harian Lepas` & Pilihan Jenis PKWT (`PKWT Biasa` / `PKWT Harian Lepas`) di Menu Kontrak & Final Interview
+
+### Segment 0: Audit Kode Kontrak, Template Master & Rencana Eksekusi
+- [x] **Sub-Segment 0.1 (Audit Template & Alur Kontrak)**:
+  - Mengaudit `/assets/contracts/01-pkwt.html`, `/assets/js/hris-renderer.js`, `/assets/js/contract-logic.js`, `/assets/js/contract-modal.js`, `/assets/js/views/admin-contract-settings.js`, `/assets/js/admin-modals.js`, `/assets/js/admin.js`, `/sw.js`, dan `/tests/logic.test.mjs`.
+  - Memastikan konstanta `CONTRACT_DOCUMENTS` tetap berisi 5 dokumen standar (`01-pkwt`, `02..05-pb-*`) agar kompatibel penuh dengan uji kontrak yang ada, sembari menambahkan `PKWT_HARIAN_LEPAS_DOC` (`01-pkwt-harian-lepas`), `MASTER_CONTRACT_DOCUMENTS`, dan `PKWT_TYPE_OPTIONS` (`pkwt` = `PKWT Biasa` default, `pkwt_harian_lepas` = `PKWT Harian Lepas`).
+  - Memastikan dukungan penuh 2 pilihan rangkap (`1 rangkap` = hanya dokumen PKWT terpilih; `5 rangkap` = dokumen PKWT terpilih + `02..05` PB) pada konfigurasi Kontrak dan Final Interview tanpa menambah panduan yang tidak perlu.
+
+### Segment 1: Pembuatan Master Template `/assets/contracts/01-pkwt-harian-lepas.html`
+- [x] **Sub-Segment 1.1**: Membuat `/assets/contracts/01-pkwt-harian-lepas.html` dengan format, ukuran F4/Legal `8.27in x 12.5in`, kop surat Mitra & ReHolz (`{{#if is_standard_kop}}` / `{{#if is_reholz}}`), field KV opsional, Pasal 1–10, kolom tanda tangan, dan footer 3 halaman yang identik dengan `01-pkwt.html`, serta pembaruan redaksi `PKWT Harian Lepas` pada paragraf pembuka, Pasal 1.2, Pasal 7.2, Pasal 8.5, dan paragraf penutup.
+
+### Segment 2: Pembaruan Logika Kontrak (`contract-logic.js`) & Master Template Editor (`admin-contract-settings.js`)
+- [x] **Sub-Segment 2.1**: Memperbarui `assets/js/contract-logic.js` (`PKWT_HARIAN_LEPAS_DOC`, `MASTER_CONTRACT_DOCUMENTS`, `PKWT_TYPE_OPTIONS`, `normalizePkwtType`, `getPkwtTypeLabel`, `determineRequiredContractDocuments`, `getContractPackageInfo`, `buildContractWorkspaceQueue`, `buildDirectContractSyncPayloads`, `VALID_TEMPLATE_KEYS`, dan helper persistensi `contract_pkwt_types_v1`).
+- [x] **Sub-Segment 2.2**: Memperbarui `assets/js/views/admin-contract-settings.js` Bagian C agar tab `01B · PKWT Harian Lepas` dapat dilihat, diedit, disimpan sebagai custom master, dan direset bersama 5 template lainnya, serta menampilkan label `PKWT Harian Lepas` pada riwayat pembatalan kontrak bila dipilih.
+
+### Segment 3: Dropdown `Jenis PKWT` di Final Interview (`admin-modals.js`), Konfigurasi Kontrak (`contract-modal.js`), & Daftar Kontrak (`admin.js`)
+- [x] **Sub-Segment 3.1**: Menambahkan dropdown `Jenis PKWT` (`PKWT Biasa` default, `PKWT Harian Lepas`) di Final Interview (`assets/js/admin-modals.js`) berdampingan dengan `Salary Rule` (`1 rangkap` / `5 rangkap`) serta meneruskannya ke `onSave` dan `onPrintPkwt`.
+- [x] **Sub-Segment 3.2**: Menambahkan dropdown `Jenis PKWT` (`PKWT Biasa` default, `PKWT Harian Lepas`) di modal Konfigurasi & Print Kontrak (`assets/js/contract-modal.js`) berdampingan dengan `Salary Rule`, melakukan sinkronisasi preview otomatis saat jenis PKWT atau rangkap berubah, dan meneruskan `pkwtType` ke `onAfterPrint` & modal pembaruan karyawan pasca-cetak.
+- [x] **Sub-Segment 3.3**: Menghubungkan persistensi `contract_pkwt_types_v1` dan tampilan badge `PKWT Harian Lepas` di menu `Contracts` serta alur `Final Interview` pada `assets/js/admin.js` dengan tetap menjaga ukuran file < 390 KB.
+
+### Segment 4: Pengujian Regresi, Update Progress, Stamp Version & Verifikasi Akhir
+- [x] **Sub-Segment 4.1**: Menambah tes unit dan kontrak Phase 41 pada `tests/logic.test.mjs` & `tests/perf-arch.test.mjs`, memverifikasi `node --check` pada seluruh modul termodifikasi, serta memastikan tes Phase 41 dan `104/104` uji `tests/ops-logic.test.mjs`, `tests/pa-logic.test.mjs`, & `tests/perf-arch.test.mjs` lulus seluruhnya.
+- [x] **Sub-Segment 4.2**: Menandai seluruh checklist Phase 41 `[x]` di `/PROGRESS.md`, menjalankan double-stamp `node scripts/stamp-version.mjs` (`20261124-hrga-workspace-22-09d03224f5`), audit nol secret, `compile_applet` + `lint_applet`, dan restart dev server port `3000`.
+
+

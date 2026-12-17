@@ -34,6 +34,8 @@ import {
 import { DEFAULT_CANONICAL_SLOCS } from './ops-settings-logic.js?v=20261124-hrga-workspace-22';
 import {
   DEFAULT_CONTRACT_SETTINGS,
+  PKWT_TYPE_OPTIONS,
+  normalizePkwtType,
   normalizeSalaryTier,
   resolveSalaryByTier,
   parseNumericCurrency
@@ -447,6 +449,7 @@ export function openInterviewModal({
     card.style.cssText = 'border:1px solid #cbd5e1;border-radius:10px;padding:12px;background:#f8fafc;display:flex;flex-direction:column;gap:10px';
     const initialSalaryTier = normalizeSalaryTier(existingRow?.salary_tier, existingRow?.salary, resolvedUmkAmount);
     const initialSalaryVal = (initialSalaryTier === 'below_umk' && existingRow?.salary) ? formatCurrencyDigits(existingRow.salary) : '';
+    const initialPkwtType = normalizePkwtType(existingRow?.pkwt_type || existingRow?.pkwtType);
 
     card.innerHTML = `
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
@@ -485,6 +488,11 @@ export function openInterviewModal({
           <div class="employee-form-grid" style="padding-top:0">
             <label>Join / Start Date
               <input class="input int-slot-work-start" type="date">
+            </label>
+            <label>Jenis PKWT
+              <select class="select int-slot-pkwt-type">
+                ${PKWT_TYPE_OPTIONS.map(o => `<option value="${esc(o.value)}">${esc(o.label)}</option>`).join('')}
+              </select>
             </label>
             <label>Salary Rule
               <select class="select int-slot-salary-tier">
@@ -529,6 +537,7 @@ export function openInterviewModal({
     const rejDetailEl = card.querySelector('.int-slot-rej-detail');
     const accGroup = card.querySelector('.int-slot-final-accept');
     const workStartEl = card.querySelector('.int-slot-work-start');
+    const pkwtTypeSel = card.querySelector('.int-slot-pkwt-type');
     const salaryTierSel = card.querySelector('.int-slot-salary-tier');
     const salaryWrap = card.querySelector('.int-slot-salary-wrap');
     const salaryEl = card.querySelector('.int-slot-salary');
@@ -552,6 +561,7 @@ export function openInterviewModal({
     rejCatSel.value = existingRow?.rejection_reason_category || '';
     rejDetailEl.value = existingRow?.rejection_reason_detail || '';
     workStartEl.value = toInputIsoDate(existingRow?.work_start_date) || dateInput.value || todayIso;
+    if (pkwtTypeSel) pkwtTypeSel.value = initialPkwtType;
     salaryTierSel.value = initialSalaryTier;
     salaryEl.value = initialSalaryVal;
     durationSel.value = existingRow?.contract_duration_months ? String(existingRow.contract_duration_months) : '12';
@@ -689,6 +699,7 @@ export function openInterviewModal({
       work_start_date: null,
       salary: null,
       salary_tier: 'umk_or_above',
+      pkwt_type: 'pkwt',
       contract_duration_months: null,
       contract_start_date: null,
       contract_end_date: null,
@@ -709,6 +720,7 @@ export function openInterviewModal({
       const workStart = card.querySelector('.int-slot-work-start')?.value || '';
       const dur = Number(card.querySelector('.int-slot-duration')?.value);
       const calc = calculateContractDates(workStart, dur);
+      const pkwtType = normalizePkwtType(card.querySelector('.int-slot-pkwt-type')?.value || 'pkwt');
       const salaryTier = card.querySelector('.int-slot-salary-tier')?.value === 'below_umk' ? 'below_umk' : 'umk_or_above';
       const salaryInputEl = card.querySelector('.int-slot-salary');
       const manualSalaryNum = Number(String(salaryInputEl?.value || '').replace(/\D/g, ''));
@@ -732,6 +744,7 @@ export function openInterviewModal({
         work_start_date: workStart,
         salary: resolvedSalary,
         salary_tier: salaryTier,
+        pkwt_type: pkwtType,
         contract_duration_months: dur,
         contract_start_date: calc.startIso,
         contract_end_date: calc.endIso,
@@ -778,6 +791,7 @@ export function openInterviewModal({
       const workStart = acceptedCard.querySelector('.int-slot-work-start')?.value || '';
       const dur = Number(acceptedCard.querySelector('.int-slot-duration')?.value) || 12;
       const calc = calculateContractDates(workStart, dur);
+      const pkwtType = normalizePkwtType(acceptedCard.querySelector('.int-slot-pkwt-type')?.value || 'pkwt');
       const salaryTier = acceptedCard.querySelector('.int-slot-salary-tier')?.value === 'below_umk' ? 'below_umk' : 'umk_or_above';
       const salaryInputEl = acceptedCard.querySelector('.int-slot-salary');
       const manualSalaryNum = Number(String(salaryInputEl?.value || '').replace(/\D/g, ''));
@@ -807,6 +821,7 @@ export function openInterviewModal({
         contract_start_date: calc?.startIso || workStart,
         contract_end_date: calc?.endIso || '',
         salary_tier: salaryTier,
+        pkwt_type: pkwtType,
         salary: resolvedSalary
       }, cand);
     };

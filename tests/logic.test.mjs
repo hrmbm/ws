@@ -3647,6 +3647,166 @@ test('HRMS unmodified GAS /callback RPC, 100% full-replace plan, active employee
   assert.ok(v21Sql.includes('CREATE OR REPLACE FUNCTION public.get_staff_attendance_summary_rpc'));
 });
 
+test('Phase 41: Master PKWT Harian Lepas template, dual PKWT type dropdowns (1 & 5 rangkap) & persistence', async () => {
+  const {
+    CONTRACT_DOCUMENTS,
+    PKWT_HARIAN_LEPAS_DOC,
+    MASTER_CONTRACT_DOCUMENTS,
+    PKWT_TYPE_OPTIONS,
+    DEFAULT_CONTRACT_SETTINGS,
+    normalizePkwtType,
+    getPkwtTypeLabel,
+    resolvePrimaryPkwtDocument,
+    determineRequiredContractDocuments,
+    getContractPackageInfo,
+    applyPkwtTypeToMap,
+    resolveStoredPkwtType,
+    buildContractWorkspaceQueue,
+    buildDirectContractSyncPayloads,
+    normalizeContractTemplateOverrides,
+    renderAgreementHtml
+  } = await import('../assets/js/contract-logic.js');
+
+  const masters = JSON.parse(fs.readFileSync('assets/contracts/company-masters.json', 'utf8'));
+  const mbm = masters.find(c => c.id === 'comp-mbm');
+  const rml = masters.find(c => c.id === 'comp-rml');
+  const hlTpl = fs.readFileSync('assets/contracts/01-pkwt-harian-lepas.html', 'utf8');
+
+  // 1. Master PKWT Harian Lepas HTML & layout parity with 01-pkwt.html
+  assert.match(hlTpl, /font-family:\s*Arial/i);
+  assert.match(hlTpl, /size:\s*8\.27in\s+12\.5in/i);
+  assert.equal((hlTpl.match(/HALAMAN \d DARI 3/g) || []).length, 3);
+  assert.equal((hlTpl.match(/Paraf_______/g) || []).length, 3);
+  assert.ok(hlTpl.includes('Halaman 1 dari 3 halaman'));
+  assert.ok(hlTpl.includes('Halaman 2 dari 3 halaman'));
+  assert.ok(hlTpl.includes('Halaman 3 dari 3 halaman'));
+  assert.ok(hlTpl.includes('Perjanjian Kerja Waktu Tertentu ( PKWT ) Harian Lepas sebagaimana yang dituangkan dalam pasal - pasal berikut ini :'));
+  assert.ok(hlTpl.includes('berdasar Perjanjian Waktu Tertentu (PKWT) Harian Lepas.'));
+  assert.ok(hlTpl.includes('Melanggar ketentuan dalam Perjanjian Kerja Waktu Tertentu ( PKWT ) Harian Lepas ini.'));
+  assert.equal((hlTpl.match(/sebelum berakhirnya masa berlaku Perjanjian Kerja Waktu Tertentu \(PKWT\) Harian Lepas ini\./g) || []).length, 2);
+  assert.ok(hlTpl.includes('Demikian surat Perjanjian Kerja Waktu Tertentu (PKWT) Harian Lepas ini dibuat dan ditandatangani oleh para Pihak diatas kertas bermaterai cukup.'));
+
+  const hlPayload = {
+    docSequence: '215',
+    signingDate: '2026-12-17',
+    durationMonths: 6,
+    signingCity: 'Pasuruan',
+    hrName: 'Diana Anita Sari',
+    hrSignatureTitle: 'Manager HRD & GA',
+    employeeName: 'Budi Santoso',
+    employeeNik: 'ST 261217',
+    employeeKtp: '3514000000000123',
+    employeeDepartment: 'GENERAL AFFAIR',
+    employeePosition: 'Office Boy',
+    employeeAddress: 'Desa Randupitu Gempol Pasuruan',
+    customNote: 'Evaluasi bulanan.'
+  };
+  const renderedMbm = renderAgreementHtml(hlTpl, hlPayload, mbm);
+  const renderedRml = renderAgreementHtml(hlTpl, hlPayload, rml);
+  assert.ok(renderedMbm.includes('PT. MITRA BINAMANDIRI MAKMUR') && renderedMbm.includes('Office Boy'));
+  assert.ok(renderedMbm.includes('17 Desember 2026') && renderedMbm.includes('16 Juni 2027'));
+  assert.ok(renderedMbm.includes('6 (enam) Bulan') && renderedMbm.includes('Evaluasi bulanan.'));
+  assert.ok(renderedRml.includes('PT. RADIN MITRA LESTARI') && renderedRml.includes('logo-reholz-green.png'));
+  assert.ok(!/undefined|null/.test(renderedMbm) && !/undefined|null/.test(renderedRml));
+
+  // 2. Contract Logic helpers: default pkwt vs pkwt_harian_lepas & 1/5 rangkap
+  assert.equal(CONTRACT_DOCUMENTS.length, 5);
+  assert.equal(MASTER_CONTRACT_DOCUMENTS.length, 6);
+  assert.equal(MASTER_CONTRACT_DOCUMENTS[1].key, PKWT_HARIAN_LEPAS_DOC.key);
+  assert.deepEqual(PKWT_TYPE_OPTIONS.map(o => o.value), ['pkwt', 'pkwt_harian_lepas']);
+  assert.deepEqual(PKWT_TYPE_OPTIONS.map(o => o.label), ['PKWT Biasa', 'PKWT Harian Lepas']);
+  assert.equal(normalizePkwtType(''), 'pkwt');
+  assert.equal(normalizePkwtType('PKWT Harian Lepas'), 'pkwt_harian_lepas');
+  assert.equal(getPkwtTypeLabel('pkwt'), 'PKWT Biasa');
+  assert.equal(getPkwtTypeLabel('pkwt_harian_lepas'), 'PKWT Harian Lepas');
+  assert.equal(resolvePrimaryPkwtDocument('pkwt').key, '01-pkwt');
+  assert.equal(resolvePrimaryPkwtDocument('pkwt_harian_lepas').key, '01-pkwt-harian-lepas');
+
+  const hl1Rangkap = determineRequiredContractDocuments(DEFAULT_CONTRACT_SETTINGS.currUmkAmount, DEFAULT_CONTRACT_SETTINGS.currUmkAmount, 'pkwt_harian_lepas');
+  assert.equal(hl1Rangkap.requiredCount, 1);
+  assert.deepEqual(hl1Rangkap.documents.map(d => d.key), ['01-pkwt-harian-lepas']);
+
+  const hl5Rangkap = determineRequiredContractDocuments(3500000, DEFAULT_CONTRACT_SETTINGS.currUmkAmount, 'pkwt_harian_lepas');
+  assert.equal(hl5Rangkap.requiredCount, 5);
+  assert.deepEqual(hl5Rangkap.documents.map(d => d.key), [
+    '01-pkwt-harian-lepas',
+    '02-pb-pembayaran-upah',
+    '03-pb-pembayaran-upah-lembur',
+    '04-pb-penyelesaian-upah',
+    '05-pb-penyelesaian-lembur'
+  ]);
+
+  const hlPkgInfo = getContractPackageInfo('below_umk', 3500000, DEFAULT_CONTRACT_SETTINGS.currUmkAmount, 'pkwt_harian_lepas');
+  assert.equal(hlPkgInfo.pkwtType, 'pkwt_harian_lepas');
+  assert.equal(hlPkgInfo.pkwtLabel, 'PKWT Harian Lepas');
+  assert.equal(hlPkgInfo.packageLabel, '5 Rangkap');
+  assert.equal(hlPkgInfo.documentCount, 5);
+
+  // 3. Persistence map & queue/sync payloads + master template override validation
+  let pkwtMap = applyPkwtTypeToMap({}, { interviewId: 'int-hl-1', employeeNik: 'ST 2699', pkwtType: 'pkwt_harian_lepas' });
+  assert.equal(resolveStoredPkwtType(pkwtMap, { interviewId: 'int-hl-1' }), 'pkwt_harian_lepas');
+  assert.equal(resolveStoredPkwtType(pkwtMap, { employeeNik: 'ST2699' }), 'pkwt_harian_lepas');
+  const queueRes = buildContractWorkspaceQueue({
+    employees: [],
+    interviews: [{
+      id: 'int-hl-1',
+      candidate_name: 'Budi',
+      interview_stage: 'Final Interview',
+      decision: 'Accepted',
+      official_position: 'Office Boy',
+      assigned_nik: 'ST 2699',
+      work_start_date: '2026-12-17',
+      salary_tier: 'below_umk',
+      salary: 3500000
+    }],
+    applicants: [],
+    pkwtTypesMap: pkwtMap,
+    referenceDate: '2026-12-17'
+  });
+  assert.equal(queueRes.rows[0].pkwtType, 'pkwt_harian_lepas');
+
+  const syncPayload = buildDirectContractSyncPayloads({
+    record: queueRes.rows[0],
+    config: {
+      employeeName: 'Budi',
+      employeeNik: 'ST 2699',
+      employeePosition: 'Office Boy',
+      employeeAddress: 'Pasuruan',
+      signingDate: '2026-12-17',
+      durationMonths: 6,
+      docSequence: '215',
+      salaryTier: 'below_umk',
+      cashWageAmount: 3500000,
+      currUmkAmount: DEFAULT_CONTRACT_SETTINGS.currUmkAmount,
+      pkwtType: 'pkwt_harian_lepas'
+    }
+  });
+  assert.equal(syncPayload.pkwtType, 'pkwt_harian_lepas');
+  assert.equal(syncPayload.historyEntry.pkwtType, 'pkwt_harian_lepas');
+
+  pkwtMap = applyPkwtTypeToMap(pkwtMap, { interviewId: 'int-hl-1', employeeNik: 'ST 2699', pkwtType: 'pkwt' });
+  assert.equal(resolveStoredPkwtType(pkwtMap, { interviewId: 'int-hl-1' }), 'pkwt');
+
+  const overridesNorm = normalizeContractTemplateOverrides({
+    '01-pkwt-harian-lepas': '<div>Custom PKWT Harian Lepas</div>',
+    'unknown-key': '<div>Should Ignore</div>'
+  });
+  assert.ok(overridesNorm['01-pkwt-harian-lepas']);
+  assert.equal(overridesNorm['unknown-key'], undefined);
+
+  // 4. UI dropdowns & Master Editor wiring checks
+  const modalsSrc = fs.readFileSync('assets/js/admin-modals.js', 'utf8');
+  const contractModalSrc = fs.readFileSync('assets/js/contract-modal.js', 'utf8');
+  const contractSettingsSrc = fs.readFileSync('assets/js/views/admin-contract-settings.js', 'utf8');
+  const adminSrc = fs.readFileSync('assets/js/admin.js', 'utf8');
+
+  assert.ok(modalsSrc.includes('int-slot-pkwt-type') && modalsSrc.includes('PKWT_TYPE_OPTIONS'));
+  assert.ok(contractModalSrc.includes('name="pkwtType"') && contractModalSrc.includes('MASTER_CONTRACT_DOCUMENTS'));
+  assert.ok(contractSettingsSrc.includes('MASTER_CONTRACT_DOCUMENTS'));
+  assert.ok(adminSrc.includes('PKWT_TYPE_SETTINGS_KEY') && adminSrc.includes('contractPkwtTypes'));
+});
+
+
 
 
 

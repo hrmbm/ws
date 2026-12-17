@@ -102,15 +102,21 @@ function bindSafeModalClose(modal, onClose, { closeOnBackdrop = false } = {}) {
 }
 import {
   DEFAULT_CONTRACT_SETTINGS,
+  PKWT_TYPE_SETTINGS_KEY,
+  DEMO_PKWT_TYPE_SETTINGS_KEY,
   buildContractWorkspaceQueue,
   buildDashboardAttentionItems,
   normalizeContractTemplateOverrides,
+  normalizePkwtType,
   normalizeSalaryTier,
+  getPkwtTypeLabel,
   getContractPackageInfo,
   parseNumericCurrency,
   computeNextDocSequence,
   buildDirectContractSyncPayloads,
-  applyContractCancellationRollback
+  applyContractCancellationRollback,
+  resolveStoredPkwtType,
+  applyPkwtTypeToMap
 } from './contract-logic.js?v=20261124-hrga-workspace-22';
 import {
   APPLY_INFO_SOURCES,
@@ -341,6 +347,7 @@ let cvScreenings = [];
 let portalUsers = [];
 let contractSettings = readSavedContractSettings();
 let contractHistory = [];
+let contractPkwtTypes = {};
 let contractWorkspaceLoaded = false;
 let contractTablesMissing = false;
 let interviewsTableMissing = false;
@@ -858,6 +865,7 @@ async function seedDemoWorkspaceData() {
     const histRaw = JSON.parse(localStorage.getItem(DEMO_CONTRACT_HISTORY_KEY) || '[]');
     contractHistory = Array.isArray(histRaw) ? histRaw : [];
   } catch { contractHistory = []; }
+  contractPkwtTypes = readLocalJson(DEMO_PKWT_TYPE_SETTINGS_KEY, {});
   workspaceIndexesCache = null;
   dataRevision += 1;
   invitedRowsMemo = null;
@@ -4790,11 +4798,23 @@ function renderInterviewView() {
 
   const openForStage = async (stage, existing = null) => {
     try {
+      await loadContractWorkspaceState(false).catch(() => {});
       const { openInterviewModal } = await loadAdminModalsModule();
       const candidates = buildUnifiedInterviewCandidates();
+      const existingWithPkwt = existing
+        ? {
+            ...existing,
+            pkwt_type: resolveStoredPkwtType(contractPkwtTypes, {
+              interviewId: existing.id,
+              applicantId: existing.applicant_id,
+              employeeNik: existing.assigned_nik,
+              fallback: existing.pkwt_type
+            })
+          }
+        : null;
       openInterviewModal({
         stage,
-        existing,
+        existing: existingWithPkwt,
         candidates,
         employees,
         interviews,
@@ -4859,6 +4879,11 @@ function renderInterviewView() {
             savedStageLabels.push(INTERVIEW_STAGE_LABELS[rowStage] || rowStage);
 
             if (rowStage === 'Final Interview' && dec === 'Accepted') {
+              await persistPkwtTypeRefs({
+                interviewId: demoRow.id,
+                applicantId: demoRow.applicant_id,
+                employeeNik: demoRow.assigned_nik
+              }, payload.pkwt_type);
               const empFields = buildFinalEmpPayload(payload);
               const nikKey = String(empFields.employee_no || '').trim().toUpperCase();
               const existingEmpIdx = employees.findIndex(e =>
@@ -4942,12 +4967,12 @@ function renderInterviewView() {
 
           const persistRecord = async body => {
             if (payload.id) {
-              return supabase.from('candidate_interviews').update(body).eq('id', payload.id);
+              return supabase.from('candidate_interviews').update(body).eq('id', payload.id).select('id').maybeSingle();
             }
-            return supabase.from('candidate_interviews').insert({ ...body, created_by: currentUserId });
+            return supabase.from('candidate_interviews').insert({ ...body, created_by: currentUserId }).select('id').maybeSingle();
           };
 
-          let { error } = await persistRecord(recordPayload);
+          let { data: savedIntv, error } = await persistRecord(recordPayload);
           if (error && isMissingSchemaError(error)) {
             const msg = String(error.message || '').toLowerCase();
             if (msg.includes('interview_date')) interviewDateColMissing = true;
@@ -4959,13 +4984,18 @@ function renderInterviewView() {
             if (interviewContractNoColMissing) delete fallbackBody.contract_number;
             if (interviewOfficialDeptColMissing) delete fallbackBody.official_department;
             if (interviewSalaryTierColMissing) delete fallbackBody.salary_tier;
-            ({ error } = await persistRecord(fallbackBody));
+            ({ data: savedIntv, error } = await persistRecord(fallbackBody));
           }
           if (error) throw error;
           savedStageLabels.push(INTERVIEW_STAGE_LABELS[rowStage] || rowStage);
 
           if (rowStage === 'Final Interview') {
             if (dec === 'Accepted') {
+              await persistPkwtTypeRefs({
+                interviewId: savedIntv?.id || payload.id,
+                applicantId: payload.applicant_id,
+                employeeNik: payload.assigned_nik
+              }, payload.pkwt_type).catch(() => {});
               const empPayload = buildFinalEmpPayload(payload);
               if (employeesSalaryTierMissing) delete empPayload.salary_tier;
               let { error: empErr } = await supabase.from('employees')
@@ -6315,6 +6345,19 @@ function mapDbHistoryToLocal(row = {}) {
   };
 }
 
+async function persistPkwtTypeRefs(refs = {}, pkwtType = 'pkwt') {
+  contractPkwtTypes = applyPkwtTypeToMap(contractPkwtTypes, { ...refs, pkwtType });
+  if (isDemoMode || !supabase) {
+    writeLocalJson(DEMO_PKWT_TYPE_SETTINGS_KEY, contractPkwtTypes);
+    return;
+  }
+  const { error } = await savePortalSettingsBatch(supabase, {
+    key: PKWT_TYPE_SETTINGS_KEY,
+    value: contractPkwtTypes
+  });
+  if (error) throw error;
+}
+
 async function loadContractWorkspaceState(force = false) {
   const modalMod = await loadContractModalModule().catch(() => null);
   const localOverrides = modalMod?.readSavedContractTemplateOverrides
@@ -6324,15 +6367,18 @@ async function loadContractWorkspaceState(force = false) {
     contractSettings = { ...readSavedContractSettings(), templateOverrides: localOverrides };
     const storedHist = readLocalJson(DEMO_CONTRACT_HISTORY_KEY, []);
     if (Array.isArray(storedHist)) contractHistory = storedHist;
+    const storedTypes = readLocalJson(DEMO_PKWT_TYPE_SETTINGS_KEY, {});
+    contractPkwtTypes = storedTypes && typeof storedTypes === 'object' ? storedTypes : {};
     return;
   }
   if (!force && contractWorkspaceLoaded) return;
   try {
-    const [settingsRes, tplOverrideRes, histSettingRes, histTableRes] = await Promise.all([
+    const [settingsRes, tplOverrideRes, histSettingRes, histTableRes, pkwtTypeRes] = await Promise.all([
       supabase.from('portal_settings').select('value').eq('key', 'contract_settings').maybeSingle(),
       supabase.from('portal_settings').select('value').eq('key', 'contract_template_overrides').maybeSingle(),
       supabase.from('portal_settings').select('value').eq('key', 'contract_history').maybeSingle(),
-      supabase.from('contract_history').select('*').order('created_at', { ascending: false }).limit(200)
+      supabase.from('contract_history').select('*').order('created_at', { ascending: false }).limit(200),
+      supabase.from('portal_settings').select('value').eq('key', PKWT_TYPE_SETTINGS_KEY).maybeSingle()
     ]);
 
     const remoteOverrides = tplOverrideRes?.data?.value && typeof tplOverrideRes.data.value === 'object'
@@ -6356,6 +6402,9 @@ async function loadContractWorkspaceState(force = false) {
       contractTablesMissing = false;
       contractHistory = (histTableRes.data || []).map(mapDbHistoryToLocal);
     }
+    contractPkwtTypes = pkwtTypeRes?.data?.value && typeof pkwtTypeRes.data.value === 'object'
+      ? pkwtTypeRes.data.value
+      : {};
     contractWorkspaceLoaded = true;
   } catch {
     contractSettings = { ...readSavedContractSettings(), templateOverrides: localOverrides };
@@ -6543,6 +6592,12 @@ async function syncPrintedContractToDirectory(queueKey) {
 
   printedContractsMap.set(queueKey, { ...printed, syncedAt: nowIso });
   savePrintedContractsMap();
+  await persistPkwtTypeRefs({
+    interviewId: sync.interviewPatch?.id || rec.interviewId,
+    employeeId: targetEmployeeId,
+    applicantId: sync.applicantId,
+    employeeNik: sync.employeePayload?.employee_no
+  }, sync.pkwtType).catch(() => {});
   invalidateWorkspaceSlices(['employees', 'interviews', 'applicants'], { invalidateContractWorkspace: true });
   logWorkspaceActivity({
     module: 'pkwt',
@@ -6646,6 +6701,12 @@ function buildContractRecordFromInterview(intv, cand = null) {
     phone: intv.candidate_whatsapp || emp?.phone || appData.telepon || '',
     salary: intv.salary ?? emp?.salary ?? null,
     salaryTier: intv.salary_tier || emp?.salary_tier || '',
+    pkwtType: normalizePkwtType(intv?.pkwt_type || intv?.pkwtType || resolveStoredPkwtType(contractPkwtTypes, {
+      interviewId: intv?.id || null,
+      employeeId: emp?.id || null,
+      applicantId: intv?.applicant_id || null,
+      employeeNik: intv?.assigned_nik || emp?.employee_no || ''
+    })),
     contractStartDate: intv.contract_start_date || intv.work_start_date || emp?.contract_start_date || '',
     contractEndDate: intv.contract_end_date || emp?.contract_end_date || '',
     durationMonths: intv.contract_duration_months || 12,
@@ -6688,13 +6749,19 @@ async function openPkwtForRecord(record) {
         if (queueKey) {
           printedContractsMap.set(queueKey, {
             queueKey,
-            record: rec,
+            record: { ...rec, pkwtType: config.pkwtType },
             config,
             payload,
             printedAt: new Date().toISOString()
           });
           savePrintedContractsMap();
         }
+        await persistPkwtTypeRefs({
+          interviewId: rec.interviewId,
+          employeeId: rec.employeeId,
+          applicantId: rec.applicantId,
+          employeeNik: config.employeeNik || rec.employeeNik
+        }, config.pkwtType).catch(() => {});
 
         say(`Contract printed for ${rec.fullName || 'employee'}. Use "Sync to Employee Directory" beside their name when ready.`);
         if (activeView === 'contracts') await renderContractsView();
@@ -6708,7 +6775,7 @@ async function openPkwtForRecord(record) {
 
 async function renderContractsView() {
   await loadContractWorkspaceState(false);
-  const queue = buildContractWorkspaceQueue({ employees, interviews, applicants });
+  const queue = buildContractWorkspaceQueue({ employees, interviews, applicants, pkwtTypesMap: contractPkwtTypes });
   const queueByKey = new Map(queue.rows.map(r => [r.queueKey, r]));
   const activeUmk = getActiveUmkThreshold();
   let currentFilter = 'all';
@@ -6716,19 +6783,22 @@ async function renderContractsView() {
 
   const getContractSearch = row => {
     if (row._search !== undefined) return row._search;
-    row._search = `${row.fullName} ${row.employeeNik} ${row.position} ${row.department} ${row.sourceBadge} ${row.contractNumber}`.toLowerCase();
+    row._search = `${row.fullName} ${row.employeeNik} ${row.position} ${row.department} ${row.sourceBadge} ${row.contractNumber} ${getPkwtTypeLabel(row.pkwtType)}`.toLowerCase();
     return row._search;
   };
 
   const contractRowHtml = row => {
-    const pkg = getContractPackageInfo(row.salaryTier || '', row.salary, activeUmk);
+    const pkg = getContractPackageInfo(row.salaryTier || '', row.salary, activeUmk, row.pkwtType);
     const periodText = row.contractStartDate && row.contractEndDate
       ? `${formatDmyDash(row.contractStartDate)} → ${formatDmyDash(row.contractEndDate)}`
       : (row.contractEndDate ? `Ends ${formatDmyDash(row.contractEndDate)}` : 'Pending start date');
     const urgencySub = typeof row.daysRemaining === 'number'
       ? (row.daysRemaining < 0 ? `${Math.abs(row.daysRemaining)}d overdue` : `${row.daysRemaining}d remaining`)
       : 'New hire PKWT';
-    const packageBadge = `<span class="status-pill ${pkg.meetsUmk ? 'green' : 'gold'}">${esc(pkg.packageLabel)} (${pkg.documentCount} Doc${pkg.documentCount === 1 ? '' : 's'})</span>`;
+    const pkwtSubHtml = pkg.pkwtType === 'pkwt_harian_lepas'
+      ? `<small class="table-subline">${esc(pkg.pkwtLabel)}</small>`
+      : '';
+    const packageBadge = `<span class="status-pill ${pkg.meetsUmk ? 'green' : 'gold'}">${esc(pkg.packageLabel)} (${pkg.documentCount} Doc${pkg.documentCount === 1 ? '' : 's'})</span>${pkwtSubHtml}`;
     const printedEntry = printedContractsMap.get(row.queueKey);
     const syncInlineHtml = printedEntry
       ? (printedEntry.syncedAt
@@ -8586,6 +8656,7 @@ $('#logout-btn').addEventListener('click', () => {
   trackingDateRange = { startDate: '', endDate: '' };
   portalUsers = [];
   contractHistory = [];
+  contractPkwtTypes = {};
   activeView = 'dashboard';
   shell.classList.add('hidden');
   loginView.classList.remove('hidden');

@@ -6,7 +6,8 @@ import {
   resolveCompanyMasterIdFromEntity
 } from './workspace-logic.js?v=20261124-hrga-workspace-22';
 import {
-  CONTRACT_DOCUMENTS,
+  MASTER_CONTRACT_DOCUMENTS,
+  PKWT_TYPE_OPTIONS,
   DEFAULT_CONTRACT_SETTINGS,
   buildAgreementPayload,
   buildPkwtPrintPackageHtml,
@@ -14,10 +15,12 @@ import {
   determineRequiredContractDocuments,
   formatContractCode,
   normalizeContractTemplateOverrides,
+  normalizePkwtType,
   normalizeSalaryTier,
   parseNumericCurrency,
   renderAgreementHtml,
   resolveDefaultContractStartDate,
+  resolvePrimaryPkwtDocument,
   resolveSalaryByTier,
   toIsoDate,
   toProperCase
@@ -274,7 +277,7 @@ export async function openPkwtConfigModal({
   const [masters, reholzLogoUrl] = await Promise.all([
     loadCompanyMasters(),
     loadReholzLogoUrl(),
-    ...CONTRACT_DOCUMENTS.map(docMeta => loadContractTemplate(docMeta, contractSettings).catch(() => ''))
+    ...MASTER_CONTRACT_DOCUMENTS.map(docMeta => loadContractTemplate(docMeta, contractSettings).catch(() => ''))
   ]);
 
   let modal = document.getElementById('pkwt-config-modal');
@@ -328,7 +331,12 @@ export async function openPkwtConfigModal({
               <label>Official Position
                 <input class="input" type="text" name="employeePosition" maxlength="120" required>
               </label>
-              <label class="pkwt-col-span-2">Salary Rule
+              <label>Jenis PKWT
+                <select class="select" name="pkwtType">
+                  ${PKWT_TYPE_OPTIONS.map(o => `<option value="${esc(o.value)}">${esc(o.label)}</option>`).join('')}
+                </select>
+              </label>
+              <label>Salary Rule
                 <select class="select" name="salaryTier">
                   <option value="umk_or_above">1 rangkap</option>
                   <option value="below_umk">5 rangkap</option>
@@ -449,7 +457,9 @@ export async function openPkwtConfigModal({
   form.elements.employeeAddress.value = record.address || '';
 
   const currUmk = parseNumericCurrency(activeSettings.currUmkAmount) || DEFAULT_CONTRACT_SETTINGS.currUmkAmount;
+  const initialPkwtType = normalizePkwtType(record.pkwtType || record.pkwt_type || '');
   const initialTier = normalizeSalaryTier(record.salaryTier || record.salary_tier, record.salary, currUmk);
+  form.elements.pkwtType.value = initialPkwtType;
   form.elements.salaryTier.value = initialTier;
   form.elements.cashWageAmount.value = (initialTier === 'below_umk' && parseNumericCurrency(record.salary) > 0)
     ? formatCurrencyDigits(parseNumericCurrency(record.salary))
@@ -489,7 +499,7 @@ export async function openPkwtConfigModal({
   };
   syncOptionalInputs();
 
-  let selectedDocKey = CONTRACT_DOCUMENTS[0].key;
+  let selectedDocKey = resolvePrimaryPkwtDocument(initialPkwtType).key;
   let renderSeq = 0;
   let previewDebounceTimer = null;
 
@@ -505,6 +515,7 @@ export async function openPkwtConfigModal({
     const currentMaster = activeMaster();
     const sDate = toIsoDate(form.elements.signingDate.value);
     const months = Number(form.elements.durationMonths.value) || 12;
+    const pkwtType = normalizePkwtType(form.elements.pkwtType.value);
     const salaryTier = form.elements.salaryTier.value === 'below_umk' ? 'below_umk' : 'umk_or_above';
     const manualWage = parseNumericCurrency(form.elements.cashWageAmount.value);
     const resolvedWage = salaryTier === 'below_umk'
@@ -531,6 +542,7 @@ export async function openPkwtConfigModal({
       employeeDepartment: form.elements.employeeDepartment.value.trim(),
       includeCustomNote: form.elements.includeCustomNote.checked,
       customNote: form.elements.customNote.value.trim(),
+      pkwtType,
       salaryTier,
       manualWageAmount: manualWage,
       cashWageAmount: resolvedWage,
@@ -548,7 +560,7 @@ export async function openPkwtConfigModal({
     const seq = ++renderSeq;
     const config = collectFormConfig();
     const currentMaster = activeMaster();
-    const rule = determineRequiredContractDocuments(config.cashWageAmount, config.currUmkAmount);
+    const rule = determineRequiredContractDocuments(config.cashWageAmount, config.currUmkAmount, config.pkwtType);
 
     printAllBtn.textContent = `Print All Required (${rule.requiredCount})`;
 
@@ -600,6 +612,15 @@ export async function openPkwtConfigModal({
     renderPreview();
   };
 
+  form.elements.pkwtType.onchange = () => {
+    const nextPrimary = resolvePrimaryPkwtDocument(form.elements.pkwtType.value);
+    if (selectedDocKey === '01-pkwt' || selectedDocKey === '01-pkwt-harian-lepas') {
+      selectedDocKey = nextPrimary.key;
+    }
+    clearTimeout(previewDebounceTimer);
+    renderPreview();
+  };
+
   form.elements.salaryTier.onchange = () => {
     syncSalaryTierFields();
     clearTimeout(previewDebounceTimer);
@@ -623,7 +644,7 @@ export async function openPkwtConfigModal({
   });
 
   form.oninput = event => {
-    if (['cashWageAmount', 'signingDate', 'durationMonths', 'salaryTier'].includes(event.target?.name)) {
+    if (['cashWageAmount', 'signingDate', 'durationMonths', 'salaryTier', 'pkwtType'].includes(event.target?.name)) {
       return;
     }
     schedulePreviewRender(180);
@@ -645,7 +666,7 @@ export async function openPkwtConfigModal({
     }
 
     const currentMaster = activeMaster();
-    const rule = determineRequiredContractDocuments(config.cashWageAmount, config.currUmkAmount);
+    const rule = determineRequiredContractDocuments(config.cashWageAmount, config.currUmkAmount, config.pkwtType);
     const docsToPrint = printAll
       ? rule.documents
       : [rule.documents.find(d => d.key === selectedDocKey) || rule.documents[0]];
@@ -867,6 +888,7 @@ export function openPostPrintEmployeeUpdateModal({
       contractEndDate: form.elements.contractEndDate.value,
       durationMonths,
       docSequence: String(payload.docSequence || config.docSequence || '001').trim(),
+      pkwtType: normalizePkwtType(config.pkwtType || record.pkwtType || record.pkwt_type),
       salaryTier,
       salary: resolvedSalary,
       address: toProperCase(form.elements.address.value.trim())

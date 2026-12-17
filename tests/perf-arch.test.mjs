@@ -1445,6 +1445,16 @@ test('Phase 40: SQL v34 PG code & PA cleanup migration, module size budgets, and
   }
 });
 
+test('Phase 41: Master PKWT Harian Lepas asset & dual-dropdown size/safety contracts', async () => {
+  assert.ok(fs.existsSync(path.join(ROOT, 'assets/contracts/01-pkwt-harian-lepas.html')));
+  assert.ok(fs.statSync(path.join(ROOT, 'assets/js/admin.js')).size < 390 * 1024, 'admin.js must stay < 390 KB');
+  const contractModalJs = readText('assets/js/contract-modal.js');
+  const contractSettingsJs = readText('assets/js/views/admin-contract-settings.js');
+  assert.ok(contractModalJs.includes('name="pkwtType"') && contractModalJs.includes('name="salaryTier"'));
+  assert.ok(contractSettingsJs.includes('MASTER_CONTRACT_DOCUMENTS'));
+});
+
+
 
 
 

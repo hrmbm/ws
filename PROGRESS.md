@@ -1669,3 +1669,34 @@
 - [x] **Sub-Segment 4.2**: Menandai seluruh checklist Phase 41 `[x]` di `/PROGRESS.md`, menjalankan double-stamp `node scripts/stamp-version.mjs` (`20261124-hrga-workspace-22-09d03224f5`), audit nol secret, `compile_applet` + `lint_applet`, dan restart dev server port `3000`.
 
 
+
+
+## Phase 42: Perbaikan Final Interview, Dual-Card Contracts (`Draft PKWT` & `Tracking Kontrak`), Alur `Drafted`/`Posted`, & 6 Posisi Rekrutmen Baru (`/apply`)
+
+### Segment 0: Audit Kode, Skema Supabase & Rencana Eksekusi
+- [x] **Sub-Segment 0.1 (Audit Final Interview & Date Input)**: Mengidentifikasi akar masalah `"Please complete Join Date and Contract Duration."` pada `enhanceDmyDateInputs` (`assets/js/common.js`) yang menyalin kelas `.int-slot-work-start` ke input teks tampilan `dd-mm-yyyy`, sehingga `querySelector('.int-slot-work-start')` di `assets/js/admin-modals.js` membaca format `dd-mm-yyyy` yang ditolak regex ISO `calculateContractDates`.
+- [x] **Sub-Segment 0.2 (Audit Contracts & Supabase)**: Mengaudit `contract_history`, `portal_settings` (`contract_settings`, `job_vacancies_config`, `application_positions`, `recruitment_scoring_config`), `is_portal_admin()`, `is_root_admin()`, serta pola kartu ganda `.drv-report-cards` pada `assets/css/workspace.css`.
+- [x] **Sub-Segment 0.3 (Audit Recruitment Settings & `/apply`)**: Mengaudit `vacancy-logic.js`, `admin-recruit-vacancies.js`, `admin-recruitment-settings.js`, `apply-stage1.js`, dan skrip inline `apply/index.html`.
+
+### Segment 1: Perbaikan Validasi Tanggal & Durasi Final Interview
+- [x] **Sub-Segment 1.1**: Membatasi kelas yang disalin `enhanceDmyDateInputs` (`assets/js/common.js`) hanya ke kelas visual `input`, menormalisasi `startDateIso` pada `calculateContractDates` (`assets/js/workspace-logic.js`), dan memetakan status `gugur` pada `normalizeLeadRecommendation`.
+- [x] **Sub-Segment 1.2**: Mengarahkan selector Join Date pada `assets/js/admin-modals.js` ke `input.int-slot-work-start[type="date"]` dengan normalisasi ISO, serta memastikan opsi durasi kontrak tersimpan tetap terhidrasi bila di luar daftar standar.
+
+### Segment 2: Migrasi Supabase v35 (`contract_workflow_records` & `Tracking Kontrak`)
+- [x] **Sub-Segment 2.1**: Membuat `database/migrations/20261231_hrga_v35_contract_workflow_and_tracking.sql` berisi tabel `contract_workflow_records` (`drafted`/`posted`, `doc_status`), RLS admin, trigger `BEFORE UPDATE` yang membatasi `posted -> drafted` khusus Root Admin & mengunci konfigurasi posted sembari mengizinkan admin mengedit `doc_status`, RPC `unpost_contract_workflow_rpc(text)`, serta backfill idempoten dari `contract_history` berstatus `applied`.
+- [x] **Sub-Segment 2.2**: Menerapkan migrasi v35 ke Supabase aktif melalui Management API dan memverifikasi tabel, 2 baris backfill `posted` (`194/PKWT/XII/2026` & `176/PKWT/XI/2026`), 4 policy RLS, 1 trigger guard, dan RPC `SECURITY DEFINER`.
+
+### Segment 3: Logika Kontrak, Modal `Save Draft` / Tracking, & Dual-Card View
+- [x] **Sub-Segment 3.1**: Memperbarui `assets/js/contract-logic.js` dengan `DOC_TRACKING_FIELDS`, `DEFAULT_DOC_TRACKING_STATUS`, `normalizeDocTrackingStatus`, `formatDocTrackingSummary`, `computeNextPostedDocSequence`, `normalizeContractWorkflowRecord` (termasuk memetakan `{}` kosong pada `draft_config`/`draft_payload`/`record_snapshot` menjadi `null`), dan kunci demo storage.
+- [x] **Sub-Segment 3.2**: Memperbarui `assets/js/contract-modal.js` dengan dukungan `initialConfig`, tombol `Save Draft` & sinkronisasi status `Drafted` saat Save Draft maupun Print (tanpa menaikkan nomor resmi), default `docSequence` `+1` dari PKWT `Posted` terbaru (tetap editable), serta modal `openContractTrackingModal` (4 centang `Status Dokumen`).
+- [x] **Sub-Segment 3.3**: Membuat `assets/js/views/admin-contracts.js` (kartu `Draft PKWT` & `Tracking Kontrak`, kolom `Status` sebelum `Actions` berisi `Drafted`/`Posted`, tombol `Configure PKWT` → `Edit`/`Post` → `Unpost` khusus Root Admin, guard wajib `Edit` + `Save Draft` sebelum re-post baris backfill tanpa draft, serta tabel & popup edit `Tracking Kontrak`), menautkannya secara lazy di `assets/js/admin.js` (`382.967` byte < 390 KB), dan menambahkan utilitas CSS ringkas di `assets/css/workspace.css`.
+
+### Segment 4: Recruitment Settings & `/apply` (6 Posisi Baru, Acak Dropdown, Gate & Batas Poin)
+- [x] **Sub-Segment 4.1**: Memperbarui `assets/js/vacancy-logic.js` untuk mendukung `allCities` (`Semua Kota`), `shuffleOptions` + `shuffleQuestionOptions`, `maxScore` pada checkbox, aturan opsi (`skipToUpload`, `outcome`: `pass`/`review`/`fail`), serta menambahkan 6 posisi baru (`Staff PPC Lapangan / Traffic` max 90, `Staff Accounting` max 100, `Kepala Bagian Produksi - Area CPP` max 90, `Staff Industrial Engineer` max 95, `Industrial Engineer Supervisor` max 109, `Admin PPC` max 110).
+- [x] **Sub-Segment 4.2**: Memperbarui `assets/js/views/admin-recruit-vacancies.js`, `assets/js/views/admin-recruitment-settings.js`, dan badge skor lead di `assets/js/admin.js` agar seluruh aturan (`Semua Kota`, `Acak urutan dropdown`, `Max Poin`, `Skip → Upload`, `LULUS`/`LULUS (Review)`/`GUGUR`) tampil dan dapat diedit fleksibel.
+- [x] **Sub-Segment 4.3**: Memperbarui `assets/js/apply-stage1.js` dan `apply/index.html` secara identik untuk pengacakan urutan dropdown stabil per sesi (`shuffledOptionCache`), loncat langsung ke Step Upload saat `skipToUpload`, dan penyimpanan rekomendasi `Not Recommended` yang konsisten.
+- [x] **Sub-Segment 4.4**: Menyinkronkan 6 posisi baru ke `portal_settings` di Supabase aktif tanpa menghapus lowongan yang sudah ada (`job_vacancies_config`: 6 → 12, `application_positions`: 10 → 16).
+
+### Segment 5: Pengujian, Audit Keamanan, Double-Stamp & Verifikasi Akhir
+- [x] **Sub-Segment 5.1**: Menambahkan uji unit & kontrak Phase 42 di `tests/perf-arch.test.mjs` serta menyelaraskan 2 ekspektasi modul kontrak pada `tests/ops-logic.test.mjs` & `tests/logic.test.mjs`; hasil `ops-logic` + `pa-logic` + `perf-arch` = `105/105` lulus, `logic.test.mjs` = `60/67` (hanya 7 kegagalan pra-ada akibat fixture/migrasi lama yang tidak ada di repo), `node --check` & sintaks modul `apply/index.html` lolos, 5 bundle `esbuild` lolos, dan pemindaian secret & `.catch()` Supabase bersih.
+- [x] **Sub-Segment 5.2**: Menandai seluruh checklist Phase 42 `[x]` di `/PROGRESS.md`, menjalankan double-stamp `node scripts/stamp-version.mjs`, `compile_applet` + `lint_applet`, `restart_dev_server`, dan verifikasi HTTP + ukuran `admin.js` < 390 KB (`382.967` byte) serta `ops-views.js` < 8 KB (`4.621` byte, 35 ekspor).

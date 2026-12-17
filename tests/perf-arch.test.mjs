@@ -1454,6 +1454,194 @@ test('Phase 41: Master PKWT Harian Lepas asset & dual-dropdown size/safety contr
   assert.ok(contractSettingsJs.includes('MASTER_CONTRACT_DOCUMENTS'));
 });
 
+test('Phase 42: Final Interview dates, Draft/Posted PKWT workflow, Tracking Kontrak, and 6 recruitment positions', async () => {
+  const { calculateContractDates, normalizeLeadRecommendation } = await import('../assets/js/workspace-logic.js');
+  const {
+    DOC_TRACKING_FIELDS,
+    normalizeDocTrackingStatus,
+    normalizeContractWorkflowRecord,
+    computeNextPostedDocSequence
+  } = await import('../assets/js/contract-logic.js');
+  const {
+    DEFAULT_VACANCIES,
+    calculateVacancyMaxScore,
+    calculateCandidateScore,
+    shuffleQuestionOptions
+  } = await import('../assets/js/vacancy-logic.js');
+
+  // 1. Final Interview date normalization & DMY display input isolation
+  const calc = calculateContractDates('17-12-2026', 12);
+  assert.ok(calc, 'DD-MM-YYYY date must normalize cleanly in calculateContractDates');
+  assert.equal(calc.startIso, '2026-12-17');
+  assert.equal(calc.endIso, '2027-12-16');
+  assert.equal(calculateContractDates('2026-03-17', 2), null, 'Duration < 3 months must remain rejected');
+  assert.equal(normalizeLeadRecommendation('gugur'), 'Not Recommended');
+
+  const commonJs = readText('assets/js/common.js');
+  const adminModalsJs = readText('assets/js/admin-modals.js');
+  const dmyFnStart = commonJs.indexOf('enhanceDmyDateInputs');
+  const dmySnippet = commonJs.slice(dmyFnStart, dmyFnStart + 900);
+  assert.ok(!/display\.className\s*=\s*native\.className/.test(dmySnippet), 'enhanceDmyDateInputs must not copy semantic selector classes verbatim');
+  assert.ok(adminModalsJs.includes('input.int-slot-work-start[type="date"]'), 'Final Interview modal must query native date input');
+
+  // 2. Contract workflow numbering, tracking fields, and empty draft_config normalization
+  assert.deepEqual(
+    DOC_TRACKING_FIELDS.map(f => f.label),
+    ['Printed', 'Signed By Employee (1 Side)', 'Signed by HRD Manager', 'Archived']
+  );
+  assert.deepEqual(normalizeDocTrackingStatus(), {
+    printed: false,
+    signed_employee: false,
+    signed_hrd: false,
+    archived: false
+  });
+  const emptyDraftWf = normalizeContractWorkflowRecord({
+    queue_key: 'exp:1',
+    workflow_status: 'posted',
+    doc_sequence: '194',
+    draft_config: {},
+    draft_payload: {},
+    record_snapshot: {}
+  });
+  assert.equal(emptyDraftWf.draftConfig, null);
+  assert.equal(emptyDraftWf.draftPayload, null);
+  assert.equal(emptyDraftWf.recordSnapshot, null);
+
+  assert.equal(
+    computeNextPostedDocSequence({
+      workflowRecords: [
+        { workflowStatus: 'posted', docSequence: '176', postedAt: '2026-11-10T00:00:00Z' },
+        { workflowStatus: 'posted', docSequence: '194', postedAt: '2026-12-01T00:00:00Z' },
+        { workflowStatus: 'drafted', docSequence: '210', updatedAt: '2026-12-15T00:00:00Z' }
+      ],
+      contractHistory: [],
+      lastDocSequence: 198
+    }),
+    '195',
+    'Default sequence must be +1 from latest posted PKWT, ignoring drafted rows and higher settings counter'
+  );
+  assert.equal(
+    computeNextPostedDocSequence({ workflowRecords: [], contractHistory: [], lastDocSequence: 198 }),
+    '199',
+    'Falls back to lastDocSequence + 1 when no posted PKWT rows exist'
+  );
+
+  // 3. SQL v35 security & admin-contracts / contract-modal UI contracts
+  const sqlV35 = readText('database/migrations/20261231_hrga_v35_contract_workflow_and_tracking.sql');
+  assert.ok(sqlV35.includes('contract_workflow_records'));
+  assert.ok(sqlV35.includes('ENABLE ROW LEVEL SECURITY'));
+  assert.ok(sqlV35.includes('trg_guard_contract_workflow_record'));
+  assert.ok(sqlV35.includes('is_root_admin()'));
+  assert.ok(sqlV35.includes('unpost_contract_workflow_rpc'));
+
+  const adminContractsJs = readText('assets/js/views/admin-contracts.js');
+  const contractModalJs = readText('assets/js/contract-modal.js');
+  assert.ok(adminContractsJs.includes('Draft PKWT') && adminContractsJs.includes('Tracking Kontrak'));
+  assert.ok(adminContractsJs.indexOf('<th>STATUS</th>') > 0 && adminContractsJs.indexOf('<th>STATUS</th>') < adminContractsJs.indexOf('<th>ACTIONS</th>'));
+  assert.ok(adminContractsJs.includes('Drafted') && adminContractsJs.includes('Posted'));
+  assert.ok(adminContractsJs.includes('Edit') && adminContractsJs.includes('Post') && adminContractsJs.includes('Unpost'));
+  assert.ok(adminContractsJs.includes('isRootAdmin'), 'Unpost must be guarded by isRootAdmin');
+  assert.ok(!/\.\s*(?:rpc|from)\s*\([^)]*\)\s*\.\s*catch\s*\(/m.test(adminContractsJs), 'No unsafe .catch() on Supabase builders in admin-contracts.js');
+  assert.ok(contractModalJs.includes('pkwt-save-draft') && contractModalJs.includes('openContractTrackingModal'));
+
+  // 4. Six new recruitment positions, scoring caps, outcomes, and dropdown shuffle
+  const expectedNew = [
+    ['staff-ppc-lapangan-traffic', 90],
+    ['staff-accounting', 100],
+    ['kepala-bagian-produksi-area-cpp', 90],
+    ['staff-industrial-engineer', 95],
+    ['industrial-engineer-supervisor', 109],
+    ['admin-ppc', 110]
+  ];
+  for (const [id, expectedMax] of expectedNew) {
+    const v = DEFAULT_VACANCIES.find(item => item.id === id);
+    assert.ok(v, `Missing new vacancy ${id}`);
+    assert.equal(v.allCities, true, `${id} must allow Semua Kota`);
+    assert.equal(calculateVacancyMaxScore(v), expectedMax, `${id} max score must be ${expectedMax}`);
+  }
+
+  for (const [id, qId] of [
+    ['staff-ppc-lapangan-traffic', 'ppc_lap_wood_exp'],
+    ['kepala-bagian-produksi-area-cpp', 'cpp_wood_exp'],
+    ['industrial-engineer-supervisor', 'ie_spv_wood_exp'],
+    ['admin-ppc', 'adm_ppc_exp']
+  ]) {
+    const v = DEFAULT_VACANCIES.find(item => item.id === id);
+    const q = v.questions.find(item => item.id === qId);
+    const noOpt = q?.options?.find(o => o.label === 'Tidak');
+    assert.equal(noOpt?.skipToUpload, true, `${id} ${qId} "Tidak" must trigger skipToUpload`);
+  }
+
+  const staffIe = DEFAULT_VACANCIES.find(v => v.id === 'staff-industrial-engineer');
+  const failScore = calculateCandidateScore(staffIe, 'Jakarta', 'Selatan', {
+    ie_staff_edu: 'Di luar bidang Teknik / di bawah D3',
+    ie_staff_dur: '3 tahun atau lebih',
+    ie_staff_methods: ['Time study', 'Work measurement', 'Motion study', 'Standard time calculation'],
+    ie_staff_cycle: 'Menganalisis variasi serta mengidentifikasi bottleneck',
+    ie_staff_line_bal: 'Melakukan perhitungan dan memberikan rekomendasi',
+    ie_staff_drawing: 'Dapat membandingkan gambar/spesifikasi dengan kondisi aktual',
+    ie_staff_excel: 'Membuat analisis/laporan terstruktur dan pemeriksaan data',
+    ie_staff_floor: 'Mengambil, memvalidasi, dan menindaklanjuti hasil pengukuran'
+  });
+  assert.equal(failScore.disqualified, true);
+  assert.equal(failScore.recommended, false);
+  assert.equal(failScore.recommendation, 'Gugur');
+
+  const reviewScore = calculateCandidateScore(staffIe, 'Jakarta', 'Selatan', {
+    ie_staff_edu: 'D3/S1 Teknik terkait',
+    ie_staff_dur: '3 tahun atau lebih',
+    ie_staff_methods: ['Time study', 'Work measurement', 'Motion study', 'Standard time calculation'],
+    ie_staff_cycle: 'Menganalisis variasi serta mengidentifikasi bottleneck',
+    ie_staff_line_bal: 'Melakukan perhitungan dan memberikan rekomendasi',
+    ie_staff_drawing: 'Dapat membandingkan gambar/spesifikasi dengan kondisi aktual',
+    ie_staff_excel: 'Membuat analisis/laporan terstruktur dan pemeriksaan data',
+    ie_staff_floor: 'Mengambil, memvalidasi, dan menindaklanjuti hasil pengukuran'
+  });
+  assert.equal(reviewScore.needsReview, true);
+  assert.equal(reviewScore.recommended, true);
+
+  const ieSpv = DEFAULT_VACANCIES.find(v => v.id === 'industrial-engineer-supervisor');
+  const ieSpvMethods = ieSpv.questions.find(q => q.id === 'ie_spv_methods');
+  const ieSpvScore = calculateCandidateScore(ieSpv, 'Surabaya', 'Rungkut', {
+    ie_spv_wood_exp: 'Ya',
+    ie_spv_methods: ieSpvMethods.options.map(o => o.label)
+  });
+  assert.equal(ieSpvScore.questionBreakdown.find(b => b.id === 'ie_spv_methods')?.score, 24, 'IE Spv checkbox must cap at 24');
+
+  const admPpc = DEFAULT_VACANCIES.find(v => v.id === 'admin-ppc');
+  const admPpcDocs = admPpc.questions.find(q => q.id === 'adm_ppc_docs');
+  const admPpcScore = calculateCandidateScore(admPpc, 'Malang', 'Klojen', {
+    adm_ppc_exp: 'Ya',
+    adm_ppc_docs: admPpcDocs.options.map(o => o.label)
+  });
+  assert.equal(admPpcScore.questionBreakdown.find(b => b.id === 'adm_ppc_docs')?.score, 30, 'Admin PPC checkbox must cap at 30');
+
+  const origOpts = [{ label: 'A', score: 1 }, { label: 'B', score: 2 }, { label: 'C', score: 3 }, { label: 'D', score: 4 }];
+  const snapshot = origOpts.map(o => o.label);
+  const seq = [0.1, 0.9, 0.2];
+  let idx = 0;
+  const shuffled = shuffleQuestionOptions(origOpts, () => seq[idx++ % seq.length]);
+  assert.deepEqual(origOpts.map(o => o.label), snapshot, 'shuffleQuestionOptions must not mutate input');
+  assert.deepEqual(shuffled.map(o => o.label).sort(), snapshot.slice().sort());
+  assert.notDeepEqual(shuffled.map(o => o.label), snapshot);
+
+  // 5. /apply & apply-stage1 parity + bundle size budgets
+  for (const rel of ['apply/index.html', 'assets/js/apply-stage1.js']) {
+    const src = readText(rel);
+    assert.ok(src.includes('shuffleQuestionOptions'), `${rel} must import/use shuffleQuestionOptions`);
+    assert.ok(src.includes('shuffledOptionCache'), `${rel} must cache shuffled dropdown order per load`);
+    assert.ok(src.includes('skipToUpload'), `${rel} must support skipToUpload`);
+    assert.ok(src.includes('Not Recommended'), `${rel} must map non-recommended to Not Recommended`);
+  }
+  const recruitVacJs = readText('assets/js/views/admin-recruit-vacancies.js');
+  assert.ok(recruitVacJs.includes('v-all-cities') && recruitVacJs.includes('shuffleOptions') && recruitVacJs.includes('data-opt-rule'));
+  assert.ok(fs.statSync(path.join(ROOT, 'assets/js/admin.js')).size < 390 * 1024, 'admin.js must stay < 390 KB');
+  assert.ok(Buffer.byteLength(readText('assets/js/ops-views.js'), 'utf8') < 8 * 1024, 'ops-views.js must stay < 8 KB');
+  const opsMod = await import('../assets/js/ops-views.js');
+  assert.equal(Object.keys(opsMod).length, 35, 'ops-views.js must keep exact 35 exports');
+});
+
+
 
 
 

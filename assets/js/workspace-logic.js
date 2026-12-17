@@ -199,7 +199,7 @@ export function normalizeLeadRecommendation(value = '') {
   const key = raw.toLowerCase();
   if (!key || key === 'belum ditentukan' || key === 'pending') return 'Pending';
   if (key === 'direkomendasikan' || key === 'recommended') return 'Recommended';
-  if (key === 'tidak direkomendasikan' || key === 'not recommended') return 'Not Recommended';
+  if (key === 'tidak direkomendasikan' || key === 'not recommended' || key === 'gugur') return 'Not Recommended';
   return raw;
 }
 
@@ -416,7 +416,8 @@ export function formatDmyDash(value = '', fallback = '-') {
 }
 
 export function calculateContractDates(startDateIso = '', durationMonths = 12) {
-  const match = String(startDateIso ?? '').trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  const normalizedIso = parseExternalDateToIso(startDateIso, { allowExcelSerial: false }) || '';
+  const match = normalizedIso.match(/^(\d{4})-(\d{2})-(\d{2})$/);
   const months = Number(durationMonths);
   if (!match || !Number.isInteger(months) || months < 3 || months > 12) {
     return null;
@@ -444,10 +445,10 @@ export function calculateContractDates(startDateIso = '', durationMonths = 12) {
   endUtc.setUTCDate(endUtc.getUTCDate() - 1);
 
   const endIso = `${endUtc.getUTCFullYear()}-${String(endUtc.getUTCMonth() + 1).padStart(2, '0')}-${String(endUtc.getUTCDate()).padStart(2, '0')}`;
-  const startLabel = formatEnglishDateLong(startDateIso);
+  const startLabel = formatEnglishDateLong(normalizedIso);
   const endLabel = formatEnglishDateLong(endIso);
   return {
-    startIso: startDateIso,
+    startIso: normalizedIso,
     endIso,
     months,
     displayRange: `${startLabel} - ${endLabel}`

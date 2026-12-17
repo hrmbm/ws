@@ -6,6 +6,7 @@ import {
   normalizeRecruitmentScoringConfig,
   calculateCandidateScore,
   isQuestionVisible,
+  shuffleQuestionOptions,
   buildStage1WhatsAppUrl
 } from './vacancy-logic.js?v=20261124-hrga-workspace-22';
 import {
@@ -39,6 +40,17 @@ let current = 0;
 let configuredVacancies = normalizeVacancyList(DEFAULT_VACANCIES);
 let applySchema = normalizeApplySchema(DEFAULT_APPLY_SCHEMA);
 let scoringConfig = normalizeRecruitmentScoringConfig(DEFAULT_RECRUITMENT_SCORING_CONFIG);
+const shuffledOptionCache = new Map();
+
+function getDisplayOptionsForQuestion(vacancyId, q) {
+  const opts = Array.isArray(q?.options) ? q.options : [];
+  if (q?.type !== 'dropdown' || q?.shuffleOptions === false || opts.length <= 1) return opts;
+  const cacheKey = `${vacancyId || 'vac'}:${q.id}`;
+  if (!shuffledOptionCache.has(cacheKey)) {
+    shuffledOptionCache.set(cacheKey, shuffleQuestionOptions(opts));
+  }
+  return shuffledOptionCache.get(cacheKey);
+}
 
 function escHtml(v) {
   return String(v ?? '')
@@ -332,7 +344,7 @@ function applyUrlPrefill() {
   }
 }
 
-function renderQuestionField(q) {
+function renderQuestionField(q, vacancyId = '') {
   const safeId = escHtml(q.id);
   const safeLabel = escHtml(q.label);
   const reqAttr = q.required ? 'required' : '';
@@ -340,7 +352,9 @@ function renderQuestionField(q) {
   const placeholder = escHtml(q.placeholder || '');
 
   if (q.type === 'dropdown') {
-    const opts = (q.options || []).map(o => `<option value="${escHtml(o.label)}">${escHtml(o.label)}</option>`).join('');
+    const opts = getDisplayOptionsForQuestion(vacancyId, q)
+      .map(o => `<option value="${escHtml(o.label)}">${escHtml(o.label)}</option>`)
+      .join('');
     return `<div class="field" data-q-id="${safeId}" data-q-type="dropdown" data-q-req="${q.required ? 'true' : 'false'}">
       <label for="q_${safeId}">${safeLabel}${reqStar}</label>
       <select id="q_${safeId}" ${reqAttr}><option value="">Pilih jawaban</option>${opts}</select>
@@ -395,7 +409,7 @@ function readDynamicControlValues(vacancy) {
   return details;
 }
 
-function updateConditionalQuestions() {
+function updateConditionalQuestions(event = null) {
   const dynHost = $('dynamicFields');
   if (!dynHost) return;
   const vacancy = findVacancyByPosition($('position')?.value || '');
@@ -412,6 +426,21 @@ function updateConditionalQuestions() {
       ctrl.disabled = !visible;
     });
   }
+
+  const changedBox = event?.target?.closest?.('[data-q-id]');
+  if (changedBox && current === 1) {
+    const changedQ = questions.find(q => q.id === changedBox.dataset.qId);
+    if (changedQ && ['radio', 'dropdown', 'checkbox'].includes(changedQ.type)) {
+      const rawVal = rawAnswers[changedQ.id];
+      const selectedList = Array.isArray(rawVal)
+        ? (event.target.checked ? [String(event.target.value || '').trim().toLowerCase()] : [])
+        : [String(rawVal || '').trim().toLowerCase()].filter(Boolean);
+      const triggeredSkip = selectedList.some(val =>
+        (changedQ.options || []).some(opt => opt?.skipToUpload && String(opt.label || '').trim().toLowerCase() === val)
+      );
+      if (triggeredSkip) showStep(steps.length - 1);
+    }
+  }
 }
 
 let dynamicDelegationBound = false;
@@ -423,7 +452,7 @@ function renderDynamicFields() {
   if (!dynHost) return;
 
   if (!dynamicDelegationBound) {
-    dynHost.addEventListener('change', updateConditionalQuestions);
+    dynHost.addEventListener('change', event => updateConditionalQuestions(event));
     dynHost.addEventListener('input', event => {
       const box = event.target?.closest?.('[data-q-id]');
       if (box && ['text', 'textarea', 'number'].includes(box.dataset.qType)) {
@@ -438,7 +467,7 @@ function renderDynamicFields() {
     return;
   }
 
-  dynHost.innerHTML = questions.map(renderQuestionField).join('');
+  dynHost.innerHTML = questions.map(q => renderQuestionField(q, vacancy?.id || pos)).join('');
   updateConditionalQuestions();
 }
 

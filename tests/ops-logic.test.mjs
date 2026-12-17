@@ -5339,7 +5339,8 @@ test('Phase 40: PG code support, 13-code Petunjuk legend, Total POT formula & Se
 
   // 4. Server Refresh buttons present across every menu / view module
   const viewRefreshChecks = [
-    ['assets/js/admin.js', ['refresh-dashboard', 'refresh-stage1', 'refresh-stage2', 'refresh-stage3', 'refresh-invited', 'refresh-interview', 'refresh-tracking', 'refresh-employees', 'refresh-contracts', 'refresh-users', 'refresh-print']],
+    ['assets/js/admin.js', ['refresh-dashboard', 'refresh-stage1', 'refresh-stage2', 'refresh-stage3', 'refresh-invited', 'refresh-interview', 'refresh-tracking', 'refresh-employees', 'refresh-users', 'refresh-print']],
+    ['assets/js/views/admin-contracts.js', ['refresh-contracts']],
     ['assets/js/views/admin-contract-settings.js', ['refresh-contract-settings']],
     ['assets/js/views/admin-recruitment-settings.js', ['refresh-recruitment-settings']],
     ['assets/js/views/admin-system-import.js', ['refresh-system-import']],

@@ -82,6 +82,84 @@ export const PKWT_TYPE_OPTIONS = [
 
 export const PKWT_TYPE_SETTINGS_KEY = 'contract_pkwt_types_v1';
 export const DEMO_PKWT_TYPE_SETTINGS_KEY = 'hrga_demo_pkwt_types_v1';
+export const CONTRACT_WORKFLOW_STORAGE_KEY = 'hrga_contract_workflow_demo_v1';
+
+export const DOC_TRACKING_FIELDS = [
+  { key: 'printed', label: 'Printed', tone: 'blue' },
+  { key: 'signed_employee', label: 'Signed By Employee (1 Side)', tone: 'gold' },
+  { key: 'signed_hrd', label: 'Signed by HRD Manager', tone: 'gold' },
+  { key: 'archived', label: 'Archived', tone: 'green' }
+];
+
+export const DEFAULT_DOC_TRACKING_STATUS = Object.freeze({
+  printed: false,
+  signed_employee: false,
+  signed_hrd: false,
+  archived: false
+});
+
+export function normalizeDocTrackingStatus(raw = {}) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  return {
+    printed: Boolean(src.printed),
+    signed_employee: Boolean(src.signed_employee ?? src.signedEmployee),
+    signed_hrd: Boolean(src.signed_hrd ?? src.signedHrd),
+    archived: Boolean(src.archived)
+  };
+}
+
+export function formatDocTrackingSummary(raw = {}) {
+  const status = normalizeDocTrackingStatus(raw);
+  const labels = DOC_TRACKING_FIELDS.filter(f => status[f.key]).map(f => f.label);
+  return labels.length ? labels.join(', ') : '';
+}
+
+export function normalizeContractWorkflowRecord(row = {}) {
+  const src = row && typeof row === 'object' ? row : {};
+  const rawStatus = String(src.workflow_status ?? src.workflowStatus ?? 'drafted').trim().toLowerCase();
+  const workflowStatus = rawStatus === 'posted' ? 'posted' : 'drafted';
+  const startDate = String(src.contract_start_date ?? src.contractStartDate ?? '').trim().slice(0, 10);
+  const docSequence = String(src.doc_sequence ?? src.docSequence ?? '').trim();
+  const rawContractNo = String(src.contract_number ?? src.contractNumber ?? '').trim();
+  const pickObj = (a, b) => {
+    const cand = a && typeof a === 'object' && !Array.isArray(a)
+      ? a
+      : (b && typeof b === 'object' && !Array.isArray(b) ? b : null);
+    return cand && Object.keys(cand).length ? cand : null;
+  };
+  return {
+    queueKey: String(src.queue_key ?? src.queueKey ?? '').trim(),
+    workflowStatus,
+    sourceType: String(src.source_type ?? src.sourceType ?? 'final_interview').trim() || 'final_interview',
+    employeeId: src.employee_id ?? src.employeeId ?? null,
+    applicantId: src.applicant_id ?? src.applicantId ?? null,
+    interviewId: src.interview_id ?? src.interviewId ?? null,
+    historyId: src.history_id ?? src.historyId ?? null,
+    fullName: String(src.full_name ?? src.fullName ?? '').trim(),
+    employeeNik: String(src.employee_nik ?? src.employeeNik ?? '').trim(),
+    position: String(src.position ?? '').trim(),
+    department: String(src.department ?? '').trim(),
+    docSequence,
+    contractNumber: rawContractNo || (docSequence ? formatContractCode(docSequence, startDate || new Date(), 'PKWT') : ''),
+    contractStartDate: startDate,
+    contractEndDate: String(src.contract_end_date ?? src.contractEndDate ?? '').trim().slice(0, 10),
+    durationMonths: Number(src.duration_months ?? src.durationMonths) || 12,
+    pkwtType: normalizePkwtType(src.pkwt_type ?? src.pkwtType ?? 'pkwt'),
+    salaryTier: String(src.salary_tier ?? src.salaryTier ?? 'umk_or_above').trim() || 'umk_or_above',
+    salary: src.salary !== undefined && src.salary !== null && src.salary !== '' ? Number(src.salary) : null,
+    draftConfig: pickObj(src.draft_config, src.draftConfig),
+    draftPayload: pickObj(src.draft_payload, src.draftPayload),
+    recordSnapshot: pickObj(src.record_snapshot, src.recordSnapshot),
+    docStatus: normalizeDocTrackingStatus(src.doc_status ?? src.docStatus),
+    draftedAt: src.drafted_at ?? src.draftedAt ?? null,
+    draftedBy: String(src.drafted_by ?? src.draftedBy ?? '').trim(),
+    postedAt: src.posted_at ?? src.postedAt ?? null,
+    postedBy: String(src.posted_by ?? src.postedBy ?? '').trim(),
+    unpostedAt: src.unposted_at ?? src.unpostedAt ?? null,
+    unpostedBy: String(src.unposted_by ?? src.unpostedBy ?? '').trim(),
+    updatedAt: src.updated_at ?? src.updatedAt ?? src.created_at ?? null
+  };
+}
 
 export function normalizePkwtType(value = '') {
   const clean = String(value || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
@@ -599,6 +677,52 @@ export function computeNextDocSequence({
   });
 
   return String(maxSeq + 1).padStart(3, '0');
+}
+
+export function computeNextPostedDocSequence({
+  workflowRecords = [],
+  contractHistory = [],
+  lastDocSequence = 0
+} = {}) {
+  const extractSeqNum = val => {
+    const m = String(val ?? '').trim().match(/(\d{1,6})/);
+    return m ? Number(m[1]) || 0 : 0;
+  };
+  const postedCandidates = [];
+  const workflowList = workflowRecords instanceof Map
+    ? [...workflowRecords.values()]
+    : (Array.isArray(workflowRecords) ? workflowRecords : []);
+  const seenHistoryIds = new Set();
+
+  for (const raw of workflowList) {
+    if (!raw || typeof raw !== 'object') continue;
+    const status = String(raw.workflowStatus ?? raw.workflow_status ?? '').toLowerCase();
+    const hId = raw.historyId ?? raw.history_id ?? null;
+    if (hId) seenHistoryIds.add(hId);
+    if (status !== 'posted') continue;
+    const seqNum = extractSeqNum(raw.docSequence ?? raw.doc_sequence ?? raw.contractNumber ?? raw.contract_number);
+    if (seqNum <= 0) continue;
+    const ts = Date.parse(raw.postedAt ?? raw.posted_at ?? raw.updatedAt ?? raw.updated_at ?? '') || 0;
+    postedCandidates.push({ seqNum, ts });
+  }
+
+  for (const item of (contractHistory || [])) {
+    if (!item || item.status === 'cancelled') continue;
+    if (item.id && seenHistoryIds.has(item.id)) continue;
+    const seqNum = extractSeqNum(item.docSequence ?? item.doc_sequence ?? item.contractNumber ?? item.contract_number);
+    if (seqNum <= 0) continue;
+    const ts = Date.parse(item.appliedAt ?? item.applied_at ?? item.created_at ?? '') || 0;
+    postedCandidates.push({ seqNum, ts });
+  }
+
+  if (postedCandidates.length) {
+    // Latest official posted PKWT drives +1 (tie-break by highest numeric sequence).
+    postedCandidates.sort((a, b) => (b.ts - a.ts) || (b.seqNum - a.seqNum));
+    return String(postedCandidates[0].seqNum + 1).padStart(3, '0');
+  }
+
+  const fallbackNum = Math.max(0, Number(String(lastDocSequence || 0).replace(/[^\d]/g, '')) || 0);
+  return String(fallbackNum + 1).padStart(3, '0');
 }
 
 export function createContractSnapshot(employee = null, interview = null) {

@@ -9,12 +9,14 @@ import {
   MASTER_CONTRACT_DOCUMENTS,
   PKWT_TYPE_OPTIONS,
   DEFAULT_CONTRACT_SETTINGS,
+  DOC_TRACKING_FIELDS,
   buildAgreementPayload,
   buildPkwtPrintPackageHtml,
   computeEndDate,
   determineRequiredContractDocuments,
   formatContractCode,
   normalizeContractTemplateOverrides,
+  normalizeDocTrackingStatus,
   normalizePkwtType,
   normalizeSalaryTier,
   parseNumericCurrency,
@@ -272,6 +274,8 @@ export async function openPkwtConfigModal({
   record = {},
   contractSettings = null,
   nextDocSequence = '',
+  initialConfig = null,
+  onSaveDraft = null,
   onAfterPrint = null
 } = {}) {
   const [masters, reholzLogoUrl] = await Promise.all([
@@ -394,6 +398,7 @@ export async function openPkwtConfigModal({
           <div id="pkwt-modal-error" class="form-error" role="alert"></div>
           <div class="pkwt-preview-actions">
             <button type="button" class="btn btn-secondary" id="pkwt-modal-cancel">Close</button>
+            <button type="button" class="btn btn-secondary" id="pkwt-save-draft">Save Draft</button>
             <button type="button" class="btn btn-secondary" id="pkwt-print-single">Print Current Document</button>
             <button type="button" class="btn btn-primary" id="pkwt-print-all">Print All Required (1)</button>
           </div>
@@ -412,8 +417,10 @@ export async function openPkwtConfigModal({
   const tabsWrap = $('#pkwt-doc-tabs', modal);
   const previewFrame = $('#pkwt-preview-frame', modal);
   const errorBox = $('#pkwt-modal-error', modal);
+  const saveDraftBtn = $('#pkwt-save-draft', modal);
   const printSingleBtn = $('#pkwt-print-single', modal);
   const printAllBtn = $('#pkwt-print-all', modal);
+  const draftCfg = initialConfig && typeof initialConfig === 'object' ? initialConfig : null;
 
   errorBox.textContent = '';
 
@@ -427,19 +434,18 @@ export async function openPkwtConfigModal({
     `<option value="${esc(c.id)}">${esc(c.companyDisplayName || c.companyName)}</option>`
   ).join('');
 
-  const preferredCompanyId = record?.companyEntity
-    ? resolveCompanyMasterIdFromEntity(record.companyEntity)
-    : activeSettings.companyId;
+  const preferredCompanyId = draftCfg?.companyId
+    || (record?.companyEntity ? resolveCompanyMasterIdFromEntity(record.companyEntity) : activeSettings.companyId);
   const initialCompanyId = masters.some(m => m.id === preferredCompanyId)
     ? preferredCompanyId
     : (masters.some(m => m.id === activeSettings.companyId) ? activeSettings.companyId : (masters[0]?.id || 'comp-mbm'));
   companySelect.value = initialCompanyId;
   const activeMaster = () => masters.find(m => m.id === companySelect.value) || masters[0];
 
-  const startDate = resolveDefaultContractStartDate(record);
-  const durMonths = Number(record.durationMonths) || 12;
+  const startDate = toIsoDate(draftCfg?.signingDate || resolveDefaultContractStartDate(record));
+  const durMonths = Number(draftCfg?.durationMonths ?? record.durationMonths) || 12;
 
-  form.elements.docSequence.value = String(nextDocSequence || activeSettings.defaultDocSequence || '001');
+  form.elements.docSequence.value = String(draftCfg?.docSequence || nextDocSequence || activeSettings.defaultDocSequence || '001');
   form.elements.signingDate.value = startDate;
   if (![...form.elements.durationMonths.options].some(o => Number(o.value) === durMonths)) {
     const opt = document.createElement('option');
@@ -450,19 +456,20 @@ export async function openPkwtConfigModal({
   form.elements.durationMonths.value = String(durMonths);
 
   const master = activeMaster();
-  form.elements.signingCity.value = activeSettings.signingCity || master?.signingCity || 'Pasuruan';
+  form.elements.signingCity.value = draftCfg?.signingCity || activeSettings.signingCity || master?.signingCity || 'Pasuruan';
 
-  form.elements.employeeName.value = record.fullName || '';
-  form.elements.employeePosition.value = record.position || '';
-  form.elements.employeeAddress.value = record.address || '';
+  form.elements.employeeName.value = draftCfg?.employeeName ?? record.fullName ?? '';
+  form.elements.employeePosition.value = draftCfg?.employeePosition ?? record.position ?? '';
+  form.elements.employeeAddress.value = draftCfg?.employeeAddress ?? record.address ?? '';
 
   const currUmk = parseNumericCurrency(activeSettings.currUmkAmount) || DEFAULT_CONTRACT_SETTINGS.currUmkAmount;
-  const initialPkwtType = normalizePkwtType(record.pkwtType || record.pkwt_type || '');
-  const initialTier = normalizeSalaryTier(record.salaryTier || record.salary_tier, record.salary, currUmk);
+  const initialPkwtType = normalizePkwtType(draftCfg?.pkwtType || record.pkwtType || record.pkwt_type || '');
+  const initialWageSource = draftCfg ? (draftCfg.manualWageAmount || draftCfg.cashWageAmount) : record.salary;
+  const initialTier = normalizeSalaryTier(draftCfg?.salaryTier || record.salaryTier || record.salary_tier, initialWageSource, currUmk);
   form.elements.pkwtType.value = initialPkwtType;
   form.elements.salaryTier.value = initialTier;
-  form.elements.cashWageAmount.value = (initialTier === 'below_umk' && parseNumericCurrency(record.salary) > 0)
-    ? formatCurrencyDigits(parseNumericCurrency(record.salary))
+  form.elements.cashWageAmount.value = (initialTier === 'below_umk' && parseNumericCurrency(initialWageSource) > 0)
+    ? formatCurrencyDigits(parseNumericCurrency(initialWageSource))
     : '';
 
   const manualWageWrap = $('#pkwt-manual-wage-wrap', modal);
@@ -473,15 +480,15 @@ export async function openPkwtConfigModal({
   };
   syncSalaryTierFields();
 
-  // Optional fields MUST start unchecked unless user explicitly checks them
-  form.elements.includeKtp.checked = false;
-  form.elements.employeeKtp.value = record.ktpNik || '';
-  form.elements.includeNik.checked = false;
-  form.elements.employeeNik.value = record.employeeNik || '';
-  form.elements.includeDepartment.checked = false;
-  form.elements.employeeDepartment.value = record.department || '';
-  form.elements.includeCustomNote.checked = false;
-  form.elements.customNote.value = '';
+  // Optional fields start unchecked for new contracts; hydrate when editing a saved draft
+  form.elements.includeKtp.checked = Boolean(draftCfg?.includeKtp);
+  form.elements.employeeKtp.value = draftCfg?.employeeKtp ?? record.ktpNik ?? '';
+  form.elements.includeNik.checked = Boolean(draftCfg?.includeNik);
+  form.elements.employeeNik.value = draftCfg?.employeeNik ?? record.employeeNik ?? '';
+  form.elements.includeDepartment.checked = Boolean(draftCfg?.includeDepartment);
+  form.elements.employeeDepartment.value = draftCfg?.employeeDepartment ?? record.department ?? '';
+  form.elements.includeCustomNote.checked = Boolean(draftCfg?.includeCustomNote);
+  form.elements.customNote.value = draftCfg?.customNote ?? '';
 
   const syncOptionalInputs = () => {
     const pairs = [
@@ -650,22 +657,62 @@ export async function openPkwtConfigModal({
     schedulePreviewRender(180);
   };
 
-  const handlePrint = async (printAll) => {
+  const validateAndCollect = () => {
     clearTimeout(previewDebounceTimer);
     errorBox.textContent = '';
-    if (!form.reportValidity()) return;
+    if (!form.reportValidity()) return null;
     const config = collectFormConfig();
+    if (!config.docSequence) {
+      errorBox.textContent = 'Document Sequence No. is required.';
+      form.elements.docSequence.focus();
+      return null;
+    }
     if (!config.employeeName || !config.employeePosition || !config.employeeAddress) {
-      errorBox.textContent = 'Employee Name, Official Position, and Address are required before printing.';
-      return;
+      errorBox.textContent = 'Employee Name, Official Position, and Address are required.';
+      return null;
     }
     if (config.salaryTier === 'below_umk' && (config.manualWageAmount <= 0 || config.manualWageAmount >= currUmk)) {
       errorBox.textContent = `Nominal gaji manual di bawah UMK harus diisi dan kurang dari Rp ${currUmk.toLocaleString('id-ID')}.`;
       form.elements.cashWageAmount.focus();
-      return;
+      return null;
     }
-
     const currentMaster = activeMaster();
+    const basePayload = buildAgreementPayload(config, currentMaster);
+    const noPkwt = formatContractCode(basePayload.docSequence, basePayload.signingDate, 'PKWT');
+    const storablePayload = { ...basePayload, no_pkwt: noPkwt, pkwtType: config.pkwtType, salaryTier: config.salaryTier };
+    return { config: { ...config, contractNumber: noPkwt }, currentMaster, basePayload, storablePayload };
+  };
+
+  const handleSaveDraft = async () => {
+    const validated = validateAndCollect();
+    if (!validated) return;
+    if (saveDraftBtn) {
+      saveDraftBtn.disabled = true;
+      saveDraftBtn.textContent = 'Saving…';
+    }
+    try {
+      if (typeof onSaveDraft === 'function') {
+        await onSaveDraft({
+          record,
+          config: validated.config,
+          payload: validated.storablePayload
+        });
+      }
+      modal.classList.add('hidden');
+    } catch (err) {
+      errorBox.textContent = formatAppError(err, 'Failed to save contract draft.');
+    } finally {
+      if (saveDraftBtn) {
+        saveDraftBtn.disabled = false;
+        saveDraftBtn.textContent = 'Save Draft';
+      }
+    }
+  };
+
+  const handlePrint = async (printAll) => {
+    const validated = validateAndCollect();
+    if (!validated) return;
+    const { config, currentMaster, basePayload, storablePayload } = validated;
     const rule = determineRequiredContractDocuments(config.cashWageAmount, config.currUmkAmount, config.pkwtType);
     const docsToPrint = printAll
       ? rule.documents
@@ -688,11 +735,11 @@ export async function openPkwtConfigModal({
     }
 
     try {
-      const payload = { ...buildAgreementPayload(config, currentMaster), reholzLogoUrl };
+      const renderPayload = { ...basePayload, reholzLogoUrl };
       const htmlList = await Promise.all(
         docsToPrint.map(async docMeta => {
           const tpl = await loadContractTemplate(docMeta, activeSettings);
-          return renderAgreementHtml(tpl, payload, currentMaster);
+          return renderAgreementHtml(tpl, renderPayload, currentMaster);
         })
       );
 
@@ -715,7 +762,7 @@ export async function openPkwtConfigModal({
         await onAfterPrint({
           record,
           config,
-          payload,
+          payload: storablePayload,
           docsPrinted: docsToPrint.length
         });
       }
@@ -723,13 +770,17 @@ export async function openPkwtConfigModal({
       if (printTab && !printTab.closed) {
         try { printTab.close(); } catch {}
       }
-      errorBox.textContent = err.message || 'Failed to prepare agreement package for printing.';
+      errorBox.textContent = formatAppError(err, 'Failed to prepare agreement package for printing.');
     } finally {
       targetBtn.disabled = false;
       targetBtn.textContent = originalText;
     }
   };
 
+  if (saveDraftBtn) {
+    saveDraftBtn.classList.toggle('hidden', typeof onSaveDraft !== 'function');
+    saveDraftBtn.onclick = () => handleSaveDraft();
+  }
   printSingleBtn.onclick = () => handlePrint(false);
   printAllBtn.onclick = () => handlePrint(true);
 
@@ -922,4 +973,88 @@ export function openPostPrintEmployeeUpdateModal({
 
   modal.classList.remove('hidden');
   form.elements.employeeNik.focus();
+}
+
+export function openContractTrackingModal({ item = {}, onSave = null } = {}) {
+  let modal = document.getElementById('contract-tracking-modal');
+  if (!modal) {
+    modal = document.createElement('div');
+    modal.id = 'contract-tracking-modal';
+    modal.className = 'modal-backdrop hidden';
+    modal.innerHTML = `<section class="employee-modal-card" style="width:min(480px,100%)" role="dialog" aria-modal="true" aria-labelledby="ctrack-title">
+      <div class="employee-modal-head">
+        <div>
+          <small>TRACKING KONTRAK</small>
+          <h2 id="ctrack-title">Status Dokumen</h2>
+        </div>
+        <button type="button" class="modal-close" id="ctrack-close" aria-label="Close">×</button>
+      </div>
+      <form id="ctrack-form">
+        <div class="employee-form-grid" style="grid-template-columns:1fr">
+          <div class="contract-tracking-meta" id="ctrack-meta"></div>
+          <div class="contract-tracking-checks" id="ctrack-checks">
+            ${DOC_TRACKING_FIELDS.map(f => `
+              <label class="pkwt-check-label contract-tracking-check-item">
+                <input type="checkbox" name="${esc(f.key)}">
+                <span>${esc(f.label)}</span>
+              </label>
+            `).join('')}
+          </div>
+        </div>
+        <div id="ctrack-error" class="form-error" role="alert"></div>
+        <div class="employee-modal-actions">
+          <button type="button" class="btn btn-secondary" id="ctrack-cancel">Cancel</button>
+          <button type="submit" class="btn btn-primary" id="ctrack-save">Save</button>
+        </div>
+      </form>
+    </section>`;
+    document.body.append(modal);
+
+    const close = () => modal.classList.add('hidden');
+    $('#ctrack-close', modal).addEventListener('click', close);
+    $('#ctrack-cancel', modal).addEventListener('click', close);
+    bindSafeModalClose(modal, close, { closeOnBackdrop: true });
+  }
+
+  const form = $('#ctrack-form', modal);
+  const metaBox = $('#ctrack-meta', modal);
+  const errorBox = $('#ctrack-error', modal);
+  const saveBtn = $('#ctrack-save', modal);
+  errorBox.textContent = '';
+
+  metaBox.innerHTML = `
+    <div><span>No PKWT</span><b>${esc(item.contractNumber || '—')}</b></div>
+    <div><span>NIK</span><b>${esc(item.employeeNik || '—')}</b></div>
+    <div><span>Nama Karyawan</span><b>${esc(item.fullName || '—')}</b></div>
+  `;
+
+  const status = normalizeDocTrackingStatus(item.docStatus);
+  DOC_TRACKING_FIELDS.forEach(f => {
+    const cb = form.elements[f.key];
+    if (cb) cb.checked = Boolean(status[f.key]);
+  });
+
+  form.onsubmit = async event => {
+    event.preventDefault();
+    errorBox.textContent = '';
+    const nextStatus = {};
+    DOC_TRACKING_FIELDS.forEach(f => {
+      nextStatus[f.key] = Boolean(form.elements[f.key]?.checked);
+    });
+    saveBtn.disabled = true;
+    saveBtn.textContent = 'Saving…';
+    try {
+      if (typeof onSave === 'function') {
+        await onSave(nextStatus);
+      }
+      modal.classList.add('hidden');
+    } catch (err) {
+      errorBox.textContent = formatAppError(err, 'Failed to save document status.');
+    } finally {
+      saveBtn.disabled = false;
+      saveBtn.textContent = 'Save';
+    }
+  };
+
+  modal.classList.remove('hidden');
 }

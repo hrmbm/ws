@@ -8016,3 +8016,100 @@ thead th.th-has-filter {
   line-height: 1.35;
 }
 
+
+/* Phase 42: Contracts dual-card, workflow actions, tracking modal & recruitment rule controls */
+.contracts-mode-cards {
+  margin: 0 0 14px 0;
+}
+
+.contracts-action-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.contracts-doc-status-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.contracts-unpost-btn {
+  color: #b91c1c;
+  border-color: #fecaca;
+}
+
+.contracts-unpost-btn:hover {
+  background: #fef2f2;
+  border-color: #f87171;
+}
+
+.contract-tracking-meta {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--canvas);
+  font-size: 13px;
+}
+
+.contract-tracking-meta > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.contract-tracking-meta span {
+  color: var(--muted);
+}
+
+.contract-tracking-checks {
+  display: grid;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.contract-tracking-check-item {
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+.q-opt-rule-select {
+  min-width: 132px;
+  max-width: 160px;
+  font-size: 12px;
+  padding: 6px 8px;
+}
+
+.q-extra-rules-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-top: 6px;
+}
+
+.q-extra-rules-row label.q-inline-rule {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ink-2);
+  margin: 0;
+}
+
+.q-extra-rules-row input.q-max-score-input {
+  width: 74px;
+  padding: 5px 8px;
+  font-size: 12px;
+}
+
+@media (max-width: 680px) {
+  .contracts-mode-cards {
+    grid-template-columns: 1fr;
+  }
+}

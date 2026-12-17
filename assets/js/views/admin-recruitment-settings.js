@@ -172,7 +172,7 @@ function renderRecruitOverviewTab(host, ctx) {
           <div class="funnel-share-row">
             <div>
               <div class="funnel-share-title">${esc(v.name)}</div>
-              <div class="funnel-share-meta">${v.primaryDistricts.length} primary districts (${v.primaryLocationScore} pts) · ${v.questions.length} question(s)</div>
+              <div class="funnel-share-meta">${v.allCities ? 'Semua Kota' : `${v.primaryDistricts.length} primary districts (${v.primaryLocationScore} pts)`} · ${v.questions.length} question(s)</div>
             </div>
             <div class="funnel-share-url">${esc(shareUrl)}</div>
             <div class="funnel-share-btns">

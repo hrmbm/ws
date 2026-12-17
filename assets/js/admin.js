@@ -109,10 +109,8 @@ import {
   normalizeContractTemplateOverrides,
   normalizePkwtType,
   normalizeSalaryTier,
-  getPkwtTypeLabel,
-  getContractPackageInfo,
   parseNumericCurrency,
-  computeNextDocSequence,
+  computeNextPostedDocSequence,
   buildDirectContractSyncPayloads,
   applyContractCancellationRollback,
   resolveStoredPkwtType,
@@ -222,6 +220,9 @@ const loadOpsViewsModule = () => (opsViewsPromise ??= import('./ops-views.js?v=2
 
 let opsAssistancePromise = null;
 const loadOpsAssistanceModule = () => (opsAssistancePromise ??= import('./views/ops-assistance-views.js?v=20261124-hrga-workspace-22'));
+
+let adminContractsPromise = null;
+const loadAdminContractsModule = () => (adminContractsPromise ??= import('./views/admin-contracts.js?v=20261124-hrga-workspace-22'));
 
 let adminContractSettingsPromise = null;
 const loadAdminContractSettingsModule = () => (adminContractSettingsPromise ??= import('./views/admin-contract-settings.js?v=20261124-hrga-workspace-22'));
@@ -347,6 +348,7 @@ let cvScreenings = [];
 let portalUsers = [];
 let contractSettings = readSavedContractSettings();
 let contractHistory = [];
+let contractWorkflowMap = new Map();
 let contractPkwtTypes = {};
 let contractWorkspaceLoaded = false;
 let contractTablesMissing = false;
@@ -866,6 +868,7 @@ async function seedDemoWorkspaceData() {
     contractHistory = Array.isArray(histRaw) ? histRaw : [];
   } catch { contractHistory = []; }
   contractPkwtTypes = readLocalJson(DEMO_PKWT_TYPE_SETTINGS_KEY, {});
+  contractWorkflowMap = new Map();
   workspaceIndexesCache = null;
   dataRevision += 1;
   invitedRowsMemo = null;
@@ -2445,8 +2448,9 @@ function getLeadScoreDisplay(row) {
         const maxPts = Number(sc.maxScore || 0);
         const pct = Number(sc.percentageScore ?? (maxPts > 0 ? Math.round((pts / maxPts) * 100) : 0));
         const qualified = Boolean(sc.recommended);
-        const badgeTone = qualified ? 'green' : 'gold';
-        const badgeLabel = qualified ? 'Qualified' : 'Below Min';
+        const disqualified = Boolean(sc.disqualified);
+        const badgeTone = disqualified ? 'gray' : (qualified ? (sc.needsReview ? 'blue' : 'green') : 'gold');
+        const badgeLabel = disqualified ? 'Gugur' : (qualified ? (sc.needsReview ? 'Lulus · Review' : 'Qualified') : 'Below Min');
         return {
           html: `<div class="score-cell-stack"><span><b>${esc(pts)}</b>/${esc(maxPts)} (${esc(pct)}%)</span><span class="status-pill ${badgeTone}">${badgeLabel}</span></div>`,
           searchText: `${pts} ${maxPts} ${pct}% ${badgeLabel}`,
@@ -6369,6 +6373,8 @@ async function loadContractWorkspaceState(force = false) {
     if (Array.isArray(storedHist)) contractHistory = storedHist;
     const storedTypes = readLocalJson(DEMO_PKWT_TYPE_SETTINGS_KEY, {});
     contractPkwtTypes = storedTypes && typeof storedTypes === 'object' ? storedTypes : {};
+    const cMod = await loadAdminContractsModule().catch(() => null);
+    if (cMod?.fetchContractWorkflowMap) contractWorkflowMap = (await cMod.fetchContractWorkflowMap({ isDemoMode: true, supabase: null })) || new Map();
     return;
   }
   if (!force && contractWorkspaceLoaded) return;
@@ -6405,6 +6411,11 @@ async function loadContractWorkspaceState(force = false) {
     contractPkwtTypes = pkwtTypeRes?.data?.value && typeof pkwtTypeRes.data.value === 'object'
       ? pkwtTypeRes.data.value
       : {};
+    const cMod = await loadAdminContractsModule().catch(() => null);
+    if (cMod?.fetchContractWorkflowMap) {
+      const wfMap = await cMod.fetchContractWorkflowMap({ isDemoMode: false, supabase });
+      if (wfMap instanceof Map) contractWorkflowMap = wfMap;
+    }
     contractWorkspaceLoaded = true;
   } catch {
     contractSettings = { ...readSavedContractSettings(), templateOverrides: localOverrides };
@@ -6434,10 +6445,10 @@ async function saveContractHistoryFallback() {
   if (error) throw error;
 }
 
-async function syncPrintedContractToDirectory(queueKey) {
-  const printed = printedContractsMap.get(queueKey);
+async function syncPrintedContractToDirectory(queueKey, draftOverride = null) {
+  const printed = draftOverride || printedContractsMap.get(queueKey);
   if (!printed) {
-    throw new Error('Print the PKWT contract first before syncing to Employee Directory.');
+    throw new Error('Configure and save the PKWT contract draft first.');
   }
 
   const queue = buildContractWorkspaceQueue({ employees, interviews, applicants });
@@ -6586,6 +6597,7 @@ async function syncPrintedContractToDirectory(queueKey) {
     } else if (hErr) {
       throw hErr;
     } else if (hData) {
+      historyEntry.id = hData.id;
       contractHistory = [mapDbHistoryToLocal(hData), ...contractHistory];
     }
   }
@@ -6663,6 +6675,17 @@ async function cancelAppliedContract(historyId) {
     if (error) throw error;
   }
   invalidateWorkspaceSlices(['employees', 'interviews', 'applicants'], { invalidateContractWorkspace: true });
+  if (contractWorkflowMap.size) {
+    for (const wf of contractWorkflowMap.values()) {
+      if (wf.historyId === entry.id && wf.workflowStatus === 'posted') {
+        wf.workflowStatus = 'drafted';
+        wf.historyId = null;
+        if (!isDemoMode && supabase) {
+          await supabase.from('contract_workflow_records').update({ workflow_status: 'drafted', history_id: null }).eq('queue_key', wf.queueKey);
+        }
+      }
+    }
+  }
   logWorkspaceActivity({
     module: 'pkwt',
     action: 'cancel_contract',
@@ -6715,218 +6738,117 @@ function buildContractRecordFromInterview(intv, cand = null) {
   };
 }
 
-async function openPkwtForRecord(record) {
-  const nextDocSequence = computeNextDocSequence({
+async function openPkwtForRecord(record, existingWorkflow = null) {
+  if (!contractWorkspaceLoaded) await loadContractWorkspaceState(false);
+  const qKey = record?.queueKey || (record?.employeeId ? `exp:${record.employeeId}` : record?.interviewId ? `intv:${record.interviewId}` : '');
+  const wf = existingWorkflow || (qKey ? contractWorkflowMap.get(qKey) : null) || null;
+  if (wf?.workflowStatus === 'posted') {
+    say('PKWT sudah berstatus Posted. Unpost oleh Root Admin terlebih dahulu.');
+    return;
+  }
+  const nextDocSequence = computeNextPostedDocSequence({
+    workflowRecords: contractWorkflowMap,
     contractHistory,
-    contractRequests: [],
-    interviews,
     lastDocSequence: contractSettings?.lastDocSequence || 0
   });
-
+  const saveDraftAndRefresh = async ({ record: rec, config, payload, printed }) => {
+    const cMod = await loadAdminContractsModule();
+    const saved = await cMod.persistContractDraft({
+      isDemoMode,
+      supabase,
+      workflowMap: contractWorkflowMap,
+      record: rec,
+      config,
+      payload,
+      printed,
+      actorName: currentAdminProfile?.displayName || 'HR Admin'
+    });
+    printedContractsMap.set(saved.queueKey, { queueKey: saved.queueKey, record: { ...rec, pkwtType: config.pkwtType }, config, payload, printedAt: printed ? new Date().toISOString() : null });
+    savePrintedContractsMap();
+    await persistPkwtTypeRefs({
+      interviewId: rec.interviewId,
+      employeeId: rec.employeeId,
+      applicantId: rec.applicantId,
+      employeeNik: config.employeeNik || rec.employeeNik
+    }, config.pkwtType).catch(() => {});
+    say(printed ? `PKWT ${saved.contractNumber} dicetak & disimpan sebagai Drafted.` : `Draft PKWT ${saved.contractNumber} disimpan.`);
+    if (activeView === 'contracts') await renderContractsView();
+  };
   try {
     const modalMod = await loadContractModalModule();
     if (!contractSettings?.templateOverrides) {
-      contractSettings = {
-        ...DEFAULT_CONTRACT_SETTINGS,
-        ...contractSettings,
-        templateOverrides: modalMod.readSavedContractTemplateOverrides()
-      };
+      contractSettings = { ...DEFAULT_CONTRACT_SETTINGS, ...contractSettings, templateOverrides: modalMod.readSavedContractTemplateOverrides() };
     }
-    const { openPkwtConfigModal } = modalMod;
-    await openPkwtConfigModal({
+    const wfSeqDigits = wf?.workflowStatus === 'drafted' && !wf.draftConfig
+      ? String(wf.docSequence || '').replace(/[^\d]/g, '')
+      : '';
+    const effectiveNextDocSeq = wfSeqDigits ? wfSeqDigits.padStart(3, '0') : nextDocSequence;
+    await modalMod.openPkwtConfigModal({
       record,
       contractSettings,
-      nextDocSequence,
-      onAfterPrint: async ({ record: rec, config, payload }) => {
-        const printedSeqNum = Number(String(payload.docSequence || '').replace(/\D/g, '')) || 0;
-        if (printedSeqNum > (Number(contractSettings.lastDocSequence) || 0)) {
-          await saveContractSettingsState({ lastDocSequence: printedSeqNum }).catch(() => {});
-        }
-
-        const queueKey = rec.queueKey ||
-          (rec.employeeId ? `emp:${rec.employeeId}` : rec.interviewId ? `intv:${rec.interviewId}` : `name:${rec.fullName}`);
-
-        if (queueKey) {
-          printedContractsMap.set(queueKey, {
-            queueKey,
-            record: { ...rec, pkwtType: config.pkwtType },
-            config,
-            payload,
-            printedAt: new Date().toISOString()
-          });
-          savePrintedContractsMap();
-        }
-        await persistPkwtTypeRefs({
-          interviewId: rec.interviewId,
-          employeeId: rec.employeeId,
-          applicantId: rec.applicantId,
-          employeeNik: config.employeeNik || rec.employeeNik
-        }, config.pkwtType).catch(() => {});
-
-        say(`Contract printed for ${rec.fullName || 'employee'}. Use "Sync to Employee Directory" beside their name when ready.`);
-        if (activeView === 'contracts') await renderContractsView();
-      }
+      nextDocSequence: effectiveNextDocSeq,
+      initialConfig: wf?.draftConfig || null,
+      onSaveDraft: args => saveDraftAndRefresh({ ...args, printed: false }),
+      onAfterPrint: args => saveDraftAndRefresh({ ...args, printed: true })
     });
   } catch (err) {
     say(formatAppError(err, 'Unable to open PKWT configuration.'));
   }
 }
 
-
 async function renderContractsView() {
   await loadContractWorkspaceState(false);
-  const queue = buildContractWorkspaceQueue({ employees, interviews, applicants, pkwtTypesMap: contractPkwtTypes });
-  const queueByKey = new Map(queue.rows.map(r => [r.queueKey, r]));
-  const activeUmk = getActiveUmkThreshold();
-  let currentFilter = 'all';
-  let currentQuery = '';
-
-  const getContractSearch = row => {
-    if (row._search !== undefined) return row._search;
-    row._search = `${row.fullName} ${row.employeeNik} ${row.position} ${row.department} ${row.sourceBadge} ${row.contractNumber} ${getPkwtTypeLabel(row.pkwtType)}`.toLowerCase();
-    return row._search;
-  };
-
-  const contractRowHtml = row => {
-    const pkg = getContractPackageInfo(row.salaryTier || '', row.salary, activeUmk, row.pkwtType);
-    const periodText = row.contractStartDate && row.contractEndDate
-      ? `${formatDmyDash(row.contractStartDate)} → ${formatDmyDash(row.contractEndDate)}`
-      : (row.contractEndDate ? `Ends ${formatDmyDash(row.contractEndDate)}` : 'Pending start date');
-    const urgencySub = typeof row.daysRemaining === 'number'
-      ? (row.daysRemaining < 0 ? `${Math.abs(row.daysRemaining)}d overdue` : `${row.daysRemaining}d remaining`)
-      : 'New hire PKWT';
-    const pkwtSubHtml = pkg.pkwtType === 'pkwt_harian_lepas'
-      ? `<small class="table-subline">${esc(pkg.pkwtLabel)}</small>`
-      : '';
-    const packageBadge = `<span class="status-pill ${pkg.meetsUmk ? 'green' : 'gold'}">${esc(pkg.packageLabel)} (${pkg.documentCount} Doc${pkg.documentCount === 1 ? '' : 's'})</span>${pkwtSubHtml}`;
-    const printedEntry = printedContractsMap.get(row.queueKey);
-    const syncInlineHtml = printedEntry
-      ? (printedEntry.syncedAt
-          ? '<span class="status-pill green contracts-synced-pill">Synced</span>'
-          : `<button type="button" class="btn btn-primary btn-xs contracts-sync-btn" data-sync-employee="${esc(row.queueKey)}">Sync to Employee Directory</button>`)
-      : '';
-
-    return `<tr class="${row.priorityGroup === 1 ? 'contract-priority-row ' : ''}contract-row-clickable" data-contract-row="${esc(row.queueKey)}">
-      <td>
-        <div class="contracts-name-row">
-          <b>${esc(row.fullName)}</b>
-          ${syncInlineHtml}
-        </div>
-        <small class="table-subline">${esc(row.employeeNik || 'No NIK assigned')}</small>
-      </td>
-      <td>
-        <span class="status-pill ${esc(row.sourceTone)}">${esc(row.sourceBadge)}</span>
-        <small class="table-subline">${esc(urgencySub)}</small>
-      </td>
-      <td>
-        <b>${esc(row.position || '—')}</b>
-        <small class="table-subline">${esc(row.department || 'No department')}</small>
-      </td>
-      <td data-sort-value="${esc(row.contractEndDate || row.contractStartDate || '')}">
-        <span>${esc(periodText)}</span>
-        ${row.contractNumber ? `<small class="table-subline">${esc(row.contractNumber)}</small>` : ''}
-      </td>
-      <td>
-        ${packageBadge}
-      </td>
-      <td>
-        <button type="button" class="btn btn-primary btn-xs" data-configure-pkwt="${esc(row.queueKey)}">Configure PKWT</button>
-      </td>
-    </tr>`;
-  };
-
-  const applyFilter = () => {
-    const filtered = queue.rows.filter(row => {
-      if (currentFilter === 'expiring' && row.sourceType !== 'expiring_contract') return false;
-      if (currentFilter === 'final' && row.sourceType !== 'final_interview') return false;
-      if (!currentQuery) return true;
-      return getContractSearch(row).includes(currentQuery);
-    });
-    const tbody = $('#contract-rows');
-    if (tbody) {
-      renderChunkedRows(tbody, filtered, contractRowHtml, {
-        initialCount: 25,
-        chunkSize: 35,
-        emptyHtml: emptyRow(6, 'No expiring contracts (2-month window) or Final Interview passed candidates')
+  const mod = await loadAdminContractsModule();
+  const rootAdmin = isRootAdminAccount(currentAdminProfile);
+  await mod.renderContractsViewModule(content, {
+    header,
+    emptyRow,
+    debounce,
+    say,
+    isRootAdmin: rootAdmin,
+    getEmployees: () => employees,
+    getInterviews: () => interviews,
+    getApplicants: () => applicants,
+    getContractPkwtTypes: () => contractPkwtTypes,
+    getContractWorkflowMap: () => contractWorkflowMap,
+    getActiveUmkThreshold,
+    openPkwtForRecord,
+    postContractWorkflowRecord: async queueKey => {
+      const { saved } = await mod.postContractWorkflow({
+        isDemoMode,
+        supabase,
+        workflowMap: contractWorkflowMap,
+        queueKey,
+        actorName: currentAdminProfile?.displayName || 'HR Admin',
+        syncToDirectory: syncPrintedContractToDirectory
       });
-    }
-  };
-
-  content.innerHTML = header('Contracts', '', '<button class="btn btn-secondary" id="refresh-contracts">Refresh ↻</button>') +
-    `<section class="panel table-panel">
-      <div class="table-toolbar contracts-toolbar">
-        <div class="contracts-filter-tabs" role="tablist" aria-label="Filter contracts">
-          <button type="button" class="contracts-tab is-active" data-contract-tab="all">All (${queue.rows.length})</button>
-          <button type="button" class="contracts-tab" data-contract-tab="expiring">Expiring 2 Months (${queue.expiringCount})</button>
-          <button type="button" class="contracts-tab" data-contract-tab="final">Final Interview Passed (${queue.finalInterviewCount})</button>
-        </div>
-        <div class="table-search">
-          <input id="contract-search" type="search" placeholder="Search name / NIK / position…">
-        </div>
-      </div>
-      <div class="table-wrap">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>EMPLOYEE / CANDIDATE</th>
-              <th>PRIORITY &amp; SOURCE</th>
-              <th>POSITION &amp; DEPT</th>
-              <th>CONTRACT PERIOD</th>
-              <th>DOCUMENT PACKAGE</th>
-              <th>ACTIONS</th>
-            </tr>
-          </thead>
-          <tbody id="contract-rows"></tbody>
-        </table>
-      </div>
-    </section>`;
-
-  $('#contract-rows')?.addEventListener('click', async event => {
-    const syncBtn = event.target.closest('[data-sync-employee]');
-    if (syncBtn) {
-      event.stopPropagation();
-      const qKey = syncBtn.dataset.syncEmployee;
-      syncBtn.disabled = true;
-      syncBtn.textContent = 'Syncing…';
-      try {
-        const entry = await syncPrintedContractToDirectory(qKey);
-        say(`${entry.fullName} synced to Employee Directory.`);
-        await renderContractsView();
-      } catch (err) {
-        syncBtn.disabled = false;
-        syncBtn.textContent = 'Sync to Employee Directory';
-        say(formatAppError(err, 'Failed to sync contract to Employee Directory.'));
+      const seqNum = Number(String(saved.docSequence || '').replace(/\D/g, '')) || 0;
+      if (seqNum > (Number(contractSettings.lastDocSequence) || 0)) {
+        await saveContractSettingsState({ lastDocSequence: seqNum }).catch(() => {});
       }
-      return;
-    }
-    const cfgBtn = event.target.closest('[data-configure-pkwt]');
-    if (cfgBtn) {
-      event.stopPropagation();
-      const rec = queueByKey.get(cfgBtn.dataset.configurePkwt);
-      if (rec) openPkwtForRecord(rec);
-      return;
-    }
-    const tr = event.target.closest('tr[data-contract-row]');
-    if (tr) {
-      const rec = queueByKey.get(tr.dataset.contractRow);
-      if (rec) openPkwtForRecord(rec);
-    }
+    },
+    unpostContractWorkflowRecord: async queueKey => {
+      await mod.unpostContractWorkflow({
+        isDemoMode,
+        supabase,
+        workflowMap: contractWorkflowMap,
+        queueKey,
+        isRootAdmin: rootAdmin,
+        actorName: currentAdminProfile?.displayName || 'Administrator',
+        cancelHistoryIfApplied: async hId => {
+          const hit = contractHistory.find(h => h.id === hId && h.status === 'applied');
+          if (hit) await cancelAppliedContract(hId);
+        }
+      });
+    },
+    saveContractDocTracking: async (queueKey, docStatus) => {
+      await mod.updateContractDocTracking({ isDemoMode, supabase, workflowMap: contractWorkflowMap, queueKey, docStatus });
+    },
+    loadAdminModalsModule,
+    loadContractModalModule,
+    onRefresh: () => loadView('contracts', true),
+    onRerender: () => renderContractsView()
   });
-
-  $('#refresh-contracts')?.addEventListener('click', () => loadView('contracts', true));
-  $$('[data-contract-tab]').forEach(tab => {
-    tab.addEventListener('click', () => {
-      currentFilter = tab.dataset.contractTab || 'all';
-      $$('[data-contract-tab]').forEach(t => t.classList.toggle('is-active', t === tab));
-      applyFilter();
-    });
-  });
-  const onContractSearch = debounce(event => {
-    currentQuery = event.target.value.trim().toLowerCase();
-    applyFilter();
-  }, 160);
-  $('#contract-search')?.addEventListener('input', onContractSearch);
-  applyFilter();
 }
 
 
@@ -8656,6 +8578,7 @@ $('#logout-btn').addEventListener('click', () => {
   trackingDateRange = { startDate: '', endDate: '' };
   portalUsers = [];
   contractHistory = [];
+  contractWorkflowMap = new Map();
   contractPkwtTypes = {};
   activeView = 'dashboard';
   shell.classList.add('hidden');

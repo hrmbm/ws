@@ -74,22 +74,71 @@ function renderRecruitDistrictSummary(list = []) {
   return `<div class="loc-district-list">${preview} <span class="recruit-more-badge">+${list.length - 6} kecamatan</span></div>`;
 }
 
+function renderOptionRuleBadge(opt) {
+  if (!opt || typeof opt !== 'object') return '';
+  if (opt.skipToUpload) return ' <span class="q-branch-pill">Skip → Upload</span>';
+  if (opt.outcome === 'pass') return ' <span class="status-pill green">LULUS</span>';
+  if (opt.outcome === 'review') return ' <span class="status-pill blue">LULUS (Review)</span>';
+  if (opt.outcome === 'fail') return ' <span class="status-pill gray">GUGUR</span>';
+  return '';
+}
+
+function getOptionRuleValue(opt) {
+  if (opt?.skipToUpload) return 'skip_to_upload';
+  if (opt?.outcome === 'pass' || opt?.outcome === 'review' || opt?.outcome === 'fail') return opt.outcome;
+  return '';
+}
+
+function applyOptionRuleValue(opt, rule) {
+  if (!opt || typeof opt !== 'object') return opt;
+  delete opt.skipToUpload;
+  delete opt.outcome;
+  if (rule === 'skip_to_upload') opt.skipToUpload = true;
+  else if (rule === 'pass' || rule === 'review' || rule === 'fail') opt.outcome = rule;
+  return opt;
+}
+
+function syncAllCitiesVisibility(modal) {
+  if (!modal) return;
+  const isAll = Boolean($('#v-all-cities', modal)?.checked);
+  const wrap = $('#v-location-specific-wrap', modal);
+  if (wrap) {
+    wrap.classList.toggle('hidden', isAll);
+    $$('input,select,button', wrap).forEach(el => { el.disabled = isAll; });
+  }
+  const countEl = $('#district-selected-count', modal);
+  if (countEl) {
+    countEl.textContent = isAll ? 'Semua Kota' : `${recruitDraftVacancy?.primaryDistricts?.length || 0} dipilih`;
+  }
+}
+
 function renderVacancyMappingTable(v, effMin, effMode, maxScore) {
   const rows = [];
-  rows.push(`
-    <tr>
-      <td class="map-col-code">LOC-1</td>
-      <td class="map-col-text">Lokasi Utama <span class="map-sub-muted">(${v.primaryDistricts.length} kecamatan)</span></td>
-      <td class="map-col-cond">Selalu dihitung</td>
-      <td class="map-col-num num">+${esc(v.primaryLocationScore)}</td>
-    </tr>
-    <tr>
-      <td class="map-col-code">LOC-2</td>
-      <td class="map-col-text">${esc(v.otherLocationLabel)}</td>
-      <td class="map-col-cond">Jika di luar lokasi utama</td>
-      <td class="map-col-num num">+${esc(v.otherLocationScore)}</td>
-    </tr>
-  `);
+  if (v.allCities) {
+    rows.push(`
+      <tr>
+        <td class="map-col-code">LOC-1</td>
+        <td class="map-col-text">Semua Kota <span class="map-sub-muted">(Semua wilayah diterima)</span></td>
+        <td class="map-col-cond">Selalu dihitung</td>
+        <td class="map-col-num num">+${esc(v.primaryLocationScore || 0)}</td>
+      </tr>
+    `);
+  } else {
+    rows.push(`
+      <tr>
+        <td class="map-col-code">LOC-1</td>
+        <td class="map-col-text">Lokasi Utama <span class="map-sub-muted">(${v.primaryDistricts.length} kecamatan)</span></td>
+        <td class="map-col-cond">Selalu dihitung</td>
+        <td class="map-col-num num">+${esc(v.primaryLocationScore)}</td>
+      </tr>
+      <tr>
+        <td class="map-col-code">LOC-2</td>
+        <td class="map-col-text">${esc(v.otherLocationLabel)}</td>
+        <td class="map-col-cond">Jika di luar lokasi utama</td>
+        <td class="map-col-num num">+${esc(v.otherLocationScore)}</td>
+      </tr>
+    `);
+  }
 
   (v.questions || []).forEach((q, qIdx) => {
     const condText = formatShowWhenConditionText(q, v.questions);
@@ -97,6 +146,11 @@ function renderVacancyMappingTable(v, effMin, effMode, maxScore) {
     const condBadge = hasCond
       ? `<span class="q-branch-pill">↳ ${esc(condText)}</span>`
       : '<span class="map-sub-muted">Selalu tampil</span>';
+    const qMetaBadges = [
+      q.type === 'dropdown' && q.shuffleOptions !== false ? '<span class="map-sub-muted">[Acak]</span>' : '',
+      q.type === 'checkbox' && Number(q.maxScore) > 0 ? `<span class="q-branch-pill">Max ${esc(q.maxScore)} pts</span>` : ''
+    ].filter(Boolean).join(' ');
+    const qHeaderHtml = `<b>${esc(q.label)}</b>${qMetaBadges ? ` ${qMetaBadges}` : ''}`;
     const isChoice = ['dropdown', 'radio', 'checkbox'].includes(q.type);
     if (isChoice && (q.options || []).length) {
       (q.options || []).forEach((opt, optIdx) => {
@@ -104,7 +158,7 @@ function renderVacancyMappingTable(v, effMin, effMode, maxScore) {
         rows.push(`
           <tr class="${hasCond ? 'is-branched-row' : ''}">
             <td class="map-col-code">${optIdx === 0 ? `Q${qIdx + 1}` : ''}<span class="map-opt-code">${optCode}</span></td>
-            <td class="map-col-text">${optIdx === 0 ? `<b>${esc(q.label)}</b><br>` : ''}<span class="map-opt-label">${esc(opt.label)}</span></td>
+            <td class="map-col-text">${optIdx === 0 ? `${qHeaderHtml}<br>` : ''}<span class="map-opt-label">${esc(opt.label)}</span>${renderOptionRuleBadge(opt)}</td>
             <td class="map-col-cond">${optIdx === 0 ? condBadge : ''}</td>
             <td class="map-col-num num">${Number(opt.score) >= 0 ? '+' : ''}${esc(opt.score)}</td>
           </tr>
@@ -114,7 +168,7 @@ function renderVacancyMappingTable(v, effMin, effMode, maxScore) {
       rows.push(`
         <tr class="${hasCond ? 'is-branched-row' : ''}">
           <td class="map-col-code">Q${qIdx + 1}</td>
-          <td class="map-col-text"><b>${esc(q.label)}</b> <span class="map-sub-muted">(${esc(q.type)})</span></td>
+          <td class="map-col-text">${qHeaderHtml} <span class="map-sub-muted">(${esc(q.type)})</span></td>
           <td class="map-col-cond">${condBadge}</td>
           <td class="map-col-num num">${Number(q.filledScore) ? `+${esc(q.filledScore)}` : '0'}</td>
         </tr>
@@ -169,10 +223,12 @@ function updateVacancyModalMaxScoreBadge(modal) {
   if (!modal || !recruitDraftVacancy) return;
   const badge = $('#v-modal-max-badge', modal);
   if (!badge) return;
-  const primScore = Number($('#v-primary-score', modal)?.value ?? recruitDraftVacancy.primaryLocationScore ?? 0);
-  const othScore = Number($('#v-other-score', modal)?.value ?? recruitDraftVacancy.otherLocationScore ?? 0);
+  const allCities = Boolean($('#v-all-cities', modal)?.checked ?? recruitDraftVacancy.allCities);
+  const primScore = allCities ? 0 : Number($('#v-primary-score', modal)?.value ?? recruitDraftVacancy.primaryLocationScore ?? 0);
+  const othScore = allCities ? 0 : Number($('#v-other-score', modal)?.value ?? recruitDraftVacancy.otherLocationScore ?? 0);
   const tempVacancy = {
     ...recruitDraftVacancy,
+    allCities,
     primaryLocationScore: Number.isFinite(primScore) ? primScore : 0,
     otherLocationScore: Number.isFinite(othScore) ? othScore : 0
   };
@@ -238,11 +294,23 @@ function syncRecruitQuestionsFromDom(modal) {
       ? { questionId: swParent, operator: swOp, value: swVal }
       : null;
 
+    const rawMaxScore = itemEl.querySelector('[data-q-prop="maxScore"]')?.value ?? '';
+    const parsedMax = rawMaxScore === '' ? null : Number(rawMaxScore);
+    const maxScore = type === 'checkbox' && Number.isFinite(parsedMax) && parsedMax > 0 ? parsedMax : null;
+    const shuffleEl = itemEl.querySelector('[data-q-prop="shuffleOptions"]');
+    const shuffleOptions = type === 'dropdown'
+      ? (shuffleEl ? shuffleEl.checked : existing.shuffleOptions !== false)
+      : false;
+
     const options = hasOptions
-      ? $$('.q-option-row', itemEl).map(row => ({
-          label: row.querySelector('[data-opt-label]')?.value || '',
-          score: Number(row.querySelector('[data-opt-score]')?.value || 0)
-        }))
+      ? $$('.q-option-row', itemEl).map(row => {
+          const opt = {
+            label: row.querySelector('[data-opt-label]')?.value || '',
+            score: Number(row.querySelector('[data-opt-score]')?.value || 0)
+          };
+          const rule = row.querySelector('[data-opt-rule]')?.value || '';
+          return applyOptionRuleValue(opt, rule);
+        })
       : [];
 
     return {
@@ -252,6 +320,8 @@ function syncRecruitQuestionsFromDom(modal) {
       required,
       placeholder,
       filledScore: Number.isFinite(filledScore) ? filledScore : 0,
+      maxScore,
+      shuffleOptions,
       options,
       showWhen
     };
@@ -291,11 +361,21 @@ function renderRecruitQuestionBuilder(modal) {
 
     const optionRows = (q.options || []).map((opt, optIdx) => {
       const code = String.fromCharCode(65 + (optIdx % 26));
+      const ruleVal = getOptionRuleValue(opt);
       return `
         <tr class="q-option-row" data-opt-index="${optIdx}">
           <td class="q-opt-code-cell">${code}</td>
           <td><input class="input" data-opt-label value="${esc(opt.label)}" placeholder="Teks Jawaban ${code}"></td>
           <td><input class="input num" data-opt-score type="number" step="0.5" value="${esc(opt.score)}" placeholder="0"></td>
+          <td>
+            <select class="select q-opt-rule-select" data-opt-rule aria-label="Aturan pilihan ${code}">
+              <option value="" ${ruleVal === '' ? 'selected' : ''}>Normal</option>
+              <option value="skip_to_upload" ${ruleVal === 'skip_to_upload' ? 'selected' : ''}>Skip → Upload</option>
+              <option value="pass" ${ruleVal === 'pass' ? 'selected' : ''}>LULUS</option>
+              <option value="review" ${ruleVal === 'review' ? 'selected' : ''}>LULUS (Review)</option>
+              <option value="fail" ${ruleVal === 'fail' ? 'selected' : ''}>GUGUR</option>
+            </select>
+          </td>
           <td class="q-opt-branch-cell">
             <button type="button" class="btn btn-secondary btn-xs" data-branch-opt="${optIdx}" title="Tambah pertanyaan lanjutan jika kandidat memilih jawaban ${code}">+ Cabang</button>
           </td>
@@ -362,13 +442,28 @@ function renderRecruitQuestionBuilder(modal) {
                   <th class="q-opt-code-cell">KODE</th>
                   <th>PILIHAN JAWABAN (TEKS)</th>
                   <th class="num" style="width:96px">SKOR (PTS)</th>
+                  <th style="width:148px">ATURAN</th>
                   <th style="width:96px">CABANG</th>
                   <th style="width:34px"></th>
                 </tr>
               </thead>
               <tbody>${optionRows}</tbody>
             </table>
-            <button type="button" class="btn btn-secondary btn-xs" data-add-opt style="margin-top:6px">+ Add Option</button>
+            <div class="q-extra-rules-row">
+              <button type="button" class="btn btn-secondary btn-xs" data-add-opt>+ Add Option</button>
+              ${q.type === 'dropdown' ? `
+                <label class="q-inline-rule">
+                  <input type="checkbox" data-q-prop="shuffleOptions" ${q.shuffleOptions !== false ? 'checked' : ''}>
+                  <span>Acak urutan dropdown</span>
+                </label>
+              ` : ''}
+              ${q.type === 'checkbox' ? `
+                <label class="q-inline-rule">
+                  <span>Max Poin</span>
+                  <input class="input num q-max-score-input" type="number" min="0" step="0.5" data-q-prop="maxScore" value="${q.maxScore ?? ''}" placeholder="—">
+                </label>
+              ` : ''}
+            </div>
           </div>
         ` : `
           <div class="q-nonoption-box">
@@ -443,41 +538,49 @@ function openRecruitVacancyModal(id, host, ctx) {
             <div class="v-form-section">
               <div class="v-form-section-head">
                 <h3>Primary Location Criteria &amp; Scoring</h3>
-                <span id="district-selected-count" class="vacancy-count">0 dipilih</span>
-              </div>
-              <div class="v-grid-2" style="margin-bottom:14px">
-                <div class="v-field">
-                  <label>Primary Districts (Catalog Kota &amp; Kecamatan)</label>
-                  <div class="district-picker-controls">
-                    <select id="district-city-filter" class="select">
-                      <option value="All">All Cities / Regencies</option>
-                      ${Object.keys(DISTRICTS_BY_CITY).map(city => `<option value="${esc(city)}">${esc(city)}</option>`).join('')}
-                    </select>
-                    <input id="district-search" class="input" type="search" placeholder="Filter district…">
-                    <button type="button" class="btn btn-secondary btn-xs" id="district-select-filtered">+ Pilih Semua</button>
-                    <button type="button" class="btn btn-secondary btn-xs" id="district-clear-all">Clear</button>
-                  </div>
-                  <div id="district-picker-list" class="district-picker-list"></div>
-                  <div class="district-custom-row">
-                    <input id="district-custom-input" class="input" placeholder="Add custom district / area…">
-                    <button type="button" class="btn btn-secondary btn-xs" id="district-custom-add">Add</button>
-                  </div>
-                  <div id="district-selected-tags" class="district-selected-tags"></div>
-                </div>
-                <div class="v-field">
-                  <label for="v-primary-score">Primary Location Score (pts)</label>
-                  <input id="v-primary-score" class="input num" type="number" step="0.5" value="10">
+                <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+                  <label class="v-check-inline" style="margin:0">
+                    <input id="v-all-cities" type="checkbox">
+                    <span>Semua Kota</span>
+                  </label>
+                  <span id="district-selected-count" class="vacancy-count">0 dipilih</span>
                 </div>
               </div>
+              <div id="v-location-specific-wrap">
+                <div class="v-grid-2" style="margin-bottom:14px">
+                  <div class="v-field">
+                    <label>Primary Districts (Catalog Kota &amp; Kecamatan)</label>
+                    <div class="district-picker-controls">
+                      <select id="district-city-filter" class="select">
+                        <option value="All">All Cities / Regencies</option>
+                        ${Object.keys(DISTRICTS_BY_CITY).map(city => `<option value="${esc(city)}">${esc(city)}</option>`).join('')}
+                      </select>
+                      <input id="district-search" class="input" type="search" placeholder="Filter district…">
+                      <button type="button" class="btn btn-secondary btn-xs" id="district-select-filtered">+ Pilih Semua</button>
+                      <button type="button" class="btn btn-secondary btn-xs" id="district-clear-all">Clear</button>
+                    </div>
+                    <div id="district-picker-list" class="district-picker-list"></div>
+                    <div class="district-custom-row">
+                      <input id="district-custom-input" class="input" placeholder="Add custom district / area…">
+                      <button type="button" class="btn btn-secondary btn-xs" id="district-custom-add">Add</button>
+                    </div>
+                    <div id="district-selected-tags" class="district-selected-tags"></div>
+                  </div>
+                  <div class="v-field">
+                    <label for="v-primary-score">Primary Location Score (pts)</label>
+                    <input id="v-primary-score" class="input num" type="number" step="0.5" value="10">
+                  </div>
+                </div>
 
-              <div class="v-grid-2">
-                <div class="v-field">
-                  <label for="v-other-label">Other Location Label</label>
-                  <input id="v-other-label" class="input" value="Area selain lokasi utama">
-                </div>
-                <div class="v-field">
-                  <label for="v-other-score">Other Location Score (pts)</label>
-                  <input id="v-other-score" class="input num" type="number" step="0.5" value="5">
+                <div class="v-grid-2">
+                  <div class="v-field">
+                    <label for="v-other-label">Other Location Label</label>
+                    <input id="v-other-label" class="input" value="Area selain lokasi utama">
+                  </div>
+                  <div class="v-field">
+                    <label for="v-other-score">Other Location Score (pts)</label>
+                    <input id="v-other-score" class="input num" type="number" step="0.5" value="5">
+                  </div>
                 </div>
               </div>
             </div>
@@ -514,6 +617,11 @@ function openRecruitVacancyModal(id, host, ctx) {
 
     $('#v-primary-score', backdrop).addEventListener('input', () => updateVacancyModalMaxScoreBadge(backdrop));
     $('#v-other-score', backdrop).addEventListener('input', () => updateVacancyModalMaxScoreBadge(backdrop));
+    $('#v-all-cities', backdrop).addEventListener('change', event => {
+      if (recruitDraftVacancy) recruitDraftVacancy.allCities = Boolean(event.target.checked);
+      syncAllCitiesVisibility(backdrop);
+      updateVacancyModalMaxScoreBadge(backdrop);
+    });
 
     $('#district-picker-list', backdrop).addEventListener('change', event => {
       const cb = event.target.closest('input[type="checkbox"]');
@@ -596,6 +704,11 @@ function openRecruitVacancyModal(id, host, ctx) {
         const val = Number(event.target.value);
         q.filledScore = Number.isFinite(val) ? val : 0;
         updateVacancyModalMaxScoreBadge(backdrop);
+      } else if (prop === 'maxScore') {
+        const raw = event.target.value;
+        const val = raw === '' ? null : Number(raw);
+        q.maxScore = Number.isFinite(val) && val > 0 ? val : null;
+        updateVacancyModalMaxScoreBadge(backdrop);
       } else if (event.target.dataset.qSw === 'value' && q.showWhen) {
         q.showWhen.value = event.target.value;
       } else if (event.target.hasAttribute('data-opt-label')) {
@@ -623,8 +736,26 @@ function openRecruitVacancyModal(id, host, ctx) {
         q.required = event.target.checked;
         return;
       }
+      if (prop === 'shuffleOptions') {
+        q.shuffleOptions = event.target.checked;
+        return;
+      }
+      if (prop === 'maxScore') {
+        const raw = event.target.value;
+        const val = raw === '' ? null : Number(raw);
+        q.maxScore = Number.isFinite(val) && val > 0 ? val : null;
+        updateVacancyModalMaxScoreBadge(backdrop);
+        return;
+      }
+      if (event.target.hasAttribute('data-opt-rule')) {
+        const optIdx = Number(event.target.closest('[data-opt-index]')?.dataset.optIndex);
+        if (q.options?.[optIdx]) applyOptionRuleValue(q.options[optIdx], event.target.value);
+        return;
+      }
       if (prop === 'type') {
         q.type = event.target.value;
+        q.shuffleOptions = q.type === 'dropdown';
+        if (q.type !== 'checkbox') q.maxScore = null;
         if (['dropdown', 'radio', 'checkbox'].includes(q.type) && !q.options?.length) {
           q.options = [
             { label: 'Ya', score: 10 },
@@ -744,6 +875,8 @@ function openRecruitVacancyModal(id, host, ctx) {
         required: true,
         placeholder: '',
         filledScore: 0,
+        maxScore: null,
+        shuffleOptions: true,
         showWhen: null,
         options: [
           { label: 'Ya', score: 10 },
@@ -766,9 +899,17 @@ function openRecruitVacancyModal(id, host, ctx) {
     const minScoreStr = $('#v-min-score', backdrop).value.trim();
     recruitDraftVacancy.minScore = minScoreStr === '' ? null : Number(minScoreStr);
     recruitDraftVacancy.minScoreMode = $('#v-min-mode', backdrop).value || 'inherit';
-    recruitDraftVacancy.primaryLocationScore = Number($('#v-primary-score', backdrop).value || 0);
-    recruitDraftVacancy.otherLocationLabel = $('#v-other-label', backdrop).value.trim() || 'Area selain lokasi utama';
-    recruitDraftVacancy.otherLocationScore = Number($('#v-other-score', backdrop).value || 0);
+    recruitDraftVacancy.allCities = Boolean($('#v-all-cities', backdrop)?.checked);
+    if (recruitDraftVacancy.allCities) {
+      recruitDraftVacancy.primaryDistricts = [];
+      recruitDraftVacancy.primaryLocationScore = 0;
+      recruitDraftVacancy.otherLocationLabel = 'Semua Kota';
+      recruitDraftVacancy.otherLocationScore = 0;
+    } else {
+      recruitDraftVacancy.primaryLocationScore = Number($('#v-primary-score', backdrop).value || 0);
+      recruitDraftVacancy.otherLocationLabel = $('#v-other-label', backdrop).value.trim() || 'Area selain lokasi utama';
+      recruitDraftVacancy.otherLocationScore = Number($('#v-other-score', backdrop).value || 0);
+    }
 
     const recruitVacancies = ctx.getRecruitVacancies();
 
@@ -836,6 +977,7 @@ function openRecruitVacancyModal(id, host, ctx) {
         id: '',
         name: '',
         active: true,
+        allCities: false,
         primaryDistricts: ['Pasuruan - Purwosari', 'Pasuruan - Purwodadi', 'Pasuruan - Sukorejo', 'Pasuruan - Pandaan', 'Pasuruan - Prigen'],
         primaryLocationScore: 20,
         otherLocationLabel: 'Area selain lokasi utama',
@@ -870,6 +1012,7 @@ function openRecruitVacancyModal(id, host, ctx) {
   $('#v-modal-title', backdrop).textContent = source ? `Edit Vacancy: ${source.name}` : 'Add New Vacancy';
   $('#v-name', backdrop).value = recruitDraftVacancy.name;
   $('#v-active', backdrop).checked = recruitDraftVacancy.active !== false;
+  $('#v-all-cities', backdrop).checked = Boolean(recruitDraftVacancy.allCities);
   $('#v-min-score', backdrop).value = recruitDraftVacancy.minScore ?? '';
   $('#v-min-mode', backdrop).value = recruitDraftVacancy.minScoreMode || 'inherit';
   $('#v-primary-score', backdrop).value = recruitDraftVacancy.primaryLocationScore ?? 20;
@@ -881,6 +1024,7 @@ function openRecruitVacancyModal(id, host, ctx) {
   $('#v-modal-error', backdrop).textContent = '';
 
   renderRecruitDistrictPicker(backdrop);
+  syncAllCitiesVisibility(backdrop);
   renderRecruitQuestionBuilder(backdrop);
 
   backdrop.classList.remove('hidden');
@@ -1039,6 +1183,7 @@ export function renderRecruitVacanciesTab(host, ctx) {
     const filtered = term
       ? recruitVacancies.filter(v =>
           v.name.toLowerCase().includes(term) ||
+          (v.allCities && 'semua kota'.includes(term)) ||
           v.primaryDistricts.some(d => d.toLowerCase().includes(term)) ||
           v.questions.some(q => q.label.toLowerCase().includes(term))
         )
@@ -1054,8 +1199,9 @@ export function renderRecruitVacanciesTab(host, ctx) {
               <div class="pos-name-title">${esc(v.name)}</div>
               <div class="pos-state-line ${v.active === false ? 'inactive' : ''}">${v.active === false ? 'Inactive' : 'Active on /apply'}</div>
               <div class="vacancy-loc-compact">
-                <div class="vacancy-block-label">Kecamatan Utama (${v.primaryDistricts.length})</div>
-                ${renderRecruitDistrictSummary(v.primaryDistricts)}
+                ${v.allCities
+                  ? '<span class="status-pill blue">Semua Kota</span>'
+                  : `<div class="vacancy-block-label">Kecamatan Utama (${v.primaryDistricts.length})</div>${renderRecruitDistrictSummary(v.primaryDistricts)}`}
               </div>
             </td>
             <td class="col-mapping">

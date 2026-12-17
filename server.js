@@ -28,7 +28,7 @@ const MIME_TYPES = {
 };
 
 const COMPRESSIBLE_EXTS = new Set(['.html', '.js', '.mjs', '.css', '.json', '.webmanifest', '.svg']);
-const BLOCKED_PREFIXES = ['/server.js', '/package.json', '/package-lock.json', '/tests/', '/database/', '/.git', '/DK/'];
+const BLOCKED_PREFIXES = ['/server.js', '/package.json', '/package-lock.json', '/metadata.json', '/tests/', '/database/', '/scripts/', '/supabase/', '/.git', '/.env', '/.aistudio/', '/DK/'];
 
 function resolveStaticFilePath(reqPath) {
   let cleanPath = String(reqPath || '/').split('?')[0];

@@ -83,7 +83,26 @@ function normalizeShowWhen(raw) {
   return { questionId, operator, value };
 }
 
+const VALID_OPTION_OUTCOMES = new Set(['pass', 'review', 'fail']);
+
+export function shuffleQuestionOptions(options = [], rng = Math.random) {
+  const copy = Array.isArray(options) ? options.slice() : [];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const r = typeof rng === 'function' ? Number(rng()) : Math.random();
+    const safeR = Number.isFinite(r) && r >= 0 && r < 1 ? r : 0;
+    const j = Math.floor(safeR * (i + 1));
+    const tmp = copy[i];
+    copy[i] = copy[j];
+    copy[j] = tmp;
+  }
+  return copy;
+}
+
 function makeQuestion(id, label, type, extra = {}) {
+  const rawMax = extra.maxScore;
+  const maxScore = type === 'checkbox' && rawMax !== '' && rawMax !== null && rawMax !== undefined && Number.isFinite(Number(rawMax)) && Number(rawMax) > 0
+    ? Math.round(Number(rawMax) * 100) / 100
+    : null;
   return {
     id,
     label,
@@ -91,6 +110,8 @@ function makeQuestion(id, label, type, extra = {}) {
     required: extra.required !== false,
     placeholder: extra.placeholder || '',
     filledScore: Number.isFinite(Number(extra.filledScore)) ? Number(extra.filledScore) : 0,
+    maxScore,
+    shuffleOptions: extra.shuffleOptions !== undefined ? Boolean(extra.shuffleOptions) : (type === 'dropdown'),
     options: Array.isArray(extra.options) ? extra.options : [],
     showWhen: normalizeShowWhen(extra.showWhen)
   };
@@ -326,6 +347,490 @@ export const DEFAULT_VACANCIES = [
         filledScore: 10
       })
     ]
+  },
+  {
+    id: 'staff-ppc-lapangan-traffic',
+    name: 'Staff PPC Lapangan / Traffic',
+    active: true,
+    allCities: true,
+    primaryDistricts: [],
+    primaryLocationScore: 0,
+    otherLocationLabel: 'Semua Kota',
+    otherLocationScore: 0,
+    questions: [
+      makeQuestion('ppc_lap_wood_exp', 'Apakah Anda pernah bekerja di industri furniture / wood working / mebel / perkayuan ?', 'radio', {
+        shuffleOptions: false,
+        options: [
+          { label: 'Ya', score: 0 },
+          { label: 'Tidak', score: 0, skipToUpload: true }
+        ]
+      }),
+      makeQuestion('ppc_lap_wood_dur', 'Berapa lama pengalaman kerja Anda di industri furniture / wood working / mebel / perkayuan?', 'dropdown', {
+        showWhen: { questionId: 'ppc_lap_wood_exp', operator: 'equals', value: 'Ya' },
+        options: [
+          { label: '< 1 tahun', score: 4 },
+          { label: '1-2 tahun', score: 8 },
+          { label: '3-4 tahun', score: 12 },
+          { label: '5 tahun atau lebih', score: 15 }
+        ]
+      }),
+      makeQuestion('ppc_lap_ppc_dur', 'Berapa lama pengalaman Anda di PPC, Production Planning, Production Control, atau Production Traffic?', 'dropdown', {
+        showWhen: { questionId: 'ppc_lap_wood_exp', operator: 'equals', value: 'Ya' },
+        options: [
+          { label: 'Belum pernah', score: 0 },
+          { label: '< 1 tahun', score: 5 },
+          { label: '1-2 tahun', score: 12 },
+          { label: '3-5 tahun', score: 17 },
+          { label: 'Lebih dari 5 tahun', score: 20 }
+        ]
+      }),
+      makeQuestion('ppc_lap_daily_plan', 'Apa pengalaman Anda mengubah jadwal mingguan/bulanan menjadi rencana produksi harian?', 'dropdown', {
+        showWhen: { questionId: 'ppc_lap_wood_exp', operator: 'equals', value: 'Ya' },
+        options: [
+          { label: 'Belum pernah', score: 0 },
+          { label: 'Membantu penyusunan', score: 5 },
+          { label: 'Menyusun rencana harian secara mandiri', score: 10 },
+          { label: 'Menyusun dan menyesuaikan rencana berdasarkan kapasitas/prioritas', score: 15 }
+        ]
+      }),
+      makeQuestion('ppc_lap_monitor', 'Seberapa sering Anda memantau progres pekerjaan secara langsung di area produksi?', 'dropdown', {
+        showWhen: { questionId: 'ppc_lap_wood_exp', operator: 'equals', value: 'Ya' },
+        options: [
+          { label: 'Tidak pernah', score: 0 },
+          { label: 'Sesekali', score: 5 },
+          { label: 'Setiap hari pada area tertentu', score: 10 },
+          { label: 'Setiap hari lintas proses dan mencatat realisasi', score: 15 }
+        ]
+      }),
+      makeQuestion('ppc_lap_delay_action', 'Jika realisasi produksi tertinggal dari rencana harian, tindakan apa yang biasanya Anda lakukan?', 'dropdown', {
+        showWhen: { questionId: 'ppc_lap_wood_exp', operator: 'equals', value: 'Ya' },
+        options: [
+          { label: 'Menunggu instruksi perbaikan yang benar', score: 0 },
+          { label: 'Melaporkan keterlambatan kepada atasan', score: 5 },
+          { label: 'Mengidentifikasi penyebab dan berkoordinasi dengan bagian terkait', score: 10 },
+          { label: 'Menganalisis dampak, menyusun prioritas tindak lanjut, koordinasi, dan memperbarui rencana', score: 15 }
+        ]
+      }),
+      makeQuestion('ppc_lap_system', 'Sistem apa yang pernah Anda gunakan untuk memperbarui status dan laporan produksi?', 'dropdown', {
+        showWhen: { questionId: 'ppc_lap_wood_exp', operator: 'equals', value: 'Ya' },
+        options: [
+          { label: 'Catatan manual + Excel', score: 2 },
+          { label: 'Spreadsheet terstruktur', score: 5 },
+          { label: 'ERP/MRP atau sistem produksi', score: 10 }
+        ]
+      }),
+      makeQuestion('ppc_lap_case', 'Ceritakan satu contoh ketika realisasi produksi tidak sesuai jadwal: apa penyebabnya, siapa yang Anda koordinasikan, dan apa tindak lanjut Anda?', 'textarea', {
+        showWhen: { questionId: 'ppc_lap_wood_exp', operator: 'equals', value: 'Ya' },
+        filledScore: 0
+      })
+    ]
+  },
+  {
+    id: 'staff-accounting',
+    name: 'Staff Accounting',
+    active: true,
+    allCities: true,
+    primaryDistricts: [],
+    primaryLocationScore: 0,
+    otherLocationLabel: 'Semua Kota',
+    otherLocationScore: 0,
+    questions: [
+      makeQuestion('acc_exp_dur', 'Berapa lama pengalaman Anda di bidang Accounting dan/atau Tax?', 'dropdown', {
+        options: [
+          { label: '0-1 Tahun', score: 5 },
+          { label: '2-3 tahun', score: 8 },
+          { label: '3 tahun', score: 10 },
+          { label: '4-5 tahun', score: 13 },
+          { label: '6 tahun atau lebih', score: 15 }
+        ]
+      }),
+      makeQuestion('acc_fin_report', 'Apa pengalaman Anda dalam penyusunan laporan keuangan?', 'dropdown', {
+        options: [
+          { label: 'Pencatatan jurnal/input transaksi', score: 4 },
+          { label: 'Membantu closing bulanan', score: 10 },
+          { label: 'Menyusun laporan dan rekonsiliasi', score: 15 },
+          { label: 'Menyusun laporan bulanan secara mandiri serta melakukan analisis', score: 20 }
+        ]
+      }),
+      makeQuestion('acc_ppn', 'Apa pengalaman Anda dalam menyiapkan SPT Masa PPN dan rekonsiliasi data e-Faktur?', 'dropdown', {
+        options: [
+          { label: 'Belum pernah', score: 0 },
+          { label: 'Membantu pengumpulan dokumen/data', score: 5 },
+          { label: 'Menyiapkan dan merekonsiliasi e-Faktur/SPT', score: 10 },
+          { label: 'Menyiapkan, memeriksa, dan melaporkan secara mandiri', score: 15 }
+        ]
+      }),
+      makeQuestion('acc_pph23', 'Apa pengalaman Anda terkait PPh Pasal 23, e-Bupot, dan SPT Masa PPh Unifikasi?', 'dropdown', {
+        options: [
+          { label: 'Belum pernah', score: 0 },
+          { label: 'Memahami teori', score: 4 },
+          { label: 'Menyiapkan data/bukti potong dengan supervisi', score: 9 },
+          { label: 'Membuat, memeriksa, merekonsiliasi, dan melaporkan secara mandiri', score: 15 }
+        ]
+      }),
+      makeQuestion('acc_inventory', 'Apa pengalaman Anda menyusun atau merekonsiliasi laporan mutasi persediaan fiskal?', 'dropdown', {
+        options: [
+          { label: 'Belum pernah', score: 0 },
+          { label: 'Input data persediaan', score: 4 },
+          { label: 'Merekonsiliasi mutasi fisik dan catatan akuntansi', score: 10 },
+          { label: 'Menyusun mutasi persediaan fiskal dan menjelaskan selisihnya', score: 15 }
+        ]
+      }),
+      makeQuestion('acc_coretax', 'Sejauh mana pengalaman Anda menggunakan Coretax DJP?', 'dropdown', {
+        options: [
+          { label: 'Belum pernah menggunakan', score: 0 },
+          { label: 'Pernah mengikuti pelatihan/mempelajari panduan', score: 4 },
+          { label: 'Mengakses dan mengelola data/kewajiban pajak', score: 8 },
+          { label: 'Menyiapkan serta memproses dokumen/perpajakan melalui Coretax', score: 15 }
+        ]
+      }),
+      makeQuestion('acc_system', 'Sistem dan prosedur apa yang pernah Anda gunakan untuk pencatatan serta rekonsiliasi akuntansi?', 'dropdown', {
+        options: [
+          { label: 'Excel / spreadsheet', score: 2 },
+          { label: 'Software akuntansi dan prosedur rekonsiliasi', score: 5 }
+        ]
+      }),
+      makeQuestion('acc_case', 'Ceritakan pengalaman Anda menyiapkan SPT Masa PPN atau PPh Pasal 23 melalui Coretax/e-Bupot, termasuk bagian pekerjaan yang Anda tangani dan proses rekonsiliasinya.', 'textarea', {
+        filledScore: 0
+      })
+    ]
+  },
+  {
+    id: 'kepala-bagian-produksi-area-cpp',
+    name: 'Kepala Bagian Produksi - Area CPP',
+    active: true,
+    allCities: true,
+    primaryDistricts: [],
+    primaryLocationScore: 0,
+    otherLocationLabel: 'Semua Kota',
+    otherLocationScore: 0,
+    questions: [
+      makeQuestion('cpp_wood_exp', 'Apakah Anda pernah bekerja di industri furniture / wood working / mebel / perkayuan ?', 'radio', {
+        shuffleOptions: false,
+        options: [
+          { label: 'Ya', score: 0 },
+          { label: 'Tidak', score: 0, skipToUpload: true }
+        ]
+      }),
+      makeQuestion('cpp_wood_dur', 'Berapa lama pengalaman Anda bekerja di bagian produksi industri furniture / wood working / mebel / perkayuan?', 'dropdown', {
+        showWhen: { questionId: 'cpp_wood_exp', operator: 'equals', value: 'Ya' },
+        options: [
+          { label: '< 1 tahun', score: 6 },
+          { label: '1-2 tahun', score: 12 },
+          { label: '3-4 tahun', score: 17 },
+          { label: '5 tahun atau lebih', score: 20 }
+        ]
+      }),
+      makeQuestion('cpp_highest_role', 'Posisi tertinggi yang pernah Anda jalankan di area produksi?', 'dropdown', {
+        showWhen: { questionId: 'cpp_wood_exp', operator: 'equals', value: 'Ya' },
+        options: [
+          { label: 'Operator', score: 5 },
+          { label: 'Staff', score: 8 },
+          { label: 'Foreman', score: 12 },
+          { label: 'Supervisor / Kabag', score: 15 },
+          { label: 'Manager', score: 15 }
+        ]
+      }),
+      makeQuestion('cpp_schedule', 'Pengalaman Anda dalam menyusun jadwal dan target produksi?', 'dropdown', {
+        showWhen: { questionId: 'cpp_wood_exp', operator: 'equals', value: 'Ya' },
+        options: [
+          { label: 'Belum pernah', score: 0 },
+          { label: 'Membantu menyusun jadwal', score: 5 },
+          { label: 'Menyusun target harian secara mandiri', score: 10 },
+          { label: 'Menyusun jadwal dan target harian-mingguan-bulanan', score: 15 }
+        ]
+      }),
+      makeQuestion('cpp_perbahanan', 'Seberapa jauh Anda memahami alur kerja bertahap di area Perbahanan?', 'dropdown', {
+        showWhen: { questionId: 'cpp_wood_exp', operator: 'equals', value: 'Ya' },
+        options: [
+          { label: 'Belum memahami', score: 0 },
+          { label: 'Pernah membantu', score: 5 },
+          { label: 'Memahami urutan proses dan titik kontrol', score: 10 },
+          { label: 'Mampu mengatur serta memonitor alur dan prioritas proses', score: 15 }
+        ]
+      }),
+      makeQuestion('cpp_drawing', 'Seberapa mampu Anda membaca gambar kerja, ukuran, dimensi, dan spesifikasi produk?', 'dropdown', {
+        showWhen: { questionId: 'cpp_wood_exp', operator: 'equals', value: 'Ya' },
+        options: [
+          { label: 'Belum mampu', score: 0 },
+          { label: 'Memahami sebagian dengan arahan', score: 5 },
+          { label: 'Dapat membaca dan mengukur secara mandiri', score: 10 },
+          { label: 'Dapat memeriksa kesesuaian serta mengidentifikasi deviasi', score: 15 }
+        ]
+      }),
+      makeQuestion('cpp_leadership', 'Bagaimana pengalaman Anda mengatur pembagian kerja, memantau output, dan menyelesaikan kendala harian?', 'dropdown', {
+        showWhen: { questionId: 'cpp_wood_exp', operator: 'equals', value: 'Ya' },
+        options: [
+          { label: 'Belum pernah', score: 0 },
+          { label: 'Membantu koordinasi', score: 4 },
+          { label: 'Mengatur pekerjaan dan memantau output harian', score: 7 },
+          { label: 'Memimpin koordinasi dan penyelesaian kendala lintas fungsi', score: 10 }
+        ]
+      }),
+      makeQuestion('cpp_case', 'Ceritakan satu contoh area/proses produksi furniture yang pernah Anda awasi, target yang harus dicapai, kendala yang muncul, dan tindakan Anda.', 'textarea', {
+        showWhen: { questionId: 'cpp_wood_exp', operator: 'equals', value: 'Ya' },
+        filledScore: 0
+      })
+    ]
+  },
+  {
+    id: 'staff-industrial-engineer',
+    name: 'Staff Industrial Engineer',
+    active: true,
+    allCities: true,
+    primaryDistricts: [],
+    primaryLocationScore: 0,
+    otherLocationLabel: 'Semua Kota',
+    otherLocationScore: 0,
+    questions: [
+      makeQuestion('ie_staff_edu', 'Apa pendidikan terakhir dan bidang studi Anda?', 'dropdown', {
+        options: [
+          { label: 'D3/S1 Teknik Industri', score: 0, outcome: 'pass' },
+          { label: 'D3/S1 Teknik terkait', score: 0, outcome: 'review' },
+          { label: 'Di luar bidang Teknik / di bawah D3', score: 0, outcome: 'fail' }
+        ]
+      }),
+      makeQuestion('ie_staff_dur', 'Berapa lama pengalaman Anda di Industrial Engineering, process improvement, atau pekerjaan teknis manufaktur?', 'dropdown', {
+        options: [
+          { label: 'Belum ada pengalaman', score: 7 },
+          { label: '1-2 tahun', score: 7 },
+          { label: '3 tahun atau lebih', score: 10 }
+        ]
+      }),
+      makeQuestion('ie_staff_methods', 'Apa pengalaman Anda dalam time study, work measurement, motion study, atau penentuan standard time?', 'checkbox', {
+        maxScore: 20,
+        options: [
+          { label: 'Time study', score: 5 },
+          { label: 'Work measurement', score: 5 },
+          { label: 'Motion study', score: 5 },
+          { label: 'Standard time calculation', score: 5 }
+        ]
+      }),
+      makeQuestion('ie_staff_cycle', 'Bagaimana kemampuan Anda mengukur cycle time dan mengolah data proses produksi?', 'dropdown', {
+        options: [
+          { label: 'Belum pernah', score: 0 },
+          { label: 'Membantu pencatatan', score: 5 },
+          { label: 'Mencatat dan memvalidasi data secara mandiri', score: 10 },
+          { label: 'Menganalisis variasi serta mengidentifikasi bottleneck', score: 15 }
+        ]
+      }),
+      makeQuestion('ie_staff_line_bal', 'Apa pengalaman Anda dalam line balancing, capacity calculation, atau manpower calculation?', 'dropdown', {
+        options: [
+          { label: 'Belum pernah', score: 0 },
+          { label: 'Memahami konsep', score: 5 },
+          { label: 'Membantu perhitungan', score: 10 },
+          { label: 'Melakukan perhitungan dan memberikan rekomendasi', score: 15 }
+        ]
+      }),
+      makeQuestion('ie_staff_drawing', 'Seberapa mampu Anda membaca gambar kerja, dimensi, layout, dan spesifikasi teknis?', 'dropdown', {
+        options: [
+          { label: 'Belum mampu', score: 0 },
+          { label: 'Memahami dasar', score: 3 },
+          { label: 'Dapat membaca dimensi dan layout', score: 7 },
+          { label: 'Dapat membandingkan gambar/spesifikasi dengan kondisi aktual', score: 10 }
+        ]
+      }),
+      makeQuestion('ie_staff_excel', 'Bagaimana kemampuan Excel Anda untuk analisis data produksi?', 'dropdown', {
+        options: [
+          { label: 'Input data dasar', score: 2 },
+          { label: 'Rumus dasar dan filter', score: 6 },
+          { label: 'Lookup, SUMIFS, dan PivotTable', score: 11 },
+          { label: 'Membuat analisis/laporan terstruktur dan pemeriksaan data', score: 15 }
+        ]
+      }),
+      makeQuestion('ie_staff_floor', 'Seberapa siap Anda melakukan observasi, pengukuran, dan validasi data langsung di area produksi?', 'dropdown', {
+        options: [
+          { label: 'Belum pernah', score: 0 },
+          { label: 'Pernah membantu', score: 4 },
+          { label: 'Rutin mengambil dan melaporkan data', score: 7 },
+          { label: 'Mengambil, memvalidasi, dan menindaklanjuti hasil pengukuran', score: 10 }
+        ]
+      }),
+      makeQuestion('ie_staff_case', 'Ceritakan contoh pengukuran cycle time/time study yang pernah Anda lakukan, data yang dikumpulkan, dan bagaimana hasilnya digunakan.', 'textarea', {
+        filledScore: 0
+      })
+    ]
+  },
+  {
+    id: 'industrial-engineer-supervisor',
+    name: 'Industrial Engineer Supervisor',
+    active: true,
+    allCities: true,
+    primaryDistricts: [],
+    primaryLocationScore: 0,
+    otherLocationLabel: 'Semua Kota',
+    otherLocationScore: 0,
+    questions: [
+      makeQuestion('ie_spv_wood_exp', 'Apakah Anda memiliki pengalaman Industrial Engineering di industri furniture / wood working / mebel / perkayuan ??', 'radio', {
+        shuffleOptions: false,
+        options: [
+          { label: 'Ya', score: 0 },
+          { label: 'Tidak', score: 0, skipToUpload: true }
+        ]
+      }),
+      makeQuestion('ie_spv_wood_dur', 'Berapa lama pengalaman Anda secara khusus di bidang Industrial Engineering pada industri furniture / wood working / mebel / perkayuan ??', 'dropdown', {
+        showWhen: { questionId: 'ie_spv_wood_exp', operator: 'equals', value: 'Ya' },
+        options: [
+          { label: 'dibawah 5 tahun', score: 13 },
+          { label: '5 tahun', score: 15 },
+          { label: '6-7 tahun', score: 18 },
+          { label: '8 tahun atau lebih', score: 20 }
+        ]
+      }),
+      makeQuestion('ie_spv_lead', 'Pengalaman tertinggi Anda dalam memimpin tim atau proyek improvement?', 'dropdown', {
+        showWhen: { questionId: 'ie_spv_wood_exp', operator: 'equals', value: 'Ya' },
+        options: [
+          { label: 'Belum pernah memimpin', score: 0 },
+          { label: 'Menjadi anggota/koordinator tugas', score: 5 },
+          { label: 'Memimpin proyek improvement', score: 10 },
+          { label: 'Mengawasi tim IE atau beberapa proyek', score: 15 }
+        ]
+      }),
+      makeQuestion('ie_spv_methods', 'Metode mana yang pernah Anda terapkan secara langsung?', 'checkbox', {
+        showWhen: { questionId: 'ie_spv_wood_exp', operator: 'equals', value: 'Ya' },
+        maxScore: 24,
+        options: [
+          { label: 'Time study', score: 4 },
+          { label: 'Work measurement', score: 4 },
+          { label: 'Motion study', score: 4 },
+          { label: 'Standard time calculation', score: 4 },
+          { label: 'Work sampling', score: 4 },
+          { label: 'Line balancing', score: 4 },
+          { label: 'Method engineering / MOST / MTM', score: 4 },
+          { label: 'Value Stream Mapping (VSM)', score: 4 }
+        ]
+      }),
+      makeQuestion('ie_spv_line_bal', 'Bagaimana pengalaman Anda melakukan line balancing, capacity planning, atau analisis kebutuhan manpower?', 'dropdown', {
+        showWhen: { questionId: 'ie_spv_wood_exp', operator: 'equals', value: 'Ya' },
+        options: [
+          { label: 'Belum pernah', score: 0 },
+          { label: 'Memahami konsep', score: 5 },
+          { label: 'Pernah melakukan analisis pada satu proses/line', score: 10 },
+          { label: 'Melakukan analisis dan evaluasi berkala pada beberapa proses/line', score: 15 }
+        ]
+      }),
+      makeQuestion('ie_spv_layout', 'Apa pengalaman Anda dalam evaluasi atau perbaikan layout mesin, workstation, dan material flow?', 'dropdown', {
+        showWhen: { questionId: 'ie_spv_wood_exp', operator: 'equals', value: 'Ya' },
+        options: [
+          { label: 'Belum pernah', score: 0 },
+          { label: 'Membantu pengumpulan data', score: 5 },
+          { label: 'Terlibat dalam perubahan layout/aliran', score: 10 },
+          { label: 'Merancang, mengimplementasikan, dan mengukur dampak perubahan', score: 15 }
+        ]
+      }),
+      makeQuestion('ie_spv_kpi', 'Seberapa jauh Anda menggunakan data untuk menganalisis produktivitas dan efisiensi?', 'dropdown', {
+        showWhen: { questionId: 'ie_spv_wood_exp', operator: 'equals', value: 'Ya' },
+        options: [
+          { label: 'Hanya input data', score: 2 },
+          { label: 'Membuat laporan dasar', score: 4 },
+          { label: 'Menganalisis cycle time, output, efisiensi, dan bottleneck', score: 7 },
+          { label: 'Membangun review KPI dan rekomendasi improvement berbasis data', score: 10 }
+        ]
+      }),
+      makeQuestion('ie_spv_lean', 'Apa tingkat pengalaman Anda dalam Lean Manufacturing, 5S, Kaizen, atau Six Sigma?', 'dropdown', {
+        showWhen: { questionId: 'ie_spv_wood_exp', operator: 'equals', value: 'Ya' },
+        options: [
+          { label: 'Belum mengenal', score: 0 },
+          { label: 'Memahami teori/pelatihan', score: 2 },
+          { label: 'Pernah berpartisipasi dalam implementasi', score: 5 },
+          { label: 'Memimpin implementasi dan mengukur hasil', score: 10 }
+        ]
+      }),
+      makeQuestion('ie_spv_case', 'Ceritakan satu proyek improvement Industrial Engineering yang Anda pimpin: kondisi awal, analisis/metode, tindakan, dan hasil kuantitatif sebelum-sesudah.', 'textarea', {
+        showWhen: { questionId: 'ie_spv_wood_exp', operator: 'equals', value: 'Ya' },
+        filledScore: 0
+      })
+    ]
+  },
+  {
+    id: 'admin-ppc',
+    name: 'Admin PPC',
+    active: true,
+    allCities: true,
+    primaryDistricts: [],
+    primaryLocationScore: 0,
+    otherLocationLabel: 'Semua Kota',
+    otherLocationScore: 0,
+    questions: [
+      makeQuestion('adm_ppc_exp', 'Apakah Anda memiliki pengalaman kerja PPIC/Production Planning/Production Control?', 'radio', {
+        shuffleOptions: false,
+        options: [
+          { label: 'Ya', score: 0 },
+          { label: 'Tidak', score: 0, skipToUpload: true }
+        ]
+      }),
+      makeQuestion('adm_ppc_dur', 'Berapa lama pengalaman Anda bekerja di PPIC/Production Planning/Production Control?', 'dropdown', {
+        showWhen: { questionId: 'adm_ppc_exp', operator: 'equals', value: 'Ya' },
+        options: [
+          { label: '2-3 tahun', score: 12 },
+          { label: '4-5 tahun', score: 16 },
+          { label: '6 tahun atau lebih', score: 20 }
+        ]
+      }),
+      makeQuestion('adm_ppc_docs', 'Jenis dokumen apa saja yang pernah Anda kelola?', 'checkbox', {
+        showWhen: { questionId: 'adm_ppc_exp', operator: 'equals', value: 'Ya' },
+        maxScore: 30,
+        options: [
+          { label: 'Spesifikasi item', score: 5 },
+          { label: 'Gambar kerja/dokumen teknis', score: 5 },
+          { label: 'Work order/BOM/routing', score: 4 },
+          { label: 'Dokumen pekerjaan subcon', score: 4 },
+          { label: 'Kontrol revisi/approval', score: 2 },
+          { label: 'Jadwal / rencana produksi (MPS/SPP)', score: 4 },
+          { label: 'Material request / kartu stok WIP', score: 3 },
+          { label: 'Laporan realisasi produksi harian', score: 3 },
+          { label: 'Purchase request / kedatangan material', score: 3 }
+        ]
+      }),
+      makeQuestion('adm_ppc_archive', 'Bagaimana Anda mengendalikan arsip dan revisi dokumen spesifikasi?', 'dropdown', {
+        showWhen: { questionId: 'adm_ppc_exp', operator: 'equals', value: 'Ya' },
+        options: [
+          { label: 'Menyimpan file tanpa indeks', score: 2 },
+          { label: 'Mengelompokkan berdasarkan nama/jenis', score: 5 },
+          { label: 'Mencatat nomor, tanggal, dan versi dokumen', score: 10 },
+          { label: 'Memastikan versi aktif, riwayat revisi, dan kemudahan penelusuran', score: 15 }
+        ]
+      }),
+      makeQuestion('adm_ppc_subcon', 'Bagaimana pengalaman Anda menindaklanjuti dokumen pekerjaan yang dikerjakan subcontractor?', 'dropdown', {
+        showWhen: { questionId: 'adm_ppc_exp', operator: 'equals', value: 'Ya' },
+        options: [
+          { label: 'Belum pernah', score: 0 },
+          { label: 'Mengirim pengingat', score: 5 },
+          { label: 'Memantau kelengkapan dan tenggat dokumen', score: 10 },
+          { label: 'Menindaklanjuti kekurangan/revisi sampai dokumen lengkap dan diterima PIC', score: 15 }
+        ]
+      }),
+      makeQuestion('adm_ppc_excel', 'Bagaimana kemampuan Excel Anda untuk membuat daftar kontrol dan status dokumen?', 'dropdown', {
+        showWhen: { questionId: 'adm_ppc_exp', operator: 'equals', value: 'Ya' },
+        options: [
+          { label: 'Input data dasar', score: 3 },
+          { label: 'Sort/filter dan rumus dasar', score: 7 },
+          { label: 'Lookup, SUMIFS, validasi, dan PivotTable', score: 12 },
+          { label: 'Membuat tracker terstruktur dengan status dan due date', score: 15 }
+        ]
+      }),
+      makeQuestion('adm_ppc_erp', 'Apakah Anda pernah menggunakan ERP/MRP atau sistem pengelolaan dokumen?', 'dropdown', {
+        showWhen: { questionId: 'adm_ppc_exp', operator: 'equals', value: 'Ya' },
+        options: [
+          { label: 'Belum pernah', score: 0 },
+          { label: 'Input data', score: 3 },
+          { label: 'Menggunakan modul PPIC/inventory/dokumen', score: 7 },
+          { label: 'Memantau status dan riwayat dokumen melalui sistem', score: 10 }
+        ]
+      }),
+      makeQuestion('adm_ppc_rev_action', 'Jika Anda menerima dua file spesifikasi item dengan nomor sama tetapi revisi berbeda, apa tindakan yang paling tepat?', 'dropdown', {
+        showWhen: { questionId: 'adm_ppc_exp', operator: 'equals', value: 'Ya' },
+        options: [
+          { label: 'Menggunakan file yang paling baru diterima tanpa verifikasi', score: 0 },
+          { label: 'Menanyakan kepada rekan kerja secara informal', score: 2 },
+          { label: 'Memverifikasi revisi yang disetujui, mencatat perubahan, mengarsipkan versi lama, dan menginformasikan PIC', score: 5 }
+        ]
+      }),
+      makeQuestion('adm_ppc_case', 'Ceritakan contoh ketika Anda mengendalikan revisi dokumen spesifikasi atau menindaklanjuti dokumen subcontractor sampai lengkap.', 'textarea', {
+        showWhen: { questionId: 'adm_ppc_exp', operator: 'equals', value: 'Ya' },
+        filledScore: 0
+      })
+    ]
   }
 ];
 
@@ -359,13 +864,25 @@ export function normalizeQuestion(raw = {}, index = 0) {
           }
           const optLabel = String(opt?.label || '').trim();
           if (!optLabel) return null;
-          return {
+          const cleanOpt = {
             label: optLabel,
             score: toNumberScore(opt?.score, 0)
           };
+          const outcome = String(opt?.outcome || '').trim().toLowerCase();
+          if (VALID_OPTION_OUTCOMES.has(outcome)) cleanOpt.outcome = outcome;
+          if (opt?.skipToUpload) cleanOpt.skipToUpload = true;
+          return cleanOpt;
         })
         .filter(Boolean)
     : [];
+
+  const rawMax = raw.maxScore;
+  const maxScore = type === 'checkbox' && rawMax !== '' && rawMax !== null && rawMax !== undefined && Number.isFinite(Number(rawMax)) && Number(rawMax) > 0
+    ? Math.round(Number(rawMax) * 100) / 100
+    : null;
+  const shuffleOptions = raw.shuffleOptions !== undefined
+    ? Boolean(raw.shuffleOptions)
+    : (type === 'dropdown');
 
   return {
     id,
@@ -374,6 +891,8 @@ export function normalizeQuestion(raw = {}, index = 0) {
     required: raw.required !== false,
     placeholder: String(raw.placeholder || '').trim(),
     filledScore: hasOptions ? 0 : toNumberScore(raw.filledScore, 0),
+    maxScore,
+    shuffleOptions,
     options,
     showWhen: normalizeShowWhen(raw.showWhen)
   };
@@ -424,11 +943,12 @@ export function normalizeVacancy(raw = {}, index = 0) {
     id,
     name,
     active: raw.active !== false,
+    allCities: Boolean(raw.allCities),
     minScore,
     minScoreMode,
     primaryDistricts,
     primaryLocationScore: toNumberScore(raw.primaryLocationScore, 0),
-    otherLocationLabel: String(raw.otherLocationLabel || 'Area selain lokasi utama').trim() || 'Area selain lokasi utama',
+    otherLocationLabel: String(raw.otherLocationLabel || (raw.allCities ? 'Semua Kota' : 'Area selain lokasi utama')).trim() || 'Area selain lokasi utama',
     otherLocationScore: toNumberScore(raw.otherLocationScore, 0),
     questions
   };
@@ -472,6 +992,12 @@ function findMatchingDefaultVacancy(name) {
   if (lower.includes('cnc')) return DEFAULT_VACANCIES.find(v => v.id === 'cnc');
   if (lower.includes('spindel')) return DEFAULT_VACANCIES.find(v => v.id === 'spindel-kayu');
   if (lower.includes('maintenance')) return DEFAULT_VACANCIES.find(v => v.id === 'maintenance');
+  if (lower.includes('admin ppc')) return DEFAULT_VACANCIES.find(v => v.id === 'admin-ppc');
+  if (lower.includes('ppc') && (lower.includes('lapangan') || lower.includes('traffic'))) return DEFAULT_VACANCIES.find(v => v.id === 'staff-ppc-lapangan-traffic');
+  if (lower.includes('staff accounting') || lower === 'accounting') return DEFAULT_VACANCIES.find(v => v.id === 'staff-accounting');
+  if (lower.includes('kepala bagian produksi') || (lower.includes('kabag') && lower.includes('cpp'))) return DEFAULT_VACANCIES.find(v => v.id === 'kepala-bagian-produksi-area-cpp');
+  if (lower.includes('industrial engineer') && lower.includes('supervisor')) return DEFAULT_VACANCIES.find(v => v.id === 'industrial-engineer-supervisor');
+  if (lower.includes('staff industrial engineer') || lower === 'industrial engineer') return DEFAULT_VACANCIES.find(v => v.id === 'staff-industrial-engineer');
   if (lower.includes('produksi') && !lower.includes('kepala')) return DEFAULT_VACANCIES.find(v => v.id === 'op-produksi');
   return null;
 }
@@ -610,7 +1136,8 @@ export function questionMaxPossibleScore(q) {
     for (const opt of q.options || []) {
       if (Number(opt.score) > 0) sum += Number(opt.score);
     }
-    return sum;
+    const cap = Number(q.maxScore);
+    return Number.isFinite(cap) && cap > 0 ? Math.min(sum, cap) : sum;
   }
   return Math.max(0, Number(q.filledScore) || 0);
 }
@@ -684,7 +1211,9 @@ function calculateQuestionTreeMaxScore(questions = []) {
 
 export function calculateVacancyMaxScore(vacancy) {
   const v = normalizeVacancy(vacancy || {});
-  const maxLocationScore = Math.max(v.primaryLocationScore, v.otherLocationScore, 0);
+  const maxLocationScore = v.allCities
+    ? Math.max(v.primaryLocationScore, 0)
+    : Math.max(v.primaryLocationScore, v.otherLocationScore, 0);
   const maxQuestionScore = calculateQuestionTreeMaxScore(v.questions);
   return Math.round((maxLocationScore + maxQuestionScore) * 100) / 100;
 }
@@ -692,12 +1221,18 @@ export function calculateVacancyMaxScore(vacancy) {
 export function calculateCandidateScore(vacancy, city = '', district = '', answers = {}, globalScoringConfig = null) {
   const v = normalizeVacancy(vacancy || {});
   const cfg = normalizeRecruitmentScoringConfig(globalScoringConfig || {});
-  const isPrimary = isPrimaryDistrictMatch(v.primaryDistricts, city, district);
-  const locationType = isPrimary ? 'Lokasi Utama' : 'Lokasi Lain';
-  const locationScore = isPrimary ? v.primaryLocationScore : v.otherLocationScore;
-  const maxLocationScore = Math.max(v.primaryLocationScore, v.otherLocationScore, 0);
+  const isPrimary = v.allCities ? true : isPrimaryDistrictMatch(v.primaryDistricts, city, district);
+  const locationType = v.allCities ? 'Semua Kota' : (isPrimary ? 'Lokasi Utama' : 'Lokasi Lain');
+  const locationScore = v.allCities ? v.primaryLocationScore : (isPrimary ? v.primaryLocationScore : v.otherLocationScore);
+  const maxLocationScore = v.allCities
+    ? Math.max(v.primaryLocationScore, 0)
+    : Math.max(v.primaryLocationScore, v.otherLocationScore, 0);
 
   let questionScore = 0;
+  let disqualified = false;
+  let disqualifyReason = '';
+  let needsReview = false;
+  let reviewReason = '';
   const maxQuestionScore = calculateQuestionTreeMaxScore(v.questions);
   const questionBreakdown = [];
   const normOpt = val => String(val ?? '').trim().toLocaleLowerCase('id').replace(/\s+/g, ' ');
@@ -708,6 +1243,8 @@ export function calculateCandidateScore(vacancy, city = '', district = '', answe
 
     const rawVal = answers?.[q.id];
     let earned = 0;
+    let matchedOutcome = '';
+    let matchedSkip = false;
 
     if (q.type === 'dropdown' || q.type === 'radio') {
       const selectedText = String(rawVal ?? '').trim();
@@ -715,6 +1252,10 @@ export function calculateCandidateScore(vacancy, city = '', district = '', answe
       const matched = q.options.find(opt => opt.label === selectedText)
         || (selectedNorm ? q.options.find(opt => normOpt(opt.label) === selectedNorm) : null);
       earned = matched ? matched.score : 0;
+      if (matched) {
+        if (matched.outcome) matchedOutcome = matched.outcome;
+        if (matched.skipToUpload) matchedSkip = true;
+      }
     } else if (q.type === 'checkbox') {
       const selectedList = Array.isArray(rawVal)
         ? rawVal.map(x => String(x || '').trim())
@@ -725,14 +1266,26 @@ export function calculateCandidateScore(vacancy, city = '', district = '', answe
           earned += opt.score;
         }
       }
+      const cap = Number(q.maxScore);
+      if (Number.isFinite(cap) && cap > 0) {
+        earned = Math.min(earned, cap);
+      }
     } else {
       const hasValue = String(rawVal ?? '').trim() !== '';
       earned = hasValue ? q.filledScore : 0;
     }
 
+    if (matchedOutcome === 'fail' || matchedSkip) {
+      disqualified = true;
+      if (!disqualifyReason) disqualifyReason = q.label;
+    } else if (matchedOutcome === 'review') {
+      needsReview = true;
+      if (!reviewReason) reviewReason = q.label;
+    }
+
     const qMax = questionMaxPossibleScore(q);
     questionScore += earned;
-    questionBreakdown.push({
+    const entry = {
       id: q.id,
       label: q.label,
       type: q.type,
@@ -740,7 +1293,10 @@ export function calculateCandidateScore(vacancy, city = '', district = '', answe
       score: earned,
       points: earned,
       maxPoints: qMax
-    });
+    };
+    if (matchedOutcome) entry.outcome = matchedOutcome;
+    if (matchedSkip) entry.skipToUpload = true;
+    questionBreakdown.push(entry);
   }
 
   const totalScore = Math.round((locationScore + questionScore) * 100) / 100;
@@ -751,10 +1307,13 @@ export function calculateCandidateScore(vacancy, city = '', district = '', answe
   const activeMode = v.minScoreMode !== 'inherit' ? v.minScoreMode : cfg.scoringMode;
   const threshold = v.minScore !== null && v.minScore !== undefined ? v.minScore : cfg.defaultMinScore;
   const effectiveScore = activeMode === 'points' ? totalScore : percentageScore;
-  const recommended = activeMode === 'points'
+  const meetsThreshold = activeMode === 'points'
     ? effectiveScore >= threshold
     : (maxScore > 0 && percentageScore >= threshold);
-  const recommendation = recommended ? 'Direkomendasikan' : 'Belum Ditentukan';
+  const recommended = !disqualified && meetsThreshold;
+  const recommendation = disqualified
+    ? 'Gugur'
+    : (recommended ? 'Direkomendasikan' : 'Belum Ditentukan');
 
   return {
     locationType,
@@ -766,6 +1325,10 @@ export function calculateCandidateScore(vacancy, city = '', district = '', answe
     percentageScore,
     threshold,
     scoringMode: activeMode,
+    disqualified,
+    disqualifyReason,
+    needsReview,
+    reviewReason,
     recommended,
     recommendation,
     questionBreakdown

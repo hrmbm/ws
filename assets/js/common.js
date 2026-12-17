@@ -1537,7 +1537,10 @@ export function enhanceDmyDateInputs(root = document) {
 
     const display = document.createElement('input');
     display.type = 'text';
-    display.className = `${native.className || 'input'} dmy-date-display`.trim();
+    const visualClasses = String(native.className || '')
+      .split(/\s+/)
+      .filter(cls => cls === 'input' || cls === 'input-sm' || cls === 'input-xs' || cls === 'ops-input');
+    display.className = `${visualClasses.length ? visualClasses.join(' ') : 'input'} dmy-date-display`;
     display.placeholder = 'dd-mm-yyyy';
     display.maxLength = 10;
     display.autocomplete = 'off';

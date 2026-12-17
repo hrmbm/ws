@@ -536,7 +536,7 @@ export function openInterviewModal({
     const rejDetailWrap = card.querySelector('.int-slot-rej-detail-wrap');
     const rejDetailEl = card.querySelector('.int-slot-rej-detail');
     const accGroup = card.querySelector('.int-slot-final-accept');
-    const workStartEl = card.querySelector('.int-slot-work-start');
+    const workStartEl = card.querySelector('input.int-slot-work-start[type="date"]') || card.querySelector('.int-slot-work-start');
     const pkwtTypeSel = card.querySelector('.int-slot-pkwt-type');
     const salaryTierSel = card.querySelector('.int-slot-salary-tier');
     const salaryWrap = card.querySelector('.int-slot-salary-wrap');
@@ -564,7 +564,14 @@ export function openInterviewModal({
     if (pkwtTypeSel) pkwtTypeSel.value = initialPkwtType;
     salaryTierSel.value = initialSalaryTier;
     salaryEl.value = initialSalaryVal;
-    durationSel.value = existingRow?.contract_duration_months ? String(existingRow.contract_duration_months) : '12';
+    const initialDurStr = existingRow?.contract_duration_months ? String(existingRow.contract_duration_months) : '12';
+    if (initialDurStr && ![...durationSel.options].some(opt => opt.value === initialDurStr)) {
+      const extraOpt = document.createElement('option');
+      extraOpt.value = initialDurStr;
+      extraOpt.textContent = `${initialDurStr} Months`;
+      durationSel.append(extraOpt);
+    }
+    durationSel.value = initialDurStr;
     offPosEl.value = existingRow?.official_position || '';
     offDeptEl.value = existingRow?.official_department || '';
     assignedNikEl.value = existingRow?.assigned_nik || '';
@@ -717,7 +724,10 @@ export function openInterviewModal({
     }
 
     if (isFinalSlot && dec === 'Accepted') {
-      const workStart = card.querySelector('.int-slot-work-start')?.value || '';
+      const rawWorkStart = card.querySelector('input.int-slot-work-start[type="date"]')?.value
+        || card.querySelector('.int-slot-work-start')?.value
+        || '';
+      const workStart = parseExternalDateToIso(rawWorkStart, { allowExcelSerial: false }) || rawWorkStart;
       const dur = Number(card.querySelector('.int-slot-duration')?.value);
       const calc = calculateContractDates(workStart, dur);
       const pkwtType = normalizePkwtType(card.querySelector('.int-slot-pkwt-type')?.value || 'pkwt');
@@ -741,7 +751,7 @@ export function openInterviewModal({
       });
       extra = {
         ...extra,
-        work_start_date: workStart,
+        work_start_date: calc.startIso,
         salary: resolvedSalary,
         salary_tier: salaryTier,
         pkwt_type: pkwtType,
@@ -788,7 +798,10 @@ export function openInterviewModal({
         return st === 'Final Interview' && dec === 'Accepted';
       });
       if (!acceptedCard) return;
-      const workStart = acceptedCard.querySelector('.int-slot-work-start')?.value || '';
+      const rawWorkStart = acceptedCard.querySelector('input.int-slot-work-start[type="date"]')?.value
+        || acceptedCard.querySelector('.int-slot-work-start')?.value
+        || '';
+      const workStart = parseExternalDateToIso(rawWorkStart, { allowExcelSerial: false }) || rawWorkStart;
       const dur = Number(acceptedCard.querySelector('.int-slot-duration')?.value) || 12;
       const calc = calculateContractDates(workStart, dur);
       const pkwtType = normalizePkwtType(acceptedCard.querySelector('.int-slot-pkwt-type')?.value || 'pkwt');
@@ -816,7 +829,7 @@ export function openInterviewModal({
         official_department: acceptedCard.querySelector('.int-slot-off-dept')?.value?.trim() || '',
         assigned_nik: acceptedCard.querySelector('.int-slot-nik')?.value?.trim().toUpperCase() || '',
         contract_number: existing?.contract_number || '',
-        work_start_date: workStart,
+        work_start_date: calc ? calc.startIso : workStart,
         contract_duration_months: dur,
         contract_start_date: calc?.startIso || workStart,
         contract_end_date: calc?.endIso || '',

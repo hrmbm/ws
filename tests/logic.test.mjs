@@ -1097,8 +1097,9 @@ test('PKWT print is print-only with inline Sync to Employee Directory button and
   const adminJs = fs.readFileSync('assets/js/admin.js', 'utf8');
   assert.ok(!adminJs.includes('openPostPrintEmployeeUpdateModal'), 'Post-print modal must be removed');
   assert.ok(!adminJs.includes('data-approve-creq'), 'Approval panel buttons must be removed');
-  assert.ok(adminJs.includes('data-sync-employee'), 'Contracts table must render inline Sync to Employee Directory button');
-  assert.ok(adminJs.includes('Sync to Employee Directory'), 'Contracts table must label sync button clearly');
+  const adminContractsJs = fs.readFileSync('assets/js/views/admin-contracts.js', 'utf8');
+  assert.ok(adminContractsJs.includes('data-edit-pkwt') && adminContractsJs.includes('data-post-pkwt'), 'Contracts table must render Edit and Post buttons for Drafted PKWT rows');
+  assert.ok(adminContractsJs.includes('syncToDirectory'), 'Posting a Drafted PKWT must sync into Employee Directory');
 
   const sync = buildDirectContractSyncPayloads({
     record: { queueKey: 'emp:e1', employeeId: 'e1', fullName: 'Hendra Wijaya', ktpNik: '3514122006840004' },

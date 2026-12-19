@@ -1730,3 +1730,14 @@
 - [x] `restart_dev_server` sukses; `/healthz` = 200, `/` = 200, `/form/` = 200, `POST /api/tracking/export-xlsx` (tanpa token) = 401.
 
 
+
+
+## Phase 43B: Perbaikan Missing Export `getInterviewDecisionsForStage` & Cache Version Stamping
+- [x] **Akar Masalah**:
+  - `version.json`, `sw.js`, dan `index.html` di disk masih memakai hash lama `20261124-hrga-workspace-22-3985c53ab1` setelah perubahan Phase 43.
+  - `assets/js/admin-modals.js` mengimpor langsung named export baru `getInterviewDecisionsForStage` dari `./workspace-logic.js?v=20261124-hrga-workspace-22` (serta `ops-staff-views.js` & `ops-assistance-views.js` mengimpor langsung named export baru dari `assistance-logic.js`), sehingga bila browser/edge/static cache masih menyimpan file lama maka pemuatan modul gagal dengan `SyntaxError`.
+- [x] **Perbaikan**:
+  - `assets/js/admin-modals.js`: menghapus named import baru `getInterviewDecisionsForStage` dan menggantinya dengan helper lokal `resolveInterviewDecisionsForStage` berbasis `INTERVIEW_DECISIONS`/`FINAL_INTERVIEW_DECISIONS` (tetap menjamin `Transferred to OS` di `HR 1` & `Final Interview` dan `Withdrawn from Process` di semua tahap). Export `getInterviewDecisionsForStage` di `workspace-logic.js` tetap dipertahankan.
+  - `assets/js/views/ops-staff-views.js`: mengganti import `summarizeAssistanceDisciplinaryCountsByNik` menjadi namespace import (`import * as assistanceLogic`) dengan fallback aman `() => new Map()`.
+  - `assets/js/views/ops-assistance-views.js`: memindahkan helper `deriveRecordLegacyFeedback` secara lokal berbasis `normalizeFollowUpList`.
+  - Menjalankan double-stamp `node scripts/stamp-version.mjs` -> `20261124-hrga-workspace-22-dd926f2f20`.

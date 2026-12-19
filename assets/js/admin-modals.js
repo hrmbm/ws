@@ -4,7 +4,6 @@ import {
   INTERVIEW_STAGE_LABELS,
   INTERVIEW_DECISIONS,
   FINAL_INTERVIEW_DECISIONS,
-  getInterviewDecisionsForStage,
   FINAL_REJECTION_REASONS,
   CONTRACT_DURATION_OPTIONS,
   EMPLOYEE_TABLE_HEADERS,
@@ -384,8 +383,24 @@ export function openInterviewModal({
     enhanceSearchableSelect(picSelect, { placeholder: 'Ketik nama atau NIK PIC…' });
   };
 
+  const resolveInterviewDecisionsForStage = (slotStage = '') => {
+    const base = slotStage === 'Final Interview'
+      ? [...FINAL_INTERVIEW_DECISIONS].map(d => d === 'Sent to OS' ? 'Transferred to OS' : d)
+      : [...INTERVIEW_DECISIONS];
+    if (slotStage === 'HR 1' && !base.includes('Transferred to OS')) {
+      base.push('Transferred to OS');
+    }
+    if (slotStage === 'Final Interview' && !base.includes('Transferred to OS')) {
+      base.push('Transferred to OS');
+    }
+    if (!base.includes('Withdrawn from Process')) {
+      base.push('Withdrawn from Process');
+    }
+    return [...new Set(base)];
+  };
+
   const populateDecisionSelect = (decSelect, slotStage, currentValue = '') => {
-    const decisions = getInterviewDecisionsForStage(slotStage);
+    const decisions = resolveInterviewDecisionsForStage(slotStage);
     decSelect.innerHTML = `<option value="">Select decision…</option>` +
       decisions.map(d => `<option value="${esc(d)}">${esc(d)}</option>`).join('');
     const norm = currentValue ? normalizeInterviewDecision(currentValue) : '';

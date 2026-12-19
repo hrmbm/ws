@@ -8,9 +8,10 @@ import {
   computeStaffReportSummaryMetrics,
   formatReportMetricNumber
 } from '../ops-settings-logic.js?v=20261124-hrga-workspace-22';
-import {
-  summarizeAssistanceDisciplinaryCountsByNik
-} from '../assistance-logic.js?v=20261124-hrga-workspace-22';
+import * as assistanceLogic from '../assistance-logic.js?v=20261124-hrga-workspace-22';
+const summarizeAssistanceDisciplinaryCountsByNik = typeof assistanceLogic.summarizeAssistanceDisciplinaryCountsByNik === 'function'
+  ? assistanceLogic.summarizeAssistanceDisciplinaryCountsByNik
+  : () => new Map();
 import {
   compactNik,
   processStaffAttendancePeriod,

@@ -3,7 +3,6 @@
 import {
   ASSISTANCE_FOLLOW_UP_TYPES,
   normalizeFollowUpList,
-  deriveRecordLegacyFeedback,
   detectAssistanceCandidatesFromPeriodResult,
   mergeAssistanceRecordsAndCandidates,
   buildAssistanceExportAoa
@@ -34,6 +33,19 @@ import {
 } from './ops-core.js?v=20261124-hrga-workspace-22';
 
 const DEMO_ASSISTANCE_STORAGE_KEY = 'hrga_demo_employee_assistance_v1';
+
+function deriveRecordLegacyFeedback(followUps = []) {
+  const list = normalizeFollowUpList(followUps);
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i].feedback || list[i].feedback_date) {
+      return {
+        feedback: list[i].feedback || '',
+        feedback_date: list[i].feedback_date || null
+      };
+    }
+  }
+  return { feedback: '', feedback_date: null };
+}
 
 const uiState = {
   startDate: '',

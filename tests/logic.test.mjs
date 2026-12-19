@@ -235,7 +235,7 @@ test('deriveCandidateProgress and resolveLeadUnifiedStatus keep Candidate List a
   );
   assert.equal(
     deriveCandidateProgress(base, [{ interview_stage: 'Final Interview', decision: 'Kirim Ke OS', created_at: '2026-03-05T00:00:00Z' }], null).label,
-    'Final Interview · Sent to OS'
+    'Final Interview · Transferred to OS'
   );
   assert.equal(
     deriveCandidateProgress(base, [{ interview_stage: 'Final Interview', decision: 'Ditolak', created_at: '2026-03-05T00:00:00Z' }], null).label,
@@ -2009,7 +2009,7 @@ test('/apply Stage 1 RLS anon client, Tempat tinggal saat ini label, and flexibl
   assert.ok(v12Sql.includes('submit_stage1_application_public'), 'v12 SQL must define submit_stage1_application_public RPC');
 });
 
-test('Lead Register columns, WhatsApp auto Final Interview (Sent to OS), Contract 1/5 rangkap, User Menu Permissions, and PWA assets meet all requirements', async () => {
+test('Lead Register columns, WhatsApp auto Final Interview (Transferred to OS), Contract 1/5 rangkap, User Menu Permissions, and PWA assets meet all requirements', async () => {
   const {
     DEFAULT_INTERVIEW_PICS,
     buildCandidateWhatsAppHref,
@@ -2053,7 +2053,7 @@ test('Lead Register columns, WhatsApp auto Final Interview (Sent to OS), Contrac
     '2026-12-02'
   );
   assert.equal(waPayload.interview_stage, 'Final Interview');
-  assert.equal(waPayload.decision, 'Sent to OS');
+  assert.equal(waPayload.decision, 'Transferred to OS');
   assert.equal(waPayload.pic_employee_id, 'emp-sh');
   assert.equal(waPayload.pic_name.toUpperCase(), 'SAMSUL HARIYADI');
   assert.equal(waPayload.notes, '');
@@ -3806,6 +3806,91 @@ test('Phase 41: Master PKWT Harian Lepas template, dual PKWT type dropdowns (1 &
   assert.ok(contractSettingsSrc.includes('MASTER_CONTRACT_DOCUMENTS'));
   assert.ok(adminSrc.includes('PKWT_TYPE_SETTINGS_KEY') && adminSrc.includes('contractPkwtTypes'));
 });
+
+test('Phase 43: D1-D4 dropdown, interview labels/decisions, styled Tracking XLSX, bright Assistance table, Staff Report SP columns, and Staff date range expansion', async () => {
+  const {
+    INTERVIEW_STAGES,
+    INTERVIEW_STAGE_LABELS,
+    getInterviewDecisionsForStage,
+    normalizeInterviewDecision
+  } = await import('../assets/js/workspace-logic.js');
+  const { buildTrackingWorkbookBuffer } = await import('../scripts/tracking-xlsx-exporter.mjs');
+  const ExcelJS = (await import('exceljs')).default;
+
+  // 1. /form D1-D4 options
+  const applicantSrc = fs.readFileSync('assets/js/applicant.js', 'utf8');
+  assert.ok(applicantSrc.includes("['D1','Diploma 1 (D1)']"));
+  assert.ok(applicantSrc.includes("['D2','Diploma 2 (D2)']"));
+  assert.ok(applicantSrc.includes("['D3','Diploma 3 (D3)']"));
+  assert.ok(applicantSrc.includes("['D4','Diploma 4 (D4)']"));
+
+  // 2. Interview labels & decisions
+  assert.equal(INTERVIEW_STAGE_LABELS['HR 1'], 'HR 1 Interview');
+  assert.equal(INTERVIEW_STAGE_LABELS['HR 2'], 'HR 2 Interview');
+  assert.equal(INTERVIEW_STAGE_LABELS['User 1'], 'User 1 Interview');
+  assert.equal(INTERVIEW_STAGE_LABELS['User 2'], 'User 2 Interview');
+  assert.ok(getInterviewDecisionsForStage('HR 1').includes('Transferred to OS'));
+  assert.ok(getInterviewDecisionsForStage('Final Interview').includes('Transferred to OS'));
+  assert.ok(!getInterviewDecisionsForStage('Final Interview').includes('Sent to OS'));
+  for (const st of INTERVIEW_STAGES) {
+    assert.ok(getInterviewDecisionsForStage(st).includes('Withdrawn from Process'), `${st} must include Withdrawn from Process`);
+  }
+  assert.equal(normalizeInterviewDecision('Sent to OS'), 'Transferred to OS');
+  assert.equal(normalizeInterviewDecision('withdrawn'), 'Withdrawn from Process');
+
+  // 3. Employee Assistance light table background & Staff Report columns & Attendance range expansion
+  const astViewSrc = fs.readFileSync('assets/js/views/ops-assistance-views.js', 'utf8');
+  const cssSrc = fs.readFileSync('assets/css/workspace.css', 'utf8');
+  const staffViewSrc = fs.readFileSync('assets/js/views/ops-staff-views.js', 'utf8');
+  assert.ok(astViewSrc.includes('class="card ops-card"'));
+  assert.ok(cssSrc.includes('#ast-table tbody td'));
+  assert.ok(staffViewSrc.includes('summarizeAssistanceDisciplinaryCountsByNik'));
+  assert.ok(staffViewSrc.includes("label: 'T. Lisan'"));
+  assert.ok(staffViewSrc.includes("label: 'SP1'"));
+  assert.ok(staffViewSrc.includes("label: 'SP2'"));
+  assert.ok(staffViewSrc.includes("label: 'SP3'"));
+  assert.ok(staffViewSrc.includes('data-staff-date='));
+
+  // 4. Styled Tracking XLSX buffer
+  const buf = await buildTrackingWorkbookBuffer({
+    summary: {
+      rows: [{ no: 1, position: 'Staff Admin', cvScreeningCount: 5, invitedCount: 3, hrTestCount: 2, hrInterviewCount: 2, userInterviewCount: 1, finalInterviewCount: 1, acceptedCount: 1 }],
+      totals: { cvScreeningCount: 5, invitedCount: 3, hrTestCount: 2, hrInterviewCount: 2, userInterviewCount: 1, finalInterviewCount: 1, acceptedCount: 1 }
+    },
+    rows: [{
+      name: 'Budi Santoso',
+      position: 'Staff Admin',
+      inviteSource: 'Jobstreet',
+      inviteStatus: 'Responded',
+      inviteDate: '2026-12-01',
+      formSubmittedDate: '2026-12-02',
+      hrTestLabel: 'DISC Completed',
+      hrTestTone: 'green',
+      hrTestDate: '2026-12-03',
+      hr1: { decision: 'Recommended', date: '2026-12-04', notes: 'Strong' },
+      hr2: null,
+      user1: null,
+      user2: null,
+      finalInt: { decision: 'Transferred to OS', date: '2026-12-06', notes: '' },
+      decision: 'Transferred to OS',
+      decisionTone: 'gold',
+      decisionDate: '2026-12-06',
+      joinDate: ''
+    }],
+    filterQuery: '',
+    dateRangeLabel: '01-12-2026 s/d 31-12-2026'
+  });
+  assert.ok(Buffer.isBuffer(buf) && buf.length > 4000);
+  const wb = new ExcelJS.Workbook();
+  await wb.xlsx.load(buf);
+  assert.deepEqual(wb.worksheets.map(w => w.name), ['Summary', 'Tracking']);
+  assert.equal(wb.getWorksheet('Summary').getCell('A1').fill?.fgColor?.argb, 'FF0F1E36');
+  assert.equal(wb.getWorksheet('Tracking').getCell('G4').value, 'HR 1 INT');
+  assert.equal(wb.getWorksheet('Tracking').getCell('I4').value, 'USER 1 INT');
+  assert.equal(wb.getWorksheet('Summary').pageSetup.orientation, 'landscape');
+  assert.equal(wb.getWorksheet('Tracking').pageSetup.orientation, 'landscape');
+});
+
 
 
 

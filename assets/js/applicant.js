@@ -493,15 +493,16 @@ function renderEducationBlock(fieldConfig, values={}){
   let selected=String(values.pendidikan_terakhir||'');
   if(!selected){
     if(values.universitas_instansi)selected='S1';
-    else if(values.diploma_instansi)selected='D1-D4';
+    else if(values.diploma_instansi)selected='D3';
     else if(values.sma_instansi)selected='SMA';
     else if(values.smp_instansi)selected='SMP';
     else if(values.sd_instansi)selected='SD';
   }
-  const levels=[['SD','SD / Sederajat'],['SMP','SMP / Sederajat'],['SMA','SMA / SMK'],['D1-D4','Diploma 1–4'],['S1','Sarjana (S1)'],['S2','Magister (S2)'],['S3','Doktor (S3)']];
+  if(selected==='D1-D4')selected='D3';
+  const levels=[['SD','SD / Sederajat'],['SMP','SMP / Sederajat'],['SMA','SMA / SMK'],['D1','Diploma 1 (D1)'],['D2','Diploma 2 (D2)'],['D3','Diploma 3 (D3)'],['D4','Diploma 4 (D4)'],['S1','Sarjana (S1)'],['S2','Magister (S2)'],['S3','Doktor (S3)']];
   let rows=[];
-  if(['SD','SMP','SMA','D1-D4'].includes(selected)){
-    const count=({SD:1,SMP:2,SMA:3,'D1-D4':4})[selected];
+  if(['SD','SMP','SMA','D1','D2','D3','D4'].includes(selected)){
+    const count=({SD:1,SMP:2,SMA:3,D1:4,D2:4,D3:4,D4:4})[selected];
     rows=educationRows.slice(0,count);
   }else if(['S1','S2','S3'].includes(selected)){
     rows=[...educationRows.slice(0,3),educationRows[4]];
@@ -666,7 +667,7 @@ export function renderAdminEditorMarkup(values={}, positions=[]){
   inferCount('kerja_count',/^kerja([1-3])_perusahaan$/,3);
   if(!source.pendidikan_terakhir){
     if(source.universitas_instansi)source.pendidikan_terakhir='S1';
-    else if(source.diploma_instansi)source.pendidikan_terakhir='D1-D4';
+    else if(source.diploma_instansi)source.pendidikan_terakhir='D3';
     else if(source.sma_instansi)source.pendidikan_terakhir='SMA';
     else if(source.smp_instansi)source.pendidikan_terakhir='SMP';
     else if(source.sd_instansi)source.pendidikan_terakhir='SD';

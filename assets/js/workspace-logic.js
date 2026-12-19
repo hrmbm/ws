@@ -124,25 +124,41 @@ export const INTERVIEW_STAGES = [
 ];
 
 export const INTERVIEW_STAGE_LABELS = {
-  'HR 1': 'HR Interview 1',
-  'HR 2': 'HR Interview 2',
-  'User 1': 'User Interview 1',
-  'User 2': 'User Interview 2',
+  'HR 1': 'HR 1 Interview',
+  'HR 2': 'HR 2 Interview',
+  'User 1': 'User 1 Interview',
+  'User 2': 'User 2 Interview',
   'Final Interview': 'Final Interview'
 };
 
 export const INTERVIEW_DECISIONS = [
   'Recommended',
   'Considered',
-  'Not Recommended'
+  'Not Recommended',
+  'Withdrawn from Process'
+];
+
+export const HR1_INTERVIEW_DECISIONS = [
+  'Recommended',
+  'Considered',
+  'Not Recommended',
+  'Transferred to OS',
+  'Withdrawn from Process'
 ];
 
 export const FINAL_INTERVIEW_DECISIONS = [
   'Accepted',
   'Rejected',
   'Holded',
-  'Sent to OS'
+  'Transferred to OS',
+  'Withdrawn from Process'
 ];
+
+export function getInterviewDecisionsForStage(stage = '') {
+  if (stage === 'Final Interview') return FINAL_INTERVIEW_DECISIONS;
+  if (stage === 'HR 1') return HR1_INTERVIEW_DECISIONS;
+  return INTERVIEW_DECISIONS;
+}
 
 export const FINAL_REJECTION_REASONS = [
   'Technical',
@@ -190,7 +206,8 @@ export function normalizeInterviewDecision(value = '') {
   if (key === 'diterima' || key === 'accepted') return 'Accepted';
   if (key === 'ditolak' || key === 'rejected') return 'Rejected';
   if (key === 'hold' || key === 'holded' || key === 'ditunda') return 'Holded';
-  if (key === 'kirim ke os' || key === 'sent to os') return 'Sent to OS';
+  if (key === 'kirim ke os' || key === 'sent to os' || key === 'transferred to os') return 'Transferred to OS';
+  if (key === 'withdrawn from process' || key === 'withdrawn' || key === 'mengundurkan diri' || key === 'batal') return 'Withdrawn from Process';
   return raw;
 }
 
@@ -774,7 +791,7 @@ export function buildStage1WhatsAppFinalInterviewPayload(
     pic_nik: defaultPic?.nik || '',
     pic_name: picName,
     notes: '',
-    decision: 'Sent to OS',
+    decision: 'Transferred to OS',
     rejection_reason_category: '',
     rejection_reason_detail: '',
     work_start_date: null,
@@ -872,7 +889,8 @@ export function deriveCandidateProgress(applicant, candidateInterviews = [], emp
     if (dec === 'Accepted') return { label: 'Hired · Employee', tone: 'green', stageKey: 'hired' };
     if (dec === 'Rejected') return { label: 'Final Interview · Rejected', tone: 'gray', stageKey: 'rejected' };
     if (dec === 'Holded') return { label: 'Final Interview · Holded', tone: 'gold', stageKey: 'holded' };
-    if (dec === 'Sent to OS') return { label: 'Final Interview · Sent to OS', tone: 'gold', stageKey: 'os' };
+    if (dec === 'Transferred to OS' || dec === 'Sent to OS') return { label: 'Final Interview · Transferred to OS', tone: 'gold', stageKey: 'os' };
+    if (dec === 'Withdrawn from Process') return { label: 'Final Interview · Withdrawn from Process', tone: 'gray', stageKey: 'withdrawn' };
   }
   if (applicant?.stage === 'rejected') {
     return { label: 'Not Proceeding', tone: 'gray', stageKey: 'rejected' };
@@ -884,7 +902,7 @@ export function deriveCandidateProgress(applicant, candidateInterviews = [], emp
       const dec = normalizeInterviewDecision(item.decision);
       const tone = dec === 'Recommended'
         ? 'green'
-        : dec === 'Not Recommended'
+        : (dec === 'Not Recommended' || dec === 'Withdrawn from Process')
           ? 'gray'
           : 'gold';
       return {
@@ -1313,11 +1331,19 @@ export function buildUnifiedTrackingRows({
       decisionDate = finalInt
         ? (finalInt.interview_date || String(finalInt.updated_at || finalInt.created_at || '').slice(0, 10))
         : '';
-    } else if (finalDec === 'Sent to OS' || a.stage === 'os_sent') {
-      decisionLabel = 'Sent to OS';
+    } else if (finalDec === 'Transferred to OS' || latestPreFinalDec === 'Transferred to OS' || a.stage === 'os_sent') {
+      decisionLabel = 'Transferred to OS';
       decisionTone = 'gold';
-      decisionDate = finalInt
-        ? (finalInt.interview_date || String(finalInt.updated_at || finalInt.created_at || '').slice(0, 10))
+      const osRef = finalDec === 'Transferred to OS' ? finalInt : latestPreFinal;
+      decisionDate = osRef
+        ? (osRef.interview_date || String(osRef.updated_at || osRef.created_at || '').slice(0, 10))
+        : '';
+    } else if (finalDec === 'Withdrawn from Process' || latestPreFinalDec === 'Withdrawn from Process') {
+      decisionLabel = 'Withdrawn from Process';
+      decisionTone = 'gray';
+      const wRef = finalDec === 'Withdrawn from Process' ? finalInt : latestPreFinal;
+      decisionDate = wRef
+        ? (wRef.interview_date || String(wRef.updated_at || wRef.created_at || '').slice(0, 10))
         : '';
     } else if (latestPreFinalDec === 'Not Recommended' || (!latestPreFinal && leadRec === 'Not Recommended')) {
       decisionLabel = 'Not Recommended';
@@ -1393,10 +1419,16 @@ export function buildUnifiedTrackingRows({
       decisionLabel = 'Holded';
       decisionTone = 'gold';
       decisionDate = finalInt ? (finalInt.interview_date || String(finalInt.updated_at || finalInt.created_at || '').slice(0, 10)) : '';
-    } else if (finalDec === 'Sent to OS') {
-      decisionLabel = 'Sent to OS';
+    } else if (finalDec === 'Transferred to OS' || latestPreFinalDec === 'Transferred to OS') {
+      decisionLabel = 'Transferred to OS';
       decisionTone = 'gold';
-      decisionDate = finalInt ? (finalInt.interview_date || String(finalInt.updated_at || finalInt.created_at || '').slice(0, 10)) : '';
+      const osRef = finalDec === 'Transferred to OS' ? finalInt : latestPreFinal;
+      decisionDate = osRef ? (osRef.interview_date || String(osRef.updated_at || osRef.created_at || '').slice(0, 10)) : '';
+    } else if (finalDec === 'Withdrawn from Process' || latestPreFinalDec === 'Withdrawn from Process') {
+      decisionLabel = 'Withdrawn from Process';
+      decisionTone = 'gray';
+      const wRef = finalDec === 'Withdrawn from Process' ? finalInt : latestPreFinal;
+      decisionDate = wRef ? (wRef.interview_date || String(wRef.updated_at || wRef.created_at || '').slice(0, 10)) : '';
     } else if (latestPreFinalDec === 'Not Recommended' || (!latestPreFinal && leadRec === 'Not Recommended')) {
       decisionLabel = 'Not Recommended';
       decisionTone = 'gray';
@@ -2847,10 +2879,10 @@ export function buildTrackingExportRows(rows = []) {
       'Invite Date': (row.inviteDate || row.invitedAt) ? formatDmyDash(row.inviteDate || row.invitedAt) : '',
       'Form Submitted': formSubmitted,
       'HR Test (DISC)': hrTest,
-      'HR Interview 1': fmtStage(row.hr1),
-      'HR Interview 2': fmtStage(row.hr2),
-      'User Interview 1': fmtStage(row.user1),
-      'User Interview 2': fmtStage(row.user2),
+      'HR 1 Interview': fmtStage(row.hr1),
+      'HR 2 Interview': fmtStage(row.hr2),
+      'User 1 Interview': fmtStage(row.user1),
+      'User 2 Interview': fmtStage(row.user2),
       'Final Interview': row.finalInt ? fmtStage(row.finalInt) : (row.finalRow?.final_decision || '-'),
       Decision: row.decision || row.progress?.label || '',
       'Rejection Reason': row.rejectionReason || row.finalRow?.rejection_reason || '',

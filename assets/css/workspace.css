@@ -8016,6 +8016,65 @@ thead th.th-has-filter {
   line-height: 1.35;
 }
 
+#ast-table,
+#ast-table tbody tr,
+#ast-table tbody td {
+  background: #ffffff;
+}
+
+#ast-table tbody tr:hover td {
+  background: #f8fafc;
+}
+
+#ast-table tbody td {
+  vertical-align: top;
+}
+
+.ast-paired-item {
+  padding: 5px 0;
+  border-bottom: 1px dashed #e2e8f0;
+}
+
+.ast-paired-item:first-child {
+  padding-top: 0;
+}
+
+.ast-paired-item:last-child {
+  padding-bottom: 0;
+  border-bottom: none;
+}
+
+.ast-pair-idx {
+  font-size: 11px;
+  font-weight: 700;
+  color: #64748b;
+  min-width: 14px;
+}
+
+.ast-fu-card {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+.ast-fu-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.ast-pair-badge {
+  font-size: 11px;
+  font-weight: 700;
+  color: #0d5c6b;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
 
 /* Phase 42: Contracts dual-card, workflow actions, tracking modal & recruitment rule controls */
 .contracts-mode-cards {

@@ -3,6 +3,7 @@
 import {
   ASSISTANCE_FOLLOW_UP_TYPES,
   normalizeFollowUpList,
+  deriveRecordLegacyFeedback,
   detectAssistanceCandidatesFromPeriodResult,
   mergeAssistanceRecordsAndCandidates,
   buildAssistanceExportAoa
@@ -138,8 +139,8 @@ function buildPersistPayload(row = {}, ctx) {
     trigger_dates: Array.isArray(row.trigger_dates) ? row.trigger_dates : [],
     period_key: String(row.period_key || '').trim(),
     follow_ups: normalizeFollowUpList(row.follow_ups),
-    feedback: String(row.feedback || '').trim(),
-    feedback_date: row.feedback_date || null,
+    feedback: String(row.feedback ?? deriveRecordLegacyFeedback(row.follow_ups).feedback).trim(),
+    feedback_date: row.feedback_date || deriveRecordLegacyFeedback(row.follow_ups).feedback_date || null,
     notes: String(row.notes || '').trim(),
     status: String(row.status || 'open').trim() || 'open',
     updated_by: actorLabel(ctx),
@@ -243,20 +244,51 @@ async function removeOrDismissAssistanceRecord(ctx, row = {}) {
   }
 }
 
+function followUpToneClass(type = '') {
+  if (type === 'SP1' || type === 'SP2' || type === 'SP3') return 'ast-tag-danger';
+  if (type === 'Teguran Lisan') return 'ast-tag-warn';
+  return 'ast-tag-info';
+}
+
 function renderFollowUpsCellHtml(followUps = []) {
   const list = normalizeFollowUpList(followUps);
   if (!list.length) return '<span class="muted">-</span>';
-  return `<div class="ast-followup-stack">${list.map(item => {
+  return `<div class="ast-followup-stack">${list.map((item, idx) => {
     const dt = item.date ? formatDmyDash(item.date, '') : '';
-    const toneClass = item.type === 'Surat Peringatan'
-      ? 'ast-tag-danger'
-      : (item.type === 'Teguran Lisan' ? 'ast-tag-warn' : 'ast-tag-info');
-    return `<div class="ast-followup-item">
-      <span class="ast-tag ${toneClass}">${esc(item.type)}</span>
-      ${dt ? `<span class="ast-date-chip">${esc(dt)}</span>` : ''}
+    const toneClass = followUpToneClass(item.type);
+    return `<div class="ast-paired-item">
+      <div class="ast-followup-item">
+        ${list.length > 1 ? `<span class="ast-pair-idx">${idx + 1}.</span>` : ''}
+        <span class="ast-tag ${toneClass}">${esc(item.type)}</span>
+        ${dt ? `<span class="ast-date-chip">${esc(dt)}</span>` : ''}
+      </div>
       ${item.note ? `<div class="ast-note-sub">${esc(item.note)}</div>` : ''}
     </div>`;
   }).join('')}</div>`;
+}
+
+function renderFeedbackCellHtml(row = {}) {
+  const list = normalizeFollowUpList(row.follow_ups, {
+    feedback: row.feedback,
+    feedback_date: row.feedback_date
+  });
+  if (list.length) {
+    return `<div class="ast-followup-stack">${list.map((item, idx) => {
+      const fb = String(item.feedback || '').trim();
+      const fbDate = item.feedback_date ? formatDmyDash(item.feedback_date, '') : '';
+      return `<div class="ast-paired-item">
+        <div class="ast-followup-item">
+          ${list.length > 1 ? `<span class="ast-pair-idx">${idx + 1}.</span>` : ''}
+          ${fb ? `<span>${esc(fb)}</span>` : '<span class="muted">-</span>'}
+          ${fbDate ? `<span class="ast-date-chip">${esc(fbDate)}</span>` : ''}
+        </div>
+      </div>`;
+    }).join('')}</div>`;
+  }
+  const fb = String(row.feedback || '').trim();
+  const fbDate = row.feedback_date ? formatDmyDash(row.feedback_date, '') : '';
+  if (!fb && !fbDate) return '<span class="muted">-</span>';
+  return `<div>${fb ? esc(fb) : '<span class="muted">-</span>'}${fbDate ? `<div class="ast-date-chip" style="margin-top:4px;">${esc(fbDate)}</div>` : ''}</div>`;
 }
 
 function renderAlertCellHtml(row = {}) {
@@ -292,7 +324,7 @@ function openAssistanceModal({ row = null, activeEmployees = [], periodKey = '',
     trigger_count: 0,
     trigger_dates: [],
     period_key: periodKey,
-    follow_ups: [{ type: ASSISTANCE_FOLLOW_UP_TYPES[0], date: getLocalTodayIso(), note: '' }],
+    follow_ups: [{ type: ASSISTANCE_FOLLOW_UP_TYPES[0], date: getLocalTodayIso(), note: '', feedback: '', feedback_date: '' }],
     feedback: '',
     feedback_date: '',
     notes: '',
@@ -300,9 +332,12 @@ function openAssistanceModal({ row = null, activeEmployees = [], periodKey = '',
     isUnsavedAuto: false
   };
 
-  let followUps = normalizeFollowUpList(target.follow_ups);
+  let followUps = normalizeFollowUpList(target.follow_ups, {
+    feedback: target.feedback,
+    feedback_date: target.feedback_date
+  });
   if (!followUps.length) {
-    followUps = [{ type: ASSISTANCE_FOLLOW_UP_TYPES[0], date: getLocalTodayIso(), note: '' }];
+    followUps = [{ type: ASSISTANCE_FOLLOW_UP_TYPES[0], date: getLocalTodayIso(), note: '', feedback: '', feedback_date: '' }];
   }
 
   const empOptionsHtml = activeEmployees.map(emp => {
@@ -362,23 +397,12 @@ function openAssistanceModal({ row = null, activeEmployees = [], periodKey = '',
           </div>
         </div>
 
-        <div style="border:1px solid var(--border);border-radius:10px;padding:12px;">
+        <div style="border:1px solid var(--border);border-radius:10px;padding:12px;background:#fafbfc;">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
-            <strong style="font-size:13px;">Jenis Tindak Lanjut / Tanggal</strong>
+            <strong style="font-size:13px;">Tindak Lanjut &amp; Feedback</strong>
             <button type="button" class="btn btn-secondary btn-sm" id="ast-add-followup">+ Tambah Tindak Lanjut</button>
           </div>
-          <div id="ast-followup-rows" style="display:grid;gap:8px;"></div>
-        </div>
-
-        <div style="display:grid;grid-template-columns:2fr 1fr;gap:12px;">
-          <div>
-            <label class="field-label" for="ast-feedback-text">Feed Back</label>
-            <textarea id="ast-feedback-text" class="input" rows="2" placeholder="Hasil / respon karyawan...">${esc(target.feedback || '')}</textarea>
-          </div>
-          <div>
-            <label class="field-label" for="ast-feedback-date">Tanggal Feed Back</label>
-            <input id="ast-feedback-date" class="input" type="date" value="${esc(target.feedback_date || '')}" />
-          </div>
+          <div id="ast-followup-rows" style="display:grid;gap:10px;"></div>
         </div>
 
         <div>
@@ -419,19 +443,30 @@ function openAssistanceModal({ row = null, activeEmployees = [], periodKey = '',
     followUps = itemEls.map(el => ({
       type: el.querySelector('.ast-fu-type')?.value || ASSISTANCE_FOLLOW_UP_TYPES[0],
       date: parseDmyToIso(el.querySelector('.ast-fu-date')?.value || '') || '',
-      note: String(el.querySelector('.ast-fu-note')?.value || '').trim()
+      note: String(el.querySelector('.ast-fu-note')?.value || '').trim(),
+      feedback: String(el.querySelector('.ast-fu-feedback')?.value || '').trim(),
+      feedback_date: parseDmyToIso(el.querySelector('.ast-fu-fb-date')?.value || '') || ''
     }));
   }
 
   function renderFollowUpEditorRows() {
     rowsWrap.innerHTML = followUps.map((item, idx) => `
-      <div class="ast-fu-edit-row" style="display:grid;grid-template-columns:180px 145px 1fr auto;gap:8px;align-items:center;">
-        <select class="input ast-fu-type">
-          ${ASSISTANCE_FOLLOW_UP_TYPES.map(opt => `<option value="${esc(opt)}" ${item.type === opt ? 'selected' : ''}>${esc(opt)}</option>`).join('')}
-        </select>
-        <input class="input ast-fu-date" type="date" value="${esc(item.date || '')}" />
-        <input class="input ast-fu-note" type="text" value="${esc(item.note || '')}" placeholder="Catatan tindak lanjut (opsional)" />
-        <button type="button" class="btn btn-secondary btn-sm ast-fu-del" data-idx="${idx}" title="Hapus baris" ${followUps.length <= 1 ? 'disabled' : ''}>✕</button>
+      <div class="ast-fu-edit-row ast-fu-card">
+        <div class="ast-fu-card-head">
+          <span class="ast-pair-badge">Tindak Lanjut #${idx + 1}</span>
+          <button type="button" class="btn btn-secondary btn-sm ast-fu-del" data-idx="${idx}" title="Hapus baris" ${followUps.length <= 1 ? 'disabled' : ''}>✕</button>
+        </div>
+        <div style="display:grid;grid-template-columns:160px 145px 1fr;gap:8px;align-items:center;">
+          <select class="input ast-fu-type">
+            ${ASSISTANCE_FOLLOW_UP_TYPES.map(opt => `<option value="${esc(opt)}" ${item.type === opt ? 'selected' : ''}>${esc(opt)}</option>`).join('')}
+          </select>
+          <input class="input ast-fu-date" type="date" value="${esc(item.date || '')}" />
+          <input class="input ast-fu-note" type="text" value="${esc(item.note || '')}" placeholder="Catatan tindak lanjut (opsional)" />
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 145px;gap:8px;align-items:start;">
+          <textarea class="input ast-fu-feedback" rows="2" placeholder="Feedback untuk tindak lanjut ini...">${esc(item.feedback || '')}</textarea>
+          <input class="input ast-fu-fb-date" type="date" value="${esc(item.feedback_date || '')}" title="Tanggal Feedback" />
+        </div>
       </div>
     `).join('');
     enhanceDmyDateInputs(rowsWrap);
@@ -451,7 +486,7 @@ function openAssistanceModal({ row = null, activeEmployees = [], periodKey = '',
 
   modal.querySelector('#ast-add-followup')?.addEventListener('click', () => {
     syncFollowUpsFromDom();
-    followUps.push({ type: ASSISTANCE_FOLLOW_UP_TYPES[0], date: getLocalTodayIso(), note: '' });
+    followUps.push({ type: ASSISTANCE_FOLLOW_UP_TYPES[0], date: getLocalTodayIso(), note: '', feedback: '', feedback_date: '' });
     renderFollowUpEditorRows();
   });
 
@@ -487,8 +522,6 @@ function openAssistanceModal({ row = null, activeEmployees = [], periodKey = '',
       ? (selOpt?.dataset?.id || null)
       : target.employee_id;
     const alertType = String(modal.querySelector('#ast-alert-type')?.value || '').trim();
-    const feedback = String(modal.querySelector('#ast-feedback-text')?.value || '').trim();
-    const feedbackDate = parseDmyToIso(modal.querySelector('#ast-feedback-date')?.value || '') || null;
     const notes = String(modal.querySelector('#ast-notes-text')?.value || '').trim();
 
     if (!employeeName || !employeeNo || !alertType) {
@@ -497,6 +530,8 @@ function openAssistanceModal({ row = null, activeEmployees = [], periodKey = '',
     }
 
     const cleanedFollowUps = normalizeFollowUpList(followUps);
+    const derivedFb = deriveRecordLegacyFeedback(cleanedFollowUps);
+    const allHaveFeedback = cleanedFollowUps.length > 0 && cleanedFollowUps.every(f => Boolean(f.feedback));
     const nextRow = {
       ...target,
       employee_id: employeeId,
@@ -507,10 +542,10 @@ function openAssistanceModal({ row = null, activeEmployees = [], periodKey = '',
       alert_type: alertType,
       period_key: target.period_key || periodKey,
       follow_ups: cleanedFollowUps,
-      feedback,
-      feedback_date: feedbackDate,
+      feedback: derivedFb.feedback,
+      feedback_date: derivedFb.feedback_date,
       notes,
-      status: feedback ? 'closed' : (cleanedFollowUps.length ? 'in_progress' : 'open')
+      status: allHaveFeedback ? 'closed' : (cleanedFollowUps.length ? 'in_progress' : 'open')
     };
 
     try {
@@ -539,7 +574,7 @@ export async function renderEmployeeAssistanceView(host, ctx) {
 
   host.innerHTML = `
     <div class="ops-wrap">
-      <div class="ops-card" style="padding:14px 16px;">
+      <div class="card ops-card" style="padding:14px 16px;">
         <div style="display:flex;justify-content:space-between;align-items:flex-end;gap:12px;flex-wrap:wrap;">
           <div style="display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap;">
             <div>
@@ -581,7 +616,7 @@ export async function renderEmployeeAssistanceView(host, ctx) {
         <div id="ast-banner-slot" style="margin-top:10px;"></div>
       </div>
 
-      <div class="ops-card" style="padding:0;overflow:hidden;">
+      <div class="card ops-card" style="padding:0;overflow:hidden;">
         <div style="overflow-x:auto;">
           <table class="data-table" id="ast-table">
             <thead>
@@ -642,7 +677,7 @@ export async function renderEmployeeAssistanceView(host, ctx) {
         row.alert_type,
         row.feedback,
         row.notes,
-        ...(row.follow_ups || []).map(f => `${f.type} ${f.date} ${f.note}`)
+        ...(row.follow_ups || []).map(f => `${f.type} ${f.date} ${f.note} ${f.feedback || ''} ${f.feedback_date || ''}`)
       ].join(' ').toLowerCase();
       return haystack.includes(q);
     });
@@ -661,10 +696,7 @@ export async function renderEmployeeAssistanceView(host, ctx) {
     }
 
     tbody.innerHTML = filteredRows.map((row, idx) => {
-      const fbDate = row.feedback_date ? formatDmyDash(row.feedback_date, '') : '';
-      const fbHtml = (row.feedback || fbDate)
-        ? `<div>${row.feedback ? esc(row.feedback) : '<span class="muted">-</span>'}${fbDate ? `<div class="ast-date-chip" style="margin-top:4px;">${esc(fbDate)}</div>` : ''}</div>`
-        : '<span class="muted">-</span>';
+      const fbHtml = renderFeedbackCellHtml(row);
 
       return `
         <tr data-row-idx="${idx}">

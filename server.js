@@ -5,6 +5,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { buildPaWorkbookBuffer } from './scripts/pa-xlsx-exporter.mjs';
+import { buildTrackingWorkbookBuffer } from './scripts/tracking-xlsx-exporter.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1502,6 +1503,66 @@ export function createApp({ warmOnStart = true } = {}) {
       return res.status(200).end(xlsxBuffer);
     } catch (err) {
       return res.status(500).json({ ok: false, error: err?.message || 'Gagal menyusun file Master Form PA.' });
+    }
+  });
+
+  app.use('/api/tracking', express.json({ limit: '10mb' }));
+  app.post('/api/tracking/export-xlsx', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const authHeader = String(req.headers.authorization || '').trim();
+    const bearerToken = authHeader.replace(/^Bearer\s+/i, '').trim();
+    if (!bearerToken) {
+      return res.status(401).json({ ok: false, error: 'Sesi login diperlukan untuk mengekspor Tracking & Report XLSX.' });
+    }
+
+    try {
+      const cfgPath = path.join(__dirname, 'assets', 'js', 'config.js');
+      const cfgText = fs.existsSync(cfgPath) ? fs.readFileSync(cfgPath, 'utf8') : '';
+      const urlMatch = cfgText.match(/SUPABASE_URL\s*=\s*'([^']+)'/);
+      const keyMatch = cfgText.match(/SUPABASE_PUBLISHABLE_KEY\s*=\s*'([^']+)'/);
+      const supabaseUrl = process.env.SUPABASE_URL || urlMatch?.[1] || '';
+      const supabaseKey = process.env.SUPABASE_PUBLISHABLE_KEY || keyMatch?.[1] || '';
+      if (!supabaseUrl || !supabaseKey) {
+        return res.status(500).json({ ok: false, error: 'Konfigurasi Supabase belum tersedia di server.' });
+      }
+      const userRes = await fetch(`${supabaseUrl.replace(/\/$/, '')}/auth/v1/user`, {
+        method: 'GET',
+        headers: {
+          apikey: supabaseKey,
+          Authorization: `Bearer ${bearerToken}`
+        },
+        signal: AbortSignal.timeout(8000)
+      });
+      if (!userRes.ok) {
+        return res.status(401).json({ ok: false, error: 'Token sesi tidak valid atau sudah kedaluwarsa.' });
+      }
+      const user = await userRes.json().catch(() => null);
+      if (!user?.id || user?.is_anonymous === true) {
+        return res.status(403).json({ ok: false, error: 'Akun tidak memiliki izin ekspor Tracking & Report.' });
+      }
+    } catch {
+      return res.status(502).json({ ok: false, error: 'Gagal memverifikasi sesi login.' });
+    }
+
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const summary = body.summary && typeof body.summary === 'object' ? body.summary : { rows: [], totals: {} };
+    const rows = Array.isArray(body.rows) ? body.rows : [];
+    const filterQuery = String(body.filterQuery || '').trim();
+    const dateRangeLabel = String(body.dateRangeLabel || '').trim();
+
+    try {
+      const xlsxBuffer = await buildTrackingWorkbookBuffer(
+        { summary, rows, filterQuery, dateRangeLabel },
+        { rootDir: __dirname }
+      );
+      const rawName = String(body.fileName || `Tracking_Report_${new Date().toISOString().slice(0, 10)}.xlsx`);
+      const safeFileName = rawName.replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '') || 'Tracking_Report.xlsx';
+      res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      res.setHeader('Content-Disposition', `attachment; filename="${safeFileName}"`);
+      res.setHeader('Content-Length', String(xlsxBuffer.length));
+      return res.status(200).end(xlsxBuffer);
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err?.message || 'Gagal menyusun file Excel Tracking & Report.' });
     }
   });
 

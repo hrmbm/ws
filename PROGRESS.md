@@ -1709,3 +1709,24 @@
   - Menambahkan guard slice `employees`/`interviews` di `renderContractsView(forceRefresh = false)` serta meneruskan `forceRefresh` dari `loadView` agar tombol `Refresh ↻` juga memuat ulang status workflow kontrak.
   - Memastikan modal PKWT (`assets/js/contract-modal.js`) tetap menampilkan pesan error bila penyimpanan draft pasca-cetak gagal.
   - Menambahkan uji regresi Phase 42B pada `tests/perf-arch.test.mjs`.
+
+## Phase 43: 10 Pembaruan UI, Interview Workflow, Employee Assistance, Staff Report, Staff Attendance Range & Styled Tracking XLSX
+### Plan & Audit Findings
+- [x] **Req #1 (`/form` D1–D4)**: `assets/js/applicant.js` mengganti `D1-D4` menjadi `D1`, `D2`, `D3`, `D4` dengan kompatibilitas mundur nilai lama `D1-D4` → `D3`.
+- [x] **Req #2, #3, #4 (Employee Assistance)**:
+  - `follow_ups` sudah bertipe `jsonb` di `employee_assistance_records` (tanpa migrasi destruktif). Setiap item kini menyimpan `{ type, date, note, feedback, feedback_date }`; kolom top-level `feedback`/`feedback_date` tetap disinkronkan dari item terakhir yang memiliki feedback.
+  - `Surat Peringatan` diganti menjadi dropdown `SP1`, `SP2`, `SP3` (nilai lama dipetakan otomatis ke `SP1`/`SP2`/`SP3`).
+  - Akar masalah background tabel gelap: wrapper `ops-card` tanpa class `card`, sementara `app.css` hanya memberi `background: #ffffff` pada `td:first-child`. Ditambahkan class `card` dan aturan `#ast-table tbody td { background: #ffffff; }`.
+- [x] **Req #5 (Staff Report ← Employee Assistance)**: Menambahkan helper `summarizeAssistanceDisciplinaryCountsByNik` di `assistance-logic.js` dan menyisipkan kolom `T. Lisan`, `SP1`, `SP2`, `SP3` tepat di sebelah kanan `Total POT` pada tabel live, tabel historis HRMS, Print, dan XLSX.
+- [x] **Req #6, #7, #8 (Interview Labels & Decisions)**:
+  - Label tahap diperbarui menjadi `HR 1 Interview`, `HR 2 Interview`, `User 1 Interview`, `User 2 Interview` (kunci internal DB tetap utuh).
+  - `Sent to OS` diganti menjadi `Transferred to OS` dan ditambahkan ke `HR 1`.
+  - `Withdrawn from Process` ditambahkan ke seluruh tahap interview (`HR 1`, `HR 2`, `User 1`, `User 2`, `Final Interview`).
+- [x] **Req #9 (Tracking & Report XLSX Presisi)**: Membuat `scripts/tracking-xlsx-exporter.mjs` dengan `exceljs` + endpoint `POST /api/tracking/export-xlsx` di `server.js` agar tampilan Excel (`Summary` & `Tracking`, logo, hero navy/gold, KPI cards, warna badge, zebra rows, total row, Letter Landscape) identik dengan Print PDF.
+- [x] **Req #10 (Staff Attendance Management Date Range)**: Akar masalah: `preparedEntries` meringkas tiap karyawan menjadi 1 baris (`pickEmployeePriorityDay`). Diperbaiki agar saat rentang tanggal dipilih, semua tanggal yang sesuai filter tampil sebagai baris terpisah dan DOM/save/unsave diindeks per `(NIK, work_date)`.
+### Verification
+- [x] `node --check` pada seluruh file yang diubah lolos; `compile_applet` dan `lint_applet` sukses.
+- [x] `node --test tests/*.mjs`: `167/174` lulus (`ops-logic`, `pa-logic`, `perf-arch` = 100% lulus termasuk uji regresi Phase 43; 7 gagal di `logic.test.mjs` adalah fixture/migrasi lama yang memang tidak ada di repo).
+- [x] `restart_dev_server` sukses; `/healthz` = 200, `/` = 200, `/form/` = 200, `POST /api/tracking/export-xlsx` (tanpa token) = 401.
+
+

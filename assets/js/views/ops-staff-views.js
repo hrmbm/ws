@@ -9,6 +9,9 @@ import {
   formatReportMetricNumber
 } from '../ops-settings-logic.js?v=20261124-hrga-workspace-22';
 import {
+  summarizeAssistanceDisciplinaryCountsByNik
+} from '../assistance-logic.js?v=20261124-hrga-workspace-22';
+import {
   compactNik,
   processStaffAttendancePeriod,
   getStaffPayrollPeriodWindow,
@@ -572,7 +575,7 @@ export async function renderStaffManagementView(host, ctx) {
     const rowReadOnly = Boolean(selDay.is_confirmed && !isSuperAdmin);
 
     return `
-      <tr data-staff-nik="${esc(row.employee_no)}" class="${pendingOv ? 'is-dirty-row' : ''}">
+      <tr data-staff-nik="${esc(row.employee_no)}" data-staff-date="${esc(selDate)}" class="${pendingOv ? 'is-dirty-row' : ''}">
         <td class="nowrap"><code>${esc(row.employee_no)}</code></td>
         <td style="min-width:190px"><b>${esc(row.employee_name)}</b></td>
         <td>
@@ -632,14 +635,37 @@ export async function renderStaffManagementView(host, ctx) {
       );
     }
 
-    const preparedEntries = filteredSummaries
-      .map(row => ({ row, ...pickEmployeePriorityDay(row, statusFilter) }))
-      .sort((a, b) =>
-        (a.priorityRank - b.priorityRank) ||
-        (Boolean(a.defaultDay?.is_confirmed) - Boolean(b.defaultDay?.is_confirmed)) ||
-        String(a.defaultDay?.work_date || '').localeCompare(String(b.defaultDay?.work_date || '')) ||
-        String(a.row.employee_name || '').localeCompare(String(b.row.employee_name || ''), 'id')
-      );
+    const preparedEntries = [];
+    for (const row of filteredSummaries) {
+      const rangeValidDays = (row.days || []).filter(d => d.code !== '-' && isDateInRange(d));
+      const fallbackPick = pickEmployeePriorityDay(row, statusFilter);
+      const validDays = rangeValidDays.length ? rangeValidDays : fallbackPick.validDays;
+      let matchingDays = [];
+      if (statusFilter === 'PENDING') {
+        matchingDays = rangeValidDays.filter(d => isStaffDayAttention(d));
+      } else if (statusFilter === 'CONFIRMED') {
+        matchingDays = rangeValidDays.filter(d => d.is_confirmed);
+      } else {
+        matchingDays = rangeValidDays.length ? rangeValidDays : (fallbackPick.defaultDay ? [fallbackPick.defaultDay] : []);
+      }
+      if (!matchingDays.length && statusFilter === 'ALL' && fallbackPick.defaultDay) {
+        matchingDays = [fallbackPick.defaultDay];
+      }
+      for (const dayObj of matchingDays) {
+        preparedEntries.push({
+          row,
+          validDays,
+          defaultDay: dayObj,
+          priorityRank: getStaffAdjustmentPriorityRank(dayObj)
+        });
+      }
+    }
+    preparedEntries.sort((a, b) =>
+      String(a.defaultDay?.work_date || '').localeCompare(String(b.defaultDay?.work_date || '')) ||
+      (a.priorityRank - b.priorityRank) ||
+      (Boolean(a.defaultDay?.is_confirmed) - Boolean(b.defaultDay?.is_confirmed)) ||
+      String(a.row.employee_name || '').localeCompare(String(b.row.employee_name || ''), 'id')
+    );
 
     updateKpiCards();
 
@@ -841,6 +867,7 @@ export async function renderStaffManagementView(host, ctx) {
     const readOnly = Boolean(dInfo.is_confirmed && !isSuperAdmin);
     const empObj = empByNik.get(nk) || summaryByNik.get(nk);
     const dispName = empObj?.full_name || empObj?.employee_name || nik;
+    tr.dataset.staffDate = workDate;
     tr.classList.toggle('is-dirty-row', Boolean(pendingOv));
     if (codeSel) {
       const selCode = pendingOv ? pendingOv.code : (dInfo.isLewatHari ? 'LEWAT_HARI' : dInfo.code);
@@ -1303,9 +1330,16 @@ export async function renderStaffManagementView(host, ctx) {
     bulkBtn.classList.remove('is-loading');
     lastBulkCount = -1;
 
-    const rowByCompactNik = new Map();
+    const rowsByKey = new Map();
+    const rowsByCompactNik = new Map();
     staffTbody?.querySelectorAll('tr[data-staff-nik]').forEach(tr => {
-      rowByCompactNik.set(compactNik(tr.dataset.staffNik || ''), tr);
+      const rNk = compactNik(tr.dataset.staffNik || '');
+      const rDt = tr.dataset.staffDate || tr.querySelector('.ops-rev-date')?.value || '';
+      if (rNk && rDt) rowsByKey.set(`${rNk}|${rDt}`, tr);
+      if (rNk) {
+        if (!rowsByCompactNik.has(rNk)) rowsByCompactNik.set(rNk, []);
+        rowsByCompactNik.get(rNk).push(tr);
+      }
     });
     const activeSt = host.dataset.staffStatus || 'PENDING';
     const touchedNiks = new Set();
@@ -1314,29 +1348,22 @@ export async function renderStaffManagementView(host, ctx) {
       const { entry, finalCode } = item;
       const nk = compactNik(entry.nik);
       touchedNiks.add(nk);
-      const tr = rowByCompactNik.get(nk);
+      const siblingRows = rowsByCompactNik.get(nk) || [];
+      siblingRows.forEach(sib => {
+        const sibOpt = sib.querySelector(`.ops-rev-date option[value="${entry.workDate}"]`);
+        if (sibOpt) {
+          const baseMeta = sibOpt.textContent.split('·')[0].trim();
+          sibOpt.textContent = `${baseMeta} · ${finalCode} ✓`;
+        }
+      });
+      const tr = rowsByKey.get(`${nk}|${entry.workDate}`);
       if (!tr) continue;
-      const dateSel = tr.querySelector('.ops-rev-date');
-      const opt = dateSel?.querySelector(`option[value="${entry.workDate}"]`);
-      if (opt) {
-        const baseMeta = opt.textContent.split('·')[0].trim();
-        opt.textContent = `${baseMeta} · ${finalCode} ✓`;
-      }
-      const sum = summaryByNik.get(nk);
       if (activeSt === 'PENDING') {
-        const stillAttention = sum ? sum.days.some(d => isDateInRange(d) && isStaffDayAttention(d)) : false;
-        if (!stillAttention) {
-          tr.remove();
-          rowByCompactNik.delete(nk);
-          continue;
-        }
-        if (dateSel && dateSel.value === entry.workDate && sum) {
-          const nextPick = pickEmployeePriorityDay(sum, 'PENDING');
-          if (nextPick?.defaultDay?.work_date) {
-            dateSel.value = nextPick.defaultDay.work_date;
-          }
-        }
+        tr.remove();
+        rowsByKey.delete(`${nk}|${entry.workDate}`);
+        continue;
       }
+      const dateSel = tr.querySelector('.ops-rev-date');
       if (dateSel) {
         syncRowCellsForDate(tr, entry.nik, dateSel.value);
       }
@@ -1394,6 +1421,47 @@ export async function renderStaffReportsView(host, ctx) {
   } else {
     state = await loadOpsState(ctx, false, { domain: 'attendance' });
   }
+
+  let assistanceRecords = [];
+  const loadAssistanceRecordsSafe = async () => {
+    try {
+      if (ctx.isDemoMode || !ctx.supabase) {
+        const raw = JSON.parse(localStorage.getItem('hrga_demo_employee_assistance_v1') || '[]');
+        return Array.isArray(raw) ? raw : [];
+      }
+      const { data, error } = await ctx.supabase
+        .from('employee_assistance_records')
+        .select('employee_no,norm_nik,period_key,follow_ups,status');
+      if (error || !Array.isArray(data)) return [];
+      return data;
+    } catch {
+      return [];
+    }
+  };
+  assistanceRecords = await loadAssistanceRecordsSafe();
+
+  const DISC_SUMMARY_COLS = [
+    { key: 'teguranLisan', label: 'T. Lisan', isDisc: true },
+    { key: 'sp1', label: 'SP1', isDisc: true },
+    { key: 'sp2', label: 'SP2', isDisc: true },
+    { key: 'sp3', label: 'SP3', isDisc: true }
+  ];
+  const buildCombinedSummaryCols = (cols = []) => {
+    const out = [];
+    let inserted = false;
+    for (const c of cols) {
+      out.push({ ...c, isDisc: false });
+      if (c.key === 'TOTAL_POT') {
+        DISC_SUMMARY_COLS.forEach(dc => out.push(dc));
+        inserted = true;
+      }
+    }
+    if (!inserted) {
+      DISC_SUMMARY_COLS.forEach(dc => out.push(dc));
+    }
+    return out;
+  };
+  const emptyDiscCounts = () => ({ teguranLisan: 0, sp1: 0, sp2: 0, sp3: 0 });
 
   const attCfg = state.settings.attendance;
   const codebook = attCfg.codebook || DEFAULT_STAFF_CODEBOOK;
@@ -1473,6 +1541,7 @@ export async function renderStaffReportsView(host, ctx) {
       : [...attCfg.staffReportTotalColumns];
     const summaryColsMeta = resolveStaffReportSummaryColumns(state.settings);
     const summaryCols = summaryColsMeta.columns;
+    const endCols = buildCombinedSummaryCols(summaryCols);
 
     const absWin = getStaffPayrollPeriodWindow(periodKey, state.settings);
     const mealWin = getWeeklyMealPeriodWindow(mealAnchor, state.settings);
@@ -1529,6 +1598,11 @@ export async function renderStaffReportsView(host, ctx) {
         DS: monthRecaps.reduce((s, r) => s + Number(r.ds_days || 0), 0)
       };
       const summaryTotals = { PG: 0, H: 0, TOTAL_POT: 0, POT: 0, TOTAL: 0 };
+      const histStart = `${repYearNum}-${String(repMonthNum).padStart(2, '0')}-01`;
+      const histLastDay = new Date(repYearNum, repMonthNum, 0).getDate();
+      const histEnd = `${repYearNum}-${String(repMonthNum).padStart(2, '0')}-${String(histLastDay).padStart(2, '0')}`;
+      const discByNik = summarizeAssistanceDisciplinaryCountsByNik(assistanceRecords, { startDate: histStart, endDate: histEnd });
+      const discTotals = emptyDiscCounts();
       monthRecaps.forEach(r => {
         const sm = computeStaffReportSummaryMetrics(r, state.settings);
         summaryTotals.PG = Math.round((summaryTotals.PG + sm.PG) * 100) / 100;
@@ -1536,6 +1610,11 @@ export async function renderStaffReportsView(host, ctx) {
         summaryTotals.TOTAL_POT = Math.round((summaryTotals.TOTAL_POT + sm.TOTAL_POT) * 100) / 100;
         summaryTotals.POT = summaryTotals.TOTAL_POT;
         summaryTotals.TOTAL = Math.round((summaryTotals.TOTAL + sm.TOTAL) * 100) / 100;
+        const dc = discByNik.get(compactNik(r.employee_no)) || emptyDiscCounts();
+        discTotals.teguranLisan += dc.teguranLisan;
+        discTotals.sp1 += dc.sp1;
+        discTotals.sp2 += dc.sp2;
+        discTotals.sp3 += dc.sp3;
       });
 
       const val = {
@@ -1545,6 +1624,8 @@ export async function renderStaffReportsView(host, ctx) {
         monthlyRows: monthRecaps,
         monthlyTotals: totals,
         summaryTotals,
+        discByNik,
+        discTotals,
         computed: null,
         absTotals: totals
       };
@@ -1596,6 +1677,8 @@ export async function renderStaffReportsView(host, ctx) {
           absTotalsVal[c] = filteredSummaries.reduce((s, r) => s + Number(r.counts?.[c] || 0), 0);
         });
         const summaryTotalsVal = { PG: 0, H: 0, TOTAL_POT: 0, POT: 0, TOTAL: 0 };
+        const discByNikVal = summarizeAssistanceDisciplinaryCountsByNik(assistanceRecords, { startDate: computedVal.window.startDate, endDate: computedVal.window.endDate });
+        const discTotalsVal = emptyDiscCounts();
         filteredSummaries.forEach(r => {
           const sm = computeStaffReportSummaryMetrics(r.counts, state.settings);
           summaryTotalsVal.PG = Math.round((summaryTotalsVal.PG + sm.PG) * 100) / 100;
@@ -1603,8 +1686,13 @@ export async function renderStaffReportsView(host, ctx) {
           summaryTotalsVal.TOTAL_POT = Math.round((summaryTotalsVal.TOTAL_POT + sm.TOTAL_POT) * 100) / 100;
           summaryTotalsVal.POT = summaryTotalsVal.TOTAL_POT;
           summaryTotalsVal.TOTAL = Math.round((summaryTotalsVal.TOTAL + sm.TOTAL) * 100) / 100;
+          const dc = discByNikVal.get(compactNik(r.employee_no)) || emptyDiscCounts();
+          discTotalsVal.teguranLisan += dc.teguranLisan;
+          discTotalsVal.sp1 += dc.sp1;
+          discTotalsVal.sp2 += dc.sp2;
+          discTotalsVal.sp3 += dc.sp3;
         });
-        const val = { computed: computedVal, absTotals: absTotalsVal, summaryTotals: summaryTotalsVal };
+        const val = { computed: computedVal, absTotals: absTotalsVal, summaryTotals: summaryTotalsVal, discByNik: discByNikVal, discTotals: discTotalsVal };
         absReportMemo.set(memoKey, val);
         return val;
       }
@@ -1628,6 +1716,8 @@ export async function renderStaffReportsView(host, ctx) {
         absTotalsFallback[c] = computedFallback.summaries.reduce((s, r) => s + Number(r.counts?.[c] || 0), 0);
       });
       const summaryTotalsFallback = { PG: 0, H: 0, TOTAL_POT: 0, POT: 0, TOTAL: 0 };
+      const discByNikFallback = summarizeAssistanceDisciplinaryCountsByNik(assistanceRecords, { startDate: computedFallback.window.startDate, endDate: computedFallback.window.endDate });
+      const discTotalsFallback = emptyDiscCounts();
       computedFallback.summaries.forEach(r => {
         const sm = computeStaffReportSummaryMetrics(r.counts, state.settings);
         summaryTotalsFallback.PG = Math.round((summaryTotalsFallback.PG + sm.PG) * 100) / 100;
@@ -1635,8 +1725,13 @@ export async function renderStaffReportsView(host, ctx) {
         summaryTotalsFallback.TOTAL_POT = Math.round((summaryTotalsFallback.TOTAL_POT + sm.TOTAL_POT) * 100) / 100;
         summaryTotalsFallback.POT = summaryTotalsFallback.TOTAL_POT;
         summaryTotalsFallback.TOTAL = Math.round((summaryTotalsFallback.TOTAL + sm.TOTAL) * 100) / 100;
+        const dc = discByNikFallback.get(compactNik(r.employee_no)) || emptyDiscCounts();
+        discTotalsFallback.teguranLisan += dc.teguranLisan;
+        discTotalsFallback.sp1 += dc.sp1;
+        discTotalsFallback.sp2 += dc.sp2;
+        discTotalsFallback.sp3 += dc.sp3;
       });
-      const val = { computed: computedFallback, absTotals: absTotalsFallback, summaryTotals: summaryTotalsFallback };
+      const val = { computed: computedFallback, absTotals: absTotalsFallback, summaryTotals: summaryTotalsFallback, discByNik: discByNikFallback, discTotals: discTotalsFallback };
       absReportMemo.set(memoKey, val);
       return val;
     };
@@ -1832,12 +1927,17 @@ export async function renderStaffReportsView(host, ctx) {
       for (let j = 0; j < totalCols.length; j++) {
         totCells += `<td class="num stf-tot-td">${r.counts[totalCols[j]] || 0}</td>`;
       }
-      if (summaryCols.length) {
+      if (endCols.length) {
         const sm = computeStaffReportSummaryMetrics(r.counts, state.settings);
-        for (let k = 0; k < summaryCols.length; k++) {
-          const sc = summaryCols[k];
-          const val = formatReportMetricNumber(sm[sc.key] ?? 0);
-          totCells += `<td class="num stf-tot-td stf-summary-end-td">${sc.key === 'TOTAL_POT' || sc.key === 'TOTAL' ? `<b>${val}</b>` : val}</td>`;
+        const dc = (absCtx?.discByNik || getComputedAbsensi()?.discByNik)?.get(compactNik(r.employee_no)) || emptyDiscCounts();
+        for (let k = 0; k < endCols.length; k++) {
+          const sc = endCols[k];
+          if (sc.isDisc) {
+            totCells += `<td class="num stf-tot-td stf-summary-end-td">${dc[sc.key] || 0}</td>`;
+          } else {
+            const val = formatReportMetricNumber(sm[sc.key] ?? 0);
+            totCells += `<td class="num stf-tot-td stf-summary-end-td">${sc.key === 'TOTAL_POT' || sc.key === 'TOTAL' ? `<b>${val}</b>` : val}</td>`;
+          }
         }
       }
       return `<tr><td class="${nameTd}"><b>${esc(r.employee_name)}</b></td><td class="${nikTd}"><code>${esc(r.employee_no)}</code></td>${dayCells}${totCells}</tr>`;
@@ -1847,10 +1947,11 @@ export async function renderStaffReportsView(host, ctx) {
       const absData = computed || getComputedAbsensi().computed;
       const totalsData = computed ? absTotals : getComputedAbsensi().absTotals;
       const sumTotals = absCtx?.summaryTotals || getComputedAbsensi().summaryTotals || { PG: 0, H: 0, TOTAL_POT: 0, POT: 0, TOTAL: 0 };
+      const discTotalsData = absCtx?.discTotals || getComputedAbsensi()?.discTotals || emptyDiscCounts();
       const colMeta = resolveAbsHolidayAndOffCols(absData);
       const cls = forPrint ? 'stf-print-table' : 'stf-matrix-table';
       const sunCls = forPrint ? 'stf-print-sun' : 'stf-col-sun';
-      const totalSpanCount = 2 + absData.window.dayMeta.length + totalCols.length + summaryCols.length;
+      const totalSpanCount = 2 + absData.window.dayMeta.length + totalCols.length + endCols.length;
       const emptyAbsHtml = `<tr><td colspan="${totalSpanCount}" class="empty">Tidak ada data staff.</td></tr>`;
       return `
         <table class="${cls}" data-no-filter="true">
@@ -1860,7 +1961,7 @@ export async function renderStaffReportsView(host, ctx) {
               <th rowspan="2" class="${forPrint ? '' : 'stf-sticky-nik'}">NIK</th>
               <th colspan="${absData.window.dayMeta.length}">Tanggal (${esc(formatDmyDash(absData.window.startDate))} s/d ${esc(formatDmyDash(absData.window.endDate))})</th>
               <th colspan="${totalCols.length}">Total</th>
-              ${summaryCols.map(c => `<th rowspan="2" class="num stf-tot-th stf-summary-end-th" title="${c.key === 'TOTAL_POT' ? `Total POT = ${esc(formatReportMetricNumber(summaryColsMeta.multiplier))}(L) + ${esc(formatReportMetricNumber(summaryColsMeta.pgMultiplier))}(PG)` : (c.key === 'PG' ? 'Potong Gaji' : (c.key === 'TOTAL' ? 'H + POT' : 'Jumlah Hadir'))}">${esc(c.label)}</th>`).join('')}
+              ${endCols.map(c => `<th rowspan="2" class="num stf-tot-th stf-summary-end-th" title="${c.isDisc ? esc(`Jumlah ${c.label} dari Employee Assistance`) : (c.key === 'TOTAL_POT' ? `Total POT = ${esc(formatReportMetricNumber(summaryColsMeta.multiplier))}(L) + ${esc(formatReportMetricNumber(summaryColsMeta.pgMultiplier))}(PG)` : (c.key === 'PG' ? 'Potong Gaji' : (c.key === 'TOTAL' ? 'H + POT' : 'Jumlah Hadir')))}">${esc(c.label)}</th>`).join('')}
             </tr>
             <tr>
               ${absData.window.dayMeta.map(m => {
@@ -1885,7 +1986,7 @@ export async function renderStaffReportsView(host, ctx) {
                 <th colspan="2" class="l">TOTAL</th>
                 <th colspan="${absData.window.dayMeta.length}"></th>
                 ${totalCols.map(c => `<th class="num">${totalsData[c] || 0}</th>`).join('')}
-                ${summaryCols.map(c => `<th class="num stf-summary-end-td">${esc(formatReportMetricNumber(sumTotals[c.key] || 0))}</th>`).join('')}
+                ${endCols.map(c => `<th class="num stf-summary-end-td">${c.isDisc ? (discTotalsData[c.key] || 0) : esc(formatReportMetricNumber(sumTotals[c.key] || 0))}</th>`).join('')}
               </tr>
             </tfoot>
           ` : ''}
@@ -2080,10 +2181,12 @@ export async function renderStaffReportsView(host, ctx) {
       const rows = hCtx.monthlyRows || [];
       const totals = hCtx.monthlyTotals || {};
       const sumTotals = hCtx.summaryTotals || { PG: 0, H: 0, TOTAL_POT: 0, POT: 0, TOTAL: 0 };
+      const discByNik = hCtx.discByNik || new Map();
+      const discTotals = hCtx.discTotals || emptyDiscCounts();
       const cls = forPrint ? 'stf-print-table' : 'stf-matrix-table';
       const emptyMsg = rows.length
         ? ''
-        : `<tr><td colspan="${14 + summaryCols.length}" class="empty">Belum ada data rekap absensi untuk bulan ${esc(hCtx.monthLabel || periodKey)}.</td></tr>`;
+        : `<tr><td colspan="${14 + endCols.length}" class="empty">Belum ada data rekap absensi untuk bulan ${esc(hCtx.monthLabel || periodKey)}.</td></tr>`;
       return `
         <table class="${cls}" data-no-filter="true">
           <thead>
@@ -2102,12 +2205,13 @@ export async function renderStaffReportsView(host, ctx) {
               <th class="num stf-tot-th">L</th>
               <th class="num stf-tot-th">DS</th>
               <th class="l">Keterangan</th>
-              ${summaryCols.map(c => `<th class="num stf-tot-th stf-summary-end-th" title="${c.key === 'TOTAL_POT' ? `Total POT = ${esc(formatReportMetricNumber(summaryColsMeta.multiplier))}(L) + ${esc(formatReportMetricNumber(summaryColsMeta.pgMultiplier))}(PG)` : (c.key === 'PG' ? 'Potong Gaji' : (c.key === 'TOTAL' ? 'H + POT' : 'Jumlah Hadir'))}">${esc(c.label)}</th>`).join('')}
+              ${endCols.map(c => `<th class="num stf-tot-th stf-summary-end-th" title="${c.isDisc ? esc(`Jumlah ${c.label} dari Employee Assistance`) : (c.key === 'TOTAL_POT' ? `Total POT = ${esc(formatReportMetricNumber(summaryColsMeta.multiplier))}(L) + ${esc(formatReportMetricNumber(summaryColsMeta.pgMultiplier))}(PG)` : (c.key === 'PG' ? 'Potong Gaji' : (c.key === 'TOTAL' ? 'H + POT' : 'Jumlah Hadir')))}">${esc(c.label)}</th>`).join('')}
             </tr>
           </thead>
           <tbody>
             ${rows.length ? rows.map((r, idx) => {
               const sm = computeStaffReportSummaryMetrics(r, state.settings);
+              const dc = discByNik.get(compactNik(r.employee_no)) || emptyDiscCounts();
               return `
               <tr>
                 <td>${idx + 1}</td>
@@ -2124,7 +2228,10 @@ export async function renderStaffReportsView(host, ctx) {
                 <td class="num stf-tot-td">${r.l_days || 0}</td>
                 <td class="num stf-tot-td">${r.ds_days || 0}</td>
                 <td class="l">${esc(r.keterangan || '-')}</td>
-                ${summaryCols.map(c => `<td class="num stf-tot-td stf-summary-end-td">${c.key === 'TOTAL_POT' || c.key === 'TOTAL' ? `<b>${esc(formatReportMetricNumber(sm[c.key] ?? 0))}</b>` : esc(formatReportMetricNumber(sm[c.key] ?? 0))}</td>`).join('')}
+                ${endCols.map(c => c.isDisc
+                  ? `<td class="num stf-tot-td stf-summary-end-td">${dc[c.key] || 0}</td>`
+                  : `<td class="num stf-tot-td stf-summary-end-td">${c.key === 'TOTAL_POT' || c.key === 'TOTAL' ? `<b>${esc(formatReportMetricNumber(sm[c.key] ?? 0))}</b>` : esc(formatReportMetricNumber(sm[c.key] ?? 0))}</td>`
+                ).join('')}
               </tr>`;
             }).join('') : emptyMsg}
           </tbody>
@@ -2142,7 +2249,7 @@ export async function renderStaffReportsView(host, ctx) {
                 <th class="num">${totals.L || 0}</th>
                 <th class="num">${totals.DS || 0}</th>
                 <th></th>
-                ${summaryCols.map(c => `<th class="num stf-summary-end-td">${esc(formatReportMetricNumber(sumTotals[c.key] || 0))}</th>`).join('')}
+                ${endCols.map(c => `<th class="num stf-summary-end-td">${c.isDisc ? (discTotals[c.key] || 0) : esc(formatReportMetricNumber(sumTotals[c.key] || 0))}</th>`).join('')}
               </tr>
             </tfoot>
           ` : ''}
@@ -2158,6 +2265,8 @@ export async function renderStaffReportsView(host, ctx) {
       monthlyRows: absCtx?.monthlyRows || [],
       totalCols,
       summaryCols,
+      endCols,
+      discByNik: absCtx?.discByNik || new Map(),
       computed,
       mealRep,
       groupedMeal,
@@ -2290,7 +2399,7 @@ export async function renderStaffReportsView(host, ctx) {
           {
             initialCount: 20,
             chunkSize: 25,
-            emptyHtml: `<tr><td colspan="${2 + computed.window.dayMeta.length + totalCols.length + summaryCols.length}" class="empty">Tidak ada data staff.</td></tr>`
+            emptyHtml: `<tr><td colspan="${2 + computed.window.dayMeta.length + totalCols.length + endCols.length}" class="empty">Tidak ada data staff.</td></tr>`
           }
         );
       }
@@ -2369,13 +2478,14 @@ export async function renderStaffReportsView(host, ctx) {
 
   host.querySelector('#ops-srep-xlsx')?.addEventListener('click', async () => {
     if (!currentReportCtx) return;
-    const { activeCard, periodKey, isHistoricalMonthly, historicalMonthLabel, monthlyRows, totalCols, summaryCols = [], computed, mealRep, groupedMeal } = currentReportCtx;
+    const { activeCard, periodKey, isHistoricalMonthly, historicalMonthLabel, monthlyRows, totalCols, summaryCols = [], endCols = summaryCols, discByNik = new Map(), computed, mealRep, groupedMeal } = currentReportCtx;
     if (activeCard === 'absensi') {
       if (isHistoricalMonthly) {
         const aoa = [
-          ['No', 'Nama', 'NIK', 'Departemen', 'S', 'I', 'A', 'T', 'PA', 'CT', 'PC', 'L', 'DS', 'Keterangan', ...summaryCols.map(c => c.label)],
+          ['No', 'Nama', 'NIK', 'Departemen', 'S', 'I', 'A', 'T', 'PA', 'CT', 'PC', 'L', 'DS', 'Keterangan', ...endCols.map(c => c.label)],
           ...(monthlyRows || []).map((r, i) => {
             const sm = computeStaffReportSummaryMetrics(r, state.settings);
+            const dc = discByNik.get(compactNik(r.employee_no)) || emptyDiscCounts();
             return [
               i + 1,
               r.employee_name,
@@ -2391,7 +2501,7 @@ export async function renderStaffReportsView(host, ctx) {
               r.l_days || 0,
               r.ds_days || 0,
               r.keterangan || '',
-              ...summaryCols.map(c => sm[c.key] ?? 0)
+              ...endCols.map(c => (c.isDisc ? (dc[c.key] || 0) : (sm[c.key] ?? 0)))
             ];
           })
         ];
@@ -2399,15 +2509,16 @@ export async function renderStaffReportsView(host, ctx) {
         return;
       }
       const aoa = [
-        ['Nama', 'NIK', ...computed.window.dayMeta.map(m => `${String(m.dayNum).padStart(2, '0')}/${String(m.monthNum).padStart(2, '0')}`), ...totalCols, ...summaryCols.map(c => c.label)],
+        ['Nama', 'NIK', ...computed.window.dayMeta.map(m => `${String(m.dayNum).padStart(2, '0')}/${String(m.monthNum).padStart(2, '0')}`), ...totalCols, ...endCols.map(c => c.label)],
         ...computed.summaries.map(r => {
           const sm = computeStaffReportSummaryMetrics(r.counts, state.settings);
+          const dc = discByNik.get(compactNik(r.employee_no)) || emptyDiscCounts();
           return [
             r.employee_name,
             r.employee_no,
             ...r.days.map(d => (d.code === 'PERLU_PEMERIKSAAN_HR' ? '' : (d.code || ''))),
             ...totalCols.map(c => r.counts[c] || 0),
-            ...summaryCols.map(c => sm[c.key] ?? 0)
+            ...endCols.map(c => (c.isDisc ? (dc[c.key] || 0) : (sm[c.key] ?? 0)))
           ];
         })
       ];

@@ -1227,10 +1227,10 @@ export function buildTrackingReportHtml({ summary = { rows: [], totals: {} }, ro
             <th>INVITE</th>
             <th>FORM SUB.</th>
             <th>HR TEST</th>
-            <th>HR INT 1</th>
-            <th>HR INT 2</th>
-            <th>USER INT 1</th>
-            <th>USER INT 2</th>
+            <th>HR 1 INT</th>
+            <th>HR 2 INT</th>
+            <th>USER 1 INT</th>
+            <th>USER 2 INT</th>
             <th>FINAL INT</th>
             <th>DECISION</th>
             <th>DEC. DATE</th>

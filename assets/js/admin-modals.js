@@ -4,6 +4,7 @@ import {
   INTERVIEW_STAGE_LABELS,
   INTERVIEW_DECISIONS,
   FINAL_INTERVIEW_DECISIONS,
+  getInterviewDecisionsForStage,
   FINAL_REJECTION_REASONS,
   CONTRACT_DURATION_OPTIONS,
   EMPLOYEE_TABLE_HEADERS,
@@ -384,8 +385,7 @@ export function openInterviewModal({
   };
 
   const populateDecisionSelect = (decSelect, slotStage, currentValue = '') => {
-    const isFinalSlot = slotStage === 'Final Interview';
-    const decisions = isFinalSlot ? FINAL_INTERVIEW_DECISIONS : INTERVIEW_DECISIONS;
+    const decisions = getInterviewDecisionsForStage(slotStage);
     decSelect.innerHTML = `<option value="">Select decision…</option>` +
       decisions.map(d => `<option value="${esc(d)}">${esc(d)}</option>`).join('');
     const norm = currentValue ? normalizeInterviewDecision(currentValue) : '';

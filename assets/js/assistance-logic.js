@@ -3,7 +3,9 @@
 export const ASSISTANCE_FOLLOW_UP_TYPES = [
   'Engagement',
   'Teguran Lisan',
-  'Surat Peringatan'
+  'SP1',
+  'SP2',
+  'SP3'
 ];
 
 export const ASSISTANCE_ALERT_RULES = {
@@ -31,17 +33,25 @@ function normIsoDateToken(raw = '') {
   return '';
 }
 
-export function normalizeFollowUpType(raw = '') {
+export function normalizeFollowUpType(raw = '', noteHint = '') {
   const clean = String(raw || '').trim().toLowerCase().replace(/\s+/g, ' ');
   if (!clean) return 'Engagement';
   if (clean === 'engagement') return 'Engagement';
-  if (clean === 'teguran lisan' || clean === 'teguran') return 'Teguran Lisan';
-  if (clean === 'surat peringatan' || clean === 'sp') return 'Surat Peringatan';
+  if (clean === 'teguran lisan' || clean === 'teguran' || clean === 't. lisan' || clean === 't.lisan') return 'Teguran Lisan';
+  if (/^sp\s*1\b/.test(clean) || clean === 'surat peringatan 1') return 'SP1';
+  if (/^sp\s*2\b/.test(clean) || clean === 'surat peringatan 2') return 'SP2';
+  if (/^sp\s*3\b/.test(clean) || clean === 'surat peringatan 3') return 'SP3';
+  if (clean === 'surat peringatan' || clean === 'sp') {
+    const hint = String(noteHint || '').trim().toLowerCase();
+    if (/\bsp\s*3\b/.test(hint)) return 'SP3';
+    if (/\bsp\s*2\b/.test(hint)) return 'SP2';
+    return 'SP1';
+  }
   const matched = ASSISTANCE_FOLLOW_UP_TYPES.find(t => t.toLowerCase() === clean);
   return matched || 'Engagement';
 }
 
-export function normalizeFollowUpList(raw = []) {
+export function normalizeFollowUpList(raw = [], legacyFeedback = null) {
   let list = raw;
   if (typeof list === 'string') {
     try {
@@ -57,14 +67,87 @@ export function normalizeFollowUpList(raw = []) {
     const typeRaw = String(item.type || item.jenis || '').trim();
     const dateRaw = normIsoDateToken(item.date || item.tanggal || '');
     const noteRaw = String(item.note || item.catatan || '').trim();
-    if (!typeRaw && !dateRaw && !noteRaw) continue;
+    const feedbackRaw = String(item.feedback ?? item.feed_back ?? '').trim();
+    const feedbackDateRaw = normIsoDateToken(item.feedback_date || item.feedbackDate || '');
+    if (!typeRaw && !dateRaw && !noteRaw && !feedbackRaw && !feedbackDateRaw) continue;
     normalized.push({
-      type: normalizeFollowUpType(typeRaw),
+      type: normalizeFollowUpType(typeRaw, noteRaw),
       date: dateRaw,
-      note: noteRaw
+      note: noteRaw,
+      feedback: feedbackRaw,
+      feedback_date: feedbackDateRaw
     });
   }
+  if (legacyFeedback && normalized.length) {
+    const hasPerItemFeedback = normalized.some(f => f.feedback || f.feedback_date);
+    const lFb = String(legacyFeedback.feedback || '').trim();
+    const lDt = normIsoDateToken(legacyFeedback.feedback_date || '');
+    if (!hasPerItemFeedback && (lFb || lDt)) {
+      const targetIdx = normalized.length - 1;
+      normalized[targetIdx] = {
+        ...normalized[targetIdx],
+        feedback: lFb,
+        feedback_date: lDt
+      };
+    }
+  }
   return normalized;
+}
+
+export function deriveRecordLegacyFeedback(followUps = []) {
+  const list = normalizeFollowUpList(followUps);
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i].feedback || list[i].feedback_date) {
+      return {
+        feedback: list[i].feedback || '',
+        feedback_date: list[i].feedback_date || null
+      };
+    }
+  }
+  return { feedback: '', feedback_date: null };
+}
+
+export function summarizeAssistanceDisciplinaryCountsByNik(records = [], { startDate = '', endDate = '' } = {}) {
+  const map = new Map();
+  const winStart = normIsoDateToken(startDate);
+  const winEnd = normIsoDateToken(endDate);
+  const hasWindow = Boolean(winStart && winEnd);
+
+  const inWindow = (isoDate, periodKey = '') => {
+    if (!hasWindow) return true;
+    if (isoDate) return isoDate >= winStart && isoDate <= winEnd;
+    const parts = String(periodKey || '').split('__');
+    if (parts.length === 2) {
+      const pStart = normIsoDateToken(parts[0]);
+      const pEnd = normIsoDateToken(parts[1]);
+      if (pStart && pEnd) return pStart <= winEnd && pEnd >= winStart;
+    }
+    return false;
+  };
+
+  for (const rec of (Array.isArray(records) ? records : [])) {
+    if (!rec || typeof rec !== 'object') continue;
+    if (String(rec.status || '').trim().toLowerCase() === 'dismissed') continue;
+    const nk = normNikToken(rec.norm_nik || rec.employee_no);
+    if (!nk) continue;
+    const followUps = normalizeFollowUpList(rec.follow_ups);
+    if (!followUps.length) continue;
+
+    for (const fu of followUps) {
+      if (!inWindow(fu.date, rec.period_key)) continue;
+      let key = '';
+      if (fu.type === 'Teguran Lisan') key = 'teguranLisan';
+      else if (fu.type === 'SP1') key = 'sp1';
+      else if (fu.type === 'SP2') key = 'sp2';
+      else if (fu.type === 'SP3') key = 'sp3';
+      if (!key) continue;
+      if (!map.has(nk)) {
+        map.set(nk, { teguranLisan: 0, sp1: 0, sp2: 0, sp3: 0 });
+      }
+      map.get(nk)[key] += 1;
+    }
+  }
+  return map;
 }
 
 export function buildAutoAlertKey({ norm_nik = '', employee_no = '', period_key = '', trigger_code = '' } = {}) {
@@ -163,13 +246,18 @@ export function mergeAssistanceRecordsAndCandidates(
 
   for (const rec of safeSaved) {
     if (!rec || typeof rec !== 'object') continue;
+    const normalizedFollowUps = normalizeFollowUpList(rec.follow_ups, {
+      feedback: rec.feedback,
+      feedback_date: rec.feedback_date
+    });
+    const derivedFb = deriveRecordLegacyFeedback(normalizedFollowUps);
     const normalized = {
       ...rec,
       norm_nik: normNikToken(rec.norm_nik || rec.employee_no),
-      follow_ups: normalizeFollowUpList(rec.follow_ups),
+      follow_ups: normalizedFollowUps,
       trigger_dates: Array.isArray(rec.trigger_dates) ? [...rec.trigger_dates] : [],
-      feedback: String(rec.feedback || '').trim(),
-      feedback_date: normIsoDateToken(rec.feedback_date || ''),
+      feedback: String(rec.feedback || derivedFb.feedback || '').trim(),
+      feedback_date: normIsoDateToken(rec.feedback_date || derivedFb.feedback_date || ''),
       notes: String(rec.notes || '').trim(),
       status: String(rec.status || 'open').trim() || 'open',
       isUnsavedAuto: false
@@ -265,6 +353,20 @@ export function formatFollowUpsText(followUps = []) {
 }
 
 export function formatFeedbackText(record = {}) {
+  const list = normalizeFollowUpList(record?.follow_ups, {
+    feedback: record?.feedback,
+    feedback_date: record?.feedback_date
+  });
+  if (list.length && list.some(item => item.feedback || item.feedback_date)) {
+    return list
+      .map((item, idx) => {
+        const fb = String(item.feedback || '').trim();
+        const dt = formatDmyShort(item.feedback_date || '');
+        const line = fb && dt ? `${fb} (${dt})` : (fb || dt || '-');
+        return list.length > 1 ? `${idx + 1}. ${line}` : line;
+      })
+      .join('\n');
+  }
   const fb = String(record?.feedback || '').trim();
   const dt = formatDmyShort(record?.feedback_date || '');
   if (!fb && !dt) return '-';

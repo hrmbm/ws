@@ -5152,12 +5152,13 @@ test('Phase 38: Employee Asistance auto-detection (S >= 3, A >= 1), multi follow
   const {
     ASSISTANCE_FOLLOW_UP_TYPES,
     normalizeFollowUpList,
+    summarizeAssistanceDisciplinaryCountsByNik,
     detectAssistanceCandidatesFromPeriodResult,
     mergeAssistanceRecordsAndCandidates,
     buildAssistanceExportAoa
   } = await import('../assets/js/assistance-logic.js');
 
-  assert.deepEqual(ASSISTANCE_FOLLOW_UP_TYPES, ['Engagement', 'Teguran Lisan', 'Surat Peringatan']);
+  assert.deepEqual(ASSISTANCE_FOLLOW_UP_TYPES, ['Engagement', 'Teguran Lisan', 'SP1', 'SP2', 'SP3']);
 
   const periodResult = {
     window: { startDate: '2026-12-01', endDate: '2026-12-16' },
@@ -5219,8 +5220,8 @@ test('Phase 38: Employee Asistance auto-detection (S >= 3, A >= 1), multi follow
       trigger_dates: ['2026-12-07'],
       period_key: '2026-12-01__2026-12-16',
       follow_ups: [
-        { type: 'Engagement', date: '2026-12-08', note: 'Klarifikasi WA' },
-        { type: 'Teguran Lisan', date: '2026-12-09', note: 'Pertemuan pagi' }
+        { type: 'Engagement', date: '2026-12-08', note: 'Klarifikasi WA', feedback: 'Tersambung', feedback_date: '2026-12-08' },
+        { type: 'Teguran Lisan', date: '2026-12-09', note: 'Pertemuan pagi', feedback: 'Berjanji hadir teratur', feedback_date: '2026-12-09' }
       ],
       feedback: 'Berjanji hadir teratur',
       feedback_date: '2026-12-09',
@@ -5236,7 +5237,7 @@ test('Phase 38: Employee Asistance auto-detection (S >= 3, A >= 1), multi follow
       alert_source: 'manual',
       trigger_code: 'MANUAL',
       period_key: '2026-12-01__2026-12-16',
-      follow_ups: [{ type: 'Surat Peringatan', date: '2026-12-10', note: 'SP 1' }],
+      follow_ups: [{ type: 'SP2', date: '2026-12-10', note: 'SP 2' }],
       feedback: 'Diterima',
       feedback_date: '2026-12-10',
       notes: '-',
@@ -5252,13 +5253,29 @@ test('Phase 38: Employee Asistance auto-detection (S >= 3, A >= 1), multi follow
   const existingAuto = merged.find(r => r.norm_nik === 'ST1002');
   assert.equal(existingAuto.follow_ups.length, 2);
   assert.equal(existingAuto.follow_ups[1].type, 'Teguran Lisan');
+  assert.equal(existingAuto.follow_ups[0].feedback, 'Tersambung');
+  assert.equal(existingAuto.follow_ups[1].feedback, 'Berjanji hadir teratur');
 
   const multi = normalizeFollowUpList([
-    { type: 'engagement', date: '2026-12-01' },
-    { type: 'Surat Peringatan', date: '15-12-2026', note: 'SP1' }
+    { type: 'engagement', date: '2026-12-01', feedback: 'OK', feedback_date: '02-12-2026' },
+    { type: 'Surat Peringatan', date: '15-12-2026', note: 'SP1' },
+    { type: 'Surat Peringatan', date: '16-12-2026', note: 'SP3' }
   ]);
-  assert.equal(multi.length, 2);
+  assert.equal(multi.length, 3);
+  assert.equal(multi[0].feedback_date, '2026-12-02');
+  assert.equal(multi[1].type, 'SP1');
   assert.equal(multi[1].date, '2026-12-15');
+  assert.equal(multi[2].type, 'SP3');
+
+  const discMap = summarizeAssistanceDisciplinaryCountsByNik(
+    [
+      ...saved,
+      { employee_no: 'ST 1002', norm_nik: 'ST1002', status: 'dismissed', follow_ups: [{ type: 'SP3', date: '2026-12-10' }] }
+    ],
+    { startDate: '2026-12-01', endDate: '2026-12-31' }
+  );
+  assert.deepEqual(discMap.get('ST1002'), { teguranLisan: 1, sp1: 0, sp2: 0, sp3: 0 });
+  assert.deepEqual(discMap.get('ST1099'), { teguranLisan: 0, sp1: 0, sp2: 1, sp3: 0 });
 
   const aoa = buildAssistanceExportAoa(merged);
   assert.deepEqual(aoa[0], ['No', 'Nama', 'NIK', 'Jenis Alert', 'Jenis Tindak lanjut / tanggal', 'Feed back / tanggal', 'Keterangan']);

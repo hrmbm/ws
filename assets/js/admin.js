@@ -3473,7 +3473,7 @@ async function triggerStage1WhatsAppFinalInterview(record) {
     workspaceIndexesCache = null;
     const statusCell = document.querySelector(`[data-stage1-status="${record.id}"]`);
     if (statusCell) {
-      statusCell.innerHTML = `<span class="status-pill gold">Final Interview · Sent to OS</span>`;
+      statusCell.innerHTML = `<span class="status-pill gold">Final Interview · Transferred to OS</span>`;
     }
   };
 
@@ -3486,7 +3486,7 @@ async function triggerStage1WhatsAppFinalInterview(record) {
         created_at: existingFinal?.created_at || nowIso
       };
       applyLocalState(demoRow);
-      say(`Status ${record.full_name} diperbarui ke Final Interview (Sent to OS) · PIC ${payload.pic_name}.`);
+      say(`Status ${record.full_name} diperbarui ke Final Interview (Transferred to OS) · PIC ${payload.pic_name}.`);
       return;
     }
     if (interviewsTableMissing) {
@@ -3531,9 +3531,9 @@ async function triggerStage1WhatsAppFinalInterview(record) {
     applyLocalState(savedRow || { ...rawBody, id: existingId || `intv-wa-${Date.now()}`, updated_at: nowIso });
     bumpDataRevision();
     void syncWorkspaceSliceCache(['interviews', 'applicants', 'meta']);
-    say(`Status ${record.full_name} diperbarui ke Final Interview (Sent to OS) · PIC ${payload.pic_name}.`);
+    say(`Status ${record.full_name} diperbarui ke Final Interview (Transferred to OS) · PIC ${payload.pic_name}.`);
   } catch (err) {
-    say(formatAppError(err, 'Gagal memperbarui status ke Final Interview (Sent to OS).'));
+    say(formatAppError(err, 'Gagal memperbarui status ke Final Interview (Transferred to OS).'));
   }
 }
 
@@ -4932,13 +4932,19 @@ function renderInterviewView() {
                 if (appIdx >= 0) applicants[appIdx] = { ...applicants[appIdx], stage: 'hired' };
               }
             } else if (rowStage === 'Final Interview' && payload.applicant_id) {
-              const nextAppStage = dec === 'Rejected'
+              const nextAppStage = (dec === 'Rejected' || dec === 'Withdrawn from Process')
                 ? 'rejected'
-                : dec === 'Sent to OS'
+                : (dec === 'Transferred to OS' || dec === 'Sent to OS')
                   ? 'os_sent'
                   : 'stage4_pending';
               const appIdx = applicants.findIndex(a => a.id === payload.applicant_id);
               if (appIdx >= 0) applicants[appIdx] = { ...applicants[appIdx], stage: nextAppStage };
+            } else if (rowStage === 'HR 1' && payload.applicant_id && (dec === 'Transferred to OS' || dec === 'Sent to OS')) {
+              const appIdx = applicants.findIndex(a => a.id === payload.applicant_id);
+              if (appIdx >= 0 && applicants[appIdx].stage !== 'hired') applicants[appIdx] = { ...applicants[appIdx], stage: 'os_sent' };
+            } else if (payload.applicant_id && dec === 'Withdrawn from Process') {
+              const appIdx = applicants.findIndex(a => a.id === payload.applicant_id);
+              if (appIdx >= 0 && applicants[appIdx].stage !== 'hired') applicants[appIdx] = { ...applicants[appIdx], stage: 'rejected' };
             }
           }
           bumpDataRevision();
@@ -5054,7 +5060,7 @@ function renderInterviewView() {
                 .update({ stage: 'stage4_pending', updated_at: nowIso })
                 .eq('id', payload.applicant_id);
               toastMessage = `Final Interview decision (${payload.candidate_name}: Holded) saved.`;
-            } else if (dec === 'Sent to OS' && payload.applicant_id) {
+            } else if ((dec === 'Transferred to OS' || dec === 'Sent to OS') && payload.applicant_id) {
               const { error: osErr } = await supabase.from('applicants')
                 .update({ stage: 'os_sent', updated_at: nowIso })
                 .eq('id', payload.applicant_id);
@@ -5063,16 +5069,39 @@ function renderInterviewView() {
                   .update({ stage: 'stage4_pending', updated_at: nowIso })
                   .eq('id', payload.applicant_id);
               }
-              toastMessage = `${payload.candidate_name} marked as Sent to OS.`;
+              toastMessage = `${payload.candidate_name} marked as Transferred to OS.`;
+            } else if (dec === 'Withdrawn from Process' && payload.applicant_id) {
+              await supabase.from('applicants')
+                .update({ stage: 'rejected', updated_at: nowIso })
+                .eq('id', payload.applicant_id);
+              toastMessage = `Final Interview decision (${payload.candidate_name}: Withdrawn from Process) saved.`;
             } else {
               toastMessage = 'Final Interview result saved.';
             }
           } else if (payload.applicant_id && !hasFinalEntry) {
-            const app = applicants.find(a => a.id === payload.applicant_id);
-            if (app && ['application_submitted', 'disc_completed'].includes(app.stage)) {
-              await supabase.from('applicants')
-                .update({ stage: 'stage4_pending', updated_at: nowIso })
+            const decPre = normalizeInterviewDecision(payload.decision);
+            if (rowStage === 'HR 1' && (decPre === 'Transferred to OS' || decPre === 'Sent to OS')) {
+              const { error: osErr } = await supabase.from('applicants')
+                .update({ stage: 'os_sent', updated_at: nowIso })
                 .eq('id', payload.applicant_id);
+              if (osErr) {
+                await supabase.from('applicants')
+                  .update({ stage: 'stage4_pending', updated_at: nowIso })
+                  .eq('id', payload.applicant_id);
+              }
+              toastMessage = `${payload.candidate_name} marked as Transferred to OS.`;
+            } else if (decPre === 'Withdrawn from Process') {
+              await supabase.from('applicants')
+                .update({ stage: 'rejected', updated_at: nowIso })
+                .eq('id', payload.applicant_id);
+              toastMessage = `${payload.candidate_name} marked as Withdrawn from Process.`;
+            } else {
+              const app = applicants.find(a => a.id === payload.applicant_id);
+              if (app && ['application_submitted', 'disc_completed'].includes(app.stage)) {
+                await supabase.from('applicants')
+                  .update({ stage: 'stage4_pending', updated_at: nowIso })
+                  .eq('id', payload.applicant_id);
+              }
             }
           }
         }
@@ -5305,7 +5334,7 @@ function renderTrackingView() {
         <table class="data-table" id="tracking-table">
           <thead><tr>
             <th>NAME</th><th>POSITION</th><th>SOURCE</th><th>INVITE</th><th>FORM SUBMITTED</th><th>HR TEST</th>
-            <th>HR INTERVIEW 1</th><th>HR INTERVIEW 2</th><th>USER INTERVIEW 1</th><th>USER INTERVIEW 2</th>
+            <th>HR 1 INTERVIEW</th><th>HR 2 INTERVIEW</th><th>USER 1 INTERVIEW</th><th>USER 2 INTERVIEW</th>
             <th>FINAL INTERVIEW</th><th>DECISION</th><th>DECISION DATE</th><th>JOIN DATE</th>
           </tr></thead>
           <tbody id="tracking-rows"></tbody>
@@ -5388,9 +5417,8 @@ function renderTrackingView() {
       button.textContent = 'Preparing XLSX…';
     }
     try {
-      const XLSX = await loadXlsxLib();
       const positions = await loadPositionList().catch(() => stage2PositionsCache);
-      const { outputRows, isSubFiltered } = getTrackingOutputContext();
+      const { outputRows, isSubFiltered, filterLabel } = getTrackingOutputContext();
       const activeVacancies = Array.isArray(recruitVacancies) && recruitVacancies.length
         ? recruitVacancies
         : DEFAULT_VACANCIES;
@@ -5415,28 +5443,72 @@ function renderTrackingView() {
             startDate: trackingDateRange.startDate,
             endDate: trackingDateRange.endDate
           });
-      const trackingRowsData = buildTrackingExportRows(outputRows);
-      const summaryRowsData = buildConclusionExportRows(summary);
-      const workbook = XLSX.utils.book_new();
-      const trackingSheet = XLSX.utils.json_to_sheet(
-        trackingRowsData.length ? trackingRowsData : [{ No: '', 'Candidate Name': 'No records matching filter' }]
-      );
-      const summarySheet = XLSX.utils.json_to_sheet(
-        summaryRowsData.length ? summaryRowsData : [{ No: '', Position: 'No summary rows' }]
-      );
-      trackingSheet['!cols'] = [
-        { wch: 6 }, { wch: 24 }, { wch: 20 }, { wch: 15 }, { wch: 14 }, { wch: 14 },
-        { wch: 15 }, { wch: 24 }, { wch: 22 }, { wch: 22 }, { wch: 22 }, { wch: 22 },
-        { wch: 22 }, { wch: 16 }, { wch: 24 }, { wch: 14 }, { wch: 14 }
-      ];
-      summarySheet['!cols'] = [
-        { wch: 8 }, { wch: 24 }, { wch: 14 }, { wch: 10 }, { wch: 10 },
-        { wch: 14 }, { wch: 15 }, { wch: 15 }, { wch: 12 }
-      ];
-      XLSX.utils.book_append_sheet(workbook, trackingSheet, 'Tracking');
-      XLSX.utils.book_append_sheet(workbook, summarySheet, 'Summary');
-      XLSX.writeFile(workbook, `Tracking_Report_${new Date().toISOString().slice(0, 10)}.xlsx`);
-      say(`Exported ${trackingRowsData.length} tracking row(s) to XLSX.`);
+      const fileName = `Tracking_Report_${new Date().toISOString().slice(0, 10)}.xlsx`;
+      const dateRangeLabel = formatDateRangeLabel(trackingDateRange);
+
+      let exportedStyled = false;
+      if (!isDemoMode && supabase?.auth?.getSession) {
+        const { data: sessData } = await supabase.auth.getSession().catch(() => ({ data: null }));
+        const accessToken = sessData?.session?.access_token || '';
+        if (accessToken) {
+          const resp = await fetch('/api/tracking/export-xlsx', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${accessToken}`
+            },
+            body: JSON.stringify({
+              summary,
+              rows: outputRows,
+              filterQuery: filterLabel,
+              dateRangeLabel,
+              fileName
+            })
+          });
+          if (resp.ok) {
+            const blob = await resp.blob();
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = fileName;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+            exportedStyled = true;
+            say(`Exported ${outputRows.length} tracking row(s) to styled XLSX.`);
+          } else if (resp.status !== 404 && resp.status !== 405) {
+            const errJson = await resp.json().catch(() => null);
+            throw new Error(errJson?.error || `HTTP ${resp.status}`);
+          }
+        }
+      }
+
+      if (!exportedStyled) {
+        const XLSX = await loadXlsxLib();
+        const trackingRowsData = buildTrackingExportRows(outputRows);
+        const summaryRowsData = buildConclusionExportRows(summary);
+        const workbook = XLSX.utils.book_new();
+        const summarySheet = XLSX.utils.json_to_sheet(
+          summaryRowsData.length ? summaryRowsData : [{ No: '', Position: 'No summary rows' }]
+        );
+        const trackingSheet = XLSX.utils.json_to_sheet(
+          trackingRowsData.length ? trackingRowsData : [{ No: '', 'Candidate Name': 'No records matching filter' }]
+        );
+        summarySheet['!cols'] = [
+          { wch: 8 }, { wch: 24 }, { wch: 14 }, { wch: 10 }, { wch: 10 },
+          { wch: 14 }, { wch: 15 }, { wch: 15 }, { wch: 12 }
+        ];
+        trackingSheet['!cols'] = [
+          { wch: 6 }, { wch: 24 }, { wch: 20 }, { wch: 15 }, { wch: 14 }, { wch: 14 },
+          { wch: 15 }, { wch: 24 }, { wch: 22 }, { wch: 22 }, { wch: 22 }, { wch: 22 },
+          { wch: 22 }, { wch: 16 }, { wch: 24 }, { wch: 14 }, { wch: 14 }
+        ];
+        XLSX.utils.book_append_sheet(workbook, summarySheet, 'Summary');
+        XLSX.utils.book_append_sheet(workbook, trackingSheet, 'Tracking');
+        XLSX.writeFile(workbook, fileName);
+        say(`Exported ${trackingRowsData.length} tracking row(s) to XLSX.`);
+      }
     } catch (err) {
       say(formatAppError(err, 'Failed to export Tracking & Report XLSX.'));
     } finally {

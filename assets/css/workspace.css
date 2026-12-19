@@ -8214,4 +8214,39 @@ thead th.th-has-filter {
     grid-template-columns: 1fr;
   }
 }
+.admin-toast.admin-toast-action {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(520px, calc(100vw - 32px));
+}
+.admin-toast-action .toast-download-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 12px;
+  border-radius: 6px;
+  background: #0d5c6b;
+  color: #ffffff;
+  font-size: 12.5px;
+  font-weight: 700;
+  text-decoration: none;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.admin-toast-action .toast-download-btn:hover {
+  background: #0f6e80;
+}
+.admin-toast-action .toast-close-btn {
+  border: 0;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.72);
+  font-size: 18px;
+  line-height: 1;
+  padding: 2px 4px;
+  cursor: pointer;
+}
+.admin-toast-action .toast-close-btn:hover {
+  color: #ffffff;
+}
 

@@ -3999,10 +3999,22 @@ test('Phase 46: Print ZIP eliminates HTTP 405 on static hosts with bundled html2
   assert.ok(printSrc.includes("fetch('./api/applicants/render-pdf'"));
   assert.ok(printSrc.includes('\\.github\\.io$/i.test(location.hostname'));
   assert.ok(printSrc.includes('[404, 405, 500, 501, 502, 503, 504].includes(resp.status)'));
+  assert.ok(printSrc.includes('export function triggerBulkZipDownload'));
+  assert.ok(printSrc.includes('export function revokeBulkZipDownloadUrl'));
+  assert.ok(printSrc.includes('downloadUrl,'));
+
+  const adminPrintSrc = fs.readFileSync('assets/js/views/admin-print.js', 'utf8');
+  assert.ok(adminPrintSrc.includes('id="bulk-zip-download-link"'));
+  assert.ok(adminPrintSrc.includes("toast.id = 'bulk-zip-ready-toast'"));
+  assert.ok(adminPrintSrc.includes('showBulkZipReadyToast(res)'));
+
+  const cssSrc = fs.readFileSync('assets/css/workspace.css', 'utf8');
+  assert.ok(cssSrc.includes('.admin-toast.admin-toast-action'));
 
   const adminSrc = fs.readFileSync('assets/js/admin.js', 'utf8');
   assert.ok(adminSrc.includes("fetch('./api/tracking/export-xlsx'"));
 });
+
 
 
 

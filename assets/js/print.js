@@ -1674,21 +1674,54 @@ export async function exportBulkApplicationsZip(records = [], options = {}) {
   const archiveDate = options.date || new Date();
   const zipFileName = buildBulkPrintZipFileName(archiveDate);
   const blob = createZipBlob(zipEntries, archiveDate);
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = zipFileName;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1500);
+  const downloadUrl = triggerBulkZipDownload(blob, zipFileName);
 
   return {
     zipFileName,
     count: succeeded.length,
     files: succeeded,
-    failed
+    failed,
+    downloadUrl,
+    sizeBytes: blob.size
   };
+}
+
+let activeBulkZipUrl = '';
+let activeBulkZipTimer = null;
+
+export function revokeBulkZipDownloadUrl() {
+  if (activeBulkZipTimer) {
+    clearTimeout(activeBulkZipTimer);
+    activeBulkZipTimer = null;
+  }
+  if (activeBulkZipUrl) {
+    try { URL.revokeObjectURL(activeBulkZipUrl); } catch {}
+    activeBulkZipUrl = '';
+  }
+}
+
+export function triggerBulkZipDownload(blob, zipFileName = 'applicant-print.zip') {
+  revokeBulkZipDownloadUrl();
+  const url = URL.createObjectURL(blob);
+  activeBulkZipUrl = url;
+  activeBulkZipTimer = setTimeout(() => revokeBulkZipDownloadUrl(), 10 * 60 * 1000);
+
+  if (typeof navigator !== 'undefined' && typeof navigator.msSaveOrOpenBlob === 'function') {
+    navigator.msSaveOrOpenBlob(blob, zipFileName);
+    return url;
+  }
+
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = zipFileName;
+  link.rel = 'noopener';
+  link.style.cssText = 'position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;pointer-events:none;';
+  document.body.appendChild(link);
+  link.click();
+  setTimeout(() => {
+    try { link.remove(); } catch {}
+  }, 4000);
+  return url;
 }
 
 function fmtReportDate(value) {

@@ -21,6 +21,37 @@ export function resetPrintState() {
   pendingPrintRecord = null;
   pendingPrintSourceButton = null;
   pendingBulkPrintRecords = null;
+  document.getElementById('bulk-zip-ready-toast')?.remove();
+}
+
+function formatZipByteSize(bytes = 0) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${Math.round(n / 1024)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function showBulkZipReadyToast(res) {
+  document.getElementById('admin-toast')?.classList.add('hidden');
+  document.getElementById('bulk-zip-ready-toast')?.remove();
+  if (!res?.downloadUrl) return;
+  const headerLink = document.getElementById('bulk-zip-download-link');
+  const sizeLabel = res.sizeBytes ? ` · ${formatZipByteSize(res.sizeBytes)}` : '';
+  if (headerLink) {
+    headerLink.href = res.downloadUrl;
+    headerLink.download = res.zipFileName || 'applicant-print.zip';
+    headerLink.textContent = `Unduh ${res.zipFileName} ↓`;
+    headerLink.classList.remove('hidden');
+  }
+  const toast = document.createElement('div');
+  toast.id = 'bulk-zip-ready-toast';
+  toast.className = 'admin-toast admin-toast-action';
+  const failNote = res.failed?.length ? ` (${res.failed.length} gagal)` : '';
+  toast.innerHTML = `<span><b>${esc(res.zipFileName)}</b> (${res.count} PDF${esc(sizeLabel)}${esc(failNote)})</span>` +
+    `<a class="toast-download-btn" href="${esc(res.downloadUrl)}" download="${esc(res.zipFileName)}" rel="noopener">Download ZIP ↓</a>` +
+    `<button type="button" class="toast-close-btn" aria-label="Tutup">×</button>`;
+  toast.querySelector('.toast-close-btn')?.addEventListener('click', () => toast.remove());
+  document.body.append(toast);
 }
 
 function printRowHtml(ctx, applicant, idx, selected = false) {
@@ -288,8 +319,7 @@ function ensurePrintBrandModal(ctx) {
             }
           }))
           .then(res => {
-            const failNote = res.failed.length ? ` (${res.failed.length} gagal)` : '';
-            ctx.say(`Berhasil membuat ${res.zipFileName}: ${res.count} PDF${failNote}.`);
+            showBulkZipReadyToast(res);
           })
           .catch(error => ctx.say(formatAppError(error, 'Gagal membuat file ZIP PDF lamaran.')))
           .finally(() => { if (sourceBtn) { sourceBtn.disabled = false; sourceBtn.textContent = originalText; } });
@@ -398,7 +428,7 @@ export function renderPrintView(ctx) {
   };
 
   const monthFilterHtml = ctx.buildMonthPeriodSelectHtml('print-month-filter', printPeriodMonth, availableMonths, 'Periode Application Print');
-  ctx.content.innerHTML = ctx.header('Application Print', '', '<div class="print-head-actions"><button class="btn btn-primary hidden" id="bulk-print-zip">Print ZIP (0)</button><button class="btn btn-secondary" id="refresh-print">Refresh &#8635;</button></div>') + `
+  ctx.content.innerHTML = ctx.header('Application Print', '', '<div class="print-head-actions"><a class="btn btn-secondary hidden" id="bulk-zip-download-link" download rel="noopener"></a><button class="btn btn-primary hidden" id="bulk-print-zip">Print ZIP (0)</button><button class="btn btn-secondary" id="refresh-print">Refresh &#8635;</button></div>') + `
     <section class="panel table-panel">${ctx.tableToolbar('Search candidates…', 'Application Print', monthFilterHtml)}<div class="table-wrap"><table class="data-table">
       <thead><tr><th class="print-col-check"><input type="checkbox" id="print-select-all" aria-label="Pilih semua kandidat"></th><th>APPLICANT</th><th>POSITION</th><th>STAGE</th><th>DOCUMENTS</th></tr></thead>
       <tbody id="candidate-rows"></tbody>

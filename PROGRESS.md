@@ -1802,3 +1802,11 @@
   4. Memperbarui `assets/js/admin.js` pada ekspor Tracking XLSX agar melewati `POST ./api/tracking/export-xlsx` di `*.github.io` serta fallback bersih tanpa error.
 - [x] **Verifikasi Headless Chromium + Ghostscript**:
   - Diuji langsung di headless Chromium (`playwright-core`) dengan `templates/application-master.html` (**Mitra**, 4 halaman, `1.100.994` byte `%PDF-1.4`) dan `templates/application-master-reholz.html` (**ReHolz**, 4 halaman, `1.074.741` byte `%PDF-1.4`), validasi ulang raster dengan Ghostscript `gs` tanpa warning/error, serta pengemasan PKZIP (`Budi Santoso - Staff PPC.pdf`, `Siti Aisyah - QC.pdf`) terverifikasi via `JSZip.loadAsync` dengan 0 console error.
+
+## Phase 46B: Perbaikan Auto-Download ZIP & Fallback Tombol `Download ZIP ↓` Pasca-Render
+- [x] **Akar Masalah**:
+  - Proses render multi-PDF secara asinkron melebihi jendela aktivasi user (`~5` detik) pada browser modern/embedded iframe (termasuk AI Studio Preview & iOS/Safari), ditambah `link.remove()` sinkron dan `URL.revokeObjectURL(url)` terlalu cepat (`1500ms`), sehingga browser diam-diam memblokir atau memutus unduhan otomatis sebelum selesai dan user tidak memiliki tombol simpan manual tanpa merender ulang.
+- [x] **Perbaikan**:
+  - `assets/js/print.js`: menambahkan `triggerBulkZipDownload` & `revokeBulkZipDownloadUrl` dengan penyimpanan `blob:` URL aktif hingga `10` menit / ekspor berikutnya, menunda penghapusan node `<a download>` hingga `4` detik, mendukung `msSaveOrOpenBlob`, serta mengembalikan `{ downloadUrl, sizeBytes }`.
+  - `assets/js/views/admin-print.js` & `assets/css/workspace.css`: menambahkan tombol `#bulk-zip-download-link` (`Unduh dd-mm-yyyy.zip ↓`) di header `Application Print` dan floating toast aksi `#bulk-zip-ready-toast` (`Download ZIP ↓` + ukuran file) tepat di sudut kanan bawah agar selain auto-download langsung berjalan, user tetap dapat mengunduh seketika dalam 1 klik apabila kebijakan iframe/browser menahan unduhan otomatis.
+

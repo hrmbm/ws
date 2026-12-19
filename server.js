@@ -6,6 +6,7 @@ import zlib from 'node:zlib';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { buildPaWorkbookBuffer } from './scripts/pa-xlsx-exporter.mjs';
 import { buildTrackingWorkbookBuffer } from './scripts/tracking-xlsx-exporter.mjs';
+import { renderApplicationHtmlToPdf } from './scripts/applicant-pdf-renderer.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -42,6 +43,9 @@ function resolveStaticFilePath(reqPath) {
 
   if (cleanPath === '/vendor/xlsx.mjs') {
     return path.join(__dirname, 'node_modules', 'xlsx', 'xlsx.mjs');
+  }
+  if (cleanPath === '/vendor/jszip.min.js') {
+    return path.join(__dirname, 'node_modules', 'jszip', 'dist', 'jszip.min.js');
   }
   if (cleanPath === '/vendor/leaflet/leaflet.css') {
     return path.join(__dirname, 'node_modules', 'leaflet', 'dist', 'leaflet.css');
@@ -1563,6 +1567,60 @@ export function createApp({ warmOnStart = true } = {}) {
       return res.status(200).end(xlsxBuffer);
     } catch (err) {
       return res.status(500).json({ ok: false, error: err?.message || 'Gagal menyusun file Excel Tracking & Report.' });
+    }
+  });
+
+  app.use('/api/applicants', express.json({ limit: '25mb' }));
+  app.post('/api/applicants/render-pdf', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const authHeader = String(req.headers.authorization || '').trim();
+    const bearerToken = authHeader.replace(/^Bearer\s+/i, '').trim();
+    if (!bearerToken) {
+      return res.status(401).json({ ok: false, error: 'Sesi login diperlukan untuk membuat PDF lamaran.' });
+    }
+
+    try {
+      const cfgPath = path.join(__dirname, 'assets', 'js', 'config.js');
+      const cfgText = fs.existsSync(cfgPath) ? fs.readFileSync(cfgPath, 'utf8') : '';
+      const urlMatch = cfgText.match(/SUPABASE_URL\s*=\s*'([^']+)'/);
+      const keyMatch = cfgText.match(/SUPABASE_PUBLISHABLE_KEY\s*=\s*'([^']+)'/);
+      const supabaseUrl = process.env.SUPABASE_URL || urlMatch?.[1] || '';
+      const supabaseKey = process.env.SUPABASE_PUBLISHABLE_KEY || keyMatch?.[1] || '';
+      if (!supabaseUrl || !supabaseKey) {
+        return res.status(500).json({ ok: false, error: 'Konfigurasi Supabase belum tersedia di server.' });
+      }
+      const userRes = await fetch(`${supabaseUrl.replace(/\/$/, '')}/auth/v1/user`, {
+        method: 'GET',
+        headers: {
+          apikey: supabaseKey,
+          Authorization: `Bearer ${bearerToken}`
+        },
+        signal: AbortSignal.timeout(8000)
+      });
+      if (!userRes.ok) {
+        return res.status(401).json({ ok: false, error: 'Token sesi tidak valid atau sudah kedaluwarsa.' });
+      }
+      const user = await userRes.json().catch(() => null);
+      if (!user?.id || user?.is_anonymous === true) {
+        return res.status(403).json({ ok: false, error: 'Akun tidak memiliki izin ekspor PDF lamaran.' });
+      }
+    } catch {
+      return res.status(502).json({ ok: false, error: 'Gagal memverifikasi sesi login.' });
+    }
+
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const html = String(body.html || '');
+    const rawName = String(body.fileName || 'Formulir Lamaran Kerja.pdf').trim();
+    const safeFileName = rawName.replace(/[\\/:*?"<>|\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().replace(/\.pdf$/i, '') || 'Formulir Lamaran Kerja';
+    try {
+      const pdfBuffer = await renderApplicationHtmlToPdf(html);
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="${safeFileName}.pdf"`);
+      res.setHeader('Content-Length', String(pdfBuffer.length));
+      return res.status(200).end(pdfBuffer);
+    } catch (err) {
+      const status = Number(err?.statusCode) || 500;
+      return res.status(status).json({ ok: false, error: err?.message || 'Gagal merender PDF lamaran.' });
     }
   });
 

@@ -407,6 +407,7 @@ let adminEditorBinding = null;
 let defaultMasterSyncPromise = null;
 let pendingPrintRecord = null;
 let pendingPrintSourceButton = null;
+let pendingBulkPrintRecords = null;
 
 const DATA_CACHE_TTL_MS = 5 * 60 * 1000;
 const SNAPSHOT_MAX_AGE_MS = 30 * 60 * 1000;
@@ -7801,7 +7802,7 @@ async function renderUserManagement() {
 /* ============================================================================
  * APPLICATION PRINT & TEMPLATES (No DISC column in Application Print)
  * ============================================================================ */
-function printRowHtml(applicant, idx = getWorkspaceIndexes()) {
+function printRowHtml(applicant, idx = getWorkspaceIndexes(), selected = false) {
   const progress = deriveCandidateProgress(
     applicant,
     getInterviewsForApplicant(applicant.id, applicant),
@@ -7809,14 +7810,15 @@ function printRowHtml(applicant, idx = getWorkspaceIndexes()) {
     null,
     { applicants, indexes: idx }
   );
-  return `<tr><td><b>${esc(applicant.full_name)}</b><small class="table-subline">${esc(applicant.nik)}${candidateBrandBadgeHtml(applicant)}</small></td>
+  return `<tr><td class="print-col-check"><input type="checkbox" data-print-check="${esc(applicant.id)}"${selected ? ' checked' : ''} aria-label="Pilih ${esc(applicant.full_name)}"></td>
+    <td><b>${esc(applicant.full_name)}</b><small class="table-subline">${esc(applicant.nik)}${candidateBrandBadgeHtml(applicant)}</small></td>
     <td>${esc(applicant.position || '—')}</td>
     <td><span class="status-pill ${progress.tone}">${esc(progress.label)}</span></td>
     <td><button class="icon-btn print-doc-btn-lit ${esc(progress.tone || 'blue')}" data-print="${esc(applicant.id)}">Print Application · CV · DISC</button></td></tr>`;
 }
 
 function renderPrintRows(rows) {
-  if (!rows.length) return emptyRow(4);
+  if (!rows.length) return emptyRow(5);
   const idx = getWorkspaceIndexes();
   return rows.map(applicant => printRowHtml(applicant, idx)).join('');
 }
@@ -7880,16 +7882,45 @@ function renderPrint() {
   };
 
   const monthFilterHtml = buildMonthPeriodSelectHtml('print-month-filter', printPeriodMonth, availableMonths, 'Periode Application Print');
-  content.innerHTML = header('Application Print', '', '<button class="btn btn-secondary" id="refresh-print">Refresh &#8635;</button>') + `
+  content.innerHTML = header('Application Print', '', '<div class="print-head-actions"><button class="btn btn-primary hidden" id="bulk-print-zip">Print ZIP (0)</button><button class="btn btn-secondary" id="refresh-print">Refresh &#8635;</button></div>') + `
     <section class="panel table-panel">${tableToolbar('Search candidates…', 'Application Print', monthFilterHtml)}<div class="table-wrap"><table class="data-table">
-      <thead><tr><th>APPLICANT</th><th>POSITION</th><th>STAGE</th><th>DOCUMENTS</th></tr></thead>
+      <thead><tr><th class="print-col-check"><input type="checkbox" id="print-select-all" aria-label="Pilih semua kandidat"></th><th>APPLICANT</th><th>POSITION</th><th>STAGE</th><th>DOCUMENTS</th></tr></thead>
       <tbody id="candidate-rows"></tbody>
     </table></div><div id="print-pager"></div></section>`;
+
+  const selectedIds = new Set();
+  let currentFiltered = periodApplicants;
+  let currentVisible = periodApplicants;
+
+  const syncBulkUi = () => {
+    const bulkBtn = $('#bulk-print-zip');
+    if (bulkBtn) {
+      bulkBtn.classList.toggle('hidden', selectedIds.size === 0);
+      if (!bulkBtn.disabled) bulkBtn.textContent = `Print ZIP (${selectedIds.size})`;
+    }
+    const selAll = $('#print-select-all');
+    if (selAll) {
+      const checkedCount = currentVisible.filter(a => selectedIds.has(a.id)).length;
+      selAll.checked = currentVisible.length > 0 && checkedCount === currentVisible.length;
+      selAll.indeterminate = checkedCount > 0 && checkedCount < currentVisible.length;
+    }
+  };
 
   $('#refresh-print')?.addEventListener('click', () => loadView('print', true));
   $('#print-month-filter')?.addEventListener('change', e => {
     printPeriodMonth = e.target.value || 'all';
     renderPrint();
+  });
+  $('#print-select-all')?.addEventListener('change', e => {
+    const on = Boolean(e.target.checked);
+    currentVisible.forEach(a => { if (on) selectedIds.add(a.id); else selectedIds.delete(a.id); });
+    $$('[data-print-check]', $('#candidate-rows')).forEach(cb => { cb.checked = on; });
+    syncBulkUi();
+  });
+  $('#bulk-print-zip')?.addEventListener('click', () => {
+    const recs = periodApplicants.filter(a => selectedIds.has(a.id));
+    if (!recs.length) return;
+    openBulkPrintBrandModal(recs, $('#bulk-print-zip'));
   });
 
   let printQuery = '';
@@ -7897,17 +7928,30 @@ function renderPrint() {
   let printPageSize = 'all';
 
   const paintPrint = () => {
-    const filtered = printQuery
+    currentFiltered = printQuery
       ? indexedPrint.filter(item => getPrintSearch(item).includes(printQuery)).map(item => item.applicant)
       : periodApplicants;
-    const paged = paginateRows(filtered, printPage, printPageSize);
+    const paged = paginateRows(currentFiltered, printPage, printPageSize);
     printPage = paged.page;
-    renderChunkedRows($('#candidate-rows'), paged.items, applicant => printRowHtml(applicant, idx), {
+    currentVisible = paged.items;
+    renderChunkedRows($('#candidate-rows'), paged.items, applicant => printRowHtml(applicant, idx, selectedIds.has(applicant.id)), {
       initialCount: 25,
       chunkSize: 35,
-      emptyHtml: emptyRow(4, printPeriodMonth === 'all' ? 'No data available' : 'No application records in this period')
+      emptyHtml: emptyRow(5, printPeriodMonth === 'all' ? 'No data available' : 'No application records in this period')
     });
+    const tbody = $('#candidate-rows');
+    if (tbody && tbody.dataset.checkBound !== '1') {
+      tbody.dataset.checkBound = '1';
+      tbody.addEventListener('change', event => {
+        const cb = event.target.closest('[data-print-check]');
+        if (!cb) return;
+        const id = cb.dataset.printCheck;
+        if (cb.checked) selectedIds.add(id); else selectedIds.delete(id);
+        syncBulkUi();
+      });
+    }
     bindPrint();
+    syncBulkUi();
     renderPaginationFooter($('#print-pager'), paged, (nextPage, nextSize) => {
       printPage = nextPage;
       printPageSize = nextSize;
@@ -7939,7 +7983,11 @@ function printBrandModal() {
       <button type="button" class="modal-close" id="print-brand-close" aria-label="Close">×</button>
     </div>
     <div class="print-brand-candidate" id="print-brand-candidate"></div>
-    <div class="print-brand-grid">
+    <div class="print-brand-grid" id="print-brand-grid">
+      <button type="button" class="print-brand-option hidden" data-print-brand="auto">
+        <div class="print-brand-option-banner"><span class="print-brand-auto-label">AUTO BRAND</span><span class="print-brand-option-tag">Mitra / ReHolz</span></div>
+        <div class="print-brand-option-body"><b>Sesuai Brand Kandidat</b><small>Otomatis memilih template Mitra atau ReHolz untuk tiap kandidat.</small><span class="print-brand-cta">Download ZIP ↓</span></div>
+      </button>
       <button type="button" class="print-brand-option" data-print-brand="mitra">
         <div class="print-brand-option-banner"><img src="./assets/img/logo-mitra.png" alt="PT. Mitra Binamandiri Makmur"><span class="print-brand-option-tag">Executive Navy</span></div>
         <div class="print-brand-option-body"><b>PT. Mitra Binamandiri Makmur</b><small>Official Mitra application form, attached CV, and D.I.S.C. Assessment Report.</small><span class="print-brand-cta">Print Mitra Edition ↗</span></div>
@@ -7951,20 +7999,47 @@ function printBrandModal() {
     </div>
   </section>`;
   document.body.append(modal);
-  const close = () => { modal.classList.add('hidden'); pendingPrintRecord = null; pendingPrintSourceButton = null; };
+  const close = () => { modal.classList.add('hidden'); pendingPrintRecord = null; pendingBulkPrintRecords = null; pendingPrintSourceButton = null; };
   $('#print-brand-close', modal).addEventListener('click', close);
   bindSafeModalClose(modal, close, { closeOnBackdrop: true });
   $$('[data-print-brand]', modal).forEach(optionBtn => {
     optionBtn.addEventListener('click', () => {
+      const bulkRecords = pendingBulkPrintRecords;
       const record = pendingPrintRecord;
       const sourceBtn = pendingPrintSourceButton;
-      const brand = optionBtn.dataset.printBrand === 'reholz' ? 'reholz' : 'mitra';
-      if (!record) return;
+      const chosen = optionBtn.dataset.printBrand;
+      if (!bulkRecords && !record) return;
       modal.classList.add('hidden');
       pendingPrintRecord = null;
+      pendingBulkPrintRecords = null;
       pendingPrintSourceButton = null;
       const originalText = sourceBtn?.textContent || '';
       if (sourceBtn) { sourceBtn.disabled = true; sourceBtn.textContent = 'Preparing…'; }
+      if (bulkRecords) {
+        loadPrintModule()
+          .then(({ exportBulkApplicationsZip }) => exportBulkApplicationsZip(bulkRecords, {
+            brandMode: chosen === 'reholz' || chosen === 'mitra' ? chosen : 'auto',
+            resolveBrand: resolveCandidateBrandKey,
+            hydrateRecord: async rec => {
+              const h = await hydrateSingleApplicantDetail(rec.id, { requireAnswers: true, requireFullForm: true }).catch(() => null);
+              const merged = h || rec;
+              const sharedDisc = getDiscForApplicant(merged);
+              return sharedDisc ? { ...merged, disc_submissions: [sharedDisc] } : merged;
+            },
+            onProgress: ({ index, total, phase }) => {
+              if (!sourceBtn) return;
+              sourceBtn.textContent = phase === 'zip' ? 'Membuat ZIP…' : `PDF ${index}/${total}…`;
+            }
+          }))
+          .then(res => {
+            const failNote = res.failed.length ? ` (${res.failed.length} gagal)` : '';
+            say(`Berhasil membuat ${res.zipFileName}: ${res.count} PDF${failNote}.`);
+          })
+          .catch(error => say(formatAppError(error, 'Gagal membuat file ZIP PDF lamaran.')))
+          .finally(() => { if (sourceBtn) { sourceBtn.disabled = false; sourceBtn.textContent = originalText; } });
+        return;
+      }
+      const brand = chosen === 'reholz' ? 'reholz' : 'mitra';
       loadPrintModule()
         .then(({ printApplication }) => printApplication(record, { brand }))
         .catch(error => say(formatAppError(error, 'Unable to prepare document.')))
@@ -7976,6 +8051,7 @@ function printBrandModal() {
 
 function openPrintBrandModal(record, sourceButton = null) {
   const modal = printBrandModal();
+  pendingBulkPrintRecords = null;
   pendingPrintRecord = record;
   pendingPrintSourceButton = sourceButton;
   const detectedBrand = resolveCandidateBrandKey(record);
@@ -7983,11 +8059,31 @@ function openPrintBrandModal(record, sourceButton = null) {
   if (candidateEl) {
     candidateEl.innerHTML = `<div><b>${esc(record.full_name || '—')}${candidateBrandBadgeHtml(record)}</b><span>${esc(record.position || 'Position unspecified')}</span></div><span class="print-brand-nik">${esc(record.nik || '—')}</span>`;
   }
+  $('#print-brand-grid', modal)?.classList.remove('is-bulk-mode');
+  $('[data-print-brand="auto"]', modal)?.classList.add('hidden');
   $$('[data-print-brand]', modal).forEach(btn => {
     btn.classList.toggle('is-active-brand', btn.dataset.printBrand === detectedBrand);
   });
   modal.classList.remove('hidden');
   $(`[data-print-brand="${detectedBrand}"]`, modal)?.focus();
+}
+
+function openBulkPrintBrandModal(records, sourceButton = null) {
+  const modal = printBrandModal();
+  pendingPrintRecord = null;
+  pendingBulkPrintRecords = records;
+  pendingPrintSourceButton = sourceButton;
+  const candidateEl = $('#print-brand-candidate', modal);
+  if (candidateEl) {
+    candidateEl.innerHTML = `<div><b>${records.length} kandidat terpilih</b><span>ZIP berisi PDF terpisah dengan nama &quot;Nama - Bagian.pdf&quot;</span></div><span class="print-brand-nik">${esc(idDate(new Date()))}</span>`;
+  }
+  $('#print-brand-grid', modal)?.classList.add('is-bulk-mode');
+  $('[data-print-brand="auto"]', modal)?.classList.remove('hidden');
+  $$('[data-print-brand]', modal).forEach(btn => {
+    btn.classList.toggle('is-active-brand', btn.dataset.printBrand === 'auto');
+  });
+  modal.classList.remove('hidden');
+  $('[data-print-brand="auto"]', modal)?.focus();
 }
 
 function bindPrint() {

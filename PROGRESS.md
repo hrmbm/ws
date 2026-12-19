@@ -1741,3 +1741,24 @@
   - `assets/js/views/ops-staff-views.js`: mengganti import `summarizeAssistanceDisciplinaryCountsByNik` menjadi namespace import (`import * as assistanceLogic`) dengan fallback aman `() => new Map()`.
   - `assets/js/views/ops-assistance-views.js`: memindahkan helper `deriveRecordLegacyFeedback` secara lokal berbasis `normalizeFollowUpList`.
   - Menjalankan double-stamp `node scripts/stamp-version.mjs` -> `20261124-hrga-workspace-22-dd926f2f20`.
+
+
+## Phase 43C: Penyelarasan Visual Excel Tracking & Report dengan PDF
+- [x] **Temuan Perbedaan Visual (`scripts/tracking-xlsx-exporter.mjs` vs `assets/js/print.js`)**:
+  - 5 kartu KPI di `Summary` sebelumnya tidak sama lebar (`HR TEST` hanya 1 kolom kecil, `CV SCREENING` 2 kolom lebar) dan tidak memiliki celah putih antar-kartu.
+  - Logo `MITRA` sebelumnya memakai `logo-mitra.png` (rasio `4.15:1`) yang terkompresi menjadi `58x19` dan menumpuk dengan teks spasi `eyebrow`.
+  - Di `Tracking`, seluruh sel (badge + tanggal + catatan) sebelumnya diblok warna penuh dan diberi border 4 sisi penuh, sedangkan di PDF hanya badge status yang berwarna di atas latar baris putih/zebra.
+  - Pemetaan warna tahap interview (`stageTone`) belum identik dengan `reportStageCell()` (`print.js`), serta ukuran font `Tracking` terlalu kecil saat di-scale `fitToWidth: 1`.
+- [x] **Perbaikan**:
+  - `Summary`: grid presisi 15 kolom sehingga 5 kartu KPI hampir/identik lebar dengan celah putih tegas, proporsi tabel `[4, 26, 10x7]` sama persis dengan PDF, dan logo memakai aset `BRAND_LOGOS.mitra` (`480x90`, rasio tepat) + garis pemisah vertikal pada batas sel `eyebrow`.
+  - `Tracking`: proporsi 14 kolom persis `[10.5, 8.5, 5.5, 7, 6, 9.5, 6.5x5, 9.5, 5.5, 5.5]`, tiap kandidat memakai band 1–3 sub-baris (baris badge berborder pastel, baris tanggal/alasan bersih di atas putih/zebra, baris catatan bersih di atas putih/zebra), `stageTone` disamakan dengan `print.js`, margin cetak `7mm x 8mm` + `horizontalCentered: true`, dan ukuran font dikalibrasi untuk `fitToWidth: 1`.
+
+
+## Phase 44: Multi-Select Bulk Print PDF ZIP pada Application Print
+- [x] **Arsitektur**: Menggunakan ulang `buildApplicationPrintDocument` dari `assets/js/print.js` (HTML identik 100% dengan print satuan: Formulir Lamaran + CV + Laporan DISC) yang dirender oleh Chromium headless (`playwright-core` melalui endpoint terautentikasi `POST /api/applicants/render-pdf`) lalu dikemas menjadi arsip `.zip` menggunakan `jszip` di client (`/vendor/jszip.min.js`) agar tidak menabrak batas ukuran payload/timeout bahkan saat memilih banyak kandidat sekaligus.
+- [x] **Implementasi**:
+  - `scripts/applicant-pdf-renderer.mjs`: pool browser Chromium bersama (auto-detect executable `/ms-playwright`, `javaScriptEnabled: false`, anti-SSRF `page.route` hanya mengizinkan `data:`/`blob:`/Google Fonts, auto-fit `textarea` & `input[type="date"]`, idle close 60 detik, `page.pdf({ preferCSSPageSize: true, printBackground: true })`).
+  - `server.js`: melayani `/vendor/jszip.min.js` dan menambahkan `POST /api/applicants/render-pdf` dengan verifikasi token Bearer Supabase.
+  - `assets/js/print.js`: mengekstrak `buildApplicationPrintDocument`, menambahkan `buildBulkPrintZipFileName` (`dd-mm-yyyy.zip`), `sanitizeZipPdfFileName` (`Nama - Bagian.pdf` + deduplikasi `(2)`, `(3)`), serta `exportBulkApplicationsZip` dengan progres per kandidat dan laporan sukses/gagal.
+  - `assets/js/admin.js` (`394.499` byte < `390 KB`) & `assets/css/workspace.css`: menambahkan kolom checkbox + `Select All` di tabel `Application Print`, tombol `Print ZIP (N)` saat ada kandidat tercentang, serta opsi `Sesuai Brand Kandidat` (Auto Mitra/ReHolz) pada modal template cetak.
+- [x] **Verifikasi Awal**: `renderApplicationHtmlToPdf` merender `templates/application-master.html` menjadi `%PDF-1.4` valid (`319 KB`) dalam `714 ms`.

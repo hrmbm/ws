@@ -8172,3 +8172,46 @@ thead th.th-has-filter {
     grid-template-columns: 1fr;
   }
 }
+
+.print-col-check {
+  width: 38px;
+  text-align: center !important;
+  vertical-align: middle;
+}
+.print-col-check input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--teal);
+  cursor: pointer;
+  margin: 0;
+  vertical-align: middle;
+}
+.print-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.print-brand-option[data-print-brand="auto"] .print-brand-option-banner {
+  background: linear-gradient(120deg, #0f1e36 0%, #0d5c6b 55%, #33463a 100%);
+  color: #fff;
+}
+.print-brand-option[data-print-brand="auto"]:hover,
+.print-brand-option[data-print-brand="auto"].is-active-brand {
+  border-color: #0d5c6b;
+  box-shadow: 0 0 0 2px rgba(13, 92, 107, 0.16);
+}
+.print-brand-auto-label {
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: #fff;
+}
+.print-brand-grid.is-bulk-mode {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+@media (max-width: 720px) {
+  .print-brand-grid.is-bulk-mode {
+    grid-template-columns: 1fr;
+  }
+}
+

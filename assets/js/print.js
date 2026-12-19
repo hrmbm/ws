@@ -787,81 +787,126 @@ export const DISC_SHARED_AND_BRAND_CSS = `
   .disc-empty h1{font-size:16px;margin:0 0 6px}
 `;
 
-export async function printApplication(record, options = {}) {
+let jszipLoaderPromise = null;
+
+async function loadJsZip() {
+  if (typeof window !== 'undefined' && window.JSZip) return window.JSZip;
+  if (!jszipLoaderPromise) {
+    jszipLoaderPromise = new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = './vendor/jszip.min.js';
+      script.async = true;
+      script.onload = () => {
+        if (window.JSZip) resolve(window.JSZip);
+        else reject(new Error('JSZip tidak tersedia setelah dimuat.'));
+      };
+      script.onerror = () => {
+        jszipLoaderPromise = null;
+        reject(new Error('Gagal memuat modul ZIP (/vendor/jszip.min.js).'));
+      };
+      document.head.appendChild(script);
+    });
+  }
+  return jszipLoaderPromise;
+}
+
+export function buildBulkPrintZipFileName(date = new Date()) {
+  const cleanDate = formatDmyDash(date).replace(/[\\/:*?"<>|\s]+/g, '-') || 'applicant-print';
+  return `${cleanDate}.zip`;
+}
+
+export function sanitizeZipPdfFileName(baseTitle = '', usedNames = new Set()) {
+  const cleaned = String(baseTitle || '')
+    .replace(/[\\/:*?"<>|\r\n]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/\.+$/g, '')
+    .replace(/\.pdf$/i, '')
+    .trim() || 'Formulir Lamaran Kerja';
+  let candidate = `${cleaned}.pdf`;
+  let counter = 2;
+  while (usedNames.has(candidate.toLowerCase())) {
+    candidate = `${cleaned} (${counter}).pdf`;
+    counter++;
+  }
+  usedNames.add(candidate.toLowerCase());
+  return candidate;
+}
+
+export async function buildApplicationPrintDocument(record, options = {}) {
   if (!supabase) throw new Error('Supabase is not configured yet.');
   const brandKey = resolvePrintBrand(options.brand);
-  const tab = window.open('', '_blank');
-  if (!tab) throw new Error('Please allow pop-ups in your browser to print documents.');
+  const includeToolbar = options.includeToolbar !== false;
   const cfg = BRAND_CONFIGS[brandKey];
-  tab.document.write(`<!doctype html><title>Preparing ${esc(cfg.companyName)} document…</title><p style="font:14px 'Plus Jakarta Sans',Arial,sans-serif;padding:30px">Preparing Application Form, CV, and DISC Report (${esc(cfg.companyName)})…</p>`);
-  try {
-    const masterText = await getActiveMasterHtml(brandKey);
-    const parser = new DOMParser();
-    const doc = parser.parseFromString(masterText, 'text/html');
-    if (!doc.querySelector('#applicationForm')) throw new Error('Active print template does not contain #applicationForm.');
-    sanitizePrintDocument(doc);
-    fillMaster(doc, record.application_data || {}, record, brandKey);
-    const pdfTitle = buildApplicationPdfTitle(record);
-    doc.title = pdfTitle;
-    let titleEl = doc.head.querySelector('title');
-    if (!titleEl) {
-      titleEl = doc.createElement('title');
-      doc.head.prepend(titleEl);
-    }
-    titleEl.textContent = pdfTitle;
-    doc.body.classList.add('combined-print');
 
-    let cvPages = [];
-    if (record.cv_path) {
-      const { data: signed, error } = await supabase.storage.from(CV_BUCKET).createSignedUrl(record.cv_path, 180);
-      if (error) throw error;
-      cvPages = await renderPdfPages(signed.signedUrl);
-    }
-    const cvSection = cvPages.length
-      ? cvPages.map((src, index) => `<section class="aux-sheet cv-page-sheet"><img src="${src}" alt="CV page ${index + 1}"><span>CV · ${index + 1} / ${cvPages.length}</span></section>`).join('')
-      : '<section class="aux-sheet cv-page-sheet cv-missing"><div><h1>CURRICULUM VITAE</h1><p>CV is not available yet.</p></div></section>';
+  const masterText = await getActiveMasterHtml(brandKey);
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(masterText, 'text/html');
+  if (!doc.querySelector('#applicationForm')) throw new Error('Active print template does not contain #applicationForm.');
+  sanitizePrintDocument(doc);
+  fillMaster(doc, record.application_data || {}, record, brandKey);
+  const pdfTitle = buildApplicationPdfTitle(record);
+  doc.title = pdfTitle;
+  let titleEl = doc.head.querySelector('title');
+  if (!titleEl) {
+    titleEl = doc.createElement('title');
+    doc.head.prepend(titleEl);
+  }
+  titleEl.textContent = pdfTitle;
+  doc.body.classList.add('combined-print');
 
-    let discSection = discEmptyHtml(brandKey);
-    let answerRows = getDiscSubmission(record)?.answers;
-    if ((!Array.isArray(answerRows) || answerRows.length !== 24) && record?.nik) {
-      const cleanNik = String(record.nik).replace(/\D/g, '');
-      if (cleanNik) {
-        const { data: siblingDisc } = await supabase
-          .from('applicants')
-          .select('id,disc_submissions(id,answers,completed_at)')
-          .eq('nik', cleanNik)
-          .limit(10);
-        const foundSub = (siblingDisc || [])
-          .map(row => (Array.isArray(row.disc_submissions) ? row.disc_submissions[0] : row.disc_submissions))
-          .find(sub => Array.isArray(sub?.answers) && sub.answers.length === 24);
-        if (foundSub?.answers) {
-          answerRows = foundSub.answers;
-          record = { ...record, disc_submissions: [foundSub] };
-        }
+  let cvPages = [];
+  if (record.cv_path) {
+    const { data: signed, error } = await supabase.storage.from(CV_BUCKET).createSignedUrl(record.cv_path, 180);
+    if (error) throw error;
+    cvPages = await renderPdfPages(signed.signedUrl);
+  }
+  const cvSection = cvPages.length
+    ? cvPages.map((src, index) => `<section class="aux-sheet cv-page-sheet"><img src="${src}" alt="CV page ${index + 1}"><span>CV · ${index + 1} / ${cvPages.length}</span></section>`).join('')
+    : '<section class="aux-sheet cv-page-sheet cv-missing"><div><h1>CURRICULUM VITAE</h1><p>CV is not available yet.</p></div></section>';
+
+  let discSection = discEmptyHtml(brandKey);
+  let workingRecord = record;
+  let answerRows = getDiscSubmission(workingRecord)?.answers;
+  if ((!Array.isArray(answerRows) || answerRows.length !== 24) && workingRecord?.nik) {
+    const cleanNik = String(workingRecord.nik).replace(/\D/g, '');
+    if (cleanNik) {
+      const { data: siblingDisc } = await supabase
+        .from('applicants')
+        .select('id,disc_submissions(id,answers,completed_at)')
+        .eq('nik', cleanNik)
+        .limit(10);
+      const foundSub = (siblingDisc || [])
+        .map(row => (Array.isArray(row.disc_submissions) ? row.disc_submissions[0] : row.disc_submissions))
+        .find(sub => Array.isArray(sub?.answers) && sub.answers.length === 24);
+      if (foundSub?.answers) {
+        answerRows = foundSub.answers;
+        workingRecord = { ...workingRecord, disc_submissions: [foundSub] };
       }
     }
-    if (Array.isArray(answerRows) && answerRows.length === 24) {
-      const result = computeDisc(answerRows);
-      discSection = discReportHtml(record, result, brandKey);
-    }
-    const extras = document.createElement('div');
-    extras.innerHTML = cvSection + discSection;
-    (doc.querySelector('.sheets-canvas') || doc.body).append(...extras.children);
+  }
+  if (Array.isArray(answerRows) && answerRows.length === 24) {
+    const result = computeDisc(answerRows);
+    discSection = discReportHtml(workingRecord, result, brandKey);
+  }
+  const extras = document.createElement('div');
+  extras.innerHTML = cvSection + discSection;
+  (doc.querySelector('.sheets-canvas') || doc.body).append(...extras.children);
 
-    const style = doc.createElement('style');
-    style.textContent = `${DISC_SHARED_AND_BRAND_CSS}
-      .print-app-toolbar{position:sticky;top:0;z-index:80;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 22px;background:#0f172a;color:#f8fafc;border-bottom:1px solid rgba(255,255,255,.14);font-family:'Plus Jakarta Sans',Arial,sans-serif}
-      .print-app-toolbar-title{font-size:13px;font-weight:600}
-      .print-app-toolbar-actions{display:flex;gap:8px}
-      .print-app-toolbar button{border:1px solid rgba(255,255,255,.24);border-radius:7px;padding:7px 14px;font:600 12.5px inherit;cursor:pointer;background:rgba(255,255,255,.08);color:#fff}
-      .print-app-toolbar button.primary{background:#0d5c6b;border-color:#0d5c6b}
-      @media print{.print-app-toolbar{display:none!important}}
-    `;
-    doc.head.append(style);
+  const style = doc.createElement('style');
+  style.textContent = `${DISC_SHARED_AND_BRAND_CSS}
+    .print-app-toolbar{position:sticky;top:0;z-index:80;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 22px;background:#0f172a;color:#f8fafc;border-bottom:1px solid rgba(255,255,255,.14);font-family:'Plus Jakarta Sans',Arial,sans-serif}
+    .print-app-toolbar-title{font-size:13px;font-weight:600}
+    .print-app-toolbar-actions{display:flex;gap:8px}
+    .print-app-toolbar button{border:1px solid rgba(255,255,255,.24);border-radius:7px;padding:7px 14px;font:600 12.5px inherit;cursor:pointer;background:rgba(255,255,255,.08);color:#fff}
+    .print-app-toolbar button.primary{background:#0d5c6b;border-color:#0d5c6b}
+    @media print{.print-app-toolbar{display:none!important}}
+  `;
+  doc.head.append(style);
 
+  if (includeToolbar) {
     const toolbar = doc.createElement('div');
     toolbar.className = 'print-app-toolbar';
-    toolbar.innerHTML = `<span class="print-app-toolbar-title">${esc(record.full_name || cfg.companyName)} · Application, CV &amp; DISC</span>
+    toolbar.innerHTML = `<span class="print-app-toolbar-title">${esc(workingRecord.full_name || cfg.companyName)} · Application, CV &amp; DISC</span>
       <div class="print-app-toolbar-actions">
         <button type="button" onclick="window.close()">Close</button>
         <button type="button" class="primary" onclick="window.print()">Print / Save PDF ↗</button>
@@ -933,17 +978,130 @@ export async function printApplication(record, options = {}) {
       })();
     `;
     doc.body.append(autoPrintScript);
+  }
 
+  return {
+    doc,
+    html: '<!doctype html>' + doc.documentElement.outerHTML,
+    pdfTitle,
+    brandKey,
+    cfg
+  };
+}
+
+export async function printApplication(record, options = {}) {
+  if (!supabase) throw new Error('Supabase is not configured yet.');
+  const brandKey = resolvePrintBrand(options.brand);
+  const tab = window.open('', '_blank');
+  if (!tab) throw new Error('Please allow pop-ups in your browser to print documents.');
+  const cfg = BRAND_CONFIGS[brandKey];
+  tab.document.write(`<!doctype html><title>Preparing ${esc(cfg.companyName)} document…</title><p style="font:14px 'Plus Jakarta Sans',Arial,sans-serif;padding:30px">Preparing Application Form, CV, and DISC Report (${esc(cfg.companyName)})…</p>`);
+  try {
+    const built = await buildApplicationPrintDocument(record, { brand: brandKey, includeToolbar: true });
     tab.document.open();
-    tab.document.write('<!doctype html>' + doc.documentElement.outerHTML);
+    tab.document.write(built.html);
     tab.document.close();
-    tab.document.title = pdfTitle;
+    tab.document.title = built.pdfTitle;
     fitMasterDocument(tab.document);
     tab.focus();
   } catch (error) {
     tab.close();
     throw error;
   }
+}
+
+export async function exportBulkApplicationsZip(records = [], options = {}) {
+  if (!Array.isArray(records) || !records.length) {
+    throw new Error('Pilih minimal 1 kandidat untuk dicetak ke ZIP.');
+  }
+  if (!supabase?.auth?.getSession) {
+    throw new Error('Sesi login diperlukan untuk ekspor PDF ZIP.');
+  }
+  const { data: sessData } = await supabase.auth.getSession().catch(() => ({ data: null }));
+  const accessToken = sessData?.session?.access_token || '';
+  if (!accessToken) {
+    throw new Error('Sesi login tidak aktif. Silakan login kembali untuk ekspor PDF ZIP.');
+  }
+
+  const JSZipCtor = await loadJsZip();
+  const zip = new JSZipCtor();
+  const usedNames = new Set();
+  const brandMode = options.brandMode === 'reholz' || options.brandMode === 'mitra' ? options.brandMode : 'auto';
+  const resolveBrand = typeof options.resolveBrand === 'function' ? options.resolveBrand : () => 'mitra';
+  const hydrateRecord = typeof options.hydrateRecord === 'function' ? options.hydrateRecord : async r => r;
+  const onProgress = typeof options.onProgress === 'function' ? options.onProgress : () => {};
+
+  const succeeded = [];
+  const failed = [];
+  for (let i = 0; i < records.length; i++) {
+    const baseRec = records[i];
+    try {
+      onProgress({ index: i + 1, total: records.length, phase: 'prepare', record: baseRec });
+      const hydrated = (await hydrateRecord(baseRec)) || baseRec;
+      const brand = brandMode === 'auto' ? resolvePrintBrand(resolveBrand(hydrated)) : brandMode;
+      const built = await buildApplicationPrintDocument(hydrated, { brand, includeToolbar: false });
+      const pdfFileName = sanitizeZipPdfFileName(built.pdfTitle, usedNames);
+
+      onProgress({ index: i + 1, total: records.length, phase: 'render', record: hydrated, fileName: pdfFileName });
+      const resp = await fetch('./api/applicants/render-pdf', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${accessToken}`
+        },
+        body: JSON.stringify({
+          html: built.html,
+          fileName: pdfFileName
+        })
+      });
+      if (!resp.ok) {
+        const errJson = await resp.json().catch(() => null);
+        const msg = errJson?.error || `HTTP ${resp.status}`;
+        if (resp.status === 501 || resp.status === 404 || resp.status === 405) {
+          throw new Error(msg);
+        }
+        failed.push({ name: hydrated.full_name || pdfFileName, error: msg });
+        continue;
+      }
+      const pdfBuffer = await resp.arrayBuffer();
+      zip.file(pdfFileName, pdfBuffer);
+      succeeded.push(pdfFileName);
+    } catch (err) {
+      const msg = err?.message || 'Gagal memproses dokumen';
+      if (/belum tersedia|HTTP 404|HTTP 405|Sesi login/i.test(msg)) {
+        throw err;
+      }
+      failed.push({ name: baseRec.full_name || 'Kandidat', error: msg });
+    }
+  }
+
+  if (!succeeded.length) {
+    const reason = failed[0]?.error ? ` (${failed[0].error})` : '';
+    throw new Error(`Tidak ada PDF yang berhasil dibuat${reason}.`);
+  }
+
+  onProgress({ index: records.length, total: records.length, phase: 'zip' });
+  const zipFileName = buildBulkPrintZipFileName(options.date || new Date());
+  const blob = await zip.generateAsync({
+    type: 'blob',
+    compression: 'DEFLATE',
+    compressionOptions: { level: 5 }
+  });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = zipFileName;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
+
+  return {
+    zipFileName,
+    count: succeeded.length,
+    files: succeeded,
+    failed
+  };
 }
 
 function fmtReportDate(value) {

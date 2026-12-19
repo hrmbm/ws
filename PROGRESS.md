@@ -1810,3 +1810,11 @@
   - `assets/js/print.js`: menambahkan `triggerBulkZipDownload` & `revokeBulkZipDownloadUrl` dengan penyimpanan `blob:` URL aktif hingga `10` menit / ekspor berikutnya, menunda penghapusan node `<a download>` hingga `4` detik, mendukung `msSaveOrOpenBlob`, serta mengembalikan `{ downloadUrl, sizeBytes }`.
   - `assets/js/views/admin-print.js` & `assets/css/workspace.css`: menambahkan tombol `#bulk-zip-download-link` (`Unduh dd-mm-yyyy.zip ↓`) di header `Application Print` dan floating toast aksi `#bulk-zip-ready-toast` (`Download ZIP ↓` + ukuran file) tepat di sudut kanan bawah agar selain auto-download langsung berjalan, user tetap dapat mengunduh seketika dalam 1 klik apabila kebijakan iframe/browser menahan unduhan otomatis.
 
+## Phase 46C: Perbaikan Error `createPattern` Canvas `width/height of 0` pada Render PDF Client
+- [x] **Akar Masalah**:
+  - Di dalam `node_modules/html2canvas/dist/html2canvas.js` (`renderBackgroundImage` untuk `isLinearGradient`), elemen CSS tipis seperti `.doc-brand-divider` (`width: 1px; background: linear-gradient(...)`) pada zoom browser `< 100%` atau DPR pecahan menghasilkan lebar subpiksel (`0 < width < 1`, mis. `0.8px`). Pengecekan `if (width > 0 && height > 0)` bernilai `true`, namun `canvas.width = width` memotong `0.8` menjadi `0` sehingga `ctx.createPattern(canvas, 'repeat')` gagal dengan `InvalidStateError: The image argument is a canvas element with a width or height of 0`.
+- [x] **Perbaikan**:
+  - `scripts/build-vendor.mjs`: menambahkan plugin build `patch-html2canvas-subpixel-createpattern` yang membulatkan dimensi canvas gradient ke minimal `1px` (`Math.max(1, Math.ceil(width/height))`) serta melindungi pemanggilan `createPattern` URL image `0x0`, lalu mem-build ulang `assets/vendor/html2canvas.esm.js` (`198,4 KB`).
+  - `assets/js/print.js`: menstabilkan `.doc-brand-divider` / `.disc-hero-sep` minimal `1px` pada dokumen render client serta menyembunyikan elemen `<img>` rusak berdimensi `0` sebelum `html2canvas` berjalan.
+  - Terverifikasi pada headless Chromium (`deviceScaleFactor: 0.75` + elemen gradient `0.2px–0.3px`) menghasilkan PDF Mitra & ReHolz `%PDF-1.4` valid tanpa error.
+

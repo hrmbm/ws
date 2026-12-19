@@ -1050,6 +1050,8 @@ function stripExternalAssetsForClientPdf(rawHtml = '') {
     .sheet, .aux-sheet, .disc-sheet { width: 794px !important; max-width: 794px !important; margin: 0 !important; box-shadow: none !important; border: 0 !important; border-radius: 0 !important; background: #ffffff !important; }
     .sheet { min-height: 1122px !important; }
     .aux-sheet { height: 1122px !important; min-height: 1122px !important; max-height: 1122px !important; }
+    .doc-brand-divider, .disc-hero-sep { min-width: 1px !important; }
+    .doc-brand-divider { background: #b08d57 !important; }
     .cv-page-sheet img { max-width: 760px !important; max-height: 1080px !important; }
   `;
   parsed.head.appendChild(overrideStyle);
@@ -1336,6 +1338,12 @@ export async function renderApplicationHtmlToClientPdfBytes(html) {
       }))),
       new Promise(res => setTimeout(res, 700))
     ]);
+
+    idoc.querySelectorAll('img').forEach(img => {
+      if (!img.complete || !img.naturalWidth || !img.naturalHeight) {
+        img.style.display = 'none';
+      }
+    });
 
     fitMasterDocument(idoc);
     mirrorFormInputsForCanvasCapture(idoc);

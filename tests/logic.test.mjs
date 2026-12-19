@@ -3991,11 +3991,14 @@ test('Phase 46: Print ZIP eliminates HTTP 405 on static hosts with bundled html2
   const vendorPath = 'assets/vendor/html2canvas.esm.js';
   assert.ok(fs.existsSync(vendorPath) && fs.statSync(vendorPath).size > 50 * 1024, 'Bundled html2canvas ESM vendor file must exist');
   const buildVendorSrc = fs.readFileSync('scripts/build-vendor.mjs', 'utf8');
-  assert.ok(buildVendorSrc.includes('html2canvas.esm.js'));
+  assert.ok(buildVendorSrc.includes('html2canvas.esm.js') && buildVendorSrc.includes('patch-html2canvas-subpixel-createpattern'));
+  const vendorJs = fs.readFileSync(vendorPath, 'utf8');
+  assert.ok(vendorJs.includes('Math.ceil'), 'Patched html2canvas bundle must round up subpixel gradient canvas sizes');
 
   const printSrc = fs.readFileSync('assets/js/print.js', 'utf8');
   assert.ok(printSrc.includes('../vendor/html2canvas.esm.js?v='));
   assert.ok(printSrc.includes('renderApplicationHtmlToClientPdfBytes'));
+  assert.ok(printSrc.includes('!img.naturalWidth || !img.naturalHeight'));
   assert.ok(printSrc.includes("fetch('./api/applicants/render-pdf'"));
   assert.ok(printSrc.includes('\\.github\\.io$/i.test(location.hostname'));
   assert.ok(printSrc.includes('[404, 405, 500, 501, 502, 503, 504].includes(resp.status)'));

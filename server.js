@@ -44,9 +44,6 @@ function resolveStaticFilePath(reqPath) {
   if (cleanPath === '/vendor/xlsx.mjs') {
     return path.join(__dirname, 'node_modules', 'xlsx', 'xlsx.mjs');
   }
-  if (cleanPath === '/vendor/jszip.min.js') {
-    return path.join(__dirname, 'node_modules', 'jszip', 'dist', 'jszip.min.js');
-  }
   if (cleanPath === '/vendor/leaflet/leaflet.css') {
     return path.join(__dirname, 'node_modules', 'leaflet', 'dist', 'leaflet.css');
   }

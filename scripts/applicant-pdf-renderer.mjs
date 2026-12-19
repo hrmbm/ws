@@ -143,6 +143,11 @@ function releaseSlot() {
   }
 }
 
+const FONT_ASSET_CACHE = new Map();
+const FONT_INFLIGHT = new Map();
+const MAX_FONT_CACHE_ENTRIES = 64;
+const FONT_CHROME_UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+
 function isAllowedAssetUrl(rawUrl = '') {
   if (!rawUrl || rawUrl === 'about:blank') return true;
   if (rawUrl.startsWith('data:') || rawUrl.startsWith('blob:')) return true;
@@ -153,6 +158,49 @@ function isAllowedAssetUrl(rawUrl = '') {
   } catch {
     return false;
   }
+}
+
+function isRemoteFontUrl(rawUrl = '') {
+  try {
+    const u = new URL(rawUrl);
+    return u.protocol === 'https:' && (u.hostname === 'fonts.googleapis.com' || u.hostname === 'fonts.gstatic.com');
+  } catch {
+    return false;
+  }
+}
+
+async function fetchCachedFontAsset(url) {
+  if (FONT_ASSET_CACHE.has(url)) {
+    return FONT_ASSET_CACHE.get(url);
+  }
+  if (FONT_INFLIGHT.has(url)) {
+    return FONT_INFLIGHT.get(url);
+  }
+  const job = (async () => {
+    try {
+      const resp = await fetch(url, {
+        headers: { 'User-Agent': FONT_CHROME_UA },
+        signal: AbortSignal.timeout(2500)
+      });
+      if (!resp.ok) return null;
+      const body = Buffer.from(await resp.arrayBuffer());
+      if (!body.length || body.length > 2 * 1024 * 1024) return null;
+      const contentType = resp.headers.get('content-type') || (url.includes('fonts.googleapis.com') ? 'text/css; charset=utf-8' : 'font/woff2');
+      const asset = { contentType, body };
+      if (FONT_ASSET_CACHE.size >= MAX_FONT_CACHE_ENTRIES) {
+        const oldestKey = FONT_ASSET_CACHE.keys().next().value;
+        if (oldestKey) FONT_ASSET_CACHE.delete(oldestKey);
+      }
+      FONT_ASSET_CACHE.set(url, asset);
+      return asset;
+    } catch {
+      return null;
+    } finally {
+      FONT_INFLIGHT.delete(url);
+    }
+  })();
+  FONT_INFLIGHT.set(url, job);
+  return job;
 }
 
 export async function renderApplicationHtmlToPdf(html, { timeoutMs = 30_000 } = {}) {
@@ -178,9 +226,21 @@ export async function renderApplicationHtmlToPdf(html, { timeoutMs = 30_000 } = 
     const page = await context.newPage();
     page.setDefaultTimeout(timeoutMs);
 
-    // Block all outbound network requests except Google Fonts (prevents SSRF & untrusted remote loads)
-    await page.route('**/*', route => {
+    // Block all outbound network requests except cached Google Fonts (prevents SSRF & repeated downloads)
+    await page.route('**/*', async route => {
       const url = route.request().url();
+      if (isRemoteFontUrl(url)) {
+        const cached = await fetchCachedFontAsset(url);
+        if (cached) {
+          return route.fulfill({
+            status: 200,
+            contentType: cached.contentType,
+            headers: { 'Cache-Control': 'public, max-age=86400' },
+            body: cached.body
+          }).catch(() => route.abort());
+        }
+        return route.abort();
+      }
       if (isAllowedAssetUrl(url)) {
         return route.continue();
       }
@@ -205,7 +265,7 @@ export async function renderApplicationHtmlToPdf(html, { timeoutMs = 30_000 } = 
       });
       await Promise.race([
         Promise.all([fontWait, Promise.all(imgWaits)]),
-        new Promise(resolve => setTimeout(resolve, 1500))
+        new Promise(resolve => setTimeout(resolve, 900))
       ]);
 
       const root = document.getElementById('applicationForm');

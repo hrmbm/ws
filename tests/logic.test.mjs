@@ -25,7 +25,10 @@ function readOpsBundleText() {
 function readAdminBundleText() {
   return [
     'assets/js/admin.js',
+    'assets/js/views/admin-contracts.js',
     'assets/js/views/admin-contract-settings.js',
+    'assets/js/views/admin-print.js',
+    'assets/js/views/admin-users.js',
     'assets/js/views/admin-system-import.js',
     'assets/js/views/admin-recruit-vacancies.js',
     'assets/js/views/admin-recruitment-settings.js'
@@ -2535,8 +2538,8 @@ test('All tables default to All Rows across workspace-logic, admin.js, and ops-v
   assert.equal(defaultPaged.pageSize, 'all');
   assert.equal(defaultPaged.items.length, 120);
 
-  const adminJs = fs.readFileSync('assets/js/admin.js', 'utf8');
-  assert.ok(adminJs.includes('>All Rows</option>'), 'admin.js pagination must display All Rows option');
+  const adminJs = readAdminBundleText();
+  assert.ok(adminJs.includes('>All Rows</option>'), 'admin bundle pagination must display All Rows option');
   assert.equal((adminJs.match(/let\s+(?:currentPageSize|invPageSize|trkPageSize|empPageSize|printPageSize)\s*=\s*'all'/g) || []).length, 7);
   assert.ok(!/let\s+(?:currentPageSize|invPageSize|trkPageSize|empPageSize|printPageSize)\s*=\s*\d+/.test(adminJs));
 
@@ -2599,7 +2602,7 @@ test('Recruitment views enforce current-month default + All Periode, card switch
   assert.ok(cacheJs.includes('export async function cacheSetMany'));
   assert.ok(cacheJs.includes('export async function cacheDeleteMany'));
 
-  const adminJs = fs.readFileSync('assets/js/admin.js', 'utf8');
+  const adminJs = readAdminBundleText();
   assert.ok(adminJs.includes("const INITIAL_PERIOD_MONTH = getLocalCurrentMonthKey();"));
   for (const id of [
     'stage1-month-filter',
@@ -2610,7 +2613,7 @@ test('Recruitment views enforce current-month default + All Periode, card switch
     'trk-month-filter',
     'print-month-filter'
   ]) {
-    assert.ok(adminJs.includes(id), `Expected Recruitment period filter #${id} in admin.js`);
+    assert.ok(adminJs.includes(id), `Expected Recruitment period filter #${id} in admin bundle`);
   }
   assert.ok(adminJs.includes('<option value="all"'));
 
@@ -3890,6 +3893,65 @@ test('Phase 43: D1-D4 dropdown, interview labels/decisions, styled Tracking XLSX
   assert.equal(wb.getWorksheet('Summary').pageSetup.orientation, 'landscape');
   assert.equal(wb.getWorksheet('Tracking').pageSetup.orientation, 'landscape');
 });
+
+test('Phase 45: Zero-dependency pure-JS PKZIP builder, font-cached PDF renderer, and lazy-split admin bundle', async () => {
+  const JSZip = (await import('jszip')).default;
+  const {
+    buildZipUint8Array,
+    sanitizeZipPdfFileName,
+    buildBulkPrintZipFileName
+  } = await import('../assets/js/print.js');
+  const { buildApplicationPdfTitle } = await import('../assets/js/vacancy-logic.js');
+
+  // 1. Validate PKZIP archive structure & UTF-8 filenames via real JSZip parser
+  const used = new Set();
+  const name1 = sanitizeZipPdfFileName(buildApplicationPdfTitle({ full_name: 'Budi Santoso', position: 'Staff PPC' }), used);
+  const name2 = sanitizeZipPdfFileName(buildApplicationPdfTitle({ full_name: 'Budi Santoso', position: 'Staff PPC' }), used);
+  const name3 = sanitizeZipPdfFileName(buildApplicationPdfTitle({ full_name: 'Siti Aisyah', position: 'QC / Admin' }), used);
+  assert.equal(name1, 'Budi Santoso - Staff PPC.pdf');
+  assert.equal(name2, 'Budi Santoso - Staff PPC (2).pdf');
+  assert.equal(name3, 'Siti Aisyah - QC Admin.pdf');
+
+  const payload1 = new Uint8Array([37, 80, 68, 70, 45, 49, 46, 55, 10, 1, 2, 3, 255]);
+  const payload2 = new TextEncoder().encode('%PDF-1.4\nReHolz Applicant Test Content\n%%EOF');
+  const zipBytes = buildZipUint8Array([
+    { name: name1, data: payload1 },
+    { name: name2, data: payload2 },
+    { name: name3, data: payload2.buffer }
+  ], new Date(2026, 11, 18, 14, 30, 0));
+
+  assert.ok(zipBytes instanceof Uint8Array && zipBytes.length > 100);
+  const parsedZip = await JSZip.loadAsync(zipBytes);
+  assert.deepEqual(Object.keys(parsedZip.files), [name1, name2, name3]);
+  assert.deepEqual(await parsedZip.file(name1).async('uint8array'), payload1);
+  assert.deepEqual(await parsedZip.file(name2).async('uint8array'), payload2);
+  assert.deepEqual(await parsedZip.file(name3).async('uint8array'), payload2);
+  assert.equal(buildBulkPrintZipFileName(new Date(2026, 11, 18)), '18-12-2026.zip');
+
+  // 2. Ensure external /vendor/jszip.min.js dependency is completely removed
+  const printSrc = fs.readFileSync('assets/js/print.js', 'utf8');
+  const serverSrc = fs.readFileSync('server.js', 'utf8');
+  const swSrc = fs.readFileSync('sw.js', 'utf8');
+  assert.ok(!printSrc.includes('/vendor/jszip.min.js') && !printSrc.includes('loadJsZip'));
+  assert.ok(!serverSrc.includes('jszip.min.js'));
+  assert.ok(swSrc.includes("ctype.includes('text/html')"));
+  assert.ok(printSrc.includes('const workerCount = Math.min(2, records.length)'));
+
+  // 3. Ensure PDF renderer caches Google Font assets across calls
+  const pdfRendererSrc = fs.readFileSync('scripts/applicant-pdf-renderer.mjs', 'utf8');
+  assert.ok(pdfRendererSrc.includes('FONT_ASSET_CACHE') && pdfRendererSrc.includes('FONT_INFLIGHT'));
+
+  // 4. Verify lazy code-split of admin-print.js & admin-users.js and trimmed admin.js footprint
+  const adminSrc = fs.readFileSync('assets/js/admin.js', 'utf8');
+  const adminPrintSrc = fs.readFileSync('assets/js/views/admin-print.js', 'utf8');
+  const adminUsersSrc = fs.readFileSync('assets/js/views/admin-users.js', 'utf8');
+  assert.ok(adminSrc.includes("import('./views/admin-print.js?v=") && adminSrc.includes("import('./views/admin-users.js?v="));
+  assert.ok(adminSrc.includes('{ includeTemplates = false }'));
+  assert.ok(adminPrintSrc.includes('exportBulkApplicationsZip') && adminPrintSrc.includes('bulk-print-zip'));
+  assert.ok(adminUsersSrc.includes('export async function renderUserManagementView'));
+  assert.ok(fs.statSync('assets/js/admin.js').size < 370 * 1024, 'Trimmed admin.js must stay < 370 KB');
+});
+
 
 
 

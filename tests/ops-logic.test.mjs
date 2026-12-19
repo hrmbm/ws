@@ -35,7 +35,10 @@ function readOpsBundleText() {
 function readAdminBundleText() {
   return [
     'assets/js/admin.js',
+    'assets/js/views/admin-contracts.js',
     'assets/js/views/admin-contract-settings.js',
+    'assets/js/views/admin-print.js',
+    'assets/js/views/admin-users.js',
     'assets/js/views/admin-system-import.js',
     'assets/js/views/admin-recruit-vacancies.js',
     'assets/js/views/admin-recruitment-settings.js'
@@ -5356,7 +5359,9 @@ test('Phase 40: PG code support, 13-code Petunjuk legend, Total POT formula & Se
 
   // 4. Server Refresh buttons present across every menu / view module
   const viewRefreshChecks = [
-    ['assets/js/admin.js', ['refresh-dashboard', 'refresh-stage1', 'refresh-stage2', 'refresh-stage3', 'refresh-invited', 'refresh-interview', 'refresh-tracking', 'refresh-employees', 'refresh-users', 'refresh-print']],
+    ['assets/js/admin.js', ['refresh-dashboard', 'refresh-stage1', 'refresh-stage2', 'refresh-stage3', 'refresh-invited', 'refresh-interview', 'refresh-tracking', 'refresh-employees']],
+    ['assets/js/views/admin-print.js', ['refresh-print']],
+    ['assets/js/views/admin-users.js', ['refresh-users']],
     ['assets/js/views/admin-contracts.js', ['refresh-contracts']],
     ['assets/js/views/admin-contract-settings.js', ['refresh-contract-settings']],
     ['assets/js/views/admin-recruitment-settings.js', ['refresh-recruitment-settings']],

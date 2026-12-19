@@ -1,5 +1,5 @@
 import { supabase, isConfigured } from './supabase.js?v=20261124-hrga-workspace-22';
-import { SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, TEMPLATE_URL, DEFAULT_MASTER_REVISION } from './config.js?v=20261124-hrga-workspace-22';
+import { SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY } from './config.js?v=20261124-hrga-workspace-22';
 import { $, $$, esc, idDate, formatAppError, savePortalSettingsBatch, parseSortableDateMs, renderChunkedRows } from './common.js?v=20261124-hrga-workspace-22';
 import {
   cacheGet,
@@ -68,10 +68,7 @@ import {
   buildCandidateWhatsAppHref,
   buildStage1WhatsAppFinalInterviewPayload,
   extractLeadQaAnswers,
-  ALL_CONFIGURABLE_MENU_VIEWS,
-  getUserMenuPermissionKey,
   normalizeUserMenuPermissions,
-  getStoredViewsForUser,
   resolveAllowedViewsForProfile,
   isViewAllowedForProfile,
   normalizeUserPaScopes,
@@ -233,6 +230,16 @@ const loadAdminSystemImportModule = () => (adminSystemImportPromise ??= import('
 let adminRecruitmentSettingsPromise = null;
 const loadAdminRecruitmentSettingsModule = () => (adminRecruitmentSettingsPromise ??= import('./views/admin-recruitment-settings.js?v=20261124-hrga-workspace-22'));
 
+let adminPrintPromise = null;
+let adminPrintModRef = null;
+const loadAdminPrintModule = () => (adminPrintPromise ??= import('./views/admin-print.js?v=20261124-hrga-workspace-22').then(mod => {
+  adminPrintModRef = mod;
+  return mod;
+}));
+
+let adminUsersPromise = null;
+const loadAdminUsersModule = () => (adminUsersPromise ??= import('./views/admin-users.js?v=20261124-hrga-workspace-22'));
+
 let hrmsSyncLogicPromise = null;
 const loadHrmsSyncLogicModule = () => (hrmsSyncLogicPromise ??= import('./hrms-sync-logic.js?v=20261124-hrga-workspace-22'));
 
@@ -387,7 +394,6 @@ let interviewPeriodMonth = INITIAL_PERIOD_MONTH;
 let interviewActiveStage = INTERVIEW_STAGES[0];
 let interviewSearchQuery = '';
 let trackingPeriodMonth = INITIAL_PERIOD_MONTH;
-let printPeriodMonth = INITIAL_PERIOD_MONTH;
 let cvScreeningDateRange = getMonthDateBounds(INITIAL_PERIOD_MONTH);
 let trackingDateRange = getMonthDateBounds(INITIAL_PERIOD_MONTH);
 let adminDisplayName = 'HR Admin';
@@ -400,14 +406,9 @@ let currentAdminProfile = {
   role: 'Superadmin',
   isRootAdmin: false
 };
-let printTemplates = [];
 let editingApplicantId = null;
 let stage2PositionsCache = [];
 let adminEditorBinding = null;
-let defaultMasterSyncPromise = null;
-let pendingPrintRecord = null;
-let pendingPrintSourceButton = null;
-let pendingBulkPrintRecords = null;
 
 const DATA_CACHE_TTL_MS = 5 * 60 * 1000;
 const SNAPSHOT_MAX_AGE_MS = 30 * 60 * 1000;
@@ -2005,7 +2006,7 @@ function triggerBackgroundRevalidate() {
         else if (activeView === 'tracking') renderTrackingView();
         else if (activeView === 'employees') renderEmployees();
         else if (activeView === 'contracts') renderContractsView();
-        else if (activeView === 'print') renderPrint();
+        else if (activeView === 'print') await renderPrint();
       }
     })
     .catch(() => {})
@@ -7080,58 +7081,71 @@ function getRecruitApplySources() {
     : [...APPLY_INFO_SOURCES];
 }
 
-async function loadRecruitmentConfig(force = false) {
-  if (recruitConfigLoaded && !force) return;
+async function loadRecruitmentConfig(force = false, { includeTemplates = false } = {}) {
+  const needsTemplates = Boolean(includeTemplates);
+  if (recruitConfigLoaded && !force && !needsTemplates) return;
   if (isDemoMode || !supabase) {
-    const stored = readDemoRecruitmentStore();
-    recruitVacancies = normalizeVacancyList(Array.isArray(stored.job_vacancies_config) && stored.job_vacancies_config.length ? stored.job_vacancies_config : DEFAULT_VACANCIES);
-    recruitScoringConfig = normalizeRecruitmentScoringConfig(stored.recruitment_scoring_config || DEFAULT_RECRUITMENT_SCORING_CONFIG);
-    recruitApplySchema = normalizeApplySchema(stored.apply_form_schema || DEFAULT_APPLY_SCHEMA);
-    const demoForm = stored.stage2_form_schema || (Array.isArray(stored.application_positions) && stored.application_positions.length
-      ? { ...structuredClone(DEFAULT_STAGE2_SCHEMA), positions: stored.application_positions }
-      : DEFAULT_STAGE2_SCHEMA);
-    recruitFormSchema = normalizeStage2Schema(demoForm);
-    recruitOcrEnabled = stored.ktp_ocr_enabled === true;
-    recruitPermanentMapPins = stored.leads_map_permanent_pins === undefined
-      ? FALLBACK_PERMANENT_MAP_PINS.map(p => ({ ...p }))
-      : (leadMapModRef ? leadMapModRef.resolvePermanentMapPins(stored.leads_map_permanent_pins) : (Array.isArray(stored.leads_map_permanent_pins) ? stored.leads_map_permanent_pins : FALLBACK_PERMANENT_MAP_PINS.map(p => ({ ...p }))));
-    printTemplates = [];
+    if (!recruitConfigLoaded || force) {
+      const stored = readDemoRecruitmentStore();
+      recruitVacancies = normalizeVacancyList(Array.isArray(stored.job_vacancies_config) && stored.job_vacancies_config.length ? stored.job_vacancies_config : DEFAULT_VACANCIES);
+      recruitScoringConfig = normalizeRecruitmentScoringConfig(stored.recruitment_scoring_config || DEFAULT_RECRUITMENT_SCORING_CONFIG);
+      recruitApplySchema = normalizeApplySchema(stored.apply_form_schema || DEFAULT_APPLY_SCHEMA);
+      const demoForm = stored.stage2_form_schema || (Array.isArray(stored.application_positions) && stored.application_positions.length
+        ? { ...structuredClone(DEFAULT_STAGE2_SCHEMA), positions: stored.application_positions }
+        : DEFAULT_STAGE2_SCHEMA);
+      recruitFormSchema = normalizeStage2Schema(demoForm);
+      recruitOcrEnabled = stored.ktp_ocr_enabled === true;
+      recruitPermanentMapPins = stored.leads_map_permanent_pins === undefined
+        ? FALLBACK_PERMANENT_MAP_PINS.map(p => ({ ...p }))
+        : (leadMapModRef ? leadMapModRef.resolvePermanentMapPins(stored.leads_map_permanent_pins) : (Array.isArray(stored.leads_map_permanent_pins) ? stored.leads_map_permanent_pins : FALLBACK_PERMANENT_MAP_PINS.map(p => ({ ...p }))));
+      recruitConfigLoaded = true;
+      recruitConfigRevision += 1;
+    }
+    if (needsTemplates && adminPrintModRef) {
+      await adminPrintModRef.loadPrintTemplates(buildAdminPrintCtx()).catch(() => {});
+    }
     recruitTemplateError = null;
-    recruitConfigLoaded = true;
-    recruitConfigRevision += 1;
     return;
   }
 
-  const [{ data, error }, tplErr] = await Promise.all([
-    supabase
-      .from('portal_settings')
-      .select('key,value')
-      .in('key', ['job_vacancies_config', 'recruitment_scoring_config', 'apply_form_schema', 'stage2_form_schema', 'application_positions', 'ktp_ocr_enabled', 'leads_map_permanent_pins']),
-    loadPrintTemplates().catch(err => err)
-  ]);
+  const configPromise = (!recruitConfigLoaded || force)
+    ? supabase
+        .from('portal_settings')
+        .select('key,value')
+        .in('key', ['job_vacancies_config', 'recruitment_scoring_config', 'apply_form_schema', 'stage2_form_schema', 'application_positions', 'ktp_ocr_enabled', 'leads_map_permanent_pins'])
+    : Promise.resolve({ data: null, error: null });
+  const tplPromise = needsTemplates
+    ? loadAdminPrintModule().then(mod => mod.loadPrintTemplates(buildAdminPrintCtx())).catch(err => err)
+    : Promise.resolve(recruitTemplateError);
+
+  const [{ data, error }, tplErr] = await Promise.all([configPromise, tplPromise]);
   if (error) throw error;
 
-  const settingsMap = Object.fromEntries((data || []).map(row => [row.key, row.value]));
-  const sbVacancies = Array.isArray(settingsMap.job_vacancies_config) ? settingsMap.job_vacancies_config : [];
-  recruitVacancies = normalizeVacancyList(sbVacancies.length ? sbVacancies : DEFAULT_VACANCIES);
-  recruitScoringConfig = normalizeRecruitmentScoringConfig(settingsMap.recruitment_scoring_config || DEFAULT_RECRUITMENT_SCORING_CONFIG);
-  recruitApplySchema = normalizeApplySchema(settingsMap.apply_form_schema || DEFAULT_APPLY_SCHEMA);
+  if (Array.isArray(data)) {
+    const settingsMap = Object.fromEntries(data.map(row => [row.key, row.value]));
+    const sbVacancies = Array.isArray(settingsMap.job_vacancies_config) ? settingsMap.job_vacancies_config : [];
+    recruitVacancies = normalizeVacancyList(sbVacancies.length ? sbVacancies : DEFAULT_VACANCIES);
+    recruitScoringConfig = normalizeRecruitmentScoringConfig(settingsMap.recruitment_scoring_config || DEFAULT_RECRUITMENT_SCORING_CONFIG);
+    recruitApplySchema = normalizeApplySchema(settingsMap.apply_form_schema || DEFAULT_APPLY_SCHEMA);
 
-  const sbFormPositions = Array.isArray(settingsMap.application_positions)
-    ? settingsMap.application_positions.filter(v => typeof v === 'string' && v.trim()).map(v => v.trim())
-    : [];
-  let baseForm = settingsMap.stage2_form_schema || structuredClone(DEFAULT_STAGE2_SCHEMA);
-  if (!settingsMap.stage2_form_schema && sbFormPositions.length) {
-    baseForm = { ...baseForm, positions: sbFormPositions };
+    const sbFormPositions = Array.isArray(settingsMap.application_positions)
+      ? settingsMap.application_positions.filter(v => typeof v === 'string' && v.trim()).map(v => v.trim())
+      : [];
+    let baseForm = settingsMap.stage2_form_schema || structuredClone(DEFAULT_STAGE2_SCHEMA);
+    if (!settingsMap.stage2_form_schema && sbFormPositions.length) {
+      baseForm = { ...baseForm, positions: sbFormPositions };
+    }
+    recruitFormSchema = normalizeStage2Schema(baseForm);
+    recruitOcrEnabled = settingsMap.ktp_ocr_enabled === true;
+    recruitPermanentMapPins = settingsMap.leads_map_permanent_pins === undefined
+      ? FALLBACK_PERMANENT_MAP_PINS.map(p => ({ ...p }))
+      : (leadMapModRef ? leadMapModRef.resolvePermanentMapPins(settingsMap.leads_map_permanent_pins) : (Array.isArray(settingsMap.leads_map_permanent_pins) ? settingsMap.leads_map_permanent_pins : FALLBACK_PERMANENT_MAP_PINS.map(p => ({ ...p }))));
+    recruitConfigLoaded = true;
+    recruitConfigRevision += 1;
   }
-  recruitFormSchema = normalizeStage2Schema(baseForm);
-  recruitOcrEnabled = settingsMap.ktp_ocr_enabled === true;
-  recruitPermanentMapPins = settingsMap.leads_map_permanent_pins === undefined
-    ? FALLBACK_PERMANENT_MAP_PINS.map(p => ({ ...p }))
-    : (leadMapModRef ? leadMapModRef.resolvePermanentMapPins(settingsMap.leads_map_permanent_pins) : (Array.isArray(settingsMap.leads_map_permanent_pins) ? settingsMap.leads_map_permanent_pins : FALLBACK_PERMANENT_MAP_PINS.map(p => ({ ...p }))));
-  recruitTemplateError = tplErr || null;
-  recruitConfigLoaded = true;
-  recruitConfigRevision += 1;
+  if (needsTemplates) {
+    recruitTemplateError = tplErr || null;
+  }
 }
 
 async function persistRecruitScoringConfig(nextScoring) {
@@ -7224,7 +7238,11 @@ async function persistRecruitPermanentMapPins(nextPins) {
 }
 
 async function renderRecruitmentSettings(force = false) {
-  const mod = await loadAdminRecruitmentSettingsModule();
+  const [mod, printMod] = await Promise.all([
+    loadAdminRecruitmentSettingsModule(),
+    loadAdminPrintModule()
+  ]);
+  const printCtx = buildAdminPrintCtx();
   return mod.renderRecruitmentSettingsView(content, {
     isDemoMode,
     supabase,
@@ -7233,11 +7251,11 @@ async function renderRecruitmentSettings(force = false) {
     loadAdminModalsModule,
     loadLeadMapModule,
     loadXlsxLib,
-    loadPrintTemplates,
-    loadRecruitmentConfig,
+    loadPrintTemplates: () => printMod.loadPrintTemplates(printCtx),
+    loadRecruitmentConfig: (f = false) => loadRecruitmentConfig(f, { includeTemplates: true }),
     writeDemoRecruitmentStore,
-    templateManagerHtml,
-    bindTemplateManager,
+    templateManagerHtml: err => printMod.templateManagerHtml(err),
+    bindTemplateManager: (migrationMissing, onUpdated) => printMod.bindTemplateManager(printCtx, migrationMissing, onUpdated),
     getRecruitActiveTab: () => recruitActiveTab,
     setRecruitActiveTab: val => { recruitActiveTab = val; },
     getRecruitConfigRevision: () => recruitConfigRevision,
@@ -7437,825 +7455,93 @@ async function persistUserPaScopes(nextMap = {}) {
 }
 
 /* ============================================================================
- * USER MANAGEMENT (NIK, Employee Name, Role Superadmin, PIN + Menu Permissions)
+ * USER MANAGEMENT & APPLICATION PRINT (Lazy-Loaded Views)
  * ============================================================================ */
+function buildAdminUsersCtx() {
+  return {
+    content,
+    isDemoMode,
+    supabase,
+    getCurrentAdminProfile: () => currentAdminProfile,
+    getEmployees: () => employees,
+    setEmployees: list => { employees = list; },
+    fetchEmployeesSafe,
+    getPortalUsers: () => portalUsers,
+    setPortalUsers: list => { portalUsers = list; },
+    loadUserMenuPermissions,
+    loadUserPaScopes,
+    getUserMenuPermissions: () => userMenuPermissions,
+    getUserPaScopes: () => userPaScopes,
+    persistUserMenuPermissions,
+    persistUserPaScopes,
+    readLocalDemoUsers,
+    writeLocalDemoUsers,
+    isMissingSchemaError,
+    applyAdminProfileUi,
+    loadAdminModalsModule,
+    loadView,
+    logWorkspaceActivity,
+    say,
+    header,
+    tableToolbar,
+    emptyRow,
+    bindSearch
+  };
+}
+
 async function renderUserManagement() {
-  const canManageUsers = isRootAdminAccount(currentAdminProfile);
-  await Promise.all([loadUserMenuPermissions(true), loadUserPaScopes(true)]);
-  let migrationMissing = false;
-  let rows = [];
-  if (isDemoMode || !supabase) {
-    rows = readLocalDemoUsers();
-  } else {
-    try {
-      const [{ data, error }, empList] = await Promise.all([
-        supabase.rpc('list_portal_users'),
-        employees.length ? Promise.resolve(employees) : fetchEmployeesSafe().catch(() => [])
-      ]);
-      if (Array.isArray(empList) && empList.length) employees = empList;
-      if (error) {
-        if (isMissingSchemaError(error) || String(error.message || '').includes('list_portal_users')) {
-          migrationMissing = true;
-        } else {
-          throw error;
-        }
-      } else {
-        rows = data || [];
-      }
-    } catch (err) {
-      if (isMissingSchemaError(err) || String(err.message || '').includes('list_portal_users')) {
-        migrationMissing = true;
-      } else {
-        throw err;
-      }
-    }
-  }
-  portalUsers = rows;
+  const { renderUserManagementView } = await loadAdminUsersModule();
+  return renderUserManagementView(buildAdminUsersCtx());
+}
 
-  const migrationNotice = migrationMissing
-    ? `<div class="upload-preview-box" style="margin-bottom:14px;border-color:#fca5a5;background:#fef2f2;color:#991b1b">User Management RPCs are not active in Supabase yet. Run <code>database/migrations/20261121_hrga_workspace_v3.sql</code> in Supabase SQL Editor.</div>`
-    : '';
-
-  const accessNotice = !canManageUsers
-    ? `<div class="upload-preview-box" style="margin-bottom:14px;border-color:#fde68a;background:#fffbeb;color:#92400e">Read-only access: Only Root Admin can manage users and menu permissions.</div>`
-    : '';
-
-  const formatMenuAccessCell = u => {
-    if (isRootAdminAccount(u)) {
-      return '<span class="status-pill green">Full Access</span><small class="table-subline">/PA: Semua Departemen</small>';
-    }
-    const stored = getStoredViewsForUser(u, userMenuPermissions);
-    const paScope = resolvePaScopeForProfile({ ...u, isRootAdmin: false }, userMenuPermissions, userPaScopes);
-    const paEmpCount = Array.isArray(paScope.employeeNiks) ? paScope.employeeNiks.length : 0;
-    const paScopeParts = [];
-    if (paScope.departments.length) paScopeParts.push(paScope.departments.join(', '));
-    if (paEmpCount) paScopeParts.push(`+${paEmpCount} staf`);
-    const paSummary = paScope.allowed
-      ? (paScope.allDepartments
-          ? '/PA: Semua Dept'
-          : (paScopeParts.length ? `/PA: ${paScopeParts.join(' ')}` : '/PA: Aktif'))
-      : '';
-    const paLine = paSummary ? `<small class="table-subline">${esc(paSummary)}${paScope.paOnly ? ' · Khusus /PA' : ''}</small>` : '';
-    if (!Array.isArray(stored)) {
-      return `<span class="status-pill blue">Standar (${resolveAllowedViewsForProfile({ ...u, isRootAdmin: false }, userMenuPermissions).size}/${ALL_CONFIGURABLE_MENU_VIEWS.length})</span>${paLine}`;
-    }
-    return `<span class="status-pill gold">${stored.length}/${ALL_CONFIGURABLE_MENU_VIEWS.length} menu</span>${paLine}`;
+function buildAdminPrintCtx() {
+  return {
+    content,
+    isDemoMode,
+    supabase,
+    currentUserId,
+    getApplicants: () => applicants,
+    getWorkspaceIndexes,
+    getInterviewsForApplicant,
+    getEmployeeForApplicant,
+    candidateBrandBadgeHtml,
+    resolveCandidateBrandKey,
+    buildMonthPeriodSelectHtml,
+    hydrateSingleApplicantDetail,
+    getDiscForApplicant,
+    loadPrintModule,
+    bindSafeModalClose,
+    loadView,
+    setRecruitActiveTab: val => { recruitActiveTab = val; },
+    header,
+    tableToolbar,
+    emptyRow,
+    bindSearch,
+    renderPaginationFooter,
+    say
   };
-
-  const userRowHtml = u => `<tr>
-        <td style="font-family:var(--font-mono)"><b>${esc(u.employee_nik || u.username)}</b></td>
-        <td>${esc(u.display_name || '—')}</td>
-        <td><span class="status-pill blue">${esc(u.role || 'Superadmin')}</span></td>
-        <td>${formatMenuAccessCell(u)}</td>
-        <td>
-          <div class="pin-cell-wrap">
-            <span data-pin-mask="${esc(u.username)}">${esc(maskPin())}</span>
-            ${canManageUsers && !isDemoMode ? `<button type="button" class="pin-eye-btn" data-pin-reveal="${esc(u.username)}" data-pin-label="${esc(u.employee_nik || u.username)}" aria-label="Reveal PIN for ${esc(u.display_name || u.username)}" title="Reveal PIN">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
-            </button>` : ''}
-          </div>
-        </td>
-        <td>${u.last_login ? esc(idDate(u.last_login)) : '—'}</td>
-        <td>${canManageUsers
-          ? `<div class="row-actions">
-              <button type="button" class="icon-btn" data-user-edit="${esc(u.username)}">Edit</button>
-              ${isRootAdminAccount(u) ? '' : `<button type="button" class="icon-btn danger" data-user-delete="${esc(u.username)}">Delete</button>`}
-            </div>`
-          : '<span class="subtle">Admin Only</span>'}</td>
-      </tr>`;
-
-  const addButtonHtml = canManageUsers
-    ? '<button id="add-portal-user" class="btn btn-primary">+ Add User</button>'
-    : '';
-
-  const userHeaderActions = '<button id="refresh-users" class="btn btn-secondary">Refresh &#8635;</button>' + addButtonHtml;
-
-  content.innerHTML = header('User Management', '', userHeaderActions) +
-    migrationNotice +
-    accessNotice +
-    `<section class="panel table-panel">${tableToolbar('Search NIK / employee name…', 'Workspace Users')}
-      <div class="table-wrap"><table class="data-table">
-        <thead><tr><th>NIK</th><th>EMPLOYEE NAME</th><th>ROLE</th><th>MENU ACCESS</th><th>PIN</th><th>LAST LOGIN</th><th>ACTIONS</th></tr></thead>
-        <tbody id="user-rows"></tbody>
-      </table></div></section>`;
-
-  $('#refresh-users')?.addEventListener('click', () => loadView('userManagement', true));
-
-  const saveUserWithPermissions = async (fields, targetUser = null) => {
-    const permKey = getUserMenuPermissionKey(targetUser || { employee_nik: fields.nik, username: fields.nik });
-    const nextPerms = { ...userMenuPermissions };
-    const nextPaScopes = { ...userPaScopes };
-    const altKey = normalizeLoginIdentifier(fields.nik);
-    if (permKey && Array.isArray(fields.allowed_views) && !isRootAdminAccount(targetUser || { employee_nik: fields.nik })) {
-      nextPerms[permKey] = fields.allowed_views;
-      if (altKey) nextPerms[altKey] = fields.allowed_views;
-    }
-    if (permKey && fields.pa_scope && !isRootAdminAccount(targetUser || { employee_nik: fields.nik })) {
-      nextPaScopes[permKey] = fields.pa_scope;
-      if (altKey) nextPaScopes[altKey] = fields.pa_scope;
-    }
-
-    if (isDemoMode || !supabase) {
-      const list = readLocalDemoUsers();
-      const idx = list.findIndex(item => normalizeLoginIdentifier(item.username) === normalizeLoginIdentifier(targetUser?.username || fields.nik));
-      if (idx >= 0) {
-        list[idx] = { ...list[idx], employee_nik: fields.nik, display_name: fields.full_name, role: fields.role };
-      } else {
-        list.push({
-          username: fields.nik,
-          employee_nik: fields.nik,
-          display_name: fields.full_name,
-          role: fields.role,
-          last_login: null,
-          is_root_admin: false
-        });
-      }
-      writeLocalDemoUsers(list);
-      await persistUserMenuPermissions(nextPerms);
-      await persistUserPaScopes(nextPaScopes);
-      applyAdminProfileUi(currentAdminProfile);
-      return;
-    }
-
-    const { error } = await supabase.rpc('upsert_portal_user', {
-      p_nik: fields.nik,
-      p_full_name: fields.full_name,
-      p_role: fields.role,
-      p_pin: fields.pin || null
-    });
-    if (error) throw error;
-    await persistUserMenuPermissions(nextPerms);
-    await persistUserPaScopes(nextPaScopes);
-    applyAdminProfileUi(currentAdminProfile);
-  };
-
-  const bindUserActions = () => {
-    if (!canManageUsers) return;
-    const tbody = $('#user-rows');
-    if (!tbody || tbody.dataset.userBound === '1') return;
-    tbody.dataset.userBound = '1';
-    tbody.addEventListener('click', async event => {
-      const revealBtn = event.target.closest('[data-pin-reveal]');
-      if (revealBtn) {
-        const username = revealBtn.dataset.pinReveal;
-        const maskEl = $(`[data-pin-mask="${CSS.escape(username)}"]`);
-        if (maskEl && maskEl.dataset.revealed === 'true') {
-          maskEl.textContent = maskPin();
-          maskEl.dataset.revealed = 'false';
-          return;
-        }
-        const { openPinRevealPrompt } = await loadAdminModalsModule();
-        openPinRevealPrompt({
-          label: revealBtn.dataset.pinLabel,
-          onUnlocked: async password => {
-            const { data: revealedPin, error } = await supabase.rpc('reveal_portal_user_pin', {
-              p_username: username,
-              p_password: password
-            });
-            if (error) {
-              logWorkspaceActivity({
-                module: 'users',
-                action: 'reveal_pin',
-                status: 'failed',
-                target_type: 'portal_user',
-                target_id: username,
-                summary: `Gagal lihat PIN user ${username}`,
-                error_message: formatAppError(error, 'PIN reveal failed.')
-              });
-              throw error;
-            }
-            if (maskEl) {
-              maskEl.textContent = revealedPin || '—';
-              maskEl.dataset.revealed = 'true';
-            }
-            logWorkspaceActivity({
-              module: 'users',
-              action: 'reveal_pin',
-              status: 'success',
-              target_type: 'portal_user',
-              target_id: username,
-              summary: `Lihat PIN user ${username}`
-            });
-            say('PIN revealed.');
-          }
-        });
-        return;
-      }
-
-      const editBtn = event.target.closest('[data-user-edit]');
-      if (editBtn) {
-        const user = portalUsers.find(item => item.username === editBtn.dataset.userEdit);
-        if (!user) return;
-        const { openUserModal } = await loadAdminModalsModule();
-        openUserModal({
-          existing: user,
-          employees,
-          menuPermissionsMap: userMenuPermissions,
-          paScopesMap: userPaScopes,
-          onSave: async fields => {
-            try {
-              await saveUserWithPermissions(fields, user);
-              logWorkspaceActivity({
-                module: 'users',
-                action: 'update_user',
-                status: 'success',
-                target_type: 'portal_user',
-                target_id: String(fields.nik || user.username || ''),
-                summary: `Perbarui user ${fields.full_name} (${fields.nik})`,
-                details: { role: fields.role }
-              });
-              say(`Updated user ${fields.full_name}.`);
-              await loadView('userManagement');
-            } catch (err) {
-              logWorkspaceActivity({
-                module: 'users',
-                action: 'update_user',
-                status: 'failed',
-                target_type: 'portal_user',
-                target_id: String(fields.nik || user.username || ''),
-                summary: `Gagal perbarui user ${fields.nik || user.username}`,
-                error_message: formatAppError(err, 'Failed to update user.')
-              });
-              throw err;
-            }
-          }
-        });
-        return;
-      }
-
-      const delBtn = event.target.closest('[data-user-delete]');
-      if (delBtn) {
-        const username = delBtn.dataset.userDelete;
-        const user = portalUsers.find(item => item.username === username);
-        const { openConfirmDialog } = await loadAdminModalsModule();
-        const ok = await openConfirmDialog({
-          title: 'Remove User Access',
-          message: `Remove user access for ${user?.display_name || username}?`,
-          confirmLabel: 'Remove',
-          danger: true
-        });
-        if (!ok) return;
-        try {
-          if (isDemoMode || !supabase) {
-            const remaining = readLocalDemoUsers().filter(item => item.username !== username);
-            writeLocalDemoUsers(remaining);
-          } else {
-            const { error } = await supabase.rpc('delete_portal_user', { p_username: username });
-            if (error) throw error;
-          }
-          const permKey = getUserMenuPermissionKey(user || { username });
-          if (permKey && Object.prototype.hasOwnProperty.call(userMenuPermissions, permKey)) {
-            const nextPerms = { ...userMenuPermissions };
-            delete nextPerms[permKey];
-            await persistUserMenuPermissions(nextPerms).catch(() => {});
-          }
-          if (permKey && Object.prototype.hasOwnProperty.call(userPaScopes, permKey)) {
-            const nextPa = { ...userPaScopes };
-            delete nextPa[permKey];
-            await persistUserPaScopes(nextPa).catch(() => {});
-          }
-          logWorkspaceActivity({
-            module: 'users',
-            action: 'delete_user',
-            status: 'success',
-            target_type: 'portal_user',
-            target_id: username,
-            summary: `Hapus akses user ${user?.display_name || username}`
-          });
-          say('User removed.');
-          await loadView('userManagement');
-        } catch (err) {
-          logWorkspaceActivity({
-            module: 'users',
-            action: 'delete_user',
-            status: 'failed',
-            target_type: 'portal_user',
-            target_id: username,
-            summary: `Gagal hapus akses user ${username}`,
-            error_message: formatAppError(err, 'Failed to remove user.')
-          });
-          say(formatAppError(err, 'Failed to remove user.'));
-        }
-      }
-    });
-  };
-
-  if (canManageUsers) {
-    $('#add-portal-user')?.addEventListener('click', async () => {
-      const { openUserModal } = await loadAdminModalsModule();
-      openUserModal({
-        existing: null,
-        employees,
-        menuPermissionsMap: userMenuPermissions,
-        paScopesMap: userPaScopes,
-        onSave: async fields => {
-          if (migrationMissing) {
-            throw new Error('Run SQL migration v2/v3 in Supabase SQL Editor first.');
-          }
-          try {
-            await saveUserWithPermissions(fields, null);
-            logWorkspaceActivity({
-              module: 'users',
-              action: 'create_user',
-              status: 'success',
-              target_type: 'portal_user',
-              target_id: String(fields.nik || ''),
-              summary: `Tambah user ${fields.full_name} (${fields.nik})`,
-              details: { role: fields.role }
-            });
-            say(`Added user ${fields.full_name}.`);
-            await loadView('userManagement');
-          } catch (err) {
-            logWorkspaceActivity({
-              module: 'users',
-              action: 'create_user',
-              status: 'failed',
-              target_type: 'portal_user',
-              target_id: String(fields.nik || ''),
-              summary: `Gagal tambah user ${fields.nik || ''}`,
-              error_message: formatAppError(err, 'Failed to add user.')
-            });
-            throw err;
-          }
-        }
-      });
-    });
-  }
-
-  const paintUsers = list => {
-    renderChunkedRows($('#user-rows'), list, userRowHtml, {
-      initialCount: 25,
-      chunkSize: 40,
-      emptyHtml: emptyRow(7, 'No user accounts found')
-    });
-    bindUserActions();
-  };
-  paintUsers(rows);
-  bindSearch('#table-search', query => {
-    const filtered = query
-      ? rows.filter(u => `${u.employee_nik} ${u.username} ${u.display_name} ${u.role}`.toLowerCase().includes(query))
-      : rows;
-    paintUsers(filtered);
-  });
 }
 
-/* ============================================================================
- * APPLICATION PRINT & TEMPLATES (No DISC column in Application Print)
- * ============================================================================ */
-function printRowHtml(applicant, idx = getWorkspaceIndexes(), selected = false) {
-  const progress = deriveCandidateProgress(
-    applicant,
-    getInterviewsForApplicant(applicant.id, applicant),
-    getEmployeeForApplicant(applicant),
-    null,
-    { applicants, indexes: idx }
-  );
-  return `<tr><td class="print-col-check"><input type="checkbox" data-print-check="${esc(applicant.id)}"${selected ? ' checked' : ''} aria-label="Pilih ${esc(applicant.full_name)}"></td>
-    <td><b>${esc(applicant.full_name)}</b><small class="table-subline">${esc(applicant.nik)}${candidateBrandBadgeHtml(applicant)}</small></td>
-    <td>${esc(applicant.position || '—')}</td>
-    <td><span class="status-pill ${progress.tone}">${esc(progress.label)}</span></td>
-    <td><button class="icon-btn print-doc-btn-lit ${esc(progress.tone || 'blue')}" data-print="${esc(applicant.id)}">Print Application · CV · DISC</button></td></tr>`;
-}
-
-function renderPrintRows(rows) {
-  if (!rows.length) return emptyRow(5);
-  const idx = getWorkspaceIndexes();
-  return rows.map(applicant => printRowHtml(applicant, idx)).join('');
-}
-
-async function loadPrintTemplates() {
-  if (isDemoMode || !supabase) {
-    printTemplates = [];
-    return null;
-  }
-  await syncDefaultPrintMaster().catch(error => {
-    console.warn('Automatic default template sync skipped:', error);
-  });
-  const { data, error } = await supabase.from('print_templates')
-    .select('id,source_filename,schema_version,is_active,created_at')
-    .order('created_at', { ascending: false }).limit(30);
-  if (error) { printTemplates = []; return error; }
-  printTemplates = data || [];
-  return null;
-}
-
-function templateManagerHtml(migrationError = null) {
-  const active = printTemplates.find(t => t.is_active);
-  const currentName = active?.source_filename || 'Built-in repository master';
-  const isRepoDefault = !active || active.source_filename === 'Master bawaan repository' || active.source_filename === 'Built-in repository master';
-  const currentMeta = isRepoDefault
-    ? 'Default Mitra & ReHolz print masters ready'
-    : `Updated ${idDate(active.created_at)}`;
-  const history = printTemplates.length ? printTemplates.map(template => `<tr>
-    <td><b>${esc(template.source_filename)}</b><small class="table-subline">${esc(template.schema_version || '—')}</small></td>
-    <td data-sort-value="${esc(template.created_at || '')}">${idDate(template.created_at)}</td>
-    <td>${template.is_active ? '<span class="status-pill green">Active</span>' : '<span class="status-pill gray">Archived</span>'}</td>
-    <td>${template.is_active ? '' : `<button class="icon-btn" data-template-activate="${esc(template.id)}">Activate</button>`}</td>
-  </tr>`).join('') : emptyRow(4, 'No custom template versions yet.');
-  const controls = migrationError
-    ? `<div class="form-error template-error">Template version history is unavailable.</div>`
-    : `<div class="template-current"><div><small>ACTIVE MASTER</small><b>${esc(currentName)}</b><span>${esc(currentMeta)}</span></div>
-        <button class="btn btn-secondary" id="restore-template">Restore Default Master</button></div>
-      <form id="template-upload-form" class="template-upload">
-        <div class="template-upload-copy"><b>Upload custom master</b><span>Upload HTML file. Existing form field <code>name</code> attributes must remain intact.</span></div>
-        <input id="template-file" class="input" type="file" accept=".html,text/html" required>
-        <button class="btn btn-primary" type="submit">Save &amp; Activate</button>
-      </form>
-      <div class="template-history"><div class="template-history-title">Saved template history</div><div class="table-wrap"><table class="data-table"><thead><tr><th>MASTER FILE</th><th>DATE</th><th>STATUS</th><th>ACTIONS</th></tr></thead><tbody>${history}</tbody></table></div></div>`;
-  return `<section class="panel template-manager">
-    <div class="panel-head"><div><h3>Application Master HTML</h3></div><span class="status-pill ${active ? 'green' : 'blue'}">${isRepoDefault ? 'Built-in Master · Active' : 'Saved Version'}</span></div>
-    <div class="template-manager-body">${controls}</div>
-  </section>`;
-}
-
-function renderPrint() {
-  const idx = getWorkspaceIndexes();
-  const availableMonths = collectAvailableMonthKeys(applicants.map(a => a.created_at));
-  const periodApplicants = filterRecordsByMonthPeriod(applicants, printPeriodMonth, a => a.created_at);
-  const indexedPrint = periodApplicants.map(a => ({ applicant: a, _search: null }));
-  const getPrintSearch = item => {
-    if (item._search === null) {
-      const a = item.applicant;
-      item._search = `${a.full_name} ${a.nik} ${a.position} ${resolveCandidateBrandKey(a)}`.toLowerCase();
-    }
-    return item._search;
-  };
-
-  const monthFilterHtml = buildMonthPeriodSelectHtml('print-month-filter', printPeriodMonth, availableMonths, 'Periode Application Print');
-  content.innerHTML = header('Application Print', '', '<div class="print-head-actions"><button class="btn btn-primary hidden" id="bulk-print-zip">Print ZIP (0)</button><button class="btn btn-secondary" id="refresh-print">Refresh &#8635;</button></div>') + `
-    <section class="panel table-panel">${tableToolbar('Search candidates…', 'Application Print', monthFilterHtml)}<div class="table-wrap"><table class="data-table">
-      <thead><tr><th class="print-col-check"><input type="checkbox" id="print-select-all" aria-label="Pilih semua kandidat"></th><th>APPLICANT</th><th>POSITION</th><th>STAGE</th><th>DOCUMENTS</th></tr></thead>
-      <tbody id="candidate-rows"></tbody>
-    </table></div><div id="print-pager"></div></section>`;
-
-  const selectedIds = new Set();
-  let currentFiltered = periodApplicants;
-  let currentVisible = periodApplicants;
-
-  const syncBulkUi = () => {
-    const bulkBtn = $('#bulk-print-zip');
-    if (bulkBtn) {
-      bulkBtn.classList.toggle('hidden', selectedIds.size === 0);
-      if (!bulkBtn.disabled) bulkBtn.textContent = `Print ZIP (${selectedIds.size})`;
-    }
-    const selAll = $('#print-select-all');
-    if (selAll) {
-      const checkedCount = currentVisible.filter(a => selectedIds.has(a.id)).length;
-      selAll.checked = currentVisible.length > 0 && checkedCount === currentVisible.length;
-      selAll.indeterminate = checkedCount > 0 && checkedCount < currentVisible.length;
-    }
-  };
-
-  $('#refresh-print')?.addEventListener('click', () => loadView('print', true));
-  $('#print-month-filter')?.addEventListener('change', e => {
-    printPeriodMonth = e.target.value || 'all';
-    renderPrint();
-  });
-  $('#print-select-all')?.addEventListener('change', e => {
-    const on = Boolean(e.target.checked);
-    currentVisible.forEach(a => { if (on) selectedIds.add(a.id); else selectedIds.delete(a.id); });
-    $$('[data-print-check]', $('#candidate-rows')).forEach(cb => { cb.checked = on; });
-    syncBulkUi();
-  });
-  $('#bulk-print-zip')?.addEventListener('click', () => {
-    const recs = periodApplicants.filter(a => selectedIds.has(a.id));
-    if (!recs.length) return;
-    openBulkPrintBrandModal(recs, $('#bulk-print-zip'));
-  });
-
-  let printQuery = '';
-  let printPage = 1;
-  let printPageSize = 'all';
-
-  const paintPrint = () => {
-    currentFiltered = printQuery
-      ? indexedPrint.filter(item => getPrintSearch(item).includes(printQuery)).map(item => item.applicant)
-      : periodApplicants;
-    const paged = paginateRows(currentFiltered, printPage, printPageSize);
-    printPage = paged.page;
-    currentVisible = paged.items;
-    renderChunkedRows($('#candidate-rows'), paged.items, applicant => printRowHtml(applicant, idx, selectedIds.has(applicant.id)), {
-      initialCount: 25,
-      chunkSize: 35,
-      emptyHtml: emptyRow(5, printPeriodMonth === 'all' ? 'No data available' : 'No application records in this period')
-    });
-    const tbody = $('#candidate-rows');
-    if (tbody && tbody.dataset.checkBound !== '1') {
-      tbody.dataset.checkBound = '1';
-      tbody.addEventListener('change', event => {
-        const cb = event.target.closest('[data-print-check]');
-        if (!cb) return;
-        const id = cb.dataset.printCheck;
-        if (cb.checked) selectedIds.add(id); else selectedIds.delete(id);
-        syncBulkUi();
-      });
-    }
-    bindPrint();
-    syncBulkUi();
-    renderPaginationFooter($('#print-pager'), paged, (nextPage, nextSize) => {
-      printPage = nextPage;
-      printPageSize = nextSize;
-      paintPrint();
-    });
-  };
-
-  paintPrint();
-  bindSearch('#table-search', query => {
-    printQuery = query;
-    printPage = 1;
-    paintPrint();
-  });
-}
-
-function renderPlaceholder(title) {
-  content.innerHTML = `<section class="panel placeholder-panel"><div><div class="placeholder-symbol" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18"/><path d="M9 21V9"/></svg></div><h2>${esc(title || 'Module In Development')}</h2><p>This module is prepared for integrated HR&amp;GA operations.</p></div></section>`;
-}
-
-function printBrandModal() {
-  let modal = $('#print-brand-modal');
-  if (modal) return modal;
-  modal = document.createElement('div');
-  modal.id = 'print-brand-modal';
-  modal.className = 'modal-backdrop hidden';
-  modal.innerHTML = `<section class="print-brand-modal-card" role="dialog" aria-modal="true" aria-labelledby="print-brand-modal-title">
-    <div class="employee-modal-head">
-      <div><small>DOCUMENT PRINT EDITION</small><h2 id="print-brand-modal-title">Select company template for printing</h2></div>
-      <button type="button" class="modal-close" id="print-brand-close" aria-label="Close">×</button>
-    </div>
-    <div class="print-brand-candidate" id="print-brand-candidate"></div>
-    <div class="print-brand-grid" id="print-brand-grid">
-      <button type="button" class="print-brand-option hidden" data-print-brand="auto">
-        <div class="print-brand-option-banner"><span class="print-brand-auto-label">AUTO BRAND</span><span class="print-brand-option-tag">Mitra / ReHolz</span></div>
-        <div class="print-brand-option-body"><b>Sesuai Brand Kandidat</b><small>Otomatis memilih template Mitra atau ReHolz untuk tiap kandidat.</small><span class="print-brand-cta">Download ZIP ↓</span></div>
-      </button>
-      <button type="button" class="print-brand-option" data-print-brand="mitra">
-        <div class="print-brand-option-banner"><img src="./assets/img/logo-mitra.png" alt="PT. Mitra Binamandiri Makmur"><span class="print-brand-option-tag">Executive Navy</span></div>
-        <div class="print-brand-option-body"><b>PT. Mitra Binamandiri Makmur</b><small>Official Mitra application form, attached CV, and D.I.S.C. Assessment Report.</small><span class="print-brand-cta">Print Mitra Edition ↗</span></div>
-      </button>
-      <button type="button" class="print-brand-option" data-print-brand="reholz">
-        <div class="print-brand-option-banner"><img src="./assets/img/logo-reholz-light.png" alt="ReHolz · PT Radin Mitra Lestari"><span class="print-brand-option-tag">Forest &amp; Amber</span></div>
-        <div class="print-brand-option-body"><b>PT Radin Mitra Lestari (ReHolz)</b><small>Official ReHolz application form, attached CV, and D.I.S.C. Assessment Report.</small><span class="print-brand-cta">Print ReHolz Edition ↗</span></div>
-      </button>
-    </div>
-  </section>`;
-  document.body.append(modal);
-  const close = () => { modal.classList.add('hidden'); pendingPrintRecord = null; pendingBulkPrintRecords = null; pendingPrintSourceButton = null; };
-  $('#print-brand-close', modal).addEventListener('click', close);
-  bindSafeModalClose(modal, close, { closeOnBackdrop: true });
-  $$('[data-print-brand]', modal).forEach(optionBtn => {
-    optionBtn.addEventListener('click', () => {
-      const bulkRecords = pendingBulkPrintRecords;
-      const record = pendingPrintRecord;
-      const sourceBtn = pendingPrintSourceButton;
-      const chosen = optionBtn.dataset.printBrand;
-      if (!bulkRecords && !record) return;
-      modal.classList.add('hidden');
-      pendingPrintRecord = null;
-      pendingBulkPrintRecords = null;
-      pendingPrintSourceButton = null;
-      const originalText = sourceBtn?.textContent || '';
-      if (sourceBtn) { sourceBtn.disabled = true; sourceBtn.textContent = 'Preparing…'; }
-      if (bulkRecords) {
-        loadPrintModule()
-          .then(({ exportBulkApplicationsZip }) => exportBulkApplicationsZip(bulkRecords, {
-            brandMode: chosen === 'reholz' || chosen === 'mitra' ? chosen : 'auto',
-            resolveBrand: resolveCandidateBrandKey,
-            hydrateRecord: async rec => {
-              const h = await hydrateSingleApplicantDetail(rec.id, { requireAnswers: true, requireFullForm: true }).catch(() => null);
-              const merged = h || rec;
-              const sharedDisc = getDiscForApplicant(merged);
-              return sharedDisc ? { ...merged, disc_submissions: [sharedDisc] } : merged;
-            },
-            onProgress: ({ index, total, phase }) => {
-              if (!sourceBtn) return;
-              sourceBtn.textContent = phase === 'zip' ? 'Membuat ZIP…' : `PDF ${index}/${total}…`;
-            }
-          }))
-          .then(res => {
-            const failNote = res.failed.length ? ` (${res.failed.length} gagal)` : '';
-            say(`Berhasil membuat ${res.zipFileName}: ${res.count} PDF${failNote}.`);
-          })
-          .catch(error => say(formatAppError(error, 'Gagal membuat file ZIP PDF lamaran.')))
-          .finally(() => { if (sourceBtn) { sourceBtn.disabled = false; sourceBtn.textContent = originalText; } });
-        return;
-      }
-      const brand = chosen === 'reholz' ? 'reholz' : 'mitra';
-      loadPrintModule()
-        .then(({ printApplication }) => printApplication(record, { brand }))
-        .catch(error => say(formatAppError(error, 'Unable to prepare document.')))
-        .finally(() => { if (sourceBtn) { sourceBtn.disabled = false; sourceBtn.textContent = originalText; } });
-    });
-  });
-  return modal;
-}
-
-function openPrintBrandModal(record, sourceButton = null) {
-  const modal = printBrandModal();
-  pendingBulkPrintRecords = null;
-  pendingPrintRecord = record;
-  pendingPrintSourceButton = sourceButton;
-  const detectedBrand = resolveCandidateBrandKey(record);
-  const candidateEl = $('#print-brand-candidate', modal);
-  if (candidateEl) {
-    candidateEl.innerHTML = `<div><b>${esc(record.full_name || '—')}${candidateBrandBadgeHtml(record)}</b><span>${esc(record.position || 'Position unspecified')}</span></div><span class="print-brand-nik">${esc(record.nik || '—')}</span>`;
-  }
-  $('#print-brand-grid', modal)?.classList.remove('is-bulk-mode');
-  $('[data-print-brand="auto"]', modal)?.classList.add('hidden');
-  const mCta = $('[data-print-brand="mitra"] .print-brand-cta', modal);
-  const rCta = $('[data-print-brand="reholz"] .print-brand-cta', modal);
-  if (mCta) mCta.textContent = 'Print Mitra Edition ↗';
-  if (rCta) rCta.textContent = 'Print ReHolz Edition ↗';
-  $$('[data-print-brand]', modal).forEach(btn => {
-    btn.classList.toggle('is-active-brand', btn.dataset.printBrand === detectedBrand);
-  });
-  modal.classList.remove('hidden');
-  $(`[data-print-brand="${detectedBrand}"]`, modal)?.focus();
-}
-
-function openBulkPrintBrandModal(records, sourceButton = null) {
-  const modal = printBrandModal();
-  pendingPrintRecord = null;
-  pendingBulkPrintRecords = records;
-  pendingPrintSourceButton = sourceButton;
-  const candidateEl = $('#print-brand-candidate', modal);
-  if (candidateEl) {
-    candidateEl.innerHTML = `<div><b>${records.length} kandidat terpilih</b><span>ZIP berisi PDF terpisah dengan nama &quot;Nama - Bagian.pdf&quot;</span></div><span class="print-brand-nik">${esc(idDate(new Date()))}</span>`;
-  }
-  $('#print-brand-grid', modal)?.classList.add('is-bulk-mode');
-  $('[data-print-brand="auto"]', modal)?.classList.remove('hidden');
-  const mCta = $('[data-print-brand="mitra"] .print-brand-cta', modal);
-  const rCta = $('[data-print-brand="reholz"] .print-brand-cta', modal);
-  if (mCta) mCta.textContent = 'Download ZIP (Mitra) ↓';
-  if (rCta) rCta.textContent = 'Download ZIP (ReHolz) ↓';
-  $$('[data-print-brand]', modal).forEach(btn => {
-    btn.classList.toggle('is-active-brand', btn.dataset.printBrand === 'auto');
-  });
-  modal.classList.remove('hidden');
-  $('[data-print-brand="auto"]', modal)?.focus();
+async function renderPrint() {
+  const { renderPrintView } = await loadAdminPrintModule();
+  return renderPrintView(buildAdminPrintCtx());
 }
 
 function bindPrint() {
   const tbody = $('#candidate-rows');
   if (!tbody || tbody.dataset.printBound === '1') return;
   tbody.dataset.printBound = '1';
-  tbody.addEventListener('click', async event => {
+  tbody.addEventListener('click', event => {
     const button = event.target.closest('[data-print]');
     if (!button) return;
-    const targetId = button.dataset.print;
-    let record = applicants.find(a => a.id === targetId);
-    if (!record) return;
-    const prevText = button.textContent;
-    button.disabled = true;
-    button.textContent = 'Loading…';
-    try {
-      const hydrated = await hydrateSingleApplicantDetail(targetId, { requireAnswers: true, requireFullForm: true });
-      if (hydrated) record = hydrated;
-    } catch {} finally {
-      button.disabled = false;
-      button.textContent = prevText;
-    }
-    const sharedDisc = getDiscForApplicant(record);
-    const printRecord = sharedDisc ? { ...record, disc_submissions: [sharedDisc] } : record;
-    openPrintBrandModal(printRecord, button);
+    void loadAdminPrintModule()
+      .then(({ triggerPrintForApplicantId }) => triggerPrintForApplicantId(buildAdminPrintCtx(), button.dataset.print, button))
+      .catch(error => say(formatAppError(error, 'Unable to load print module.')));
   });
 }
 
-function sanitizeAndValidateTemplate(html, baselineHtml) {
-  const parser = new DOMParser();
-  const candidateDoc = parser.parseFromString(html, 'text/html');
-  const baselineDoc = parser.parseFromString(baselineHtml, 'text/html');
-  const form = candidateDoc.querySelector('#applicationForm');
-  if (!form) throw new Error('Master HTML must contain a form element with id="applicationForm".');
-  const baselineNames = new Set([...baselineDoc.querySelectorAll('#applicationForm [name]')].map(el => el.getAttribute('name')).filter(Boolean));
-  const newNames = new Set([...form.querySelectorAll('[name]')].map(el => el.getAttribute('name')).filter(Boolean));
-  const missing = [...baselineNames].filter(name => !newNames.has(name));
-  if (missing.length) {
-    throw new Error(`Uploaded master removes ${missing.length} required field(s). All name attributes must be preserved.`);
-  }
-  candidateDoc.querySelectorAll('script,iframe,object,embed,base,meta[http-equiv=refresh]').forEach(el => el.remove());
-  candidateDoc.querySelectorAll('*').forEach(el => {
-    [...el.attributes].forEach(attr => {
-      if (/^on/i.test(attr.name)) el.removeAttribute(attr.name);
-      if (['href', 'src', 'action', 'formaction'].includes(attr.name.toLowerCase()) && /^\s*javascript:/i.test(attr.value)) el.removeAttribute(attr.name);
-    });
-  });
-  candidateDoc.querySelectorAll('form').forEach(el => el.removeAttribute('action'));
-  return {
-    html: '<!doctype html>\n' + candidateDoc.documentElement.outerHTML,
-    schemaVersion: candidateDoc.querySelector('meta[name="form-schema-version"]')?.content || 'custom'
-  };
-}
-
-function versionedTemplateUrl() {
-  const sep = TEMPLATE_URL.includes('?') ? '&' : '?';
-  return `${TEMPLATE_URL}${sep}v=${encodeURIComponent(DEFAULT_MASTER_REVISION)}`;
-}
-
-async function markDefaultMasterSynced() {
-  if (!supabase || !currentUserId) return;
-  try {
-    await savePortalSettingsBatch(supabase, {
-      key: 'default_master_revision',
-      value: DEFAULT_MASTER_REVISION
-    });
-  } catch {}
-}
-
-async function syncDefaultPrintMaster() {
-  if (!supabase || !currentUserId) return;
-  if (defaultMasterSyncPromise) return defaultMasterSyncPromise;
-  defaultMasterSyncPromise = (async () => {
-    const { data: setting, error: settingError } = await supabase
-      .from('portal_settings').select('value').eq('key', 'default_master_revision').maybeSingle();
-    if (settingError || setting?.value === DEFAULT_MASTER_REVISION) return;
-    const response = await fetch(versionedTemplateUrl(), { cache: 'no-store' });
-    if (!response.ok) return;
-    await storeAndActivateTemplate(await response.text(), 'Master bawaan repository');
-    await markDefaultMasterSynced();
-  })().catch(() => { defaultMasterSyncPromise = null; });
-  return defaultMasterSyncPromise;
-}
-
-async function storeAndActivateTemplate(html, filename) {
-  const baselineResponse = await fetch(versionedTemplateUrl(), { cache: 'no-store' });
-  if (!baselineResponse.ok) throw new Error('Unable to load default master for field validation.');
-  const validated = sanitizeAndValidateTemplate(html, await baselineResponse.text());
-  const { data, error } = await supabase.from('print_templates').insert({
-    source_filename: filename,
-    schema_version: validated.schemaVersion,
-    html_content: validated.html,
-    is_active: false,
-    uploaded_by: currentUserId
-  }).select('id').single();
-  if (error) throw error;
-  const { error: activateError } = await supabase.rpc('activate_print_template', { p_template_id: data.id });
-  if (activateError) throw activateError;
-}
-
-function bindTemplateManager(migrationMissing, onUpdated = null) {
-  if (migrationMissing) return;
-  const refreshTemplatesView = async () => {
-    if (typeof onUpdated === 'function') {
-      await onUpdated();
-    } else {
-      recruitActiveTab = 'form-fields';
-      await loadView('recruitmentSettings', true);
-    }
-  };
-  $('#template-upload-form')?.addEventListener('submit', async event => {
-    event.preventDefault();
-    if (isDemoMode || !supabase) {
-      say('Demo mode active: upload/activation of custom Master HTML applies in connected Supabase mode.');
-      return;
-    }
-    const file = $('#template-file').files?.[0];
-    const button = event.currentTarget.querySelector('button[type="submit"]');
-    if (!file) return;
-    button.disabled = true;
-    button.textContent = 'Validating…';
-    try {
-      await storeAndActivateTemplate(await file.text(), file.name);
-      await markDefaultMasterSynced();
-      const { invalidateMasterHtmlCache } = await loadPrintModule();
-      await invalidateMasterHtmlCache();
-      say('New Master HTML activated.');
-      await refreshTemplatesView();
-    } catch (error) { say(formatAppError(error, 'Failed to save Master HTML.')); }
-    finally { button.disabled = false; button.textContent = 'Save & Activate'; }
-  });
-  $('#restore-template')?.addEventListener('click', async () => {
-    if (isDemoMode || !supabase) {
-      say('Built-in repository master is already active in Demo mode.');
-      return;
-    }
-    const button = $('#restore-template');
-    button.disabled = true;
-    button.textContent = 'Restoring…';
-    try {
-      const response = await fetch(versionedTemplateUrl(), { cache: 'no-store' });
-      if (!response.ok) throw new Error('Default master file not found.');
-      await storeAndActivateTemplate(await response.text(), 'Master bawaan repository');
-      await markDefaultMasterSynced();
-      const { invalidateMasterHtmlCache } = await loadPrintModule();
-      await invalidateMasterHtmlCache();
-      say('Default master restored and activated.');
-      await refreshTemplatesView();
-    } catch (error) { say(formatAppError(error, 'Failed to restore default master.')); }
-    finally { button.disabled = false; button.textContent = 'Restore Default Master'; }
-  });
-  $$('[data-template-activate]').forEach(button => button.addEventListener('click', async () => {
-    if (isDemoMode || !supabase) return;
-    button.disabled = true;
-    try {
-      const { error } = await supabase.rpc('activate_print_template', { p_template_id: button.dataset.templateActivate });
-      if (error) throw error;
-      await markDefaultMasterSynced();
-      const { invalidateMasterHtmlCache } = await loadPrintModule();
-      await invalidateMasterHtmlCache();
-      say('Selected master version activated.');
-      await refreshTemplatesView();
-    } catch (error) { say(formatAppError(error, 'Failed to activate template version.')); button.disabled = false; }
-  }));
+function renderPlaceholder(title) {
+  content.innerHTML = `<section class="panel placeholder-panel"><div><div class="placeholder-symbol" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18"/><path d="M9 21V9"/></svg></div><h2>${esc(title || 'Module In Development')}</h2><p>This module is prepared for integrated HR&amp;GA operations.</p></div></section>`;
 }
 
 /* ============================================================================
@@ -8318,6 +7604,11 @@ function prewarmModuleForView(view) {
     void loadAdminSystemImportModule().catch(() => {});
   } else if (v === 'recruitmentSettings' || v === 'settings') {
     void loadAdminRecruitmentSettingsModule().catch(() => {});
+    void loadAdminPrintModule().catch(() => {});
+  } else if (v === 'print') {
+    void loadAdminPrintModule().catch(() => {});
+  } else if (v === 'userManagement') {
+    void loadAdminUsersModule().catch(() => {});
   } else if (v === 'employeeAssistance') {
     void loadOpsAssistanceModule().catch(() => {});
   } else if (v.startsWith('attendance') || v.startsWith('stationery') || v === 'opsSettings' || v === 'vehicleReports' || v === 'performanceAppraisal') {
@@ -8450,7 +7741,7 @@ async function loadView(view, forceRefresh = false) {
     else if (view === 'stationeryMaterials') await (await loadOpsViewsModule()).renderStationeryMaterialsView(content, opsCtx);
     else if (view === 'vehicleReports') await (await loadOpsViewsModule()).renderVehicleReportsView(content, opsCtx);
     else if (view === 'systemImport') await renderSystemImport(opsCtx);
-    else if (view === 'print') renderPrint();
+    else if (view === 'print') await renderPrint();
     else if (view === 'userManagement') await renderUserManagement();
     else if (TITLES[view]) renderPlaceholder(TITLES[view]);
     else renderPlaceholder('Page not found');
@@ -8774,6 +8065,7 @@ $('#logout-btn').addEventListener('click', () => {
   invalidateDataCache();
   workspaceIndexesCache = null;
   opsViewsModuleRef?.invalidateOpsStateCache?.();
+  adminPrintModRef?.resetPrintState?.();
   currentAdminProfile = null;
   currentUserId = null;
   applicants = [];

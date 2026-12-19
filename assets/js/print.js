@@ -80,14 +80,20 @@ async function renderPdfPages(url) {
   const pdfjs = await loadPdfJs();
   const pdf = await pdfjs.getDocument({ url }).promise;
   const pages = [];
-  for (let n = 1; n <= pdf.numPages; n++) {
-    const page = await pdf.getPage(n);
-    const viewport = page.getViewport({ scale: 1.4 });
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.ceil(viewport.width);
-    canvas.height = Math.ceil(viewport.height);
-    await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
-    pages.push(canvas.toDataURL('image/jpeg', 0.88));
+  try {
+    for (let n = 1; n <= pdf.numPages; n++) {
+      const page = await pdf.getPage(n);
+      const viewport = page.getViewport({ scale: 1.35 });
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.ceil(viewport.width);
+      canvas.height = Math.ceil(viewport.height);
+      await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+      pages.push(canvas.toDataURL('image/jpeg', 0.84));
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+  } finally {
+    await pdf.destroy?.().catch(() => {});
   }
   return pages;
 }
@@ -787,27 +793,129 @@ export const DISC_SHARED_AND_BRAND_CSS = `
   .disc-empty h1{font-size:16px;margin:0 0 6px}
 `;
 
-let jszipLoaderPromise = null;
+let crc32TableCache = null;
 
-async function loadJsZip() {
-  if (typeof window !== 'undefined' && window.JSZip) return window.JSZip;
-  if (!jszipLoaderPromise) {
-    jszipLoaderPromise = new Promise((resolve, reject) => {
-      const script = document.createElement('script');
-      script.src = './vendor/jszip.min.js';
-      script.async = true;
-      script.onload = () => {
-        if (window.JSZip) resolve(window.JSZip);
-        else reject(new Error('JSZip tidak tersedia setelah dimuat.'));
-      };
-      script.onerror = () => {
-        jszipLoaderPromise = null;
-        reject(new Error('Gagal memuat modul ZIP (/vendor/jszip.min.js).'));
-      };
-      document.head.appendChild(script);
-    });
+function getCrc32Table() {
+  if (crc32TableCache) return crc32TableCache;
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    }
+    table[i] = c >>> 0;
   }
-  return jszipLoaderPromise;
+  crc32TableCache = table;
+  return table;
+}
+
+function computeCrc32(bytes) {
+  const table = getCrc32Table();
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) {
+    crc = table[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function toDosDateTime(date = new Date()) {
+  const d = date instanceof Date && !Number.isNaN(date.getTime()) ? date : new Date();
+  const yr = Math.max(1980, d.getFullYear());
+  const dosTime = ((d.getHours() & 0x1f) << 11) | ((d.getMinutes() & 0x3f) << 5) | ((d.getSeconds() >> 1) & 0x1f);
+  const dosDate = (((yr - 1980) & 0x7f) << 9) | (((d.getMonth() + 1) & 0x0f) << 5) | (d.getDate() & 0x1f);
+  return { dosTime, dosDate };
+}
+
+export function buildZipUint8Array(entries = [], date = new Date()) {
+  const encoder = new TextEncoder();
+  const { dosTime, dosDate } = toDosDateTime(date);
+  const localParts = [];
+  const centralParts = [];
+  let localOffset = 0;
+
+  for (const item of entries) {
+    const rawName = String(item?.name || 'document.pdf');
+    const nameBytes = encoder.encode(rawName);
+    const data = item?.data instanceof Uint8Array
+      ? item.data
+      : item?.data instanceof ArrayBuffer
+        ? new Uint8Array(item.data)
+        : new Uint8Array(0);
+    const crc = computeCrc32(data);
+    const size = data.byteLength >>> 0;
+
+    const localHeader = new Uint8Array(30 + nameBytes.length);
+    const lv = new DataView(localHeader.buffer);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true);
+    lv.setUint16(6, 0x0800, true);
+    lv.setUint16(8, 0, true);
+    lv.setUint16(10, dosTime, true);
+    lv.setUint16(12, dosDate, true);
+    lv.setUint32(14, crc, true);
+    lv.setUint32(18, size, true);
+    lv.setUint32(22, size, true);
+    lv.setUint16(26, nameBytes.length, true);
+    lv.setUint16(28, 0, true);
+    localHeader.set(nameBytes, 30);
+
+    localParts.push(localHeader, data);
+
+    const centralHeader = new Uint8Array(46 + nameBytes.length);
+    const cv = new DataView(centralHeader.buffer);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint16(8, 0x0800, true);
+    cv.setUint16(10, 0, true);
+    cv.setUint16(12, dosTime, true);
+    cv.setUint16(14, dosDate, true);
+    cv.setUint32(16, crc, true);
+    cv.setUint32(20, size, true);
+    cv.setUint32(24, size, true);
+    cv.setUint16(28, nameBytes.length, true);
+    cv.setUint16(30, 0, true);
+    cv.setUint16(32, 0, true);
+    cv.setUint16(34, 0, true);
+    cv.setUint16(36, 0, true);
+    cv.setUint32(38, 0, true);
+    cv.setUint32(42, localOffset >>> 0, true);
+    centralHeader.set(nameBytes, 46);
+
+    centralParts.push(centralHeader);
+    localOffset += localHeader.byteLength + size;
+  }
+
+  const centralSize = centralParts.reduce((sum, part) => sum + part.byteLength, 0);
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(4, 0, true);
+  ev.setUint16(6, 0, true);
+  ev.setUint16(8, entries.length, true);
+  ev.setUint16(10, entries.length, true);
+  ev.setUint32(12, centralSize >>> 0, true);
+  ev.setUint32(16, localOffset >>> 0, true);
+  ev.setUint16(20, 0, true);
+
+  const totalLength = localOffset + centralSize + eocd.byteLength;
+  const archive = new Uint8Array(totalLength);
+  let cursor = 0;
+  for (const part of localParts) {
+    archive.set(part, cursor);
+    cursor += part.byteLength;
+  }
+  for (const part of centralParts) {
+    archive.set(part, cursor);
+    cursor += part.byteLength;
+  }
+  archive.set(eocd, cursor);
+  return archive;
+}
+
+export function createZipBlob(entries = [], date = new Date()) {
+  const bytes = buildZipUint8Array(entries, date);
+  return new Blob([bytes], { type: 'application/zip' });
 }
 
 export function buildBulkPrintZipFileName(date = new Date()) {
@@ -1023,55 +1131,80 @@ export async function exportBulkApplicationsZip(records = [], options = {}) {
     throw new Error('Sesi login tidak aktif. Silakan login kembali untuk ekspor PDF ZIP.');
   }
 
-  const JSZipCtor = await loadJsZip();
-  const zip = new JSZipCtor();
-  const usedNames = new Set();
   const brandMode = options.brandMode === 'reholz' || options.brandMode === 'mitra' ? options.brandMode : 'auto';
   const resolveBrand = typeof options.resolveBrand === 'function' ? options.resolveBrand : () => 'mitra';
   const hydrateRecord = typeof options.hydrateRecord === 'function' ? options.hydrateRecord : async r => r;
   const onProgress = typeof options.onProgress === 'function' ? options.onProgress : () => {};
 
+  const usedNames = new Set();
+  const results = new Array(records.length).fill(null);
+  const workerCount = Math.min(2, records.length);
+  let cursor = 0;
+  let completedCount = 0;
+  let fatalError = null;
+
+  const runWorker = async () => {
+    while (!fatalError) {
+      const idx = cursor++;
+      if (idx >= records.length) return;
+      const baseRec = records[idx];
+      try {
+        onProgress({ index: Math.min(completedCount + 1, records.length), total: records.length, phase: 'prepare', record: baseRec });
+        const hydrated = (await hydrateRecord(baseRec)) || baseRec;
+        const brand = brandMode === 'auto' ? resolvePrintBrand(resolveBrand(hydrated)) : brandMode;
+        const built = await buildApplicationPrintDocument(hydrated, { brand, includeToolbar: false });
+        const pdfFileName = sanitizeZipPdfFileName(built.pdfTitle, usedNames);
+
+        onProgress({ index: Math.min(completedCount + 1, records.length), total: records.length, phase: 'render', record: hydrated, fileName: pdfFileName });
+        const resp = await fetch('./api/applicants/render-pdf', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${accessToken}`
+          },
+          body: JSON.stringify({
+            html: built.html,
+            fileName: pdfFileName
+          })
+        });
+        if (!resp.ok) {
+          const errJson = await resp.json().catch(() => null);
+          const msg = errJson?.error || `HTTP ${resp.status}`;
+          if (resp.status === 501 || resp.status === 404 || resp.status === 405) {
+            throw new Error(msg);
+          }
+          results[idx] = { ok: false, name: hydrated.full_name || pdfFileName, error: msg };
+          completedCount++;
+          continue;
+        }
+        const pdfBuffer = await resp.arrayBuffer();
+        results[idx] = { ok: true, name: pdfFileName, data: new Uint8Array(pdfBuffer) };
+        completedCount++;
+      } catch (err) {
+        const msg = err?.message || 'Gagal memproses dokumen';
+        if (/belum tersedia|HTTP 404|HTTP 405|Sesi login/i.test(msg)) {
+          fatalError = err;
+          return;
+        }
+        results[idx] = { ok: false, name: baseRec.full_name || 'Kandidat', error: msg };
+        completedCount++;
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  if (fatalError) throw fatalError;
+
+  const zipEntries = [];
   const succeeded = [];
   const failed = [];
-  for (let i = 0; i < records.length; i++) {
-    const baseRec = records[i];
-    try {
-      onProgress({ index: i + 1, total: records.length, phase: 'prepare', record: baseRec });
-      const hydrated = (await hydrateRecord(baseRec)) || baseRec;
-      const brand = brandMode === 'auto' ? resolvePrintBrand(resolveBrand(hydrated)) : brandMode;
-      const built = await buildApplicationPrintDocument(hydrated, { brand, includeToolbar: false });
-      const pdfFileName = sanitizeZipPdfFileName(built.pdfTitle, usedNames);
-
-      onProgress({ index: i + 1, total: records.length, phase: 'render', record: hydrated, fileName: pdfFileName });
-      const resp = await fetch('./api/applicants/render-pdf', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${accessToken}`
-        },
-        body: JSON.stringify({
-          html: built.html,
-          fileName: pdfFileName
-        })
-      });
-      if (!resp.ok) {
-        const errJson = await resp.json().catch(() => null);
-        const msg = errJson?.error || `HTTP ${resp.status}`;
-        if (resp.status === 501 || resp.status === 404 || resp.status === 405) {
-          throw new Error(msg);
-        }
-        failed.push({ name: hydrated.full_name || pdfFileName, error: msg });
-        continue;
-      }
-      const pdfBuffer = await resp.arrayBuffer();
-      zip.file(pdfFileName, pdfBuffer);
-      succeeded.push(pdfFileName);
-    } catch (err) {
-      const msg = err?.message || 'Gagal memproses dokumen';
-      if (/belum tersedia|HTTP 404|HTTP 405|Sesi login/i.test(msg)) {
-        throw err;
-      }
-      failed.push({ name: baseRec.full_name || 'Kandidat', error: msg });
+  for (const item of results) {
+    if (!item) continue;
+    if (item.ok) {
+      zipEntries.push({ name: item.name, data: item.data });
+      succeeded.push(item.name);
+    } else {
+      failed.push({ name: item.name, error: item.error });
     }
   }
 
@@ -1081,12 +1214,9 @@ export async function exportBulkApplicationsZip(records = [], options = {}) {
   }
 
   onProgress({ index: records.length, total: records.length, phase: 'zip' });
-  const zipFileName = buildBulkPrintZipFileName(options.date || new Date());
-  const blob = await zip.generateAsync({
-    type: 'blob',
-    compression: 'DEFLATE',
-    compressionOptions: { level: 5 }
-  });
+  const archiveDate = options.date || new Date();
+  const zipFileName = buildBulkPrintZipFileName(archiveDate);
+  const blob = createZipBlob(zipEntries, archiveDate);
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;

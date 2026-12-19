@@ -1,7 +1,7 @@
 /* HR&GA Workspace app cache worker — version 20261124-hrga-workspace-22. */
-/* pk-asset-version: 20261124-hrga-workspace-22-488cb3de69 */
+/* pk-asset-version: 20261124-hrga-workspace-22-ac9cb3a357 */
 const BUILD = '20261124-hrga-workspace-22';
-const ASSET_VERSION = '20261124-hrga-workspace-22-488cb3de69';
+const ASSET_VERSION = '20261124-hrga-workspace-22-ac9cb3a357';
 const APP_ASSET_CACHE = `hrga-workspace-app-assets-${ASSET_VERSION}`;
 const APP_CACHE_PREFIXES = ['hrga-workspace-app-assets-', 'hrga-workspace-app-shell-', 'portal-karir-app-assets-', 'portal-karir-app-shell-'];
 
@@ -70,7 +70,9 @@ self.addEventListener('fetch', event => {
       const cached = await cache.match(request);
       if (cached) return cached;
       const response = await fetch(request);
-      if (response.ok && response.type !== 'opaque') {
+      const ctype = (response.headers.get('content-type') || '').toLowerCase();
+      const expectsHtml = /\.(?:html)$/i.test(url.pathname);
+      if (response.ok && response.type !== 'opaque' && (expectsHtml || !ctype.includes('text/html'))) {
         await cache.put(request, response.clone());
       }
       return response;

@@ -14,6 +14,8 @@ import { formatDmyDash } from './workspace-logic.js?v=20261124-hrga-workspace-22
 
 const MASTER_HTML_MEMORY = new Map();
 let pdfjsLoaderPromise = null;
+let html2CanvasLoaderPromise = null;
+let clientRenderQueue = Promise.resolve();
 
 export async function invalidateMasterHtmlCache() {
   MASTER_HTML_MEMORY.clear();
@@ -940,6 +942,438 @@ export function sanitizeZipPdfFileName(baseTitle = '', usedNames = new Set()) {
   return candidate;
 }
 
+async function loadHtml2Canvas() {
+  if (!html2CanvasLoaderPromise) {
+    const vendorUrl = new URL('../vendor/html2canvas.esm.js?v=20261124-hrga-workspace-22', import.meta.url).href;
+    html2CanvasLoaderPromise = import(vendorUrl).then(mod => mod.default || mod);
+  }
+  return html2CanvasLoaderPromise;
+}
+
+function enqueueClientPdfRender(taskFn) {
+  const run = clientRenderQueue.then(taskFn, taskFn);
+  clientRenderQueue = run.catch(() => {});
+  return run;
+}
+
+function findMatchingBraceEnd(css, openBraceIndex) {
+  let depth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let inComment = false;
+  for (let i = openBraceIndex; i < css.length; i++) {
+    const ch = css[i];
+    const next = css[i + 1];
+    if (inComment) {
+      if (ch === '*' && next === '/') {
+        inComment = false;
+        i++;
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (ch === '\\') i++;
+      else if (ch === '\'') inSingle = false;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '\\') i++;
+      else if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      inComment = true;
+      i++;
+      continue;
+    }
+    if (ch === '\'') {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+    if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return css.length - 1;
+}
+
+export function transformPrintCssForClientPdf(cssText = '') {
+  const css = String(cssText || '');
+  let out = '';
+  let i = 0;
+  while (i < css.length) {
+    const atMediaIdx = css.indexOf('@media', i);
+    if (atMediaIdx < 0) {
+      out += css.slice(i);
+      break;
+    }
+    out += css.slice(i, atMediaIdx);
+    const braceIdx = css.indexOf('{', atMediaIdx);
+    if (braceIdx < 0) {
+      out += css.slice(atMediaIdx);
+      break;
+    }
+    const condition = css.slice(atMediaIdx + 6, braceIdx).trim().toLowerCase();
+    const closeIdx = findMatchingBraceEnd(css, braceIdx);
+    const inner = css.slice(braceIdx + 1, closeIdx);
+    if (condition === 'print' || /\bprint\b/.test(condition)) {
+      out += `\n${inner}\n`;
+    } else if (/max-width\s*:/.test(condition)) {
+      // Skip mobile screen overrides so A4 2-column layout stays fixed.
+    } else {
+      out += css.slice(atMediaIdx, closeIdx + 1);
+    }
+    i = closeIdx + 1;
+  }
+  return out;
+}
+
+function stripExternalAssetsForClientPdf(rawHtml = '') {
+  const parser = new DOMParser();
+  const parsed = parser.parseFromString(String(rawHtml || ''), 'text/html');
+  parsed.querySelectorAll('script, .toolbar, .toolbar-shell, .print-app-toolbar').forEach(el => el.remove());
+  parsed.querySelectorAll('link[href*="fonts.googleapis.com"], link[href*="fonts.gstatic.com"]').forEach(el => el.remove());
+  parsed.querySelectorAll('style').forEach(st => {
+    st.textContent = transformPrintCssForClientPdf(st.textContent || '');
+  });
+  const overrideStyle = parsed.createElement('style');
+  overrideStyle.textContent = `
+    html, body { width: 794px !important; background: #ffffff !important; margin: 0 !important; padding: 0 !important; }
+    .sheets-canvas { width: 794px !important; display: block !important; padding: 0 !important; margin: 0 !important; background: #ffffff !important; min-height: 0 !important; }
+    #applicationForm { width: 794px !important; margin: 0 !important; padding: 0 !important; display: block !important; }
+    .sheet, .aux-sheet, .disc-sheet { width: 794px !important; max-width: 794px !important; margin: 0 !important; box-shadow: none !important; border: 0 !important; border-radius: 0 !important; background: #ffffff !important; }
+    .sheet { min-height: 1122px !important; }
+    .aux-sheet { height: 1122px !important; min-height: 1122px !important; max-height: 1122px !important; }
+    .cv-page-sheet img { max-width: 760px !important; max-height: 1080px !important; }
+  `;
+  parsed.head.appendChild(overrideStyle);
+  return '<!doctype html>\n' + parsed.documentElement.outerHTML;
+}
+
+function mirrorFormInputsForCanvasCapture(targetDoc) {
+  const form = targetDoc.getElementById('applicationForm') || targetDoc.body;
+  if (!form) return;
+
+  targetDoc.querySelectorAll('#applicationForm input[type="radio"], #applicationForm input[type="checkbox"]').forEach(box => {
+    const isRadio = box.type === 'radio';
+    const glyph = targetDoc.createElement('span');
+    glyph.setAttribute('aria-hidden', 'true');
+    const checked = Boolean(box.checked || box.hasAttribute('checked'));
+    glyph.style.cssText = [
+      'display:inline-flex',
+      'align-items:center',
+      'justify-content:center',
+      'width:12px',
+      'height:12px',
+      `border-radius:${isRadio ? '999px' : '2.5px'}`,
+      `border:1.4px solid ${checked ? '#0f1e36' : '#64748b'}`,
+      `background:${checked ? (isRadio ? '#ffffff' : '#0f1e36') : '#ffffff'}`,
+      'vertical-align:middle',
+      'flex-shrink:0',
+      'box-sizing:border-box'
+    ].join(';');
+    if (checked && isRadio) {
+      const dot = targetDoc.createElement('span');
+      dot.style.cssText = 'width:6px;height:6px;border-radius:999px;background:#0f1e36;display:block;';
+      glyph.appendChild(dot);
+    } else if (checked) {
+      glyph.innerHTML = '<svg width="8" height="8" viewBox="0 0 12 12" fill="none"><path d="M2 6.5L4.7 9.2L10 3" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    }
+    box.replaceWith(glyph);
+  });
+
+  targetDoc.querySelectorAll('#applicationForm textarea').forEach(ta => {
+    const cs = targetDoc.defaultView.getComputedStyle(ta);
+    const mirror = targetDoc.createElement('div');
+    mirror.textContent = ta.value || ta.textContent || '';
+    mirror.style.fontFamily = cs.fontFamily;
+    mirror.style.fontSize = cs.fontSize;
+    mirror.style.fontWeight = cs.fontWeight;
+    mirror.style.lineHeight = cs.lineHeight;
+    mirror.style.letterSpacing = cs.letterSpacing;
+    mirror.style.color = cs.color;
+    mirror.style.textAlign = cs.textAlign;
+    mirror.style.padding = cs.padding;
+    mirror.style.margin = cs.margin;
+    mirror.style.border = cs.border;
+    mirror.style.borderBottom = cs.borderBottom;
+    mirror.style.borderRadius = cs.borderRadius;
+    mirror.style.backgroundColor = cs.backgroundColor;
+    mirror.style.minHeight = cs.minHeight;
+    mirror.style.width = cs.width === 'auto' ? '100%' : cs.width;
+    mirror.style.boxSizing = 'border-box';
+    mirror.style.whiteSpace = 'pre-wrap';
+    mirror.style.wordBreak = 'break-word';
+    mirror.style.overflowWrap = 'anywhere';
+    mirror.style.height = 'auto';
+    ta.replaceWith(mirror);
+  });
+
+  targetDoc.querySelectorAll('#applicationForm input:not([type="hidden"]):not([type="radio"]):not([type="checkbox"]), #applicationForm select').forEach(el => {
+    const cs = targetDoc.defaultView.getComputedStyle(el);
+    const mirror = targetDoc.createElement('div');
+    let textVal = '';
+    if (el.tagName === 'SELECT') {
+      textVal = el.options[el.selectedIndex]?.text || el.value || '';
+    } else if (el.type === 'date' && el.value) {
+      const m = el.value.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+      textVal = m ? `${m[3]}/${m[2]}/${m[1]}` : el.value;
+    } else if (!el.hasAttribute('data-print-empty')) {
+      textVal = el.value || '';
+    }
+    mirror.textContent = textVal;
+    mirror.style.fontFamily = cs.fontFamily;
+    mirror.style.fontSize = cs.fontSize;
+    mirror.style.fontWeight = cs.fontWeight;
+    mirror.style.lineHeight = cs.lineHeight;
+    mirror.style.letterSpacing = cs.letterSpacing;
+    mirror.style.color = cs.color;
+    mirror.style.textAlign = cs.textAlign;
+    mirror.style.padding = cs.padding;
+    mirror.style.margin = cs.margin;
+    mirror.style.borderBottom = cs.borderBottom;
+    mirror.style.minHeight = cs.minHeight || '16px';
+    mirror.style.width = cs.width === 'auto' ? '100%' : cs.width;
+    mirror.style.boxSizing = 'border-box';
+    mirror.style.whiteSpace = 'pre-wrap';
+    mirror.style.overflowWrap = 'anywhere';
+    el.replaceWith(mirror);
+  });
+}
+
+async function canvasToJpegBytes(canvas, quality = 0.86) {
+  const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', quality));
+  if (blob) {
+    return new Uint8Array(await blob.arrayBuffer());
+  }
+  const dataUrl = canvas.toDataURL('image/jpeg', quality);
+  const b64 = dataUrl.split(',')[1] || '';
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function sliceCanvasToJpegPages(canvas, quality = 0.86) {
+  const w = Math.max(1, Math.round(canvas.width));
+  const h = Math.max(1, Math.round(canvas.height));
+  const a4Ratio = 297 / 210;
+  const maxPageH = Math.max(1, Math.round(w * a4Ratio));
+  if (h <= maxPageH * 1.04) {
+    const bytes = await canvasToJpegBytes(canvas, quality);
+    return [{ bytes, widthPx: w, heightPx: h }];
+  }
+  const slices = [];
+  for (let y = 0; y < h; y += maxPageH) {
+    const sliceH = Math.min(maxPageH, h - y);
+    const tile = document.createElement('canvas');
+    tile.width = w;
+    tile.height = sliceH;
+    const tctx = tile.getContext('2d');
+    tctx.fillStyle = '#ffffff';
+    tctx.fillRect(0, 0, w, sliceH);
+    tctx.drawImage(canvas, 0, y, w, sliceH, 0, 0, w, sliceH);
+    const bytes = await canvasToJpegBytes(tile, quality);
+    slices.push({ bytes, widthPx: w, heightPx: sliceH });
+    tile.width = 0;
+    tile.height = 0;
+  }
+  return slices;
+}
+
+async function renderCvSheetFastToJpegPage(sheetEl, quality = 0.86) {
+  const img = sheetEl.querySelector('img');
+  if (!img || !img.complete || !img.naturalWidth || !img.naturalHeight) return null;
+  const w = 1588;
+  const h = 2246;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, w, h);
+
+  const pad = 34;
+  const maxW = w - pad * 2;
+  const maxH = h - pad * 2 - 28;
+  const ratio = Math.min(maxW / img.naturalWidth, maxH / img.naturalHeight);
+  const drawW = Math.round(img.naturalWidth * ratio);
+  const drawH = Math.round(img.naturalHeight * ratio);
+  const drawX = Math.round((w - drawW) / 2);
+  const drawY = Math.round((h - 24 - drawH) / 2);
+  ctx.drawImage(img, drawX, drawY, drawW, drawH);
+
+  const label = sheetEl.querySelector(':scope > span')?.textContent?.trim();
+  if (label) {
+    ctx.fillStyle = '#9aa3af';
+    ctx.font = '16px Arial, sans-serif';
+    ctx.textAlign = 'right';
+    ctx.fillText(label, w - 60, h - 38);
+  }
+  const bytes = await canvasToJpegBytes(canvas, quality);
+  canvas.width = 0;
+  canvas.height = 0;
+  return { bytes, widthPx: w, heightPx: h };
+}
+
+export function buildPdfFromJpegPages(pageImages = []) {
+  const pages = Array.isArray(pageImages) ? pageImages.filter(p => p?.bytes instanceof Uint8Array && p.bytes.length) : [];
+  if (!pages.length) {
+    throw new Error('Tidak ada halaman yang dapat disusun ke file PDF.');
+  }
+
+  const encoder = new TextEncoder();
+  const pageWidthPt = 595.28;
+  const pageHeightPt = 841.89;
+  const objectChunks = [];
+
+  const pushTextObj = (id, bodyText) => {
+    objectChunks.push({ id, parts: [encoder.encode(`${id} 0 obj\n${bodyText}\nendobj\n`)] });
+  };
+
+  const pageIds = [];
+  let nextId = 3;
+
+  for (const page of pages) {
+    const pageId = nextId++;
+    const contentId = nextId++;
+    const imageId = nextId++;
+    pageIds.push(pageId);
+
+    const wPx = Math.max(1, Number(page.widthPx) || 1588);
+    const hPx = Math.max(1, Number(page.heightPx) || 2246);
+    const scale = Math.min(pageWidthPt / wPx, pageHeightPt / hPx);
+    const drawW = (wPx * scale).toFixed(2);
+    const drawH = (hPx * scale).toFixed(2);
+    const drawX = ((pageWidthPt - wPx * scale) / 2).toFixed(2);
+    const drawY = (pageHeightPt - hPx * scale).toFixed(2);
+
+    const streamStr = `q\n${drawW} 0 0 ${drawH} ${drawX} ${drawY} cm\n/Im1 Do\nQ\n`;
+    const streamBytes = encoder.encode(streamStr);
+
+    pushTextObj(
+      pageId,
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageWidthPt.toFixed(2)} ${pageHeightPt.toFixed(2)}] /Resources << /XObject << /Im1 ${imageId} 0 R >> >> /Contents ${contentId} 0 R >>`
+    );
+    pushTextObj(
+      contentId,
+      `<< /Length ${streamBytes.length} >>\nstream\n${streamStr}endstream`
+    );
+    const imgHeader = encoder.encode(
+      `${imageId} 0 obj\n<< /Type /XObject /Subtype /Image /Width ${Math.round(wPx)} /Height ${Math.round(hPx)} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${page.bytes.length} >>\nstream\n`
+    );
+    const imgFooter = encoder.encode('\nendstream\nendobj\n');
+    objectChunks.push({ id: imageId, parts: [imgHeader, page.bytes, imgFooter] });
+  }
+
+  const ordered = [
+    { id: 1, parts: [encoder.encode('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n')] },
+    { id: 2, parts: [encoder.encode(`2 0 obj\n<< /Type /Pages /Kids [${pageIds.map(id => `${id} 0 R`).join(' ')}] /Count ${pageIds.length} >>\nendobj\n`)] },
+    ...objectChunks.sort((a, b) => a.id - b.id)
+  ];
+
+  const header = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34, 0x0a, 0x25, 0xe2, 0xe3, 0xcf, 0xd3, 0x0a]);
+  const offsets = new Array(ordered.length + 1).fill(0);
+  let cursor = header.length;
+  const bodyParts = [header];
+
+  for (const obj of ordered) {
+    offsets[obj.id] = cursor;
+    for (const part of obj.parts) {
+      bodyParts.push(part);
+      cursor += part.length;
+    }
+  }
+
+  const xrefStart = cursor;
+  const xrefLines = [
+    `xref\n0 ${ordered.length + 1}\n`,
+    '0000000000 65535 f \n'
+  ];
+  for (let id = 1; id <= ordered.length; id++) {
+    xrefLines.push(`${String(offsets[id]).padStart(10, '0')} 00000 n \n`);
+  }
+  xrefLines.push(`trailer\n<< /Size ${ordered.length + 1} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF\n`);
+  const xrefBytes = encoder.encode(xrefLines.join(''));
+  bodyParts.push(xrefBytes);
+
+  const totalLen = bodyParts.reduce((sum, p) => sum + p.length, 0);
+  const pdf = new Uint8Array(totalLen);
+  let pos = 0;
+  for (const p of bodyParts) {
+    pdf.set(p, pos);
+    pos += p.length;
+  }
+  return pdf;
+}
+
+export async function renderApplicationHtmlToClientPdfBytes(html) {
+  const html2canvas = await loadHtml2Canvas();
+  const cleanHtml = stripExternalAssetsForClientPdf(html);
+  const iframe = document.createElement('iframe');
+  iframe.setAttribute('aria-hidden', 'true');
+  iframe.style.cssText = 'position:fixed;left:-12000px;top:0;width:794px;height:1123px;border:0;opacity:0;pointer-events:none;background:#ffffff;';
+  document.body.appendChild(iframe);
+
+  try {
+    const idoc = iframe.contentDocument;
+    if (!idoc) throw new Error('Gagal menyiapkan kanvas PDF di browser.');
+    idoc.open();
+    idoc.write(cleanHtml);
+    idoc.close();
+
+    const imgs = Array.from(idoc.images || []);
+    await Promise.race([
+      Promise.all(imgs.map(img => img.complete ? Promise.resolve() : new Promise(res => {
+        img.addEventListener('load', res, { once: true });
+        img.addEventListener('error', res, { once: true });
+      }))),
+      new Promise(res => setTimeout(res, 700))
+    ]);
+
+    fitMasterDocument(idoc);
+    mirrorFormInputsForCanvasCapture(idoc);
+    await new Promise(res => requestAnimationFrame(() => requestAnimationFrame(res)));
+
+    const sheets = Array.from(idoc.querySelectorAll('.sheet, .aux-sheet, .disc-sheet'));
+    const targets = sheets.length ? sheets : [idoc.body];
+    const pageImages = [];
+
+    for (const sheetEl of targets) {
+      if (sheetEl.classList?.contains('cv-page-sheet') && !sheetEl.classList.contains('cv-missing')) {
+        const fastPage = await renderCvSheetFastToJpegPage(sheetEl, 0.86);
+        if (fastPage) {
+          pageImages.push(fastPage);
+          continue;
+        }
+      }
+      const canvas = await html2canvas(sheetEl, {
+        scale: 2,
+        backgroundColor: '#ffffff',
+        useCORS: true,
+        allowTaint: false,
+        logging: false,
+        windowWidth: 794,
+        windowHeight: Math.max(1123, Math.ceil(sheetEl.scrollHeight || 1123))
+      });
+      const sliced = await sliceCanvasToJpegPages(canvas, 0.86);
+      pageImages.push(...sliced);
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+
+    return buildPdfFromJpegPages(pageImages);
+  } finally {
+    iframe.remove();
+  }
+}
+
 export async function buildApplicationPrintDocument(record, options = {}) {
   if (!supabase) throw new Error('Supabase is not configured yet.');
   const brandKey = resolvePrintBrand(options.brand);
@@ -1122,13 +1556,15 @@ export async function exportBulkApplicationsZip(records = [], options = {}) {
   if (!Array.isArray(records) || !records.length) {
     throw new Error('Pilih minimal 1 kandidat untuk dicetak ke ZIP.');
   }
-  if (!supabase?.auth?.getSession) {
-    throw new Error('Sesi login diperlukan untuk ekspor PDF ZIP.');
+  const isStaticHost = typeof location !== 'undefined' && /\.github\.io$/i.test(location.hostname || '');
+  let useServerPdf = !isStaticHost && options?.renderMode !== 'client';
+  let accessToken = '';
+  if (useServerPdf && supabase?.auth?.getSession) {
+    const { data: sessData } = await supabase.auth.getSession().catch(() => ({ data: null }));
+    accessToken = sessData?.session?.access_token || '';
   }
-  const { data: sessData } = await supabase.auth.getSession().catch(() => ({ data: null }));
-  const accessToken = sessData?.session?.access_token || '';
   if (!accessToken) {
-    throw new Error('Sesi login tidak aktif. Silakan login kembali untuk ekspor PDF ZIP.');
+    useServerPdf = false;
   }
 
   const brandMode = options.brandMode === 'reholz' || options.brandMode === 'mitra' ? options.brandMode : 'auto';
@@ -1156,33 +1592,54 @@ export async function exportBulkApplicationsZip(records = [], options = {}) {
         const pdfFileName = sanitizeZipPdfFileName(built.pdfTitle, usedNames);
 
         onProgress({ index: Math.min(completedCount + 1, records.length), total: records.length, phase: 'render', record: hydrated, fileName: pdfFileName });
-        const resp = await fetch('./api/applicants/render-pdf', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${accessToken}`
-          },
-          body: JSON.stringify({
-            html: built.html,
-            fileName: pdfFileName
-          })
-        });
-        if (!resp.ok) {
-          const errJson = await resp.json().catch(() => null);
-          const msg = errJson?.error || `HTTP ${resp.status}`;
-          if (resp.status === 501 || resp.status === 404 || resp.status === 405) {
-            throw new Error(msg);
+        let pdfBytes = null;
+        if (useServerPdf && accessToken && options?.renderMode !== 'client') {
+          try {
+            const resp = await fetch('./api/applicants/render-pdf', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${accessToken}`
+              },
+              body: JSON.stringify({
+                html: built.html,
+                fileName: pdfFileName
+              })
+            });
+            const ctype = (resp.headers.get('content-type') || '').toLowerCase();
+            if (resp.ok && ctype.includes('application/pdf')) {
+              const rawBytes = new Uint8Array(await resp.arrayBuffer());
+              if (rawBytes.length > 4 && rawBytes[0] === 0x25 && rawBytes[1] === 0x50 && rawBytes[2] === 0x44 && rawBytes[3] === 0x46) {
+                pdfBytes = rawBytes;
+              } else {
+                useServerPdf = false;
+              }
+            } else if (resp.ok || [404, 405, 500, 501, 502, 503, 504].includes(resp.status)) {
+              useServerPdf = false;
+            } else {
+              const errJson = await resp.json().catch(() => null);
+              const msg = errJson?.error || `HTTP ${resp.status}`;
+              results[idx] = { ok: false, name: hydrated.full_name || pdfFileName, error: msg };
+              completedCount++;
+              continue;
+            }
+          } catch {
+            useServerPdf = false;
           }
-          results[idx] = { ok: false, name: hydrated.full_name || pdfFileName, error: msg };
-          completedCount++;
-          continue;
         }
-        const pdfBuffer = await resp.arrayBuffer();
-        results[idx] = { ok: true, name: pdfFileName, data: new Uint8Array(pdfBuffer) };
+
+        if (!pdfBytes) {
+          if (options?.renderMode === 'server') {
+            throw new Error('Server render PDF tidak tersedia (HTTP 405/501).');
+          }
+          pdfBytes = await enqueueClientPdfRender(() => renderApplicationHtmlToClientPdfBytes(built.html));
+        }
+
+        results[idx] = { ok: true, name: pdfFileName, data: pdfBytes };
         completedCount++;
       } catch (err) {
         const msg = err?.message || 'Gagal memproses dokumen';
-        if (/belum tersedia|HTTP 404|HTTP 405|Sesi login/i.test(msg)) {
+        if (/Sesi login/i.test(msg)) {
           fatalError = err;
           return;
         }

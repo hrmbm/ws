@@ -3952,6 +3952,59 @@ test('Phase 45: Zero-dependency pure-JS PKZIP builder, font-cached PDF renderer,
   assert.ok(fs.statSync('assets/js/admin.js').size < 370 * 1024, 'Trimmed admin.js must stay < 370 KB');
 });
 
+test('Phase 46: Print ZIP eliminates HTTP 405 on static hosts with bundled html2canvas and pure-JS A4 PDF fallback', async () => {
+  const {
+    buildPdfFromJpegPages,
+    transformPrintCssForClientPdf
+  } = await import('../assets/js/print.js');
+
+  // 1. Validate pure-JS A4 PDF writer produces compliant multi-page %PDF-1.4 structure
+  const fakeJpg1 = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9]);
+  const fakeJpg2 = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0xff, 0xd9]);
+  const pdfBytes = buildPdfFromJpegPages([
+    { bytes: fakeJpg1, widthPx: 1588, heightPx: 2246 },
+    { bytes: fakeJpg2, widthPx: 1588, heightPx: 1123 }
+  ]);
+  const pdfText = new TextDecoder('latin1').decode(pdfBytes);
+  assert.ok(pdfText.startsWith('%PDF-1.4\n'));
+  assert.ok(pdfText.includes('/Type /Catalog /Pages 2 0 R'));
+  assert.ok(pdfText.includes('/Type /Pages /Kids [3 0 R 6 0 R] /Count 2'));
+  assert.ok(pdfText.includes('/MediaBox [0 0 595.28 841.89]'));
+  assert.ok(pdfText.includes('/Filter /DCTDecode'));
+  assert.ok(pdfText.includes('xref\n0 9\n'));
+  assert.ok(pdfText.includes('startxref\n'));
+  assert.ok(pdfText.trimEnd().endsWith('%%EOF'));
+
+  // 2. Validate transformPrintCssForClientPdf unwraps @media print & strips mobile overrides
+  const sampleCss = `
+    .grid { display: grid; grid-template-columns: 1fr 1fr; }
+    @media (max-width: 760px) { .grid { grid-template-columns: 1fr; } }
+    @media print { body { background: #fff !important; } .sheet { margin: 0; } }
+  `;
+  const transformed = transformPrintCssForClientPdf(sampleCss);
+  assert.ok(transformed.includes('grid-template-columns: 1fr 1fr;'));
+  assert.ok(!transformed.includes('grid-template-columns: 1fr;'));
+  assert.ok(transformed.includes('background: #fff !important;'));
+  assert.ok(!transformed.includes('@media print'));
+
+  // 3. Validate bundled self-hosted html2canvas ESM vendor module & fallback wiring
+  const vendorPath = 'assets/vendor/html2canvas.esm.js';
+  assert.ok(fs.existsSync(vendorPath) && fs.statSync(vendorPath).size > 50 * 1024, 'Bundled html2canvas ESM vendor file must exist');
+  const buildVendorSrc = fs.readFileSync('scripts/build-vendor.mjs', 'utf8');
+  assert.ok(buildVendorSrc.includes('html2canvas.esm.js'));
+
+  const printSrc = fs.readFileSync('assets/js/print.js', 'utf8');
+  assert.ok(printSrc.includes('../vendor/html2canvas.esm.js?v='));
+  assert.ok(printSrc.includes('renderApplicationHtmlToClientPdfBytes'));
+  assert.ok(printSrc.includes("fetch('./api/applicants/render-pdf'"));
+  assert.ok(printSrc.includes('\\.github\\.io$/i.test(location.hostname'));
+  assert.ok(printSrc.includes('[404, 405, 500, 501, 502, 503, 504].includes(resp.status)'));
+
+  const adminSrc = fs.readFileSync('assets/js/admin.js', 'utf8');
+  assert.ok(adminSrc.includes("fetch('./api/tracking/export-xlsx'"));
+});
+
+
 
 
 

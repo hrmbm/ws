@@ -5449,11 +5449,12 @@ function renderTrackingView() {
       const dateRangeLabel = formatDateRangeLabel(trackingDateRange);
 
       let exportedStyled = false;
-      if (!isDemoMode && supabase?.auth?.getSession) {
+      const isStaticHost = typeof location !== 'undefined' && /\.github\.io$/i.test(location.hostname || '');
+      if (!isStaticHost && !isDemoMode && supabase?.auth?.getSession) {
         const { data: sessData } = await supabase.auth.getSession().catch(() => ({ data: null }));
         const accessToken = sessData?.session?.access_token || '';
         if (accessToken) {
-          const resp = await fetch('/api/tracking/export-xlsx', {
+          const resp = await fetch('./api/tracking/export-xlsx', {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
@@ -5466,8 +5467,8 @@ function renderTrackingView() {
               dateRangeLabel,
               fileName
             })
-          });
-          if (resp.ok) {
+          }).catch(() => null);
+          if (resp?.ok) {
             const blob = await resp.blob();
             const url = URL.createObjectURL(blob);
             const a = document.createElement('a');
@@ -5479,7 +5480,7 @@ function renderTrackingView() {
             setTimeout(() => URL.revokeObjectURL(url), 1000);
             exportedStyled = true;
             say(`Exported ${outputRows.length} tracking row(s) to styled XLSX.`);
-          } else if (resp.status !== 404 && resp.status !== 405) {
+          } else if (resp && resp.status !== 404 && resp.status !== 405 && resp.status !== 501) {
             const errJson = await resp.json().catch(() => null);
             throw new Error(errJson?.error || `HTTP ${resp.status}`);
           }

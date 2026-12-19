@@ -1790,3 +1790,15 @@
 - [x] **Regresi Tes, Stamping & Build Health (`tests/ops-logic.test.mjs`, `tests/logic.test.mjs`)**: Menyelaraskan `readAdminBundleText()` & `viewRefreshChecks`, menambahkan uji regresi Phase 45 (`JSZip.loadAsync` atas output `buildZipUint8Array`), serta memverifikasi `106/106` tes (`ops-logic`, `pa-logic`, `perf-arch`), tes Phase 43/45 (`logic.test.mjs`), `node --check`, double-stamp `node scripts/stamp-version.mjs`, `compile_applet`, `lint_applet`, dan server HTTP.
 
 
+## Phase 46: Perbaikan `Print Zip = HTTP 405` dengan Static-Host Guard & Browser-Native A4 PDF Fallback
+### Plan & Audit Findings
+- [x] **Akar Masalah `Print Zip = HTTP 405`**:
+  - `exportBulkApplicationsZip` di `assets/js/print.js` selalu mengirim `POST ./api/applicants/render-pdf` jika sesi Supabase aktif. Pada static hosting (`*.github.io` atau reverse-proxy statis tanpa backend Node), endpoint `POST` ditolak dengan **HTTP 405 Method Not Allowed** dan fungsi langsung melempar error sehingga unduhan ZIP gagal.
+  - Hal serupa dapat terjadi pada `POST ./api/tracking/export-xlsx` di `assets/js/admin.js`.
+- [x] **Rencana & Implementasi**:
+  1. Mem-bundle paket `html2canvas` menjadi ESM lokal di `assets/vendor/html2canvas.esm.js` (`198 KB`) via `scripts/build-vendor.mjs` agar lazy-loaded 0 KB pada muatan awal dan bekerja offline/statis maupun online.
+  2. Membangun mesin render PDF A4 murni di browser (`transformPrintCssForClientPdf`, `mirrorFormInputsForCanvasCapture`, `renderCvSheetFastToJpegPage`, `sliceCanvasToJpegPages`, `buildPdfFromJpegPages`, `renderApplicationHtmlToClientPdfBytes`) di `assets/js/print.js` dengan antrean serial rendah-RAM (`enqueueClientPdfRender`) dan deteksi CSS `@media print` serta penyesuaian input/textarea/checkbox/radio.
+  3. Memperbarui `exportBulkApplicationsZip` (`assets/js/print.js`) agar melewati `POST` pada `*.github.io` dan otomatis fallback ke `renderApplicationHtmlToClientPdfBytes` apabila `POST` mengembalikan `404`/`405`/`500`/`501`/`502`/`503`/`504`, respons non-PDF (SPA rewrite HTML), tanpa token, atau error jaringan.
+  4. Memperbarui `assets/js/admin.js` pada ekspor Tracking XLSX agar melewati `POST ./api/tracking/export-xlsx` di `*.github.io` serta fallback bersih tanpa error.
+- [x] **Verifikasi Headless Chromium + Ghostscript**:
+  - Diuji langsung di headless Chromium (`playwright-core`) dengan `templates/application-master.html` (**Mitra**, 4 halaman, `1.100.994` byte `%PDF-1.4`) dan `templates/application-master-reholz.html` (**ReHolz**, 4 halaman, `1.074.741` byte `%PDF-1.4`), validasi ulang raster dengan Ghostscript `gs` tanpa warning/error, serta pengemasan PKZIP (`Budi Santoso - Staff PPC.pdf`, `Siti Aisyah - QC.pdf`) terverifikasi via `JSZip.loadAsync` dengan 0 console error.

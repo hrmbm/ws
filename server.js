@@ -1611,11 +1611,12 @@ export function createApp({ warmOnStart = true } = {}) {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const html = String(body.html || '');
     const rawName = String(body.fileName || 'Formulir Lamaran Kerja.pdf').trim();
-    const safeFileName = rawName.replace(/[\\/:*?"<>|\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().replace(/\.pdf$/i, '') || 'Formulir Lamaran Kerja';
+    const safeUtf8Name = rawName.replace(/[\\/:*?"<>|\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().replace(/\.pdf$/i, '') || 'Formulir Lamaran Kerja';
+    const safeAsciiName = safeUtf8Name.replace(/[^\x20-\x7E]+/g, '_').replace(/"/g, '').trim() || 'Formulir Lamaran Kerja';
     try {
       const pdfBuffer = await renderApplicationHtmlToPdf(html);
       res.setHeader('Content-Type', 'application/pdf');
-      res.setHeader('Content-Disposition', `attachment; filename="${safeFileName}.pdf"`);
+      res.setHeader('Content-Disposition', `attachment; filename="${safeAsciiName}.pdf"; filename*=UTF-8''${encodeURIComponent(safeUtf8Name + '.pdf')}`);
       res.setHeader('Content-Length', String(pdfBuffer.length));
       return res.status(200).end(pdfBuffer);
     } catch (err) {

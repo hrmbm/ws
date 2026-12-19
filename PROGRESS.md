@@ -1762,3 +1762,10 @@
   - `assets/js/print.js`: mengekstrak `buildApplicationPrintDocument`, menambahkan `buildBulkPrintZipFileName` (`dd-mm-yyyy.zip`), `sanitizeZipPdfFileName` (`Nama - Bagian.pdf` + deduplikasi `(2)`, `(3)`), serta `exportBulkApplicationsZip` dengan progres per kandidat dan laporan sukses/gagal.
   - `assets/js/admin.js` (`394.499` byte < `390 KB`) & `assets/css/workspace.css`: menambahkan kolom checkbox + `Select All` di tabel `Application Print`, tombol `Print ZIP (N)` saat ada kandidat tercentang, serta opsi `Sesuai Brand Kandidat` (Auto Mitra/ReHolz) pada modal template cetak.
 - [x] **Verifikasi Awal**: `renderApplicationHtmlToPdf` merender `templates/application-master.html` menjadi `%PDF-1.4` valid (`319 KB`) dalam `714 ms`.
+
+
+## Phase 44B: Audit Visual PDF & Hardening Bulk Print ZIP
+- [x] Merender `templates/application-master.html` melalui Chromium headless (`renderApplicationHtmlToPdf`) ke PNG (`gs`) dan memverifikasi visual halaman 1–2 identik dengan layout A4 Print satuan (header navy/gold, logo MITRA, section A–J, tanda tangan elektronik).
+- [x] Memperbaiki header `Content-Disposition` pada `POST /api/applicants/render-pdf` memakai RFC 5987 (`filename*`) agar nama kandidat berkarakter non-ASCII tidak memicu `ERR_INVALID_CHAR`.
+- [x] Menyesuaikan label CTA modal `Mitra` dan `ReHolz` menjadi `Download ZIP (Mitra/ReHolz) ↓` saat dibuka dari tombol bulk `Print ZIP (N)`.
+- [x] Menjalankan double-stamp `node scripts/stamp-version.mjs`.

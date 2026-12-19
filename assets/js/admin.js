@@ -8061,6 +8061,10 @@ function openPrintBrandModal(record, sourceButton = null) {
   }
   $('#print-brand-grid', modal)?.classList.remove('is-bulk-mode');
   $('[data-print-brand="auto"]', modal)?.classList.add('hidden');
+  const mCta = $('[data-print-brand="mitra"] .print-brand-cta', modal);
+  const rCta = $('[data-print-brand="reholz"] .print-brand-cta', modal);
+  if (mCta) mCta.textContent = 'Print Mitra Edition ↗';
+  if (rCta) rCta.textContent = 'Print ReHolz Edition ↗';
   $$('[data-print-brand]', modal).forEach(btn => {
     btn.classList.toggle('is-active-brand', btn.dataset.printBrand === detectedBrand);
   });
@@ -8079,6 +8083,10 @@ function openBulkPrintBrandModal(records, sourceButton = null) {
   }
   $('#print-brand-grid', modal)?.classList.add('is-bulk-mode');
   $('[data-print-brand="auto"]', modal)?.classList.remove('hidden');
+  const mCta = $('[data-print-brand="mitra"] .print-brand-cta', modal);
+  const rCta = $('[data-print-brand="reholz"] .print-brand-cta', modal);
+  if (mCta) mCta.textContent = 'Download ZIP (Mitra) ↓';
+  if (rCta) rCta.textContent = 'Download ZIP (ReHolz) ↓';
   $$('[data-print-brand]', modal).forEach(btn => {
     btn.classList.toggle('is-active-brand', btn.dataset.printBrand === 'auto');
   });

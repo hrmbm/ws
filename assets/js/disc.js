@@ -1,7 +1,14 @@
-import { supabase, isConfigured } from './supabase.js?v=20261124-hrga-workspace-22';
+import { supabase, isConfigured, createPublicSupabaseClient } from './supabase.js?v=20261124-hrga-workspace-22';
 import { QUESTIONS } from './disc-engine.js?v=20261124-hrga-workspace-22';
-import { $, esc, cacheCandidateNik, getCachedCandidateNik, clearCachedCandidateNik, setBusy } from './common.js?v=20261124-hrga-workspace-22';
+import {
+  $, esc, cacheCandidateNik, getCachedCandidateNik, clearCachedCandidateNik, setBusy,
+  formatCandidateUploadError,
+  reportCandidatePortalEvent,
+  flushPendingCandidatePortalLogs
+} from './common.js?v=20261124-hrga-workspace-22';
 
+const LOG_RELAY_URL = new URL('../../api/public/candidate-log', import.meta.url).href;
+const getPublicClient = () => createPublicSupabaseClient?.() || supabase;
 const root=$('#disc-app');
 let nik='';
 let applicant=null;
@@ -65,8 +72,9 @@ function showIdentity(message=''){
 async function identifyCandidate(value){
   const button=$('#disc-identity-submit');
   if(button)setBusy(button,true,'Memeriksa…');
+  const publicClient=getPublicClient();
   try{
-    const {data,error}=await supabase.rpc('get_disc_candidate_by_nik',{p_nik:value});
+    const {data,error}=await Promise.resolve(publicClient.rpc('get_disc_candidate_by_nik',{p_nik:value}));
     if(error)throw error;
     if(!data)throw new Error('NIK tidak ditemukan. Pastikan formulir Tahap 2 sudah berhasil dikirim.');
     nik=value;
@@ -82,7 +90,18 @@ async function identifyCandidate(value){
     renderQuestion();
   }catch(error){
     clearCachedCandidateNik();
-    showIdentity(error.message||'NIK tidak dapat dicocokkan.');
+    const friendly=formatCandidateUploadError(error,'NIK tidak dapat dicocokkan.');
+    void reportCandidatePortalEvent({
+      client:publicClient,
+      portal:'disc',
+      action:'disc_lookup_failed',
+      status:'failed',
+      summary:'Gagal identifikasi NIK /disc',
+      errorMessage:String(error?.message||friendly),
+      details:{brand:activeBrand},
+      relayLogUrl:LOG_RELAY_URL
+    });
+    showIdentity(friendly);
   }
 }
 function selectionButton(qi,oi,kind,value){
@@ -112,13 +131,26 @@ async function submitOrNext(){
   }
   if(current<23){current++;renderQuestion();return;}
   const button=$('#disc-next');setBusy(button,true,'Menyimpan…');
+  const publicClient=getPublicClient();
   try{
-    const {error}=await supabase.rpc('submit_disc_answers_by_nik',{p_nik:nik,p_answers:answers});
+    const {error}=await Promise.resolve(publicClient.rpc('submit_disc_answers_by_nik',{p_nik:nik,p_answers:answers}));
     if(error)throw error;
     clearLocal();
     root.innerHTML=`<section class="candidate-card completion-card"><div class="completion-mark">✓</div><h1>Tes DISC selesai</h1><p>${esc(applicant?.full_name||'')}</p></section>`;
   }catch(error){
-    const e=$('#disc-error');if(e){e.hidden=false;e.textContent=error.message||'Jawaban belum berhasil disimpan.';}
+    const friendly=formatCandidateUploadError(error,'Jawaban belum berhasil disimpan.');
+    void reportCandidatePortalEvent({
+      client:publicClient,
+      portal:'disc',
+      action:'disc_submit_failed',
+      status:'failed',
+      summary:'Gagal kirim jawaban DISC /disc',
+      errorMessage:String(error?.message||friendly),
+      details:{brand:activeBrand},
+      candidateName:applicant?.full_name||'',
+      relayLogUrl:LOG_RELAY_URL
+    });
+    const e=$('#disc-error');if(e){e.hidden=false;e.textContent=friendly;}
     setBusy(button,false);
   }
 }
@@ -134,6 +166,7 @@ async function init(){
     }
   }catch{}
   if(!isConfigured){root.innerHTML='<section class="candidate-card"><h1 class="candidate-title">Tes DISC</h1><p class="candidate-sub">Supabase belum dikonfigurasi.</p></section>';return;}
+  void flushPendingCandidatePortalLogs({client:getPublicClient(),relayLogUrl:LOG_RELAY_URL});
   const cached=getCachedCandidateNik(60);
   if(cached){nik=cached;await identifyCandidate(cached);}
   else showIdentity();

@@ -13,8 +13,20 @@ import {
   DEFAULT_APPLY_SCHEMA,
   normalizeApplySchema
 } from './form-schema.js?v=20261124-hrga-workspace-22';
+import {
+  safeUuidV4,
+  inferStage1CvFileMeta,
+  inspectPdfUploadHeader,
+  formatCandidateUploadError,
+  uploadCandidateFileWithResilience,
+  reportCandidatePortalEvent,
+  flushPendingCandidatePortalLogs
+} from './common.js?v=20261124-hrga-workspace-22';
 
 const BUILD = '20261124-hrga-workspace-22';
+const MAX_STAGE1_CV_BYTES = 10 * 1024 * 1024;
+const UPLOAD_RELAY_URL = new URL('../../api/public/candidate-upload', import.meta.url).href;
+const LOG_RELAY_URL = new URL('../../api/public/candidate-log', import.meta.url).href;
 const DEMO_RECRUITMENT_KEY = 'hrga_demo_recruitment_v1';
 const DEMO_STAGE1_LEADS_KEY = 'hrga_demo_stage1_leads_v1';
 
@@ -112,6 +124,7 @@ async function loadRecruitmentConfig() {
       if (map.recruitment_scoring_config && typeof map.recruitment_scoring_config === 'object') {
         scoringConfig = normalizeRecruitmentScoringConfig(map.recruitment_scoring_config);
       }
+      void flushPendingCandidatePortalLogs({ client, relayLogUrl: LOG_RELAY_URL });
     } else {
       const fallback = readDemoRecruitmentConfig();
       const rawVac = fallback?.job_vacancies_config || fallback?.vacancies;
@@ -463,7 +476,7 @@ function renderDynamicFields() {
   }
 
   if (!questions.length) {
-    dynHost.innerHTML = '<div class="field"><p style="color:var(--muted);font-size:13.5px;margin:0">Tidak ada pertanyaan tambahan untuk posisi ini. Silakan klik Lanjutkan.</p></div>';
+    dynHost.innerHTML = '<div class="field"><p style="color:var(--muted);font-size:13.5px;margin:0">Tidak ada pertanyaan tambahan untuk posisi ini.</p></div>';
     return;
   }
 
@@ -472,9 +485,110 @@ function renderDynamicFields() {
 }
 
 function showError(msg) {
-  $('errorBox').textContent = msg;
-  $('errorBox').style.display = 'block';
+  const box = $('errorBox');
+  if (!box) return;
+  box.textContent = msg;
+  box.style.display = 'block';
+  box.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
 }
+
+function setCvStatus(msg = '', tone = '') {
+  const statusEl = $('cvStatus');
+  const boxEl = $('cvFileBox');
+  if (statusEl) {
+    statusEl.textContent = msg;
+    statusEl.className = 'file-status' + (tone === 'error' ? ' is-error' : tone === 'busy' ? ' is-busy' : '');
+  }
+  if (boxEl) {
+    boxEl.classList.toggle('has-error', tone === 'error');
+  }
+}
+
+function formatCvSize(bytes) {
+  const mb = Number(bytes || 0) / (1024 * 1024);
+  if (mb >= 1) return `${mb.toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(Number(bytes || 0) / 1024))} KB`;
+}
+
+async function validateSelectedCvFile(file, { reportFailure = false } = {}) {
+  if (!file) {
+    return { ok: false, reason: 'Silakan unggah CV.' };
+  }
+  if (file.size === 0) {
+    const reason = 'File CV kosong (0 byte). Simpan file ke perangkat lalu pilih ulang.';
+    if (reportFailure) {
+      void logStage1Failure('upload_cv_failed', reason, { phase: 'client_validation', fileName: file.name, fileSize: file.size, fileType: file.type || '' });
+    }
+    return { ok: false, reason };
+  }
+  if (file.size > MAX_STAGE1_CV_BYTES) {
+    const reason = `Ukuran CV (${formatCvSize(file.size)}) melebihi batas maksimal 10 MB.`;
+    if (reportFailure) {
+      void logStage1Failure('upload_cv_failed', reason, { phase: 'client_validation', fileName: file.name, fileSize: file.size, fileType: file.type || '' });
+    }
+    return { ok: false, reason };
+  }
+  const meta = inferStage1CvFileMeta(file);
+  if (!meta.ok) {
+    if (reportFailure) {
+      void logStage1Failure('upload_cv_failed', meta.reason, { phase: 'client_validation', fileName: file.name, fileSize: file.size, fileType: file.type || '' });
+    }
+    return { ok: false, reason: meta.reason };
+  }
+  if (meta.ext === 'pdf') {
+    const pdfCheck = await inspectPdfUploadHeader(file);
+    if (!pdfCheck.valid) {
+      if (reportFailure) {
+        void logStage1Failure('upload_cv_failed', pdfCheck.reason, { phase: 'client_validation', fileName: file.name, fileSize: file.size, fileType: file.type || '' });
+      }
+      return { ok: false, reason: pdfCheck.reason };
+    }
+  }
+  return { ok: true, meta };
+}
+
+async function logStage1Failure(action, errorMessage, details = {}, targetId = '', status = 'failed') {
+  if (isDemoMode) return;
+  try {
+    const { supabase, createPublicSupabaseClient } = await import(`./supabase.js?v=${BUILD}`);
+    const client = createPublicSupabaseClient?.() || supabase;
+    await reportCandidatePortalEvent({
+      client,
+      portal: 'apply',
+      action,
+      status,
+      summary: status === 'success'
+        ? `Upload CV /apply pulih via ${details?.via || 'retry'}${details?.position ? ` (${details.position})` : ''}`
+        : `Gagal ${action === 'upload_cv_failed' ? 'upload/validasi CV' : 'kirim lamaran'} /apply${details?.position ? ` (${details.position})` : ''}`,
+      errorMessage,
+      details: {
+        brand: activeBrand,
+        ...details
+      },
+      candidateName: $('name')?.value?.trim() || '',
+      targetId,
+      relayLogUrl: LOG_RELAY_URL
+    });
+  } catch {}
+}
+
+$('cv')?.addEventListener('change', async () => {
+  $('errorBox').style.display = 'none';
+  const file = $('cv')?.files?.[0];
+  if (!file) {
+    setCvStatus('');
+    return;
+  }
+  const checked = await validateSelectedCvFile(file, { reportFailure: true });
+  if (!checked.ok) {
+    setCvStatus(checked.reason, 'error');
+    showError(checked.reason);
+    $('cv').value = '';
+    if ($('confirm')) $('confirm').checked = false;
+    return;
+  }
+  setCvStatus(`${file.name} (${formatCvSize(file.size)}) · Siap diunggah`);
+});
 
 function currentStepValid() {
   const stepEl = steps[current];
@@ -624,7 +738,9 @@ $('backBtn')?.addEventListener('click', () => {
 $('confirm')?.addEventListener('change', () => {
   if ($('confirm').checked) {
     if (!$('cv').files[0]) {
-      showError('Silakan unggah CV terlebih dahulu sebelum mencentang konfirmasi.');
+      const msg = 'Silakan unggah CV terlebih dahulu sebelum mencentang konfirmasi.';
+      setCvStatus(msg, 'error');
+      showError(msg);
       $('confirm').checked = false;
       return;
     }
@@ -638,11 +754,10 @@ form?.addEventListener('submit', async e => {
   if (!currentStepValid()) { $('confirm').checked = false; return; }
 
   const file = $('cv').files[0];
-  if (!file) { showError('Silakan unggah CV.'); $('confirm').checked = false; return; }
-  if (file.size > 5 * 1024 * 1024) { showError('Ukuran CV maksimal 5 MB.'); $('confirm').checked = false; return; }
-  const allowed = ['application/pdf', 'application/msword', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'];
-  if (!allowed.includes(file.type) && !/\.(pdf|docx?)$/i.test(file.name || '')) {
-    showError('Format CV harus PDF, DOC, atau DOCX.');
+  const fileValidation = await validateSelectedCvFile(file, { reportFailure: Boolean(file) });
+  if (!fileValidation.ok) {
+    setCvStatus(fileValidation.reason, 'error');
+    showError(fileValidation.reason);
     $('confirm').checked = false;
     return;
   }
@@ -652,9 +767,14 @@ form?.addEventListener('submit', async e => {
   $('submitBtn').textContent = 'Mengirim...';
   $('confirm').disabled = true;
   $('errorBox').style.display = 'none';
+  setCvStatus(`Mengunggah ${file.name}…`, 'busy');
+
+  const positionName = $('position')?.value || '';
+  const id = safeUuidV4();
+  let failStage = 'upload_cv_failed';
+  let uploadAttempts = 0;
 
   try {
-    const positionName = $('position')?.value || '';
     const vacancy = findVacancyByPosition(positionName);
     const cityVal = $('city')?.value || '';
     const districtVal = cityVal === 'Area lain' ? ($('districtOther')?.value?.trim() || '') : ($('district')?.value || '');
@@ -675,7 +795,6 @@ form?.addEventListener('submit', async e => {
       ...(scoring ? { _scoring: scoring } : {})
     };
 
-    const id = crypto.randomUUID();
     const baseRecord = {
       position: positionName,
       full_name: $('name')?.value.trim() || '',
@@ -691,18 +810,39 @@ form?.addEventListener('submit', async e => {
       const { supabase, isConfigured, createPublicSupabaseClient } = await import(`./supabase.js?v=${BUILD}`);
       const publicClient = createPublicSupabaseClient?.() || supabase;
       if (!isConfigured || !publicClient) throw new Error('Server belum terhubung. Silakan coba kembali nanti.');
-      const ext = (file.name.split('.').pop() || '').toLowerCase();
+      const { ext, contentType } = fileValidation.meta;
       const path = `stage1-cv/${id}/cv.${ext}`;
-      const uploadOpts = { contentType: file.type || 'application/octet-stream', upsert: false };
 
-      let { error: uploadError } = await publicClient.storage.from('candidate-stage1-cv').upload(path, file, uploadOpts);
+      const uploadResult = await uploadCandidateFileWithResilience({
+        client: publicClient,
+        bucket: 'candidate-stage1-cv',
+        path,
+        file,
+        contentType,
+        relayUrl: UPLOAD_RELAY_URL
+      });
+      uploadAttempts = uploadResult.attempts || 0;
+      let uploadError = uploadResult.ok ? null : uploadResult.error;
+
       if (uploadError && isRlsPolicyError(uploadError) && supabase) {
-        const sess = await supabase.auth?.getSession?.().catch(() => null);
+        const sess = await Promise.resolve(supabase.auth?.getSession?.()).catch(() => null);
         if (sess?.data?.session) {
-          ({ error: uploadError } = await supabase.storage.from('candidate-stage1-cv').upload(path, file, uploadOpts));
+          ({ error: uploadError } = await supabase.storage.from('candidate-stage1-cv').upload(path, file, { contentType, upsert: false }));
         }
       }
       if (uploadError) throw uploadError;
+      if (uploadResult.via && uploadResult.via !== 'direct') {
+        void logStage1Failure('upload_cv_recovered', null, {
+          position: positionName,
+          via: uploadResult.via,
+          attempts: uploadAttempts,
+          fileName: file.name,
+          fileSize: file.size
+        }, id, 'success');
+      }
+
+      failStage = 'submit_failed';
+      setCvStatus(`${file.name} berhasil diunggah · Menyimpan lamaran…`, 'busy');
 
       const fullRecord = { ...baseRecord, cv_path: path };
       const extendedRecord = {
@@ -716,11 +856,11 @@ form?.addEventListener('submit', async e => {
         ({ error: insertError } = await publicClient.from('candidate_stage1_applications').insert(fullRecord));
       }
       if (insertError && isRlsPolicyError(insertError)) {
-        const rpcRes = await publicClient.rpc('submit_stage1_application_public', { p_payload: extendedRecord });
+        const rpcRes = await Promise.resolve(publicClient.rpc('submit_stage1_application_public', { p_payload: extendedRecord })).catch(err => ({ error: err }));
         if (!rpcRes?.error) {
           insertError = null;
         } else if (supabase) {
-          const sess = await supabase.auth?.getSession?.().catch(() => null);
+          const sess = await Promise.resolve(supabase.auth?.getSession?.()).catch(() => null);
           if (sess?.data?.session) {
             let authRes = await supabase.from('candidate_stage1_applications').insert(extendedRecord);
             if (authRes?.error && isMissingColumnError(authRes.error)) {
@@ -731,6 +871,7 @@ form?.addEventListener('submit', async e => {
         }
       }
       if (insertError) throw insertError;
+      setCvStatus(`${file.name} (${formatCvSize(file.size)}) · Berhasil diunggah`);
     } else {
       saveDemoStage1Lead({
         id,
@@ -754,7 +895,19 @@ form?.addEventListener('submit', async e => {
 
     showResult(whatsappUrl, scoring);
   } catch (err) {
-    showError(err.message || 'File gagal diproses.');
+    const friendly = formatCandidateUploadError(err, 'File CV gagal diproses. Silakan coba kembali.');
+    setCvStatus(friendly, 'error');
+    showError(friendly);
+    void logStage1Failure(failStage, String(err?.message || err?.error || friendly), {
+      position: positionName,
+      fileName: file?.name || '',
+      fileSize: file?.size || 0,
+      fileType: file?.type || '',
+      detectedExt: fileValidation?.meta?.ext || '',
+      attempts: uploadAttempts,
+      status: Number(err?.status || err?.statusCode || 0) || null,
+      code: err?.code || null
+    }, id);
     $('submitBtn').disabled = false;
     $('submitBtn').textContent = 'Kirim lamaran';
     $('confirm').disabled = false;

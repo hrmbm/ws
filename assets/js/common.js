@@ -1706,5 +1706,308 @@ if (typeof document !== 'undefined') {
   }
 }
 
+const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const PENDING_PORTAL_LOGS_KEY = 'hrga_pending_portal_logs_v1';
 
+export function safeUuidV4() {
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      const generated = crypto.randomUUID();
+      if (UUID_V4_RE.test(generated)) return generated.toLowerCase();
+    }
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      const bytes = new Uint8Array(16);
+      crypto.getRandomValues(bytes);
+      bytes[6] = (bytes[6] & 0x0f) | 0x40;
+      bytes[8] = (bytes[8] & 0x3f) | 0x80;
+      const hex = [...bytes].map(b => b.toString(16).padStart(2, '0')).join('');
+      return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+    }
+  } catch {}
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, ch => {
+    const r = Math.floor(Math.random() * 16);
+    const v = ch === 'x' ? r : ((r & 0x3) | 0x8);
+    return v.toString(16);
+  });
+}
 
+export function inferStage1CvFileMeta(file) {
+  if (!file) {
+    return { ok: false, ext: '', contentType: '', reason: 'Silakan pilih file CV terlebih dahulu.' };
+  }
+  const MIME_BY_EXT = {
+    pdf: 'application/pdf',
+    doc: 'application/msword',
+    docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+  };
+  const EXT_BY_MIME = {
+    'application/pdf': 'pdf',
+    'application/x-pdf': 'pdf',
+    'application/msword': 'doc',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx'
+  };
+  const rawName = String(file.name || '').trim();
+  const extMatch = rawName.match(/\.([a-z0-9]+)$/i);
+  const nameExt = extMatch ? extMatch[1].toLowerCase() : '';
+  const rawType = String(file.type || '').trim().toLowerCase().split(';')[0].trim();
+
+  if (nameExt && MIME_BY_EXT[nameExt]) {
+    const inferredMime = (rawType && EXT_BY_MIME[rawType] === nameExt)
+      ? MIME_BY_EXT[nameExt]
+      : MIME_BY_EXT[nameExt];
+    return { ok: true, ext: nameExt, contentType: inferredMime };
+  }
+  if (rawType && EXT_BY_MIME[rawType]) {
+    const mappedExt = EXT_BY_MIME[rawType];
+    return { ok: true, ext: mappedExt, contentType: MIME_BY_EXT[mappedExt] };
+  }
+  return {
+    ok: false,
+    ext: nameExt,
+    contentType: rawType || '',
+    reason: 'Format CV harus PDF, DOC, atau DOCX.'
+  };
+}
+
+export async function inspectPdfUploadHeader(fileOrBytes) {
+  try {
+    let bytes;
+    if (fileOrBytes instanceof Uint8Array) {
+      bytes = fileOrBytes;
+    } else if (fileOrBytes instanceof ArrayBuffer) {
+      bytes = new Uint8Array(fileOrBytes);
+    } else if (fileOrBytes && typeof fileOrBytes.slice === 'function') {
+      const size = Number(fileOrBytes.size);
+      if (Number.isFinite(size) && size === 0) {
+        return { valid: false, empty: true, reason: 'File kosong (0 byte). Simpan file ke perangkat lalu pilih ulang.' };
+      }
+      const buf = await fileOrBytes.slice(0, 4096).arrayBuffer();
+      bytes = new Uint8Array(buf);
+    } else {
+      return { valid: false, empty: true, reason: 'File CV tidak dapat dibaca.' };
+    }
+
+    if (!bytes || bytes.length === 0) {
+      return { valid: false, empty: true, reason: 'File tidak terbaca oleh browser (0 byte). Simpan file ke HP terlebih dahulu.' };
+    }
+    let ascii = '';
+    const limit = Math.min(bytes.length, 4096);
+    for (let i = 0; i < limit; i += 1) {
+      ascii += String.fromCharCode(bytes[i]);
+    }
+    if (ascii.includes('%PDF-')) {
+      return { valid: true, empty: false };
+    }
+    if ((bytes[0] === 0x50 && bytes[1] === 0x4b) || (bytes[0] === 0xd0 && bytes[1] === 0xcf && bytes[2] === 0x11 && bytes[3] === 0xe0)) {
+      return { valid: false, empty: false, reason: 'File bukan PDF (terdeteksi dokumen Word/ZIP). Simpan sebagai PDF terlebih dahulu.' };
+    }
+    return { valid: false, empty: false, reason: 'File harus PDF yang valid.' };
+  } catch {
+    return { valid: false, empty: false, reason: 'File PDF tidak dapat dibaca dari perangkat.' };
+  }
+}
+
+export function isTransientUploadError(err) {
+  if (!err) return false;
+  const status = Number(err?.status || err?.statusCode || 0);
+  if ([408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524].includes(status)) return true;
+  const msg = String(err?.message || err?.error || err?.error_description || err || '');
+  return /failed to fetch|networkerror|network request failed|load failed|fetch failed|timeout|timed out|abort|err_network|connection reset|econnreset/i.test(msg);
+}
+
+export function formatCandidateUploadError(err, fallback = 'File gagal diunggah. Coba lagi.') {
+  if (!err) return fallback;
+  const status = Number(err?.status || err?.statusCode || 0);
+  const msg = String(err?.message || err?.error || err?.error_description || (typeof err === 'string' ? err : '')).trim();
+  if (/failed to fetch|networkerror|network request failed|load failed|fetch failed|err_internet_disconnected/i.test(msg)) {
+    return 'Koneksi ke server terputus saat mengunggah file. Periksa internet Anda lalu coba lagi.';
+  }
+  if (status === 415 || /invalid_mime_type|mime type .* is not supported/i.test(msg)) {
+    return 'Format file tidak didukung oleh server. Pastikan file berekstensi PDF/DOC/DOCX yang valid.';
+  }
+  if (status === 413 || /payload too large|maximum allowed size|entity\.too\.large/i.test(msg)) {
+    return 'Ukuran file terlalu besar. Pastikan ukuran file sesuai batas maksimal.';
+  }
+  if (status === 403 || /jws|row-level security|accessdenied|permission denied|violates .* policy/i.test(msg)) {
+    return 'Izin unggah sementara ditolak server. Muat ulang halaman lalu unggah kembali.';
+  }
+  return formatAppError(err, fallback);
+}
+
+function isStaticOnlyHostname() {
+  try {
+    return typeof location !== 'undefined' && /\.github\.io$/i.test(String(location.hostname || ''));
+  } catch {
+    return false;
+  }
+}
+
+export async function uploadCandidateFileWithResilience({
+  client,
+  bucket,
+  path,
+  file,
+  contentType,
+  cacheControl = '3600',
+  relayUrl = ''
+} = {}) {
+  const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+  let lastError = null;
+  let attempts = 0;
+
+  if (client?.storage && typeof client.storage.from === 'function') {
+    for (let i = 0; i < 2; i += 1) {
+      attempts += 1;
+      try {
+        const res = await client.storage
+          .from(bucket)
+          .upload(path, file, { contentType, upsert: false, cacheControl });
+        if (!res?.error) {
+          return { ok: true, via: i === 0 ? 'direct' : 'direct_retry', attempts };
+        }
+        const errMsg = String(res.error?.message || res.error?.error || '');
+        const errStatus = Number(res.error?.statusCode || res.error?.status || 0);
+        if (i > 0 && (errStatus === 409 || /already exists|duplicate/i.test(errMsg))) {
+          return { ok: true, via: 'direct_idempotent', attempts };
+        }
+        lastError = res.error;
+        if (!isTransientUploadError(res.error)) break;
+      } catch (err) {
+        lastError = err;
+        if (!isTransientUploadError(err)) break;
+      }
+      if (i === 0) await wait(450);
+    }
+  }
+
+  if (relayUrl && !isStaticOnlyHostname() && (!client?.storage || isTransientUploadError(lastError))) {
+    attempts += 1;
+    try {
+      const relayRes = await fetch(relayUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': contentType || 'application/octet-stream',
+          'X-Upload-Bucket': bucket,
+          'X-Upload-Path': path
+        },
+        body: file
+      });
+      const json = await relayRes.json().catch(() => null);
+      if (relayRes.ok && json?.ok) {
+        return { ok: true, via: 'relay', attempts };
+      }
+      if (relayRes.status !== 404 && relayRes.status !== 405 && json?.error) {
+        const relayErr = new Error(json.error);
+        relayErr.status = relayRes.status;
+        lastError = relayErr;
+      }
+    } catch (relayErr) {
+      if (!lastError) lastError = relayErr;
+    }
+  }
+
+  return {
+    ok: false,
+    error: lastError || new Error('File gagal diunggah ke server.'),
+    attempts
+  };
+}
+
+function pushPendingCandidatePortalLog(entry) {
+  try {
+    const existing = JSON.parse(localStorage.getItem(PENDING_PORTAL_LOGS_KEY) || '[]');
+    const next = [...(Array.isArray(existing) ? existing : []), entry].slice(-20);
+    localStorage.setItem(PENDING_PORTAL_LOGS_KEY, JSON.stringify(next));
+  } catch {}
+}
+
+async function sendCandidatePortalLogPayload(payload, { client = null, relayLogUrl = '' } = {}) {
+  if (client && typeof client.rpc === 'function') {
+    try {
+      const { error } = await Promise.resolve(client.rpc('log_candidate_portal_event_rpc', {
+        p_portal: payload.portal,
+        p_action: payload.action,
+        p_status: payload.status,
+        p_summary: payload.summary,
+        p_error_message: payload.errorMessage || null,
+        p_details: payload.details || {},
+        p_candidate_name: payload.candidateName || null,
+        p_target_id: payload.targetId || null
+      }));
+      if (!error) return { ok: true, via: 'rpc' };
+    } catch {}
+  }
+
+  if (relayLogUrl && !isStaticOnlyHostname() && typeof fetch === 'function') {
+    try {
+      const res = await fetch(relayLogUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      if (res.ok) return { ok: true, via: 'relay' };
+    } catch {}
+  }
+  return { ok: false };
+}
+
+export async function reportCandidatePortalEvent({
+  client = null,
+  portal = 'apply',
+  action = 'submit_failed',
+  status = 'failed',
+  summary = '',
+  errorMessage = '',
+  details = {},
+  candidateName = '',
+  targetId = '',
+  relayLogUrl = ''
+} = {}) {
+  try {
+    const cleanDetails = {
+      ...(details && typeof details === 'object' ? details : {}),
+      userAgent: typeof navigator !== 'undefined' ? String(navigator.userAgent || '').slice(0, 180) : '',
+      online: typeof navigator !== 'undefined' ? navigator.onLine : true,
+      pageUrl: typeof location !== 'undefined' ? String(location.pathname || '').slice(0, 100) : ''
+    };
+    const payload = {
+      portal: String(portal || 'apply').toLowerCase(),
+      action: String(action || 'submit_failed').toLowerCase(),
+      status: String(status || 'failed').toLowerCase() === 'success' ? 'success' : 'failed',
+      summary: String(summary || action).trim().slice(0, 400),
+      errorMessage: errorMessage ? String(errorMessage).trim().slice(0, 600) : null,
+      details: cleanDetails,
+      candidateName: candidateName ? String(candidateName).trim().slice(0, 100) : null,
+      targetId: targetId ? String(targetId).trim().slice(0, 120) : null
+    };
+    const sent = await sendCandidatePortalLogPayload(payload, { client, relayLogUrl });
+    if (!sent.ok) {
+      pushPendingCandidatePortalLog({ ...payload, queuedAt: new Date().toISOString() });
+    }
+    return sent;
+  } catch {
+    return { ok: false };
+  }
+}
+
+export async function flushPendingCandidatePortalLogs({ client = null, relayLogUrl = '' } = {}) {
+  try {
+    const existing = JSON.parse(localStorage.getItem(PENDING_PORTAL_LOGS_KEY) || '[]');
+    if (!Array.isArray(existing) || !existing.length) return 0;
+    const remaining = [];
+    let flushed = 0;
+    for (const item of existing) {
+      const res = await sendCandidatePortalLogPayload(item, { client, relayLogUrl });
+      if (res.ok) flushed += 1;
+      else remaining.push(item);
+    }
+    if (remaining.length) {
+      localStorage.setItem(PENDING_PORTAL_LOGS_KEY, JSON.stringify(remaining));
+    } else {
+      localStorage.removeItem(PENDING_PORTAL_LOGS_KEY);
+    }
+    return flushed;
+  } catch {
+    return 0;
+  }
+}

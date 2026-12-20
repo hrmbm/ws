@@ -1720,12 +1720,114 @@ test('Phase 42B: Contracts Draft PKWT queue hydration, cache self-heal, Refresh 
   assert.ok(fs.statSync(path.join(ROOT, 'assets/js/admin.js')).size < 390 * 1024, 'admin.js must stay < 390 KB');
 });
 
+test('Phase 47: Candidate upload resilience, v36 SQL/RLS/RPC fixes, /api/public relays & portal activity logging', async () => {
+  const common = await import('../assets/js/common.js');
 
+  // 1. safeUuidV4 returns valid UUID v4
+  const uuid1 = common.safeUuidV4();
+  const uuid2 = common.safeUuidV4();
+  assert.match(uuid1, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  assert.notEqual(uuid1, uuid2);
 
+  // 2. inferStage1CvFileMeta handles empty browser MIME, uppercase extensions, MIME-only picks, and rejects invalid formats
+  assert.deepEqual(common.inferStage1CvFileMeta({ name: 'CV_Budi.PDF', type: '' }), { ok: true, ext: 'pdf', contentType: 'application/pdf' });
+  assert.deepEqual(common.inferStage1CvFileMeta({ name: 'Resume.docx', type: 'application/octet-stream' }), { ok: true, ext: 'docx', contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
+  assert.deepEqual(common.inferStage1CvFileMeta({ name: 'CV_Android', type: 'application/pdf' }), { ok: true, ext: 'pdf', contentType: 'application/pdf' });
+  assert.equal(common.inferStage1CvFileMeta({ name: 'foto.jpg', type: 'image/jpeg' }).ok, false);
 
+  // 3. inspectPdfUploadHeader allows leading BOM/offset %PDF- within first 1024 bytes, rejects 0-byte & DOCX masquerading as PDF
+  const bomPdf = new Uint8Array([0xef, 0xbb, 0xbf, 0x0a, ...Buffer.from('%PDF-1.7\n')]);
+  assert.equal((await common.inspectPdfUploadHeader(bomPdf)).valid, true);
+  const emptyBlob = new Blob([]);
+  const emptyRes = await common.inspectPdfUploadHeader(emptyBlob);
+  assert.equal(emptyRes.valid, false);
+  assert.equal(emptyRes.empty, true);
+  const zipAsPdf = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00]);
+  const zipRes = await common.inspectPdfUploadHeader(zipAsPdf);
+  assert.equal(zipRes.valid, false);
+  assert.match(zipRes.reason, /Word\/ZIP/i);
 
+  // 4. Error classification + resilient retry upload
+  assert.equal(common.isTransientUploadError(new TypeError('Failed to fetch')), true);
+  assert.equal(common.isTransientUploadError({ status: 415, message: 'invalid_mime_type' }), false);
+  assert.match(common.formatCandidateUploadError(new TypeError('Failed to fetch')), /Koneksi ke server terputus/i);
 
+  let uploadCalls = 0;
+  const mockClient = {
+    storage: {
+      from() {
+        return {
+          async upload() {
+            uploadCalls += 1;
+            if (uploadCalls === 1) return { data: null, error: new TypeError('Failed to fetch') };
+            return { data: { path: 'stage1-cv/x/cv.pdf' }, error: null };
+          }
+        };
+      }
+    }
+  };
+  const retryRes = await common.uploadCandidateFileWithResilience({
+    client: mockClient,
+    bucket: 'candidate-stage1-cv',
+    path: `stage1-cv/${uuid1}/cv.pdf`,
+    file: new Blob([Buffer.from('%PDF-1.4\n')], { type: 'application/pdf' }),
+    contentType: 'application/pdf'
+  });
+  assert.equal(retryRes.ok, true);
+  assert.equal(retryRes.via, 'direct_retry');
+  assert.equal(retryRes.attempts, 2);
 
+  // 5. SQL migration v36, server.js relays, CSS error tone, clean UI & allowlisted portal log actions
+  const v36 = readText('database/migrations/20270101_hrga_v36_candidate_upload_fixes_and_logs.sql');
+  assert.ok(v36.includes('10485760') && v36.includes('TO anon, authenticated'));
+  assert.ok(v36.includes('submit_stage1_application_public') && v36.includes('submit_candidate_application_public'));
+  assert.ok(v36.includes('log_candidate_portal_event_rpc'));
 
+  const serverJs = readText('server.js');
+  assert.ok(serverJs.includes('/api/public/candidate-upload') && serverJs.includes('/api/public/candidate-log'));
+  assert.ok(serverJs.includes("mimeByExt: {") || serverJs.includes("resolvedMime = rule.mimeByExt[ext]"));
+
+  const appCss = readText('assets/css/app.css');
+  assert.ok(appCss.includes('.cv-upload-state.is-error') && appCss.includes('.file-status.is-error'));
+
+  const ALLOWED_LOG_ACTIONS = new Set([
+    'upload_cv_failed',
+    'upload_ktp_failed',
+    'submit_failed',
+    'config_load_failed',
+    'disc_lookup_failed',
+    'disc_submit_failed',
+    'upload_cv_recovered',
+    'submit_success'
+  ]);
+
+  for (const rel of ['apply/index.html', 'reholz/apply/index.html']) {
+    const html = readText(rel);
+    assert.ok(html.includes('Maks. 10 MB'), `${rel} must show 10 MB limit`);
+    assert.ok(html.includes('id="cvStatus"'), `${rel} must render inline #cvStatus`);
+    assert.ok(!html.includes('apply-page-sub'), `${rel} must keep clean UI without unnecessary subtitle text`);
+    assert.ok(!html.includes('database/migrations/'), `${rel} must not expose internal SQL migration filenames to candidates`);
+  }
+
+  for (const rel of ['apply/index.html', 'assets/js/apply-stage1.js', 'assets/js/applicant.js', 'assets/js/disc.js']) {
+    const src = readText(rel);
+    assert.ok(src.includes('createPublicSupabaseClient'), `${rel} must use createPublicSupabaseClient`);
+    assert.ok(src.includes('reportCandidatePortalEvent'), `${rel} must log portal errors via reportCandidatePortalEvent`);
+    const actionMatches = [...src.matchAll(/(?:action:\s*['"]|(?:logStage1Failure|logStage2Failure)\(\s*['"])([a-z0-9_]+)['"]/g)];
+    assert.ok(actionMatches.length > 0, `${rel} must pass explicit allowlisted log actions`);
+    for (const m of actionMatches) {
+      assert.ok(ALLOWED_LOG_ACTIONS.has(m[1]), `${rel} uses non-allowlisted action "${m[1]}"`);
+    }
+  }
+
+  const applicantJs = readText('assets/js/applicant.js');
+  assert.ok(!applicantJs.includes('Pada mode manual, foto hanya dikompres di perangkat'), 'applicant.js must remove unnecessary guide text');
+  assert.ok(applicantJs.includes('inspectPdfUploadHeader') && applicantJs.includes('uploadCandidateFileWithResilience'));
+
+  assert.ok(fs.statSync(path.join(ROOT, 'assets/js/admin.js')).size < 390 * 1024, 'admin.js must stay < 390 KB');
+  assert.ok(Buffer.byteLength(readText('assets/js/ops-views.js'), 'utf8') < 8 * 1024, 'ops-views.js must stay < 8 KB');
+  const opsMod = await import('../assets/js/ops-views.js');
+  assert.equal(Object.keys(opsMod).length, 35, 'ops-views.js must keep exact 35 exports');
+});
 
 

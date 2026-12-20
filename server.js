@@ -1622,6 +1622,190 @@ export function createApp({ warmOnStart = true } = {}) {
     }
   });
 
+  const getPublicSupabaseCfg = () => {
+    const cfgPath = path.join(__dirname, 'assets', 'js', 'config.js');
+    const cfgText = fs.existsSync(cfgPath) ? fs.readFileSync(cfgPath, 'utf8') : '';
+    const urlMatch = cfgText.match(/SUPABASE_URL\s*=\s*'([^']+)'/);
+    const keyMatch = cfgText.match(/SUPABASE_PUBLISHABLE_KEY\s*=\s*'([^']+)'/);
+    const supabaseUrl = String(process.env.SUPABASE_URL || urlMatch?.[1] || '').trim().replace(/\/+$/, '');
+    const supabaseKey = String(process.env.SUPABASE_PUBLISHABLE_KEY || keyMatch?.[1] || '').trim();
+    return { supabaseUrl, supabaseKey };
+  };
+
+  app.use('/api/public', (req, res, next) => {
+    const origin = String(req.headers.origin || '').trim();
+    if (/^https:\/\/[a-z0-9-]+\.github\.io$/i.test(origin) || /^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?$/i.test(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Upload-Bucket, X-Upload-Path');
+    }
+    if (req.method === 'OPTIONS') {
+      return res.status(204).end();
+    }
+    return next();
+  });
+
+  app.post('/api/public/candidate-upload', express.raw({ type: '*/*', limit: '11mb' }), async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const bucket = String(req.headers['x-upload-bucket'] || req.query?.bucket || '').trim();
+    const rawPath = String(req.headers['x-upload-path'] || req.query?.path || '').trim().replace(/^\/+/, '');
+    const lowerPath = rawPath.toLowerCase();
+
+    const RULES = {
+      'candidate-stage1-cv': {
+        pattern: /^stage1-cv\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\/cv\.(pdf|docx?)$/,
+        maxBytes: 10 * 1024 * 1024,
+        mimeByExt: {
+          pdf: 'application/pdf',
+          doc: 'application/msword',
+          docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+        }
+      },
+      'candidate-files': {
+        pattern: /^candidate-cv\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\/cv\.(pdf)$/,
+        maxBytes: 10 * 1024 * 1024,
+        mimeByExt: { pdf: 'application/pdf' }
+      },
+      'candidate-identity': {
+        pattern: /^candidate-identity\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\/ktp\.(jpg)$/,
+        maxBytes: 8 * 1024 * 1024,
+        mimeByExt: { jpg: 'image/jpeg' }
+      }
+    };
+
+    const rule = RULES[bucket];
+    if (!rule) {
+      return res.status(400).json({ ok: false, error: 'Bucket upload tidak valid.' });
+    }
+    const pathMatch = lowerPath.match(rule.pattern);
+    if (!pathMatch) {
+      return res.status(400).json({ ok: false, error: 'Format path file upload tidak valid.' });
+    }
+    const bodyBuf = Buffer.isBuffer(req.body) ? req.body : null;
+    if (!bodyBuf || bodyBuf.length === 0) {
+      return res.status(400).json({ ok: false, error: 'File kosong atau gagal dibaca.' });
+    }
+    if (bodyBuf.length > rule.maxBytes) {
+      const maxMb = Math.round(rule.maxBytes / (1024 * 1024));
+      return res.status(413).json({ ok: false, error: `Ukuran file maksimal ${maxMb} MB.` });
+    }
+
+    const ext = pathMatch[1];
+    const resolvedMime = rule.mimeByExt[ext] || 'application/pdf';
+    const { supabaseUrl, supabaseKey } = getPublicSupabaseCfg();
+    if (!supabaseUrl || !supabaseKey || !supabaseUrl.startsWith('https://')) {
+      return res.status(500).json({ ok: false, error: 'Konfigurasi Supabase server belum tersedia.' });
+    }
+
+    const safeEncodedPath = lowerPath.split('/').map(seg => encodeURIComponent(seg)).join('/');
+    try {
+      const upstream = await fetch(`${supabaseUrl}/storage/v1/object/${encodeURIComponent(bucket)}/${safeEncodedPath}`, {
+        method: 'POST',
+        headers: {
+          apikey: supabaseKey,
+          Authorization: `Bearer ${supabaseKey}`,
+          'Content-Type': resolvedMime,
+          'x-upsert': 'false',
+          'cache-control': 'max-age=3600'
+        },
+        body: bodyBuf,
+        signal: AbortSignal.timeout(45000)
+      });
+      const text = await upstream.text();
+      let parsed = null;
+      try { parsed = JSON.parse(text); } catch {}
+      if (!upstream.ok) {
+        return res.status(upstream.status).json({
+          ok: false,
+          code: parsed?.error || parsed?.statusCode || String(upstream.status),
+          error: parsed?.message || parsed?.error || `Upload gagal (HTTP ${upstream.status}).`
+        });
+      }
+      return res.status(200).json({ ok: true, bucket, path: lowerPath, contentType: resolvedMime });
+    } catch (err) {
+      return res.status(502).json({
+        ok: false,
+        code: 'STORAGE_RELAY_FAILED',
+        error: err?.name === 'TimeoutError'
+          ? 'Koneksi ke server penyimpanan habis waktu.'
+          : (err?.message || 'Gagal meneruskan unggahan ke server penyimpanan.')
+      });
+    }
+  });
+
+  app.post('/api/public/candidate-log', express.json({ limit: '64kb' }), async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const portal = String(body.portal || '').trim().toLowerCase();
+    const action = String(body.action || '').trim().toLowerCase();
+    const status = String(body.status || 'failed').trim().toLowerCase() === 'success' ? 'success' : 'failed';
+    const ALLOWED_PORTALS = new Set(['apply', 'form', 'disc']);
+    const ALLOWED_ACTIONS = new Set([
+      'upload_cv_failed',
+      'upload_ktp_failed',
+      'submit_failed',
+      'config_load_failed',
+      'disc_lookup_failed',
+      'disc_submit_failed',
+      'upload_cv_recovered',
+      'submit_success'
+    ]);
+    if (!ALLOWED_PORTALS.has(portal) || !ALLOWED_ACTIONS.has(action)) {
+      return res.status(400).json({ ok: false, error: 'Parameter log portal kandidat tidak valid.' });
+    }
+
+    const { supabaseUrl, supabaseKey } = getPublicSupabaseCfg();
+    if (!supabaseUrl || !supabaseKey || !supabaseUrl.startsWith('https://')) {
+      return res.status(500).json({ ok: false, error: 'Konfigurasi Supabase server belum tersedia.' });
+    }
+
+    const rawDetails = body.details && typeof body.details === 'object' && !Array.isArray(body.details) ? body.details : {};
+    const cleanDetails = {};
+    for (const [k, v] of Object.entries(rawDetails)) {
+      if (/(pass|pin|token|secret|apikey|auth|ktp_foto)/i.test(k)) continue;
+      cleanDetails[String(k).slice(0, 64)] = typeof v === 'string' ? v.slice(0, 400) : v;
+      if (Object.keys(cleanDetails).length >= 20) break;
+    }
+
+    try {
+      const upstream = await fetch(`${supabaseUrl}/rest/v1/rpc/log_candidate_portal_event_rpc`, {
+        method: 'POST',
+        headers: {
+          apikey: supabaseKey,
+          Authorization: `Bearer ${supabaseKey}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          p_portal: portal,
+          p_action: action,
+          p_status: status,
+          p_summary: String(body.summary || action).trim().slice(0, 400),
+          p_error_message: body.errorMessage ? String(body.errorMessage).trim().slice(0, 600) : null,
+          p_details: cleanDetails,
+          p_candidate_name: body.candidateName ? String(body.candidateName).trim().slice(0, 100) : null,
+          p_target_id: body.targetId ? String(body.targetId).trim().slice(0, 120) : null
+        }),
+        signal: AbortSignal.timeout(10000)
+      });
+      if (!upstream.ok) {
+        const errText = await upstream.text().catch(() => '');
+        return res.status(upstream.status).json({ ok: false, error: errText || 'Gagal menyimpan log kandidat.' });
+      }
+      const data = await upstream.json().catch(() => ({ ok: true }));
+      return res.status(200).json(data || { ok: true });
+    } catch (err) {
+      return res.status(502).json({ ok: false, error: err?.message || 'Gagal mencatat log portal kandidat.' });
+    }
+  });
+
+  app.use('/api/public', (err, _req, res, next) => {
+    if (err && (err.type === 'entity.too.large' || err.status === 413)) {
+      return res.status(413).json({ ok: false, error: 'Ukuran file melebihi batas maksimal 10 MB.' });
+    }
+    return next(err);
+  });
+
   app.use((req, res, next) => {
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       return next();

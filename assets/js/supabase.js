@@ -13,9 +13,11 @@ export const supabase = configured
   : null;
 export const isConfigured = configured;
 
+let _publicSupabaseClient = null;
 export function createPublicSupabaseClient() {
   if (!configured) return null;
-  return createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
+  if (_publicSupabaseClient) return _publicSupabaseClient;
+  _publicSupabaseClient = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
     auth: {
       persistSession: false,
       autoRefreshToken: false,
@@ -23,6 +25,7 @@ export function createPublicSupabaseClient() {
       storageKey: 'hrga-public-anon-client'
     }
   });
+  return _publicSupabaseClient;
 }
 
 export function requireSupabase() {

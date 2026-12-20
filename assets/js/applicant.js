@@ -1,6 +1,14 @@
-import { supabase, isConfigured } from './supabase.js?v=20261124-hrga-workspace-22';
+import { supabase, isConfigured, createPublicSupabaseClient } from './supabase.js?v=20261124-hrga-workspace-22';
 import { MAX_CV_BYTES, CV_BUCKET, CV_PATH_PREFIX } from './config.js?v=20261124-hrga-workspace-22';
-import { $, esc, ageFrom, cacheCandidateNik, setBusy, formatDmyDash } from './common.js?v=20261124-hrga-workspace-22';
+import {
+  $, esc, ageFrom, cacheCandidateNik, setBusy, formatDmyDash,
+  safeUuidV4,
+  inspectPdfUploadHeader,
+  formatCandidateUploadError,
+  uploadCandidateFileWithResilience,
+  reportCandidatePortalEvent,
+  flushPendingCandidatePortalLogs
+} from './common.js?v=20261124-hrga-workspace-22';
 import {
   DEFAULT_STAGE2_SCHEMA,
   STEP_SECTION_DEFAULTS,
@@ -8,6 +16,16 @@ import {
   MANDATORY_STAGE2_SECTIONS,
   normalizeStage2Schema
 } from './form-schema.js?v=20261124-hrga-workspace-22';
+
+const UPLOAD_RELAY_URL = new URL('../../api/public/candidate-upload', import.meta.url).href;
+const LOG_RELAY_URL = new URL('../../api/public/candidate-log', import.meta.url).href;
+const getPublicClient = () => createPublicSupabaseClient?.() || supabase;
+
+function setUploadStatus(el, msg = '', tone = '') {
+  if (!el) return;
+  el.textContent = msg;
+  el.className = 'cv-upload-state' + (tone === 'error' ? ' is-error' : tone === 'busy' ? ' is-busy' : '');
+}
 
 function formatKtpAddress(data={}){
   const tidyPart=v=>String(v||'').replace(/\s+/g,' ').replace(/^\s*[:：\-]+\s*/,'').replace(/[,;]+$/,'').trim();
@@ -634,7 +652,7 @@ function renderForm(values={}, options={}){
 
   const step4=options.adminMode
     ? `<div class="form-step" data-form-step="4">${sectionHtml('J','PERNYATAAN',consentHtml)}<section class="form-section admin-attachment-note"><h2><span class="section-bullet">↗</span>LAMPIRAN</h2>${adminAttachments}</section></div>`
-    : `<div class="form-step" data-form-step="4">${sectionHtml('J','PERNYATAAN',consentHtml)}<section class="form-section"><h2><span class="section-bullet">KTP</span>FOTO KTP</h2><p class="field-hint">Unggah foto KTP yang jelas. Pada mode manual, foto hanya dikompres di perangkat dan tidak diproses dengan OCR.</p><label class="upload-zone"><span class="upload-icon">↥</span><b id="ktp-upload-label">Unggah foto KTP</b><small>JPG, PNG, atau WebP · Maks. 8 MB</small><input type="file" id="ktp-photo-file" accept="image/jpeg,image/png,image/webp" capture="environment"></label><div class="cv-upload-state" id="ktp-upload-state" aria-live="polite"></div><img id="ktp-photo-preview" alt="Pratinjau foto KTP" hidden style="display:none;max-width:100%;width:240px;max-height:150px;object-fit:contain;border:1px solid #dce2ea;border-radius:10px;margin-top:12px"></section><section class="form-section"><h2><span class="section-bullet">CV</span>CURRICULUM VITAE</h2><label class="upload-zone cv-upload-zone"><span class="upload-icon">↥</span><b id="cv-filename">${esc(cvFilename||'Unggah CV (PDF)')}</b><small>PDF · Maks. 10 MB</small><input type="file" id="cv-file" accept="application/pdf,.pdf"></label><div class="cv-upload-state" id="cv-upload-state"></div></section></div>`;
+    : `<div class="form-step" data-form-step="4">${sectionHtml('J','PERNYATAAN',consentHtml)}<section class="form-section"><h2><span class="section-bullet">KTP</span>FOTO KTP</h2><label class="upload-zone"><span class="upload-icon">↥</span><b id="ktp-upload-label">Unggah foto KTP</b><small>JPG, PNG, atau WebP · Maks. 8 MB</small><input type="file" id="ktp-photo-file" accept="image/jpeg,image/png,image/webp" capture="environment"></label><div class="cv-upload-state" id="ktp-upload-state" aria-live="polite"></div><img id="ktp-photo-preview" alt="Pratinjau foto KTP" hidden style="display:none;max-width:100%;width:240px;max-height:150px;object-fit:contain;border:1px solid #dce2ea;border-radius:10px;margin-top:12px"></section><section class="form-section"><h2><span class="section-bullet">CV</span>CURRICULUM VITAE</h2><label class="upload-zone cv-upload-zone"><span class="upload-icon">↥</span><b id="cv-filename">${esc(cvFilename||'Unggah CV (PDF)')}</b><small>PDF · Maks. 10 MB</small><input type="file" id="cv-file" accept="application/pdf,.pdf"></label><div class="cv-upload-state" id="cv-upload-state" aria-live="polite"></div></section></div>`;
 
   const reviewCount=options.adminMode?0:Object.values(ocrFieldConfidence).filter(score=>score<0.84).length;
   const reviewNotice=reviewCount?`<div class="ocr-review-summary" role="status">${reviewCount} bagian hasil OCR memiliki tingkat keyakinan teks rendah. Periksa penanda di samping kolom sebelum mengirim lamaran.</div>`:'';
@@ -933,7 +951,7 @@ function dataUrlToBlob(dataUrl){
 }
 function updateKtpUploadUI(form){
   const status=$('#ktp-upload-state',form),preview=$('#ktp-photo-preview',form),label=$('#ktp-upload-label',form);
-  if(status)status.textContent=ktpPhotoDataUrl?'Foto KTP siap dikirim.':'Foto KTP wajib diunggah sebelum lamaran dikirim.';
+  if(status)setUploadStatus(status,ktpPhotoDataUrl?'Foto KTP siap':'Foto KTP belum diunggah.');
   if(label)label.textContent=ktpPhotoDataUrl?'Ganti foto KTP':'Unggah foto KTP';
   if(preview){
     preview.hidden=!ktpPhotoDataUrl;
@@ -942,13 +960,55 @@ function updateKtpUploadUI(form){
     else preview.removeAttribute('src');
   }
 }
+async function logStage2Failure(action,errorMessage,details={},form=null,targetId='',status='failed'){
+  if(isDemoQuery)return;
+  try{
+    const nameEl=form?.elements?.namedItem('nama');
+    const posEl=form?.elements?.namedItem('posisi');
+    const candidateName=String(nameEl?.value||initialData?.nama||'').trim();
+    const posisi=String(posEl?.value||initialData?.posisi||'').trim();
+    await reportCandidatePortalEvent({
+      client:getPublicClient(),
+      portal:'form',
+      action,
+      status,
+      summary:status==='success'
+        ? `Upload CV /form pulih via ${details?.via||'retry'}${posisi?` (${posisi})`:''}`
+        : `Gagal ${action==='upload_cv_failed'?'upload/validasi CV':action==='upload_ktp_failed'?'upload/validasi KTP':'kirim lamaran'} /form${posisi?` (${posisi})`:''}`,
+      errorMessage,
+      details:{brand:activeBrand,posisi,...details},
+      candidateName,
+      targetId,
+      relayLogUrl:LOG_RELAY_URL
+    });
+  }catch{}
+}
 async function uploadManualKtp(file,form){
   if(!file)return;
   const status=$('#ktp-upload-state',form);
   const accepted=/^image\/(jpeg|png|webp)$/i.test(file.type)||/\.(jpe?g|png|webp)$/i.test(file.name||'');
-  if(!accepted){if(status)status.textContent='Format foto tidak didukung. Gunakan JPG, PNG, atau WebP.';return;}
-  if(file.size>8*1024*1024){if(status)status.textContent='Ukuran foto KTP maksimal 8 MB.';return;}
-  if(status)status.textContent='Menyiapkan foto KTP di perangkat…';
+  if(!accepted){
+    const msg='Format foto harus JPG, PNG, atau WebP.';
+    setUploadStatus(status,msg,'error');
+    void logStage2Failure('upload_ktp_failed',msg,{phase:'client_validation',fileName:file.name,fileSize:file.size,fileType:file.type||''},form);
+    const input=$('#ktp-photo-file',form);if(input)input.value='';
+    return;
+  }
+  if(file.size===0){
+    const msg='File foto KTP kosong (0 byte). Pilih foto ulang.';
+    setUploadStatus(status,msg,'error');
+    void logStage2Failure('upload_ktp_failed',msg,{phase:'client_validation',fileName:file.name,fileSize:0,fileType:file.type||''},form);
+    const input=$('#ktp-photo-file',form);if(input)input.value='';
+    return;
+  }
+  if(file.size>8*1024*1024){
+    const msg='Ukuran foto KTP maksimal 8 MB.';
+    setUploadStatus(status,msg,'error');
+    void logStage2Failure('upload_ktp_failed',msg,{phase:'client_validation',fileName:file.name,fileSize:file.size,fileType:file.type||''},form);
+    const input=$('#ktp-photo-file',form);if(input)input.value='';
+    return;
+  }
+  setUploadStatus(status,'Memproses foto KTP…','busy');
   let objectUrl='';
   try{
     objectUrl=URL.createObjectURL(file);
@@ -964,9 +1024,11 @@ async function uploadManualKtp(file,form){
     initialData={...initialData,ktp_foto:ktpPhotoDataUrl};
     updateKtpUploadUI(form);
     queueDraftSave(form);
-    if(status)status.textContent='Foto KTP siap. Gambar dikompres di perangkat; OCR tidak dijalankan.';
+    setUploadStatus(status,'Foto KTP siap');
   }catch(error){
-    if(status)status.textContent=error.message||'Foto KTP gagal diproses.';
+    const msg=error.message||'Foto KTP gagal diproses.';
+    setUploadStatus(status,msg,'error');
+    void logStage2Failure('upload_ktp_failed',msg,{phase:'client_validation',fileName:file.name,fileSize:file.size,fileType:file.type||''},form);
   }finally{
     if(objectUrl)URL.revokeObjectURL(objectUrl);
     const input=$('#ktp-photo-file',form);if(input)input.value='';
@@ -974,11 +1036,19 @@ async function uploadManualKtp(file,form){
 }
 async function uploadKtpForSubmission(){
   if(!ktpPhotoDataUrl)throw new Error('Foto KTP belum tersedia. Silakan ambil atau pilih foto KTP kembali.');
-  const path=`candidate-identity/${crypto.randomUUID()}/ktp.jpg`;
+  const path=`candidate-identity/${safeUuidV4()}/ktp.jpg`;
   const blob=dataUrlToBlob(ktpPhotoDataUrl);
-  const {error}=await supabase.storage.from('candidate-identity').upload(path,blob,{contentType:'image/jpeg',upsert:false,cacheControl:'3600'});
-  if(error)throw error;
-  return path;
+  const res=await uploadCandidateFileWithResilience({
+    client:getPublicClient(),
+    bucket:'candidate-identity',
+    path,
+    file:blob,
+    contentType:'image/jpeg',
+    cacheControl:'3600',
+    relayUrl:UPLOAD_RELAY_URL
+  });
+  if(!res.ok)throw res.error||new Error('Foto KTP gagal diunggah.');
+  return {path,attempts:res.attempts||1};
 }
 function sanitizeFinalData(data){
   const result={...data};
@@ -1412,7 +1482,7 @@ function closeCropImage(){
 }
 async function processPhotoFile(file){
   if(!file)return;
-  if(!/^image\/(jpeg|png|webp)$/i.test(file.type)){const status=$('#ocr-status');if(status)status.textContent='Format foto tidak didukung. Gunakan JPG, PNG, atau WebP.';return;}
+  if(!/^image\/(jpeg|png|webp)$/i.test(file.type) && !/\.(jpe?g|png|webp)$/i.test(file.name||'')){const status=$('#ocr-status');if(status)status.textContent='Format foto tidak didukung. Gunakan JPG, PNG, atau WebP.';return;}
   if(file.size>8*1024*1024){const status=$('#ocr-status');if(status)status.textContent='Ukuran foto maksimal 8 MB.';return;}
   try{
     stopCamera();closeCropImage();
@@ -1447,33 +1517,86 @@ function showKtpScreen(){
 }
 
 async function uploadCv(file){
-  const status=$('#cv-upload-state'),name=$('#cv-filename');
+  const status=$('#cv-upload-state'),name=$('#cv-filename'),form=$('#application-form'),input=$('#cv-file');
   if(!file)return;
-  if(file.size>MAX_CV_BYTES){status.textContent='Ukuran CV maksimal 10 MB.';return;}
-  const signature=new TextDecoder().decode(await file.slice(0,5).arrayBuffer());
-  if(signature!=='%PDF-'){status.textContent='File harus PDF.';return;}
-  status.textContent='Mengunggah CV…';
-  if(isDemoQuery){
-    cvPath=`${CV_PATH_PREFIX}/demo-${crypto.randomUUID()}/cv.pdf`;
-    cvFilename=file.name;
-    name.textContent=cvFilename;
-    status.textContent='CV tersimpan (mode pratinjau).';
-    writeLocalDraft($('#application-form'));
+  if(file.size===0){
+    const msg='File CV kosong (0 byte). Simpan file ke perangkat lalu pilih ulang.';
+    cvPath='';cvFilename='';if(name)name.textContent='Unggah CV (PDF)';writeLocalDraft(form);
+    setUploadStatus(status,msg,'error');
+    void logStage2Failure('upload_cv_failed',msg,{phase:'client_validation',fileName:file.name,fileSize:0,fileType:file.type||''},form);
+    if(input)input.value='';
     return;
   }
+  if(file.size>MAX_CV_BYTES){
+    const msg='Ukuran CV maksimal 10 MB.';
+    cvPath='';cvFilename='';if(name)name.textContent='Unggah CV (PDF)';writeLocalDraft(form);
+    setUploadStatus(status,msg,'error');
+    void logStage2Failure('upload_cv_failed',msg,{phase:'client_validation',fileName:file.name,fileSize:file.size,fileType:file.type||''},form);
+    if(input)input.value='';
+    return;
+  }
+  const pdfCheck=await inspectPdfUploadHeader(file);
+  if(!pdfCheck.valid){
+    cvPath='';cvFilename='';if(name)name.textContent='Unggah CV (PDF)';writeLocalDraft(form);
+    setUploadStatus(status,pdfCheck.reason,'error');
+    void logStage2Failure('upload_cv_failed',pdfCheck.reason,{phase:'client_validation',fileName:file.name,fileSize:file.size,fileType:file.type||''},form);
+    if(input)input.value='';
+    return;
+  }
+  setUploadStatus(status,`Mengunggah ${file.name}…`,'busy');
+  const fileId=safeUuidV4();
+  if(isDemoQuery){
+    cvPath=`${CV_PATH_PREFIX}/demo-${fileId}/cv.pdf`;
+    cvFilename=file.name;
+    name.textContent=cvFilename;
+    setUploadStatus(status,'CV tersimpan');
+    writeLocalDraft(form);
+    return;
+  }
+  let uploadAttempts=0;
   try{
-    const path=`${CV_PATH_PREFIX}/${crypto.randomUUID()}/cv.pdf`;
-    const {error}=await supabase.storage.from(CV_BUCKET).upload(path,file,{contentType:'application/pdf',upsert:false});
-    if(error)throw error;
+    const path=`${CV_PATH_PREFIX}/${fileId}/cv.pdf`;
+    const uploadRes=await uploadCandidateFileWithResilience({
+      client:getPublicClient(),
+      bucket:CV_BUCKET,
+      path,
+      file,
+      contentType:'application/pdf',
+      relayUrl:UPLOAD_RELAY_URL
+    });
+    uploadAttempts=uploadRes.attempts||0;
+    if(!uploadRes.ok)throw uploadRes.error;
+    if(uploadRes.via && uploadRes.via !== 'direct'){
+      void logStage2Failure('upload_cv_recovered',null,{
+        via:uploadRes.via,
+        attempts:uploadAttempts,
+        fileName:file.name,
+        fileSize:file.size
+      },form,fileId,'success');
+    }
     cvPath=path;
     cvFilename=file.name;
     name.textContent=cvFilename;
-    status.textContent='CV tersimpan. Formulir dapat dikirim setelah seluruh data lengkap.';
-    writeLocalDraft($('#application-form'));
+    setUploadStatus(status,'CV berhasil diunggah');
+    writeLocalDraft(form);
+    if(input)input.value='';
   }catch(error){
     cvPath='';
-    status.textContent=error.message||'CV belum tersimpan.';
+    cvFilename='';
+    if(name)name.textContent='Unggah CV (PDF)';
+    const friendly=formatCandidateUploadError(error,'CV gagal diunggah. Coba lagi.');
+    setUploadStatus(status,friendly,'error');
     saveState('Belum tersimpan',true);
+    void logStage2Failure('upload_cv_failed',String(error?.message||error?.error||friendly),{
+      phase:'storage_upload',
+      fileName:file.name,
+      fileSize:file.size,
+      fileType:file.type||'',
+      attempts:uploadAttempts,
+      status:Number(error?.status||error?.statusCode||0)||null,
+      code:error?.code||null
+    },form,fileId);
+    if(input)input.value='';
   }
 }
 
@@ -1483,7 +1606,7 @@ function showForm(){
   const form=$('#application-form');
   $('#cv-filename').textContent=cvFilename||'Unggah CV (PDF)';
   initAddressDropdowns(form,initialData).then(()=>{updateAddressPreview(form);queueDraftSave(form);});
-  $('#cv-upload-state').textContent=cvFilename?'CV tersimpan':'';
+  setUploadStatus($('#cv-upload-state'),cvFilename?'CV tersimpan':'');
   const numericFields=['nik','alamat_rt','alamat_rw','alamat_kodepos'];
   form.addEventListener('input',event=>{
     const el=event.target;
@@ -1528,14 +1651,14 @@ function showForm(){
     if(!validateCurrentStep(form))return;
     const pos=activeStepDefs.findIndex(d=>d.stepIndex===activeStep);
     if(pos<activeStepDefs.length-1){setWizardStep(activeStepDefs[pos+1].stepIndex,{push:true});return;}
-    if(!cvFilename){error.textContent='Unggah CV dalam format PDF.';return;}
+    if(!cvFilename||!cvPath){error.textContent='Unggah CV dalam format PDF.';error.scrollIntoView?.({behavior:'smooth',block:'center'});return;}
     if(!validateWholeForm(form))return;
     await submitApplication(form);
   });
   rerenderGroups(form);
   setWizardStep(activeStep);
   queueDraftSave(form);
-  if(cvFilename)$('#cv-upload-state').textContent='CV tersimpan';
+  if(cvFilename)setUploadStatus($('#cv-upload-state'),'CV tersimpan');
   history.replaceState({portalForm:true,step:activeStep,root:true},'',location.href);
   history.pushState({portalForm:true,step:activeStep,root:false},'',location.href);
   writeLocalDraft(form);
@@ -1556,8 +1679,20 @@ function renderSubmissionComplete(){
 async function submitApplication(form){
   const error=$('#form-error'),button=$('#wizard-next');
   error.textContent='';
-  if(!ktpPhotoDataUrl){error.textContent='Unggah foto KTP pada bagian FOTO KTP sebelum mengirim lamaran.';$('#ktp-photo-file')?.focus();return;}
-  if(!cvPath){error.textContent='CV belum tersimpan. Pilih ulang file CV dalam format PDF.';$('#cv-file')?.focus();return;}
+  if(!ktpPhotoDataUrl){
+    error.textContent='Unggah foto KTP sebelum mengirim lamaran.';
+    setUploadStatus($('#ktp-upload-state',form),'Foto KTP wajib diunggah.','error');
+    error.scrollIntoView?.({behavior:'smooth',block:'center'});
+    $('#ktp-photo-file')?.focus();
+    return;
+  }
+  if(!cvPath){
+    error.textContent='CV belum tersimpan. Pilih ulang file CV dalam format PDF.';
+    setUploadStatus($('#cv-upload-state',form),'Unggah ulang CV dalam format PDF.','error');
+    error.scrollIntoView?.({behavior:'smooth',block:'center'});
+    $('#cv-file')?.focus();
+    return;
+  }
   const data=sanitizeFinalData({
     ...collect(form),
     ktp_foto:ktpPhotoDataUrl||'',
@@ -1574,18 +1709,37 @@ async function submitApplication(form){
     renderSubmissionComplete(data.nama);
     return;
   }
-  if(!isConfigured){error.textContent='Server belum terhubung.';setBusy(button,false);return;}
+  const publicClient=getPublicClient();
+  if(!isConfigured||!publicClient){error.textContent='Server belum terhubung.';setBusy(button,false);return;}
+  let failStage='upload_ktp_failed';
   try{
-    const ktpPath=await uploadKtpForSubmission();
-    data.ktp_path=ktpPath;
-    const {error:submitError}=await supabase.rpc('submit_candidate_application_public',{p_data:data,p_cv_path:cvPath});
+    const ktpRes=await uploadKtpForSubmission();
+    data.ktp_path=ktpRes.path;
+    failStage='submit_failed';
+    const {error:submitError}=await Promise.resolve(publicClient.rpc('submit_candidate_application_public',{p_data:data,p_cv_path:cvPath}));
     if(submitError)throw submitError;
     cacheCandidateNik(data.nik);
     try{localStorage.removeItem(LOCAL_DRAFT_KEY);}catch{}
     cvPath='';cvFilename='';
     renderSubmissionComplete(data.nama);
   }catch(err){
-    error.textContent=err.message||'Lamaran belum berhasil dikirim.';
+    const rawMsg=String(err?.message||err?.error||'');
+    if(/cv belum tersimpan/i.test(rawMsg)){
+      cvPath='';cvFilename='';
+      const nameEl=$('#cv-filename');if(nameEl)nameEl.textContent='Unggah CV (PDF)';
+      setUploadStatus($('#cv-upload-state',form),'File CV tidak ditemukan di server. Unggah ulang CV PDF.','error');
+      writeLocalDraft(form);
+    }
+    const friendly=formatCandidateUploadError(err,'Lamaran belum berhasil dikirim.');
+    error.textContent=friendly;
+    error.scrollIntoView?.({behavior:'smooth',block:'center'});
+    void logStage2Failure(failStage,rawMsg||friendly,{
+      fileName:cvFilename||'',
+      cvPath,
+      hasKtp:Boolean(data.ktp_path||ktpPhotoDataUrl),
+      status:Number(err?.status||err?.statusCode||0)||null,
+      code:err?.code||null
+    },form,cvPath);
     setBusy(button,false);
   }
 }
@@ -1612,9 +1766,10 @@ async function loadStage2Config(){
   }
 
   let sbSettingsRes = {};
-  if (isConfigured && supabase) {
+  const publicClient = getPublicClient();
+  if (isConfigured && publicClient) {
     try {
-      const { data, error } = await supabase
+      const { data, error } = await publicClient
         .from('portal_settings')
         .select('key,value')
         .in('key', ['stage2_form_schema', 'application_positions']);
@@ -1647,6 +1802,10 @@ async function init(){
   if(!isConfigured && !isDemoQuery){
     root.innerHTML='<section class="candidate-card"><h1 class="candidate-title">HR&amp;GA Workspace</h1><p class="candidate-sub">Server belum terhubung.</p></section>';return;
   }
+  const publicClient = getPublicClient();
+  if (!isDemoQuery && publicClient) {
+    void flushPendingCandidatePortalLogs({ client: publicClient, relayLogUrl: LOG_RELAY_URL });
+  }
   await loadStage2Config();
   const params=new URLSearchParams(location.search);
   const paramPos=(params.get('posisi')||'').trim();
@@ -1670,9 +1829,9 @@ async function init(){
   if(matchedPos)initialData.posisi=matchedPos;
   if(matchedSrc)initialData.sumber_informasi=matchedSrc;
   let ocrEnabled=false;
-  if(!isDemoQuery && isConfigured && supabase){
+  if(!isDemoQuery && isConfigured && publicClient){
     try{
-      const {data:flag}=await supabase.from('portal_settings').select('value').eq('key','ktp_ocr_enabled').maybeSingle();
+      const {data:flag}=await publicClient.from('portal_settings').select('value').eq('key','ktp_ocr_enabled').maybeSingle();
       ocrEnabled=flag?.value===true;
     }catch(error){console.warn('OCR flag unavailable; manual mode remains active.',error);}
   }

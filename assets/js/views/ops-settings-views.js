@@ -1591,6 +1591,17 @@ export async function renderOpsSettingsView(host, ctx) {
             : '<span class="pill green">Berhasil</span>';
           const errHtml = r.error_message ? `<div class="text-danger"><small>${esc(r.error_message)}</small></div>` : '';
           const targetHtml = r.target_id ? ` <small class="muted">(${esc(r.target_id)})</small>` : '';
+          const d = r.details && typeof r.details === 'object' ? r.details : null;
+          const detailParts = [];
+          if (d?.brand) detailParts.push(String(d.brand).toUpperCase());
+          if (d?.portal) detailParts.push(`/${d.portal}`);
+          if (d?.fileName) {
+            const sizeKb = Number(d.fileSize) > 0 ? `${(Number(d.fileSize) / (1024 * 1024) >= 1 ? `${(Number(d.fileSize) / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(Number(d.fileSize) / 1024))} KB`)}` : '';
+            detailParts.push(`${d.fileName}${sizeKb ? ` (${sizeKb})` : ''}${d.fileType ? ` [${d.fileType}]` : ''}`);
+          }
+          if (d?.status) detailParts.push(`HTTP ${d.status}`);
+          if (Number(d?.attempts) > 1) detailParts.push(`${d.attempts}x percobaan`);
+          const detailHtml = detailParts.length ? `<div class="muted"><small>${esc(detailParts.join(' · '))}</small></div>` : '';
           return `
             <tr>
               <td class="nowrap"><small>${esc(formatActivityTimestamp(r.created_at))}</small></td>
@@ -1598,7 +1609,7 @@ export async function renderOpsSettingsView(host, ctx) {
               <td><span class="pill">${esc(modLbl)}</span></td>
               <td><code>${esc(r.action || '-')}</code></td>
               <td>${statusPill}</td>
-              <td>${esc(r.summary || '-')}${targetHtml}${errHtml}</td>
+              <td>${esc(r.summary || '-')}${targetHtml}${detailHtml}${errHtml}</td>
             </tr>
           `;
         }).join('');

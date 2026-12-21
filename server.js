@@ -1550,13 +1550,17 @@ export function createApp({ warmOnStart = true } = {}) {
     const rows = Array.isArray(body.rows) ? body.rows : [];
     const filterQuery = String(body.filterQuery || '').trim();
     const dateRangeLabel = String(body.dateRangeLabel || '').trim();
+    const templateFormat = String(body.templateFormat || '').trim().toLowerCase() === 'ringkas' ? 'ringkas' : 'lengkap';
 
     try {
       const xlsxBuffer = await buildTrackingWorkbookBuffer(
-        { summary, rows, filterQuery, dateRangeLabel },
+        { summary, rows, filterQuery, dateRangeLabel, templateFormat },
         { rootDir: __dirname }
       );
-      const rawName = String(body.fileName || `Tracking_Report_${new Date().toISOString().slice(0, 10)}.xlsx`);
+      const rawName = String(
+        body.fileName ||
+        `Tracking_${templateFormat === 'ringkas' ? 'Ringkas' : 'Lengkap'}_${new Date().toISOString().slice(0, 10)}.xlsx`
+      );
       const safeFileName = rawName.replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '') || 'Tracking_Report.xlsx';
       res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
       res.setHeader('Content-Disposition', `attachment; filename="${safeFileName}"`);

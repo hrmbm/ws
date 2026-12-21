@@ -3,7 +3,7 @@ import path from 'node:path';
 import { chromium } from 'playwright-core';
 
 const IDLE_CLOSE_MS = 60_000;
-const MAX_CONCURRENT_PAGES = 2;
+const MAX_CONCURRENT_PAGES = 3;
 
 let browserPromise = null;
 let idleTimer = null;

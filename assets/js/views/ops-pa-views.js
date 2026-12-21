@@ -4,6 +4,8 @@ import {
   PA_ABSENCE_FIELDS,
   PA_WARNING_TYPES,
   PA_DEFAULT_HRD_REVIEWER,
+  resolveConfiguredPaAspects,
+  resolvePaWarningsIndex,
   calculateDisciplineScore,
   indexMonthlyRecapsByNik,
   aggregateOneYearAttendanceForEmployee,
@@ -62,8 +64,9 @@ function formatRangeHeader(rangeText = '') {
   return `<span>${esc(rangeText)}</span><span></span>`;
 }
 
-export function buildMasterPaSheetHtml(record = {}) {
-  const summary = buildPaRecordSummary(record);
+export function buildMasterPaSheetHtml(record = {}, paSettings = null) {
+  const summary = buildPaRecordSummary(record, {}, null, null, paSettings);
+  const aspects = resolveConfiguredPaAspects(paSettings);
   const year = Number(summary.appraisal_year || 2026);
   const att = summary.attendance_1yr || {};
   const warn = summary.warnings || {};
@@ -186,7 +189,7 @@ export function buildMasterPaSheetHtml(record = {}) {
           </tr>
         </thead>
         <tbody>
-          ${PA_ASPECTS.map(renderAspectRows).join('')}
+          ${aspects.map(renderAspectRows).join('')}
         </tbody>
       </table>
 
@@ -268,16 +271,18 @@ export function buildMasterPaSheetHtml(record = {}) {
           <table class="pa-m-att-table">
             <thead>
               <tr>
-                <th colspan="7" class="pa-m-att-title">Jumlah Hari Absen selama 1 tahun</th>
+                <th colspan="9" class="pa-m-att-title">Jumlah Hari Absen selama 1 tahun</th>
               </tr>
               <tr>
                 <th>Terlambat</th>
                 <th>Mangkir</th>
                 <th>SDR</th>
+                <th>ITB</th>
                 <th>P. Gaji</th>
                 <th>P. Cuti</th>
                 <th>Plg awal / Stgh hari</th>
                 <th>Cuti</th>
+                <th>Cuti Ist</th>
               </tr>
             </thead>
             <tbody>
@@ -285,10 +290,12 @@ export function buildMasterPaSheetHtml(record = {}) {
                 <td>${esc(fmtAttVal(att.terlambat))}</td>
                 <td>${esc(fmtAttVal(att.mangkir))}</td>
                 <td>${esc(fmtAttVal(att.sdr))}</td>
+                <td>${esc(fmtAttVal(att.itb))}</td>
                 <td>${att.p_gaji === null || att.p_gaji === undefined || att.p_gaji === '' ? '' : esc(fmtAttVal(att.p_gaji))}</td>
                 <td>${esc(fmtAttVal(att.p_cuti))}</td>
                 <td>${esc(fmtAttVal(att.pulang_awal))}</td>
                 <td>${esc(fmtAttVal(att.cuti))}</td>
+                <td>${esc(fmtAttVal(att.cuti_ist))}</td>
               </tr>
             </tbody>
           </table>
@@ -458,8 +465,8 @@ function buildPaStandalonePrintStyle() {
       }
       .pa-master-footer-grid {
         display: grid;
-        grid-template-columns: 1.25fr 1.5fr 0.42fr;
-        gap: 8px;
+        grid-template-columns: 1.08fr 1.76fr 0.38fr;
+        gap: 7px;
         margin-top: 8px;
         align-items: start;
       }
@@ -470,7 +477,7 @@ function buildPaStandalonePrintStyle() {
       .pa-m-total-table {
         width: 100%;
         border-collapse: collapse;
-        font-size: 8.8px;
+        font-size: 8.6px;
         font-variant-numeric: tabular-nums;
       }
       .pa-m-signers-table td {
@@ -499,15 +506,15 @@ function buildPaStandalonePrintStyle() {
       .pa-m-total-table th,
       .pa-m-total-table td {
         border: 1px solid #000000;
-        padding: 2.5px 4px;
+        padding: 2.5px 3.5px;
         text-align: center;
       }
       .pa-m-warn-title { background: #d9d9d9 !important; font-weight: 700; }
       .pa-m-warn-table thead tr:nth-child(2) th { background: #f8fafc !important; font-weight: 700; }
       .pa-m-att-table { margin-top: 6px; }
       .pa-m-att-title { background: #ddebf7 !important; font-weight: 700; }
-      .pa-m-att-table thead tr:nth-child(2) th { background: #f8fafc !important; font-weight: 700; font-size: 8px; }
-      .pa-m-att-table tbody td { background: #ddebf7 !important; font-weight: 700; }
+      .pa-m-att-table thead tr:nth-child(2) th { background: #f8fafc !important; font-weight: 700; font-size: 7.4px; line-height: 1.15; padding: 2px 2.5px; }
+      .pa-m-att-table tbody td { background: #ddebf7 !important; font-weight: 700; padding: 2.5px 2.5px; }
       .pa-m-total-table th { background: #d9d9d9 !important; font-weight: 700; }
       .pa-m-total-val,
       .pa-m-step-val {
@@ -657,6 +664,9 @@ async function fetchCompiledPaDataset(ctx, year) {
   const monthlyRecaps = Array.isArray(bundle?.monthlyRecaps) ? bundle.monthlyRecaps : [];
   const paRecords = Array.isArray(bundle?.paRecords) ? bundle.paRecords : [];
   const decRows = Array.isArray(bundle?.decemberRows) ? bundle.decemberRows : [];
+  const assistanceRecords = Array.isArray(bundle?.assistanceRecords) ? bundle.assistanceRecords : [];
+  const paSettings = bundle?.opsSettings?.pa || state?.settings?.pa || null;
+  const warningsByNik = resolvePaWarningsIndex(assistanceRecords, year);
 
   const recapsIndex = indexMonthlyRecapsByNik(monthlyRecaps, year);
   const decRowByNik = new Map();
@@ -684,6 +694,7 @@ async function fetchCompiledPaDataset(ctx, year) {
     const nikKey = compactNik(emp.employee_no || '');
     const saved = paByNik.get(nikKey) || null;
     const decSummaryRow = decRowByNik.get(nikKey) || null;
+    const effSettings = bundle?.opsSettings || state?.settings || null;
     const oneYearAtt = aggregateOneYearAttendanceForEmployee({
       employee: emp,
       year,
@@ -693,8 +704,9 @@ async function fetchCompiledPaDataset(ctx, year) {
       staffReviews: state?.staffReviews || [],
       calendarDays: state?.calendarDays || [],
       conditionalHolidays: state?.conditionalHolidays || [],
-      opsSettings: state?.settings || null
+      opsSettings: effSettings
     });
+    const syncedWarnings = warningsByNik.get(nikKey) || { tgrn_tertulis: 0, sp1: 0, sp2: 0, sp3: 0 };
     const hasLiveMonths = Array.isArray(oneYearAtt?.months_covered) && oneYearAtt.months_covered.length > 0;
     const isFinal = saved?.status === 'finalized';
     const summary = buildPaRecordSummary(
@@ -702,12 +714,18 @@ async function fetchCompiledPaDataset(ctx, year) {
         ? {
             ...saved,
             appraisal_year: year,
-            ...(hasLiveMonths && !isFinal ? { attendance_1yr: oneYearAtt, aspect_6: null } : {})
+            ...(hasLiveMonths && !isFinal ? { attendance_1yr: oneYearAtt, aspect_6: null } : {}),
+            ...(!isFinal && assistanceRecords.length ? { warnings: syncedWarnings, aspect_6: null } : {})
           }
-        : { appraisal_year: year, status: 'empty' },
+        : {
+            appraisal_year: year,
+            status: 'empty',
+            warnings: syncedWarnings
+          },
       emp,
       oneYearAtt,
-      evaluatorMappings
+      evaluatorMappings,
+      paSettings
     );
     const hasSaved = Boolean(saved);
     const displayStatus = hasSaved ? (saved.status || 'draft') : 'empty';
@@ -738,6 +756,7 @@ async function fetchCompiledPaDataset(ctx, year) {
     dataRev: getOpsDataRevision(),
     isDemoMode: Boolean(ctx.isDemoMode),
     evaluatorMappings,
+    paSettings,
     allEntries,
     entryByNik,
     departments
@@ -890,7 +909,7 @@ export async function renderStaffPerformanceAppraisalView(host, ctx) {
     const detailPane = host.querySelector('#paDetailPane');
     if (detailPane) {
       detailPane.innerHTML = matched
-        ? renderPaDetailPaneHtml(matched)
+        ? renderPaDetailPaneHtml(matched, ctrl.paSettings)
         : '<div class="card ops-card"><p class="ops-sub">Belum ada karyawan terpilih.</p></div>';
     }
   };
@@ -933,7 +952,7 @@ export async function renderStaffPerformanceAppraisalView(host, ctx) {
           </div>
 
           <div class="pa-detail-col" id="paDetailPane">
-            ${activeEntry ? renderPaDetailPaneHtml(activeEntry) : `
+            ${activeEntry ? renderPaDetailPaneHtml(activeEntry, ctrl.paSettings) : `
               <div class="card ops-card">
                 <p class="ops-sub">Belum ada karyawan terpilih.</p>
               </div>
@@ -1135,7 +1154,7 @@ export async function renderStaffPerformanceAppraisalView(host, ctx) {
           const drvRep = await loadDriverReportsModule();
           const pagesHtml = `
             ${buildPaStandalonePrintStyle()}
-            ${ctrl.filteredEntries.map(e => `<section class="pa-print-sheet">${buildMasterPaSheetHtml(e.summary)}</section>`).join('')}
+            ${ctrl.filteredEntries.map(e => `<section class="pa-print-sheet">${buildMasterPaSheetHtml(e.summary, ctrl.paSettings)}</section>`).join('')}
           `;
           drvRep.openDomPrintPreview({
             title: `Performance Appraisal Batch ${ctrl.year} (${ctrl.filteredEntries.length} Karyawan)`,
@@ -1187,7 +1206,7 @@ export async function renderStaffPerformanceAppraisalView(host, ctx) {
           ctrl.previewRaf = 0;
           const previewHost = detailPane?.querySelector('#paMasterPreviewHost');
           if (!previewHost || !previewHost.isConnected) return;
-          previewHost.innerHTML = buildMasterPaSheetHtml(updatedSummary);
+          previewHost.innerHTML = buildMasterPaSheetHtml(updatedSummary, ctrl.paSettings);
         };
         if (typeof requestAnimationFrame === 'function') {
           ctrl.previewRaf = requestAnimationFrame(doPaint);
@@ -1220,15 +1239,15 @@ export async function renderStaffPerformanceAppraisalView(host, ctx) {
         const monthsWithData = Array.isArray(entry.oneYearAtt?.months_covered) && entry.oneYearAtt.months_covered.length
           ? entry.oneYearAtt.months_covered.length
           : 12;
-        const nextAutoA6 = calculateDisciplineScore(att, { monthsWithData, warnings });
+        const nextAutoA6 = calculateDisciplineScore(att, { monthsWithData, warnings, paSettings: ctrl.paSettings });
         a6Inp.value = String(nextAutoA6);
         const autoBtn = form.querySelector('#paResetAutoA6Btn');
         if (autoBtn) autoBtn.textContent = `Auto (${nextAutoA6})`;
       }
-      const updated = collectPaDraftFromDetailPane(detailPane, entry, ctrl.evaluatorMappings);
+      const updated = collectPaDraftFromDetailPane(detailPane, entry, ctrl.evaluatorMappings, ctrl.paSettings);
       if (totalInp) totalInp.value = updated.total_score !== null && updated.total_score !== undefined ? String(updated.total_score) : '';
       if (stepInp && !ctrl.manualStepTouched && updated.total_score !== null) {
-        const suggested = suggestPaStepFromScore(updated.total_score);
+        const suggested = suggestPaStepFromScore(updated.total_score, ctrl.paSettings);
         stepInp.value = suggested;
         updated.step_plus = suggested;
       }
@@ -1254,7 +1273,7 @@ export async function renderStaffPerformanceAppraisalView(host, ctx) {
       if (ev.target.closest('#paDownloadSingleXlsxBtn')) {
         const { detailPane, entry } = getActiveDetailEntry();
         if (!detailPane || !entry) return;
-        const current = collectPaDraftFromDetailPane(detailPane, entry, ctrl.evaluatorMappings);
+        const current = collectPaDraftFromDetailPane(detailPane, entry, ctrl.evaluatorMappings, ctrl.paSettings);
         await exportPaRecordsToMasterXlsx(host, [current]);
         return;
       }
@@ -1262,12 +1281,12 @@ export async function renderStaffPerformanceAppraisalView(host, ctx) {
       if (ev.target.closest('#paPrintLegalBtn')) {
         const { detailPane, entry } = getActiveDetailEntry();
         if (!detailPane || !entry) return;
-        const current = collectPaDraftFromDetailPane(detailPane, entry, ctrl.evaluatorMappings);
+        const current = collectPaDraftFromDetailPane(detailPane, entry, ctrl.evaluatorMappings, ctrl.paSettings);
         try {
           const drvRep = await loadDriverReportsModule();
           const pagesHtml = `
             ${buildPaStandalonePrintStyle()}
-            <section class="pa-print-sheet">${buildMasterPaSheetHtml(current)}</section>
+            <section class="pa-print-sheet">${buildMasterPaSheetHtml(current, ctrl.paSettings)}</section>
           `;
           drvRep.openDomPrintPreview({
             title: `Performance Appraisal ${current.appraisal_year} - ${current.employee_name} (${current.employee_no})`,
@@ -1324,11 +1343,11 @@ export async function renderStaffPerformanceAppraisalView(host, ctx) {
         clearTimeout(ctrl.previewTimer);
         ctrl.previewTimer = null;
       }
-      const payload = collectPaDraftFromDetailPane(detailPane, entry, ctrl.evaluatorMappings);
+      const payload = collectPaDraftFromDetailPane(detailPane, entry, ctrl.evaluatorMappings, ctrl.paSettings);
       const submitBtn = form.querySelector('button[type="submit"]');
       if (submitBtn) submitBtn.disabled = true;
       try {
-        const savedSummary = await savePerformanceAppraisal(ctx, payload);
+        const savedSummary = await savePerformanceAppraisal(ctx, payload, { paSettings: ctrl.paSettings });
         const nextStatus = savedSummary.status || payload.status || 'draft';
         entry.hasSaved = true;
         entry.displayStatus = nextStatus;
@@ -1343,7 +1362,7 @@ export async function renderStaffPerformanceAppraisalView(host, ctx) {
         if (badgeHost) badgeHost.innerHTML = `${esc(entry.summary.employee_name)} · ${getPaStatusBadgeHtml(entry.displayStatus)}`;
 
         const previewHost = detailPane.querySelector('#paMasterPreviewHost');
-        if (previewHost) previewHost.innerHTML = buildMasterPaSheetHtml(entry.summary);
+        if (previewHost) previewHost.innerHTML = buildMasterPaSheetHtml(entry.summary, ctrl.paSettings);
 
         showInlineBanner(host, `Performance Appraisal untuk ${payload.employee_name} berhasil disimpan.`, 'ok');
       } catch (err) {
@@ -1357,10 +1376,11 @@ export async function renderStaffPerformanceAppraisalView(host, ctx) {
   switchCard(host.dataset.paCard);
 }
 
-function renderPaDetailPaneHtml(entry) {
+function renderPaDetailPaneHtml(entry, paSettings = null) {
   const s = entry.summary;
   const att = s.attendance_1yr || {};
   const warn = s.warnings || {};
+  const aspects = resolveConfiguredPaAspects(paSettings);
 
   return `
     <div class="card ops-card" data-pa-detail-nik="${esc(entry.nikKey)}">
@@ -1380,7 +1400,7 @@ function renderPaDetailPaneHtml(entry) {
       <form id="paHrEditForm" class="pa-hr-edit-form">
         <div class="pa-hr-section-title">1. Skor Aspek Penilaian (A1–A5 &amp; Disiplin A6)</div>
         <div class="pa-hr-scores-grid">
-          ${PA_ASPECTS.map(spec => {
+          ${aspects.map(spec => {
             const val = s[spec.key];
             const numVal = val !== null && val !== undefined && val !== '' ? Number(val) : null;
             const optsHtml = (spec.tiers || []).map(t => {
@@ -1478,13 +1498,13 @@ function renderPaDetailPaneHtml(entry) {
         </div>
       </div>
       <div class="pa-master-wrap" id="paMasterPreviewHost" data-no-dmy-wrap="true">
-        ${buildMasterPaSheetHtml(s)}
+        ${buildMasterPaSheetHtml(s, paSettings)}
       </div>
     </div>
   `;
 }
 
-function collectPaDraftFromDetailPane(detailPane, baseEntry, evaluatorMappings = null) {
+function collectPaDraftFromDetailPane(detailPane, baseEntry, evaluatorMappings = null, paSettings = null) {
   const form = detailPane.querySelector('#paHrEditForm');
   const next = {
     ...baseEntry.summary,
@@ -1494,7 +1514,7 @@ function collectPaDraftFromDetailPane(detailPane, baseEntry, evaluatorMappings =
 
   form.querySelectorAll('[data-pa-field]').forEach(inp => {
     const k = inp.getAttribute('data-pa-field');
-    next[k] = clampAspectScore(k, inp.value);
+    next[k] = clampAspectScore(k, inp.value, paSettings);
   });
   form.querySelectorAll('[data-pa-att]').forEach(inp => {
     const k = inp.getAttribute('data-pa-att');
@@ -1518,5 +1538,5 @@ function collectPaDraftFromDetailPane(detailPane, baseEntry, evaluatorMappings =
   next.step_plus = form.querySelector('[name="step_plus"]')?.value.trim() || '';
   next.status = form.querySelector('[name="status"]')?.value || 'draft';
 
-  return buildPaRecordSummary(next, baseEntry.employee, baseEntry.oneYearAtt, evaluatorMappings);
+  return buildPaRecordSummary(next, baseEntry.employee, baseEntry.oneYearAtt, evaluatorMappings, paSettings);
 }

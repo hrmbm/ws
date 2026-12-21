@@ -1,45 +1,53 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import ExcelJS from 'exceljs';
 
-// Palette matched 1:1 to buildTrackingReportHtml in assets/js/print.js
-const COLORS = {
-  navy: 'FF0F1E36',
-  navyDeep: 'FF0B1526',
-  navySep: 'FF475B78',
-  gold: 'FFB08D57',
-  goldLight: 'FFD4B475',
-  amberPeriod: 'FFFDE68A',
-  teal: 'FF0D5C6B',
+const FONT_NAME = 'Arial';
+
+const RINGKAS_THEME = {
+  navy: 'FF142541',
+  gold: 'FFE8CB73',
+  goldSoft: 'FFE7D08A',
+  headerBg: 'FFEAF0F7',
+  cardBg: 'FFF7F9FC',
+  rowAlt: 'FFF7F9FC',
+  detailRowAlt: 'FFFBFCFE',
   white: 'FFFFFFFF',
-  ink: 'FF0F172A',
-  inkSoft: 'FF334155',
+  ink: 'FF1D2939',
+  inkDark: 'FF17243A',
+  inkNavy: 'FF172B4D',
+  headerText: 'FF1B2A42',
   muted: 'FF64748B',
-  mutedLight: 'FF94A3B8',
+  mutedFooter: 'FF758399',
+  detailMuted: 'FF526274',
+  greenText: 'FF2F8A55',
+  tealAccent: 'FF0D5C6B',
   borderLight: 'FFE2E8F0',
   borderMid: 'FFCBD5E1',
-  borderHeader: 'FF94A3B8',
-  borderKpi: 'FFDBE2EA',
-  headerBg: 'FFF1F5F9',
-  kpiBg: 'FFF8FAFC',
-  zebraBg: 'FFFAFBFD',
-  metaSoft: 'FFDCE3EC',
-  greenText: 'FF15803D',
-  greenBg: 'FFECFDF5',
-  greenBorder: 'FFBBF7D0',
-  blueText: 'FF0D5C6B',
-  blueBg: 'FFEEF7F8',
-  blueBorder: 'FFBAE6FD',
-  goldText: 'FFB45309',
-  goldBg: 'FFFFFBEB',
-  goldBorder: 'FFFDE68A',
-  grayText: 'FF475569',
-  grayBg: 'FFF1F5F9',
-  grayBorder: 'FFCBD5E1'
+  borderStrong: 'FF94A3B8'
 };
 
-const FONT_NAME = 'Arial';
-const MONO_FONT = 'Consolas';
+const LENGKAP_THEME = {
+  navy: 'FF0E1D36',
+  gold: 'FFD6C27F',
+  amberMeta: 'FFE1E8F0',
+  headerOverviewBg: 'FFEFF3F8',
+  headerDetailBg: 'FFEDF1F6',
+  cardBg: 'FFF8FAFC',
+  rowEmpty: 'FFFAFBFD',
+  white: 'FFFFFFFF',
+  ink: 'FF202B3B',
+  muted: 'FF758296',
+  borderLight: 'FFE2E8F0',
+  borderMid: 'FFCBD5E1',
+  borderStrong: 'FF94A3B8',
+  greenBg: 'FFE7F6EC',
+  greenFg: 'FF2F8A55',
+  blueBg: 'FFEAF3F9',
+  blueFg: 'FF3A718E',
+  goldBg: 'FFFFF3D6',
+  goldFg: 'FF8A6500',
+  grayBg: 'FFF0F3F7',
+  grayFg: 'FF64748B'
+};
 
 function formatDmyDash(raw = '') {
   if (!raw) return '-';
@@ -58,30 +66,11 @@ function formatDmyDash(raw = '') {
   return s;
 }
 
-function tonePalette(tone = 'gray') {
-  if (tone === 'green') return { bg: COLORS.greenBg, fg: COLORS.greenText, border: COLORS.greenBorder };
-  if (tone === 'blue') return { bg: COLORS.blueBg, fg: COLORS.blueText, border: COLORS.blueBorder };
-  if (tone === 'gold') return { bg: COLORS.goldBg, fg: COLORS.goldText, border: COLORS.goldBorder };
-  return { bg: COLORS.grayBg, fg: COLORS.grayText, border: COLORS.grayBorder };
-}
-
-function inferDecisionTone(decision = '') {
-  const k = String(decision || '').trim().toLowerCase();
-  if (!k || k === '-') return 'gray';
-  if (k === 'accepted' || k === 'recommended' || k === 'submitted' || k === 'responded' || k === 'disc completed') return 'green';
-  if (k === 'considered' || k === 'holded' || k === 'transferred to os' || k === 'sent to os' || k === 'in progress') return 'gold';
-  if (k.includes('recomended') && !k.includes('not')) return 'blue';
-  if (k === 'lead register') return 'blue';
-  return 'gray';
-}
-
-// Exact match to reportStageCell() in assets/js/print.js
-function stageTone(stageCell) {
-  if (!stageCell) return 'gray';
-  const dec = String(stageCell.decision || '-').trim();
-  if (['Recommended', 'Accepted'].includes(dec)) return 'green';
-  if (['Not Recommended', 'Rejected'].includes(dec)) return 'gray';
-  return 'gold';
+function estimateLines(text = '', colWidth = 14) {
+  const maxChars = Math.max(7, Math.floor(colWidth * 1.05));
+  return String(text || '')
+    .split('\n')
+    .reduce((sum, line) => sum + Math.max(1, Math.ceil(line.length / maxChars)), 0);
 }
 
 function applyRangeFillAndBorder(ws, startRow, endRow, startCol, endCol, fillColor, border) {
@@ -93,6 +82,12 @@ function applyRangeFillAndBorder(ws, startRow, endRow, startCol, endCol, fillCol
       }
       if (border) {
         const b = {};
+        if (border.all) {
+          b.top = border.all;
+          b.bottom = border.all;
+          b.left = border.all;
+          b.right = border.all;
+        }
         if (border.top && r === startRow) b.top = border.top;
         if (border.bottom && r === endRow) b.bottom = border.bottom;
         if (border.left && c === startCol) b.left = border.left;
@@ -103,52 +98,14 @@ function applyRangeFillAndBorder(ws, startRow, endRow, startCol, endCol, fillCol
   }
 }
 
-// Extract the exact 480x90 white-on-transparent MITRA logo used by print.js so
-// Excel matches the PDF crop/aspect ratio (5.333:1) pixel-for-pixel.
-function buildLogoImageId(wb, rootDir) {
-  const base = rootDir || process.cwd();
-  try {
-    const printPath = path.join(base, 'assets', 'js', 'print.js');
-    if (fs.existsSync(printPath)) {
-      const src = fs.readFileSync(printPath, 'utf8');
-      const match = src.match(/mitra:\s*"data:image\/png;base64,([^"]+)"/);
-      if (match?.[1]) {
-        const buffer = Buffer.from(match[1], 'base64');
-        if (buffer.length > 100) {
-          return wb.addImage({ buffer, extension: 'png' });
-        }
-      }
-    }
-  } catch {
-    // Fallback to assets/img/logo-mitra.png below
-  }
-  try {
-    const logoPath = path.join(base, 'assets', 'img', 'logo-mitra.png');
-    if (!fs.existsSync(logoPath)) return null;
-    const buffer = fs.readFileSync(logoPath);
-    if (!buffer.length) return null;
-    return wb.addImage({ buffer, extension: 'png' });
-  } catch {
-    return null;
-  }
-}
-
-function estimateLines(text = '', colWidth = 14) {
-  const maxChars = Math.max(7, Math.floor(colWidth * 1.1));
-  return String(text || '')
-    .split('\n')
-    .reduce((sum, line) => sum + Math.max(1, Math.ceil(line.length / maxChars)), 0);
-}
-
 function setupLetterLandscape(ws, { printTitlesRow = null, freezeY = 0 } = {}) {
   ws.views = [
     freezeY > 0
-      ? { showGridLines: false, state: 'frozen', ySplit: freezeY }
-      : { showGridLines: false }
+      ? { showGridLines: true, state: 'frozen', ySplit: freezeY, topLeftCell: `A${freezeY + 1}` }
+      : { showGridLines: true }
   ];
-  // Matches @page { size: letter landscape; margin: 7mm 8mm; }
   ws.pageSetup = {
-    paperSize: 1, // Letter
+    paperSize: 1,
     orientation: 'landscape',
     fitToPage: true,
     fitToWidth: 1,
@@ -156,12 +113,12 @@ function setupLetterLandscape(ws, { printTitlesRow = null, freezeY = 0 } = {}) {
     horizontalCentered: true,
     verticalCentered: false,
     margins: {
-      left: 0.315,
-      right: 0.315,
-      top: 0.276,
-      bottom: 0.276,
-      header: 0.12,
-      footer: 0.12
+      left: 0.3,
+      right: 0.3,
+      top: 0.3,
+      bottom: 0.3,
+      header: 0.15,
+      footer: 0.15
     }
   };
   if (printTitlesRow) {
@@ -169,95 +126,669 @@ function setupLetterLandscape(ws, { printTitlesRow = null, freezeY = 0 } = {}) {
   }
 }
 
-function paintHeroBanner(ws, {
-  totalCols,
-  logoEndCol,
-  eyebrowStartCol,
-  eyebrowEndCol,
-  titleEndCol,
-  metaStartCol,
-  logoId,
-  logoExt,
-  logoTl = { col: 0.16, row: 0.35 },
-  eyebrowText,
-  titleText,
-  titleSize,
-  eyebrowSize,
-  metaRichText,
-  row1Height,
-  row2Height
-}) {
-  ws.getRow(1).height = row1Height;
-  ws.getRow(2).height = row2Height;
-
-  applyRangeFillAndBorder(ws, 1, 2, 1, totalCols, COLORS.navy, {
-    bottom: { style: 'thick', color: { argb: COLORS.gold } }
-  });
-
-  if (logoEndCol > 1) {
-    ws.mergeCells(1, 1, 1, logoEndCol);
+function inferLengkapTone(label = '', { isHrTest = false, isInvite = false, isFormSub = false } = {}) {
+  const k = String(label || '').trim().toLowerCase();
+  if (!k || k === '-') return 'empty';
+  if (isInvite) {
+    if (k === 'responded') return 'green';
+    if (k === 'lead register') return 'blue';
+    return 'gold';
   }
-  if (eyebrowEndCol > eyebrowStartCol) {
-    ws.mergeCells(1, eyebrowStartCol, 1, eyebrowEndCol);
+  if (isFormSub) {
+    return k === 'submitted' ? 'green' : 'gray';
   }
-  ws.mergeCells(2, 1, 2, titleEndCol);
-  ws.mergeCells(1, metaStartCol, 2, totalCols);
-
-  if (logoId !== null) {
-    ws.addImage(logoId, {
-      tl: logoTl,
-      ext: logoExt
-    });
+  if (isHrTest) {
+    if (k.includes('not')) return 'gray';
+    return 'blue';
   }
-
-  // Thin vertical separator placed directly on the eyebrow cell's left edge (zero space-padding drift)
-  const eyeCell = ws.getCell(1, eyebrowStartCol);
-  eyeCell.value = eyebrowText;
-  eyeCell.font = { name: FONT_NAME, size: eyebrowSize, bold: true, color: { argb: COLORS.goldLight } };
-  eyeCell.alignment = { vertical: 'bottom', horizontal: 'left', indent: 1 };
-  if (logoId !== null) {
-    eyeCell.border = {
-      ...(eyeCell.border || {}),
-      left: { style: 'thin', color: { argb: COLORS.navySep } }
-    };
-  }
-
-  const titleCell = ws.getCell(2, 1);
-  titleCell.value = titleText;
-  titleCell.font = { name: FONT_NAME, size: titleSize, bold: true, color: { argb: COLORS.white } };
-  titleCell.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
-
-  const metaCell = ws.getCell(1, metaStartCol);
-  metaCell.value = { richText: metaRichText };
-  metaCell.alignment = { vertical: 'middle', horizontal: 'right', wrapText: true, indent: 1 };
+  if (k === 'accepted' || k === 'recommended' || (k.includes('recomended') && !k.includes('not'))) return 'green';
+  if (k === 'rejected' || k === 'not recommended' || k === 'withdrawn from process' || k === 'no show') return 'gray';
+  if (k === 'considered' || k === 'holded' || k === 'transferred to os' || k === 'sent to os' || k === 'in progress') return 'gold';
+  return 'blue';
 }
 
-function writeBadgeCell(cell, label, tone, { fontSize = 8.5, emptyBg = COLORS.white } = {}) {
-  const cleanLabel = String(label || '-').trim() || '-';
-  const isEmpty = cleanLabel === '-';
-  if (isEmpty) {
-    cell.value = '-';
-    cell.font = { name: FONT_NAME, size: fontSize, bold: true, color: { argb: COLORS.mutedLight } };
-    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: emptyBg } };
-    cell.alignment = { vertical: 'middle', horizontal: 'left' };
-    return;
+function lengkapPalette(tone) {
+  if (tone === 'green') return { bg: LENGKAP_THEME.greenBg, fg: LENGKAP_THEME.greenFg };
+  if (tone === 'blue') return { bg: LENGKAP_THEME.blueBg, fg: LENGKAP_THEME.blueFg };
+  if (tone === 'gold') return { bg: LENGKAP_THEME.goldBg, fg: LENGKAP_THEME.goldFg };
+  if (tone === 'gray') return { bg: LENGKAP_THEME.grayBg, fg: LENGKAP_THEME.grayFg };
+  return { bg: LENGKAP_THEME.rowEmpty, fg: LENGKAP_THEME.muted };
+}
+
+function formatRingkasStage(label, dateRaw) {
+  const cleanLabel = String(label || '').trim();
+  if (!cleanLabel || cleanLabel === '-') return '-';
+  const d = dateRaw ? formatDmyDash(dateRaw) : '';
+  return d && d !== '-' ? `${cleanLabel}\n${d}` : cleanLabel;
+}
+
+function formatLengkapStage(label, dateRaw, noteRaw = '', { includeDashNote = false } = {}) {
+  const cleanLabel = String(label || '').trim();
+  if (!cleanLabel || cleanLabel === '-') return '-';
+  const lines = [cleanLabel];
+  const d = dateRaw ? formatDmyDash(dateRaw) : '';
+  if (d && d !== '-') lines.push(d);
+  const note = String(noteRaw || '').trim();
+  if (note && note !== '-') {
+    lines.push(note);
+  } else if (includeDashNote && d && d !== '-') {
+    lines.push('-');
   }
-  const pal = tonePalette(tone);
-  cell.value = cleanLabel;
-  cell.font = { name: FONT_NAME, size: fontSize, bold: true, color: { argb: pal.fg } };
-  cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: pal.bg } };
-  cell.border = {
-    top: { style: 'thin', color: { argb: pal.border } },
-    bottom: { style: 'thin', color: { argb: pal.border } },
-    left: { style: 'thin', color: { argb: pal.border } },
-    right: { style: 'thin', color: { argb: pal.border } }
-  };
-  cell.alignment = { vertical: 'middle', horizontal: 'left', wrapText: true };
+  return lines.join('\n');
+}
+
+function paintOverviewKpiAndTable(ws, {
+  summaryRows,
+  totals,
+  totalInterviews,
+  generatedAt,
+  theme,
+  headerBg,
+  cardFill,
+  altFill,
+  totalHeight,
+  totalPositionLabel,
+  footerCols,
+  footerLeftText
+}) {
+  ws.getRow(4).height = 8;
+  ws.getRow(5).height = 18;
+  ws.getRow(6).height = 21;
+  ws.getRow(7).height = 21;
+
+  const kpiCards = [
+    { c1: 1, c2: 2, label: 'CV SCREENING', value: totals.cvScreeningCount, accent: theme.tealAccent || 'FF0D5C6B' },
+    { c1: 3, c2: 4, label: 'INVITED CANDIDATES', value: totals.invitedCount, accent: theme.tealAccent || 'FF0D5C6B' },
+    { c1: 5, c2: 6, label: 'HR TEST', value: totals.hrTestCount, accent: theme.tealAccent || 'FF0D5C6B' },
+    { c1: 7, c2: 8, label: 'TOTAL INTERVIEWS', value: totalInterviews, accent: theme.gold },
+    { c1: 9, c2: 10, label: 'ACCEPTED', value: totals.acceptedCount, accent: 'FF2F8A55' }
+  ];
+  for (const k of kpiCards) {
+    ws.mergeCells(5, k.c1, 5, k.c2);
+    ws.mergeCells(6, k.c1, 7, k.c2);
+    applyRangeFillAndBorder(ws, 5, 7, k.c1, k.c2, cardFill, {
+      top: { style: 'medium', color: { argb: k.accent } },
+      bottom: { style: 'thin', color: { argb: theme.borderLight } },
+      left: { style: 'thin', color: { argb: theme.borderLight } },
+      right: { style: 'thin', color: { argb: theme.borderLight } }
+    });
+    const lblCell = ws.getCell(5, k.c1);
+    lblCell.value = k.label;
+    lblCell.font = { name: FONT_NAME, size: 8, bold: true, color: { argb: theme.muted } };
+    lblCell.alignment = { vertical: 'center', horizontal: 'left', indent: 1 };
+
+    const valCell = ws.getCell(6, k.c1);
+    valCell.value = k.value;
+    valCell.numFmt = '#,##0';
+    valCell.font = { name: FONT_NAME, size: 19, bold: true, color: { argb: theme.inkNavy || theme.ink } };
+    valCell.alignment = { vertical: 'center', horizontal: 'left', indent: 1 };
+  }
+
+  ws.getRow(8).height = 10;
+
+  ws.getRow(9).height = 20;
+  ws.mergeCells(9, 1, 9, 8);
+  ws.mergeCells(9, 9, 9, 10);
+  const secL = ws.getCell(9, 1);
+  secL.value = 'PIPELINE CONCLUSION BY POSITION';
+  secL.font = { name: FONT_NAME, size: 9, bold: true, color: { argb: theme.inkNavy || theme.ink } };
+  secL.alignment = { vertical: 'center', horizontal: 'left' };
+
+  const secR = ws.getCell(9, 9);
+  secR.value = `${summaryRows.length} Positions Tracked`;
+  secR.font = { name: FONT_NAME, size: 8.5, bold: true, color: { argb: theme.muted } };
+  secR.alignment = { vertical: 'center', horizontal: 'right' };
+
+  // Row 10 Header: 9 logical columns over A..J (B:C merged for POSITION)
+  const hdrCols = [
+    { c1: 1, c2: 1, label: 'NO.' },
+    { c1: 2, c2: 3, label: 'POSITION' },
+    { c1: 4, c2: 4, label: 'CV SCREENING' },
+    { c1: 5, c2: 5, label: 'INVITED' },
+    { c1: 6, c2: 6, label: 'HR TEST' },
+    { c1: 7, c2: 7, label: 'HR INTERVIEW' },
+    { c1: 8, c2: 8, label: 'USER INTERVIEW' },
+    { c1: 9, c2: 9, label: 'FINAL INTERVIEW' },
+    { c1: 10, c2: 10, label: 'ACCEPTED' }
+  ];
+  ws.getRow(10).height = 28;
+  hdrCols.forEach(h => {
+    if (h.c2 > h.c1) ws.mergeCells(10, h.c1, 10, h.c2);
+    applyRangeFillAndBorder(ws, 10, 10, h.c1, h.c2, headerBg, {
+      top: { style: 'thin', color: { argb: theme.borderMid } },
+      bottom: { style: 'medium', color: { argb: theme.borderStrong } },
+      left: { style: 'thin', color: { argb: theme.borderLight } },
+      right: { style: 'thin', color: { argb: theme.borderLight } }
+    });
+    const cell = ws.getCell(10, h.c1);
+    cell.value = h.label;
+    cell.font = { name: FONT_NAME, size: 8, bold: true, color: { argb: theme.headerText || theme.ink } };
+    cell.alignment = { vertical: 'center', horizontal: 'center', wrapText: true };
+  });
+
+  let rowIdx = 11;
+  if (summaryRows.length) {
+    summaryRows.forEach((r, idx) => {
+      const bg = idx % 2 === 1 ? altFill : theme.white;
+      ws.getRow(rowIdx).height = 21;
+      const vals = [
+        r.no ?? idx + 1,
+        r.position || 'Unspecified',
+        Number(r.cvScreeningCount || 0),
+        Number(r.invitedCount || 0),
+        Number(r.hrTestCount || 0),
+        Number(r.hrInterviewCount || 0),
+        Number(r.userInterviewCount || 0),
+        Number(r.finalInterviewCount || 0),
+        Number(r.acceptedCount || 0)
+      ];
+      hdrCols.forEach((h, ci) => {
+        if (h.c2 > h.c1) ws.mergeCells(rowIdx, h.c1, rowIdx, h.c2);
+        applyRangeFillAndBorder(ws, rowIdx, rowIdx, h.c1, h.c2, bg, {
+          bottom: { style: 'thin', color: { argb: theme.borderLight } },
+          left: { style: 'thin', color: { argb: theme.borderLight } },
+          right: { style: 'thin', color: { argb: theme.borderLight } }
+        });
+        const cell = ws.getCell(rowIdx, h.c1);
+        cell.value = vals[ci];
+        if (ci === 1) {
+          cell.font = { name: FONT_NAME, size: 8.5, color: { argb: theme.ink } };
+          cell.alignment = { vertical: 'center', horizontal: 'left', indent: 1 };
+        } else if (ci === 8) {
+          cell.font = { name: FONT_NAME, size: 8.5, bold: true, color: { argb: 'FF2F8A55' } };
+          cell.alignment = { vertical: 'center', horizontal: 'center' };
+          cell.numFmt = '#,##0';
+        } else {
+          cell.font = { name: FONT_NAME, size: 8.5, color: { argb: theme.ink } };
+          cell.alignment = { vertical: 'center', horizontal: 'center' };
+          cell.numFmt = '#,##0';
+        }
+      });
+      rowIdx++;
+    });
+  } else {
+    ws.getRow(rowIdx).height = 24;
+    ws.mergeCells(rowIdx, 1, rowIdx, 10);
+    const cell = ws.getCell(rowIdx, 1);
+    cell.value = 'No position pipeline summary data available.';
+    cell.font = { name: FONT_NAME, size: 8.5, italic: true, color: { argb: theme.muted } };
+    cell.alignment = { vertical: 'center', horizontal: 'center' };
+    rowIdx++;
+  }
+
+  // Total Row
+  ws.getRow(rowIdx).height = totalHeight;
+  const totVals = [
+    'TOTAL',
+    totalPositionLabel,
+    totals.cvScreeningCount,
+    totals.invitedCount,
+    totals.hrTestCount,
+    totals.hrInterviewCount,
+    totals.userInterviewCount,
+    totals.finalInterviewCount,
+    totals.acceptedCount
+  ];
+  hdrCols.forEach((h, ci) => {
+    if (h.c2 > h.c1) ws.mergeCells(rowIdx, h.c1, rowIdx, h.c2);
+    applyRangeFillAndBorder(ws, rowIdx, rowIdx, h.c1, h.c2, theme.navy, {
+      top: { style: 'medium', color: { argb: theme.gold } }
+    });
+    const cell = ws.getCell(rowIdx, h.c1);
+    cell.value = totVals[ci];
+    cell.font = { name: FONT_NAME, size: 8.5, bold: true, color: { argb: theme.white } };
+    cell.alignment = {
+      vertical: 'center',
+      horizontal: ci === 1 ? 'left' : 'center',
+      indent: ci === 1 ? 1 : 0
+    };
+    if (ci >= 2) cell.numFmt = '#,##0';
+  });
+
+  // Footer
+  ws.getRow(rowIdx + 1).height = 8;
+  const footRow = rowIdx + 2;
+  ws.getRow(footRow).height = 16;
+  ws.mergeCells(footRow, 1, footRow, footerCols.leftEnd);
+  ws.mergeCells(footRow, footerCols.rightStart, footRow, 10);
+  const fL = ws.getCell(footRow, 1);
+  fL.value = footerLeftText;
+  fL.font = { name: FONT_NAME, size: 7.5, color: { argb: theme.mutedFooter || theme.muted } };
+  fL.alignment = { vertical: 'center', horizontal: 'left' };
+  const fR = ws.getCell(footRow, footerCols.rightStart);
+  fR.value = `Generated ${generatedAt}`;
+  fR.font = { name: FONT_NAME, size: 7.5, color: { argb: theme.mutedFooter || theme.muted } };
+  fR.alignment = { vertical: 'center', horizontal: 'right' };
+}
+
+function buildRingkasWorkbook(wb, { summaryRows, totals, totalInterviews, rows, periodText, filterQuery, generatedAt }) {
+  const T = RINGKAS_THEME;
+  const periodLine = filterQuery ? `${periodText}  ·  Filter: ${filterQuery}` : periodText;
+
+  // Sheet 1: Summary
+  const wsSum = wb.addWorksheet('Summary');
+  setupLetterLandscape(wsSum, { printTitlesRow: '10:10' });
+  wsSum.columns = [7, 18, 18, 13, 13, 13, 14, 14, 14, 12].map(width => ({ width }));
+
+  wsSum.getRow(1).height = 22;
+  wsSum.getRow(2).height = 30;
+  wsSum.getRow(3).height = 4;
+  applyRangeFillAndBorder(wsSum, 1, 2, 1, 10, T.navy, {
+    bottom: { style: 'medium', color: { argb: T.gold } }
+  });
+  wsSum.mergeCells(1, 1, 1, 6);
+  wsSum.mergeCells(1, 7, 1, 10);
+  wsSum.mergeCells(2, 1, 2, 6);
+  wsSum.mergeCells(2, 7, 2, 10);
+  wsSum.mergeCells(3, 1, 3, 10);
+
+  const sA1 = wsSum.getCell(1, 1);
+  sA1.value = 'MITRA  |  HR&GA WORKSPACE · EXECUTIVE REPORT';
+  sA1.font = { name: FONT_NAME, size: 9, bold: true, color: { argb: T.goldSoft } };
+  sA1.alignment = { vertical: 'center', horizontal: 'left', indent: 1 };
+
+  const sG1 = wsSum.getCell(1, 7);
+  sG1.value = 'CONCLUSION OVERVIEW';
+  sG1.font = { name: FONT_NAME, size: 9, bold: true, color: { argb: T.gold } };
+  sG1.alignment = { vertical: 'center', horizontal: 'right', indent: 1 };
+
+  const sA2 = wsSum.getCell(2, 1);
+  sA2.value = 'Recruitment Conclusion & Pipeline Summary';
+  sA2.font = { name: FONT_NAME, size: 16, bold: true, color: { argb: T.white } };
+  sA2.alignment = { vertical: 'center', horizontal: 'left', indent: 1 };
+
+  const sG2 = wsSum.getCell(2, 7);
+  sG2.value = periodLine;
+  sG2.font = { name: FONT_NAME, size: 9, bold: true, color: { argb: T.white } };
+  sG2.alignment = { vertical: 'center', horizontal: 'right', indent: 1 };
+
+  paintOverviewKpiAndTable(wsSum, {
+    summaryRows,
+    totals,
+    totalInterviews,
+    generatedAt,
+    theme: T,
+    headerBg: T.headerBg,
+    cardFill: T.cardBg,
+    altFill: T.rowAlt,
+    totalHeight: 24,
+    totalPositionLabel: 'All Positions',
+    footerCols: { leftEnd: 5, rightStart: 6 },
+    footerLeftText: 'PT. Mitra Binamandiri Makmur · HR&GA Workspace'
+  });
+
+  // Sheet 2: Tracking
+  const wsDet = wb.addWorksheet('Tracking');
+  setupLetterLandscape(wsDet, { printTitlesRow: '5:5', freezeY: 5 });
+  const detWidths = [23, 20, 13, 15, 15, 21, 15, 15, 15, 15, 15, 17, 13, 13];
+  wsDet.columns = detWidths.map(width => ({ width }));
+
+  wsDet.getRow(1).height = 22;
+  wsDet.getRow(2).height = 31;
+  wsDet.getRow(3).height = 4;
+  wsDet.getRow(4).height = 10;
+  applyRangeFillAndBorder(wsDet, 1, 2, 1, 14, T.navy, {
+    bottom: { style: 'medium', color: { argb: T.gold } }
+  });
+  wsDet.mergeCells(1, 1, 1, 10);
+  wsDet.mergeCells(1, 11, 1, 14);
+  wsDet.mergeCells(2, 1, 2, 10);
+  wsDet.mergeCells(2, 11, 2, 14);
+  wsDet.mergeCells(3, 1, 3, 14);
+
+  const dA1 = wsDet.getCell(1, 1);
+  dA1.value = 'MITRA  |  HR&GA WORKSPACE · TRACKING DETAIL';
+  dA1.font = { name: FONT_NAME, size: 9, bold: true, color: { argb: T.goldSoft } };
+  dA1.alignment = { vertical: 'center', horizontal: 'left', indent: 1 };
+
+  const dK1 = wsDet.getCell(1, 11);
+  dK1.value = 'CANDIDATE REGISTER';
+  dK1.font = { name: FONT_NAME, size: 9, bold: true, color: { argb: T.gold } };
+  dK1.alignment = { vertical: 'center', horizontal: 'right', indent: 1 };
+
+  const dA2 = wsDet.getCell(2, 1);
+  dA2.value = 'Detailed Candidate Recruitment Tracking';
+  dA2.font = { name: FONT_NAME, size: 16, bold: true, color: { argb: T.white } };
+  dA2.alignment = { vertical: 'center', horizontal: 'left', indent: 1 };
+
+  const dK2 = wsDet.getCell(2, 11);
+  dK2.value = `${periodLine}  ·  ${rows.length} Candidates`;
+  dK2.font = { name: FONT_NAME, size: 9, bold: true, color: { argb: T.white } };
+  dK2.alignment = { vertical: 'center', horizontal: 'right', indent: 1 };
+
+  const headers = [
+    'NAME', 'POSITION', 'SOURCE', 'INVITE', 'FORM SUB.', 'HR TEST',
+    'HR 1 INT', 'HR 2 INT', 'USER 1 INT', 'USER 2 INT', 'FINAL INT',
+    'DECISION', 'DEC. DATE', 'JOIN DATE'
+  ];
+  const hdrRow = wsDet.getRow(5);
+  hdrRow.height = 27;
+  headers.forEach((h, i) => {
+    const c = hdrRow.getCell(i + 1);
+    c.value = h;
+    c.font = { name: FONT_NAME, size: 7.5, bold: true, color: { argb: T.headerText } };
+    c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: T.headerBg } };
+    c.alignment = { vertical: 'center', horizontal: 'center', wrapText: true };
+    c.border = {
+      top: { style: 'thin', color: { argb: T.borderMid } },
+      bottom: { style: 'medium', color: { argb: T.borderStrong } },
+      left: { style: 'thin', color: { argb: T.borderLight } },
+      right: { style: 'thin', color: { argb: T.borderLight } }
+    };
+  });
+
+  let rIdx = 6;
+  if (rows.length) {
+    rows.forEach((r, idx) => {
+      const row = wsDet.getRow(rIdx);
+      row.height = 32;
+      const bg = idx % 2 === 0 ? T.detailRowAlt : T.white;
+      const hrTestLabel = r.hrTestLabel || (r.hrTestDone ? 'DISC Completed' : '');
+      const vals = [
+        r.name || '-',
+        r.position || '-',
+        r.inviteSource || '-',
+        formatRingkasStage(r.inviteStatus || '-', r.inviteDate),
+        formatRingkasStage(r.formSubmittedDate ? 'Submitted' : '-', r.formSubmittedDate),
+        formatRingkasStage(hrTestLabel || '-', r.hrTestDate),
+        formatRingkasStage(r.hr1?.decision || '-', r.hr1?.date),
+        formatRingkasStage(r.hr2?.decision || '-', r.hr2?.date),
+        formatRingkasStage(r.user1?.decision || '-', r.user1?.date),
+        formatRingkasStage(r.user2?.decision || '-', r.user2?.date),
+        formatRingkasStage(r.finalInt?.decision || '-', r.finalInt?.date),
+        r.decision || '-',
+        r.decisionDate ? formatDmyDash(r.decisionDate) : '-',
+        r.joinDate ? formatDmyDash(r.joinDate) : '-'
+      ];
+      vals.forEach((val, ci) => {
+        const cell = row.getCell(ci + 1);
+        cell.value = String(val || '-').trim() || '-';
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: bg } };
+        cell.border = {
+          bottom: { style: 'thin', color: { argb: T.borderLight } },
+          left: { style: 'thin', color: { argb: T.borderLight } },
+          right: { style: 'thin', color: { argb: T.borderLight } }
+        };
+        const isLeft = ci <= 2 || ci === 11;
+        const isDateCol = ci >= 12;
+        cell.font = {
+          name: FONT_NAME,
+          size: 7.5,
+          bold: ci === 0,
+          color: { argb: ci === 0 ? T.inkDark : (isDateCol ? T.detailMuted : T.ink) }
+        };
+        cell.alignment = {
+          vertical: 'center',
+          horizontal: isLeft ? 'left' : 'center',
+          wrapText: true
+        };
+      });
+      rIdx++;
+    });
+  } else {
+    wsDet.mergeCells(rIdx, 1, rIdx, 14);
+    const c = wsDet.getCell(rIdx, 1);
+    c.value = 'No candidate tracking records match this view.';
+    c.font = { name: FONT_NAME, size: 8.5, italic: true, color: { argb: T.muted } };
+    c.alignment = { vertical: 'center', horizontal: 'center' };
+    wsDet.getRow(rIdx).height = 28;
+  }
+}
+
+function buildLengkapWorkbook(wb, { summaryRows, totals, totalInterviews, rows, periodText, filterQuery, generatedAt }) {
+  const T = LENGKAP_THEME;
+  const subLabel = filterQuery ? `Filter: ${filterQuery}` : 'PT. Mitra Binamandiri Makmur';
+
+  // Sheet 1: Conclusion Overview
+  const wsSum = wb.addWorksheet('Conclusion Overview');
+  setupLetterLandscape(wsSum, { printTitlesRow: '10:10' });
+  wsSum.columns = [6, 35, 8, 16, 14, 14, 15, 15, 16, 14].map(width => ({ width }));
+
+  wsSum.getRow(1).height = 22;
+  wsSum.getRow(2).height = 22;
+  wsSum.getRow(3).height = 17;
+  applyRangeFillAndBorder(wsSum, 1, 3, 1, 10, T.navy, {
+    bottom: { style: 'medium', color: { argb: T.gold } }
+  });
+  wsSum.mergeCells(1, 1, 1, 2);
+  wsSum.mergeCells(1, 3, 1, 7);
+  wsSum.mergeCells(1, 8, 1, 10);
+  wsSum.mergeCells(2, 1, 3, 7);
+  wsSum.mergeCells(2, 8, 2, 10);
+  wsSum.mergeCells(3, 8, 3, 10);
+
+  const lA1 = wsSum.getCell(1, 1);
+  lA1.value = 'MITRA';
+  lA1.font = { name: FONT_NAME, size: 20, bold: true, color: { argb: T.white } };
+  lA1.alignment = { vertical: 'center', horizontal: 'left', indent: 1 };
+
+  const lC1 = wsSum.getCell(1, 3);
+  lC1.value = 'HR&GA WORKSPACE  ·  EXECUTIVE REPORT';
+  lC1.font = { name: FONT_NAME, size: 9, color: { argb: T.white } };
+  lC1.alignment = { vertical: 'center', horizontal: 'left', indent: 1 };
+
+  const lH1 = wsSum.getCell(1, 8);
+  lH1.value = 'CONCLUSION OVERVIEW';
+  lH1.font = { name: FONT_NAME, size: 8.5, bold: true, color: { argb: T.gold } };
+  lH1.alignment = { vertical: 'center', horizontal: 'right', indent: 1 };
+
+  const lA2 = wsSum.getCell(2, 1);
+  lA2.value = 'Recruitment Conclusion & Pipeline Summary';
+  lA2.font = { name: FONT_NAME, size: 15, bold: true, color: { argb: T.white } };
+  lA2.alignment = { vertical: 'center', horizontal: 'left', indent: 1 };
+
+  const lH2 = wsSum.getCell(2, 8);
+  lH2.value = periodText;
+  lH2.font = { name: FONT_NAME, size: 8.5, bold: true, color: { argb: T.white } };
+  lH2.alignment = { vertical: 'center', horizontal: 'right', indent: 1 };
+
+  const lH3 = wsSum.getCell(3, 8);
+  lH3.value = subLabel;
+  lH3.font = { name: FONT_NAME, size: 8, color: { argb: T.amberMeta } };
+  lH3.alignment = { vertical: 'center', horizontal: 'right', indent: 1 };
+
+  paintOverviewKpiAndTable(wsSum, {
+    summaryRows,
+    totals,
+    totalInterviews,
+    generatedAt,
+    theme: { ...T, tealAccent: 'FF0D5C6B' },
+    headerBg: T.headerOverviewBg,
+    cardFill: T.cardBg,
+    altFill: T.cardBg,
+    totalHeight: 22,
+    totalPositionLabel: '',
+    footerCols: { leftEnd: 6, rightStart: 7 },
+    footerLeftText: 'PT. Mitra Binamandiri Makmur  ·  HR&GA Workspace'
+  });
+
+  // Sheet 2: Candidate Register
+  const wsDet = wb.addWorksheet('Candidate Register');
+  setupLetterLandscape(wsDet, { printTitlesRow: '6:6', freezeY: 6 });
+  const detWidths = [18, 18, 13, 12, 12, 18, 10, 10, 10, 10, 10, 15, 11, 11];
+  wsDet.columns = detWidths.map(width => ({ width }));
+
+  wsDet.getRow(1).height = 23;
+  wsDet.getRow(2).height = 21;
+  wsDet.getRow(3).height = 16;
+  wsDet.getRow(4).height = 10;
+  wsDet.getRow(5).height = 6;
+  applyRangeFillAndBorder(wsDet, 1, 3, 1, 14, T.navy, {
+    bottom: { style: 'medium', color: { argb: T.gold } }
+  });
+  wsDet.mergeCells(1, 1, 1, 4);
+  wsDet.mergeCells(1, 5, 1, 10);
+  wsDet.mergeCells(1, 11, 1, 14);
+  wsDet.mergeCells(2, 1, 3, 7);
+  wsDet.mergeCells(2, 11, 2, 14);
+  wsDet.mergeCells(3, 11, 3, 14);
+
+  const cA1 = wsDet.getCell(1, 1);
+  cA1.value = 'MITRA';
+  cA1.font = { name: FONT_NAME, size: 18, bold: true, color: { argb: T.white } };
+  cA1.alignment = { vertical: 'center', horizontal: 'left', indent: 1 };
+
+  const cE1 = wsDet.getCell(1, 5);
+  cE1.value = 'HR&GA WORKSPACE  ·  TRACKING DETAIL';
+  cE1.font = { name: FONT_NAME, size: 9, bold: true, color: { argb: T.white } };
+  cE1.alignment = { vertical: 'center', horizontal: 'left', indent: 1 };
+
+  const cK1 = wsDet.getCell(1, 11);
+  cK1.value = 'CANDIDATE REGISTER';
+  cK1.font = { name: FONT_NAME, size: 8.5, bold: true, color: { argb: T.gold } };
+  cK1.alignment = { vertical: 'center', horizontal: 'right', indent: 1 };
+
+  const cA2 = wsDet.getCell(2, 1);
+  cA2.value = 'Detailed Candidate Recruitment Tracking';
+  cA2.font = { name: FONT_NAME, size: 14, bold: true, color: { argb: T.white } };
+  cA2.alignment = { vertical: 'center', horizontal: 'left', indent: 1 };
+
+  const cK2 = wsDet.getCell(2, 11);
+  cK2.value = periodText;
+  cK2.font = { name: FONT_NAME, size: 8.5, bold: true, color: { argb: T.white } };
+  cK2.alignment = { vertical: 'center', horizontal: 'right', indent: 1 };
+
+  const cK3 = wsDet.getCell(3, 11);
+  cK3.value = `${rows.length} Candidates${filterQuery ? ` · ${filterQuery}` : ''}`;
+  cK3.font = { name: FONT_NAME, size: 8, color: { argb: T.amberMeta } };
+  cK3.alignment = { vertical: 'center', horizontal: 'right', indent: 1 };
+
+  const headers = [
+    'NAME', 'POSITION', 'SOURCE', 'INVITE', 'FORM SUB.', 'HR TEST',
+    'HR 1 INT', 'HR 2 INT', 'USER 1 INT', 'USER 2 INT', 'FINAL INT',
+    'DECISION', 'DEC. DATE', 'JOIN DATE'
+  ];
+  const hdrRow = wsDet.getRow(6);
+  hdrRow.height = 28;
+  headers.forEach((h, i) => {
+    const c = hdrRow.getCell(i + 1);
+    c.value = h;
+    c.font = { name: FONT_NAME, size: 7, bold: true, color: { argb: T.ink } };
+    c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: T.headerDetailBg } };
+    c.alignment = { vertical: 'center', horizontal: 'center', wrapText: true };
+    c.border = {
+      top: { style: 'thin', color: { argb: T.borderMid } },
+      bottom: { style: 'medium', color: { argb: T.borderStrong } },
+      left: { style: 'thin', color: { argb: T.borderLight } },
+      right: { style: 'thin', color: { argb: T.borderLight } }
+    };
+  });
+
+  let rIdx = 7;
+  if (rows.length) {
+    rows.forEach((r, idx) => {
+      const row = wsDet.getRow(rIdx);
+      const plainBg = idx % 2 === 0 ? T.rowEmpty : T.white;
+      const hrTestLabel = r.hrTestLabel || (r.hrTestDone ? 'DISC Completed' : '');
+      const decLabel = r.decision || '-';
+      const decReason = r.rejectionReason ? String(r.rejectionReason).trim() : '';
+
+      const cells = [
+        { val: r.name || '-', tone: 'plain', left: true, bold: true },
+        { val: r.position || '-', tone: 'plain', left: true },
+        { val: r.inviteSource || '-', tone: 'plain', center: true },
+        {
+          val: formatLengkapStage(r.inviteStatus || '-', r.inviteDate),
+          tone: inferLengkapTone(r.inviteStatus || '-', { isInvite: true })
+        },
+        {
+          val: formatLengkapStage(r.formSubmittedDate ? 'Submitted' : '-', r.formSubmittedDate),
+          tone: inferLengkapTone(r.formSubmittedDate ? 'Submitted' : '-', { isFormSub: true })
+        },
+        {
+          val: formatLengkapStage(hrTestLabel || '-', r.hrTestDate),
+          tone: inferLengkapTone(hrTestLabel || '-', { isHrTest: true })
+        },
+        {
+          val: formatLengkapStage(r.hr1?.decision || '-', r.hr1?.date, r.hr1?.notes, { includeDashNote: true }),
+          tone: inferLengkapTone(r.hr1?.decision || '-')
+        },
+        {
+          val: formatLengkapStage(r.hr2?.decision || '-', r.hr2?.date, r.hr2?.notes, { includeDashNote: true }),
+          tone: inferLengkapTone(r.hr2?.decision || '-')
+        },
+        {
+          val: formatLengkapStage(r.user1?.decision || '-', r.user1?.date, r.user1?.notes, { includeDashNote: true }),
+          tone: inferLengkapTone(r.user1?.decision || '-')
+        },
+        {
+          val: formatLengkapStage(r.user2?.decision || '-', r.user2?.date, r.user2?.notes, { includeDashNote: true }),
+          tone: inferLengkapTone(r.user2?.decision || '-')
+        },
+        {
+          val: formatLengkapStage(r.finalInt?.decision || '-', r.finalInt?.date, r.finalInt?.notes, { includeDashNote: true }),
+          tone: inferLengkapTone(r.finalInt?.decision || '-')
+        },
+        {
+          val: decReason && decLabel !== '-' ? `${decLabel}\n${decReason}` : decLabel,
+          tone: inferLengkapTone(decLabel)
+        },
+        { val: r.decisionDate ? formatDmyDash(r.decisionDate) : '-', tone: 'empty' },
+        { val: r.joinDate ? formatDmyDash(r.joinDate) : '-', tone: 'empty' }
+      ];
+
+      let maxLines = 1;
+      cells.forEach((spec, ci) => {
+        const cell = row.getCell(ci + 1);
+        const text = String(spec.val || '-').trim() || '-';
+        cell.value = text;
+        maxLines = Math.max(maxLines, estimateLines(text, detWidths[ci]));
+        if (spec.tone === 'plain') {
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: plainBg } };
+          cell.font = { name: FONT_NAME, size: 6.5, bold: Boolean(spec.bold), color: { argb: T.ink } };
+        } else {
+          const pal = lengkapPalette(spec.tone);
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: spec.tone === 'empty' ? plainBg : pal.bg } };
+          cell.font = {
+            name: FONT_NAME,
+            size: 6.5,
+            bold: spec.tone !== 'empty',
+            color: { argb: pal.fg }
+          };
+        }
+        cell.border = {
+          top: { style: 'thin', color: { argb: T.borderLight } },
+          bottom: { style: 'thin', color: { argb: T.borderLight } },
+          left: { style: 'thin', color: { argb: T.borderLight } },
+          right: { style: 'thin', color: { argb: T.borderLight } }
+        };
+        cell.alignment = {
+          vertical: 'center',
+          horizontal: spec.left ? 'left' : 'center',
+          wrapText: true
+        };
+      });
+      row.height = Math.max(24, Math.min(180, maxLines * 9.5 + 8));
+      rIdx++;
+    });
+  } else {
+    wsDet.mergeCells(rIdx, 1, rIdx, 14);
+    const c = wsDet.getCell(rIdx, 1);
+    c.value = 'No candidate tracking records match this view.';
+    c.font = { name: FONT_NAME, size: 8.5, italic: true, color: { argb: T.muted } };
+    c.alignment = { vertical: 'center', horizontal: 'center' };
+    wsDet.getRow(rIdx).height = 28;
+    rIdx++;
+  }
+
+  wsDet.getRow(rIdx).height = 8;
+  const fRow = rIdx + 1;
+  wsDet.getRow(fRow).height = 16;
+  wsDet.mergeCells(fRow, 1, fRow, 10);
+  wsDet.mergeCells(fRow, 11, fRow, 14);
+  const fL = wsDet.getCell(fRow, 1);
+  fL.value = 'PT. Mitra Binamandiri Makmur  ·  Confidential Recruitment Document';
+  fL.font = { name: FONT_NAME, size: 7.5, color: { argb: T.muted } };
+  fL.alignment = { vertical: 'center', horizontal: 'left' };
+  const fR = wsDet.getCell(fRow, 11);
+  fR.value = `Generated ${generatedAt}`;
+  fR.font = { name: FONT_NAME, size: 7.5, color: { argb: T.muted } };
+  fR.alignment = { vertical: 'center', horizontal: 'right' };
 }
 
 export async function buildTrackingWorkbookBuffer(
-  { summary = { rows: [], totals: {} }, rows = [], filterQuery = '', dateRangeLabel = '' } = {},
-  { rootDir = process.cwd() } = {}
+  { summary = { rows: [], totals: {} }, rows = [], filterQuery = '', dateRangeLabel = '', templateFormat = 'lengkap' } = {},
+  _opts = {}
 ) {
   const wb = new ExcelJS.Workbook();
   wb.creator = 'PT. Mitra Binamandiri Makmur — HR&GA Workspace';
@@ -276,502 +807,13 @@ export async function buildTrackingWorkbookBuffer(
     acceptedCount: Number(summary?.totals?.acceptedCount || 0)
   };
   const totalInterviews = totals.hrInterviewCount + totals.userInterviewCount + totals.finalInterviewCount;
-  const logoId = buildLogoImageId(wb, rootDir);
+  const format = String(templateFormat || 'lengkap').trim().toLowerCase() === 'ringkas' ? 'ringkas' : 'lengkap';
 
-  // =========================================================================
-  // SHEET 1: SUMMARY (matches Page 1 of buildTrackingReportHtml 1:1)
-  //
-  // 15-column exact grid (100 units scaled x1.45 = 145 Excel chars ≈ 1020px):
-  //   Table [4, 26, 10, 10, 10, 10, 10, 10, 10] matches PDF colgroup exact %.
-  //   KPI row uses 5 equal-width cards [19, 19, 19, 19, 20] separated by crisp
-  //   1.0-unit white gaps — eliminating the old lopsided merged card strip.
-  //   Split col 2 (POSITION) into 2a=6.0 + 2b=9.0 so c1+c2a = 10 units (~107px)
-  //   frames the 480x90 MITRA logo cleanly before the eyebrow divider in col 3.
-  // =========================================================================
-  const wsSum = wb.addWorksheet('Summary');
-  setupLetterLandscape(wsSum, { printTitlesRow: '8:8' });
-
-  // Units:  c1   c2   c3   c4   c5    c6   c7   c8    c9   c10   c11  c12   c13  c14  c15
-  //         4.0  6.0  9.0  1.0  10.0  9.0  1.0  10.0  9.0  1.0   10.0 9.0   1.0  10.0 10.0
-  // Sum = 100.0
-  const sumUnits = [4.0, 6.0, 9.0, 1.0, 10.0, 9.0, 1.0, 10.0, 9.0, 1.0, 10.0, 9.0, 1.0, 10.0, 10.0];
-  const sumScale = 1.45;
-  const sumWidths = sumUnits.map(u => Number((u * sumScale).toFixed(2)));
-  wsSum.columns = sumWidths.map(width => ({ width }));
-
-  const sumMetaParts = [
-    { text: 'Conclusion Overview\n', font: { name: FONT_NAME, size: 10.5, bold: true, color: { argb: COLORS.white } } },
-    { text: periodText, font: { name: FONT_NAME, size: 10.5, bold: true, color: { argb: COLORS.amberPeriod } } }
-  ];
-  if (filterQuery) {
-    sumMetaParts.push({
-      text: `\nFilter: "${filterQuery}"`,
-      font: { name: FONT_NAME, size: 8.5, color: { argb: COLORS.metaSoft } }
-    });
-  }
-
-  paintHeroBanner(wsSum, {
-    totalCols: 15,
-    logoEndCol: 2,          // c1+c2 = 10 units ≈ 107px (fits 85x16 logo cleanly)
-    eyebrowStartCol: 3,
-    eyebrowEndCol: 10,
-    titleEndCol: 10,
-    metaStartCol: 11,
-    logoId,
-    logoExt: { width: 85, height: 16 }, // exact 480:90 ratio
-    logoTl: { col: 0.24, row: 0.42 },
-    eyebrowText: 'HR&GA WORKSPACE · EXECUTIVE REPORT',
-    titleText: 'Recruitment Conclusion & Pipeline Summary',
-    titleSize: 15.5,
-    eyebrowSize: 8.5,
-    metaRichText: sumMetaParts,
-    row1Height: 24,
-    row2Height: 29
-  });
-
-  // White spacer below hero
-  wsSum.getRow(3).height = 12;
-
-  // 5 Equal-Width KPI Cards with white gaps (Rows 4–5)
-  wsSum.getRow(4).height = 19;
-  wsSum.getRow(5).height = 29;
-  const kpiCards = [
-    { c1: 1,  c2: 3,  label: 'CV SCREENING',       value: totals.cvScreeningCount, accent: false },
-    { c1: 5,  c2: 6,  label: 'INVITED CANDIDATES', value: totals.invitedCount,     accent: false },
-    { c1: 8,  c2: 9,  label: 'HR TEST',            value: totals.hrTestCount,      accent: false },
-    { c1: 11, c2: 12, label: 'TOTAL INTERVIEWS',   value: totalInterviews,         accent: true  },
-    { c1: 14, c2: 15, label: 'ACCEPTED',           value: totals.acceptedCount,    accent: false }
-  ];
-  for (const k of kpiCards) {
-    wsSum.mergeCells(4, k.c1, 4, k.c2);
-    wsSum.mergeCells(5, k.c1, 5, k.c2);
-    applyRangeFillAndBorder(wsSum, 4, 5, k.c1, k.c2, COLORS.kpiBg, {
-      top: { style: 'medium', color: { argb: k.accent ? COLORS.gold : COLORS.teal } },
-      bottom: { style: 'thin', color: { argb: COLORS.borderKpi } },
-      left: { style: 'thin', color: { argb: COLORS.borderKpi } },
-      right: { style: 'thin', color: { argb: COLORS.borderKpi } }
-    });
-    const lblCell = wsSum.getCell(4, k.c1);
-    lblCell.value = k.label;
-    lblCell.font = { name: FONT_NAME, size: 8, bold: true, color: { argb: COLORS.muted } };
-    lblCell.alignment = { vertical: 'bottom', horizontal: 'left', indent: 1 };
-
-    const valCell = wsSum.getCell(5, k.c1);
-    valCell.value = k.value;
-    valCell.numFmt = '#,##0';
-    valCell.font = { name: FONT_NAME, size: 17, bold: true, color: { argb: COLORS.navy } };
-    valCell.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
-  }
-
-  // White spacer below KPIs
-  wsSum.getRow(6).height = 12;
-
-  // Section Bar (Row 7)
-  wsSum.getRow(7).height = 22;
-  wsSum.mergeCells(7, 1, 7, 10);
-  wsSum.mergeCells(7, 11, 7, 15);
-  applyRangeFillAndBorder(wsSum, 7, 7, 1, 15, null, {
-    bottom: { style: 'medium', color: { argb: COLORS.borderKpi } }
-  });
-  const secLeft = wsSum.getCell(7, 1);
-  secLeft.value = 'PIPELINE CONCLUSION BY POSITION';
-  secLeft.font = { name: FONT_NAME, size: 10.5, bold: true, color: { argb: COLORS.navy } };
-  secLeft.alignment = { vertical: 'middle', horizontal: 'left' };
-
-  const secRight = wsSum.getCell(7, 11);
-  secRight.value = `${summaryRows.length} Positions Tracked`;
-  secRight.font = { name: FONT_NAME, size: 8.5, bold: true, color: { argb: COLORS.muted } };
-  secRight.alignment = { vertical: 'middle', horizontal: 'right' };
-
-  // Logical table column spans matching PDF [4%, 26%, 10% x 7]
-  const sumColSpans = [
-    [1, 1],   // NO. (4%)
-    [2, 5],   // POSITION (26%)
-    [6, 7],   // CV SCREENING (10%)
-    [8, 8],   // INVITED (10%)
-    [9, 10],  // HR TEST (10%)
-    [11, 11], // HR INTERVIEW (10%)
-    [12, 13], // USER INTERVIEW (10%)
-    [14, 14], // FINAL INTERVIEW (10%)
-    [15, 15]  // ACCEPTED (10%)
-  ];
-  const sumHeaders = [
-    'NO.',
-    'POSITION',
-    'CV SCREENING',
-    'INVITED',
-    'HR TEST',
-    'HR INTERVIEW',
-    'USER INTERVIEW',
-    'FINAL INTERVIEW',
-    'ACCEPTED'
-  ];
-
-  // Table Header (Row 8)
-  const sumHdrRow = wsSum.getRow(8);
-  sumHdrRow.height = 28;
-  sumColSpans.forEach(([c1, c2], i) => {
-    if (c2 > c1) wsSum.mergeCells(8, c1, 8, c2);
-    applyRangeFillAndBorder(wsSum, 8, 8, c1, c2, COLORS.headerBg, {
-      top: { style: 'thin', color: { argb: COLORS.borderMid } },
-      bottom: { style: 'medium', color: { argb: COLORS.borderHeader } }
-    });
-    const cell = sumHdrRow.getCell(c1);
-    cell.value = sumHeaders[i];
-    cell.font = { name: FONT_NAME, size: 8, bold: true, color: { argb: COLORS.navy } };
-    cell.alignment = {
-      vertical: 'middle',
-      horizontal: i === 1 ? 'left' : 'right',
-      wrapText: true,
-      indent: i === 1 ? 1 : 0
-    };
-  });
-
-  // Table Body
-  let sumRowIdx = 9;
-  const posColChars = sumWidths.slice(1, 5).reduce((a, b) => a + b, 0);
-  if (summaryRows.length) {
-    summaryRows.forEach((r, idx) => {
-      const row = wsSum.getRow(sumRowIdx);
-      const bg = idx % 2 === 1 ? COLORS.zebraBg : COLORS.white;
-      const vals = [
-        r.no ?? idx + 1,
-        r.position || 'Unspecified',
-        Number(r.cvScreeningCount || 0),
-        Number(r.invitedCount || 0),
-        Number(r.hrTestCount || 0),
-        Number(r.hrInterviewCount || 0),
-        Number(r.userInterviewCount || 0),
-        Number(r.finalInterviewCount || 0),
-        Number(r.acceptedCount || 0)
-      ];
-      sumColSpans.forEach(([c1, c2], ci) => {
-        if (c2 > c1) wsSum.mergeCells(sumRowIdx, c1, sumRowIdx, c2);
-        applyRangeFillAndBorder(wsSum, sumRowIdx, sumRowIdx, c1, c2, bg, {
-          bottom: { style: 'thin', color: { argb: COLORS.borderLight } }
-        });
-        const cell = row.getCell(c1);
-        cell.value = vals[ci];
-        if (ci === 1) {
-          cell.font = { name: FONT_NAME, size: 9.5, bold: true, color: { argb: COLORS.ink } };
-          cell.alignment = { vertical: 'middle', horizontal: 'left', wrapText: true, indent: 1 };
-        } else if (ci === 8) {
-          cell.font = { name: FONT_NAME, size: 9.5, bold: true, color: { argb: COLORS.greenText } };
-          cell.alignment = { vertical: 'middle', horizontal: 'right' };
-          cell.numFmt = '#,##0';
-        } else {
-          cell.font = { name: FONT_NAME, size: 9.5, color: { argb: COLORS.ink } };
-          cell.alignment = { vertical: 'middle', horizontal: 'right' };
-          cell.numFmt = '#,##0';
-        }
-      });
-      row.height = Math.max(22, estimateLines(vals[1], posColChars) * 14.5 + 4);
-      sumRowIdx++;
-    });
+  if (format === 'ringkas') {
+    buildRingkasWorkbook(wb, { summaryRows, totals, totalInterviews, rows, periodText, filterQuery, generatedAt });
   } else {
-    wsSum.mergeCells(sumRowIdx, 1, sumRowIdx, 15);
-    applyRangeFillAndBorder(wsSum, sumRowIdx, sumRowIdx, 1, 15, COLORS.white, {
-      bottom: { style: 'thin', color: { argb: COLORS.borderLight } }
-    });
-    const emptyCell = wsSum.getCell(sumRowIdx, 1);
-    emptyCell.value = 'No position pipeline summary data available.';
-    emptyCell.font = { name: FONT_NAME, size: 9.5, italic: true, color: { argb: COLORS.muted } };
-    emptyCell.alignment = { vertical: 'middle', horizontal: 'center' };
-    wsSum.getRow(sumRowIdx).height = 28;
-    sumRowIdx++;
+    buildLengkapWorkbook(wb, { summaryRows, totals, totalInterviews, rows, periodText, filterQuery, generatedAt });
   }
-
-  // Total Row (navy bg + gold top rule)
-  const totRow = wsSum.getRow(sumRowIdx);
-  totRow.height = 25;
-  const totVals = [
-    '',
-    'TOTAL',
-    totals.cvScreeningCount,
-    totals.invitedCount,
-    totals.hrTestCount,
-    totals.hrInterviewCount,
-    totals.userInterviewCount,
-    totals.finalInterviewCount,
-    totals.acceptedCount
-  ];
-  sumColSpans.forEach(([c1, c2], ci) => {
-    if (c2 > c1) wsSum.mergeCells(sumRowIdx, c1, sumRowIdx, c2);
-    applyRangeFillAndBorder(wsSum, sumRowIdx, sumRowIdx, c1, c2, COLORS.navy, {
-      top: { style: 'medium', color: { argb: COLORS.gold } }
-    });
-    const cell = totRow.getCell(c1);
-    cell.value = totVals[ci];
-    cell.font = { name: FONT_NAME, size: 10, bold: true, color: { argb: COLORS.white } };
-    cell.alignment = {
-      vertical: 'middle',
-      horizontal: ci === 1 ? 'left' : 'right',
-      indent: ci === 1 ? 1 : 0
-    };
-    if (ci >= 2) cell.numFmt = '#,##0';
-  });
-
-  // Footer
-  wsSum.getRow(sumRowIdx + 1).height = 10;
-  const sumFootRow = sumRowIdx + 2;
-  wsSum.getRow(sumFootRow).height = 18;
-  wsSum.mergeCells(sumFootRow, 1, sumFootRow, 10);
-  wsSum.mergeCells(sumFootRow, 11, sumFootRow, 15);
-  applyRangeFillAndBorder(wsSum, sumFootRow, sumFootRow, 1, 15, null, {
-    top: { style: 'thin', color: { argb: COLORS.borderLight } }
-  });
-  const sfL = wsSum.getCell(sumFootRow, 1);
-  sfL.value = 'PT. Mitra Binamandiri Makmur · HR&GA Workspace';
-  sfL.font = { name: FONT_NAME, size: 8, bold: true, color: { argb: COLORS.muted } };
-  sfL.alignment = { vertical: 'middle', horizontal: 'left' };
-  const sfR = wsSum.getCell(sumFootRow, 11);
-  sfR.value = `Generated ${generatedAt}`;
-  sfR.font = { name: FONT_NAME, size: 7.5, color: { argb: COLORS.mutedLight } };
-  sfR.alignment = { vertical: 'middle', horizontal: 'right' };
-
-  // =========================================================================
-  // SHEET 2: TRACKING (matches Page 2 of buildTrackingReportHtml 1:1)
-  //
-  // Exact 14 columns A–N matching PDF colgroup [10.5, 8.5, 5.5, 7, 6, 9.5,
-  // 6.5, 6.5, 6.5, 6.5, 6.5, 9.5, 5.5, 5.5] x 2.0 = 200 total Excel chars.
-  //
-  // Each candidate renders as a compact 1–3 sub-row band so badges appear as
-  // REAL bordered tinted pills floating above clean white/zebra date & note
-  // rows — instead of flooding entire cells with solid color slabs!
-  // =========================================================================
-  const wsDet = wb.addWorksheet('Tracking');
-  setupLetterLandscape(wsDet, { printTitlesRow: '4:4', freezeY: 4 });
-
-  const detWidths = [21, 17, 11, 14, 12, 19, 13, 13, 13, 13, 13, 19, 11, 11];
-  wsDet.columns = detWidths.map(width => ({ width }));
-
-  paintHeroBanner(wsDet, {
-    totalCols: 14,
-    logoEndCol: 1,          // col A = 21 chars ≈ 152px (fits 122x23 logo cleanly!)
-    eyebrowStartCol: 2,
-    eyebrowEndCol: 10,
-    titleEndCol: 10,
-    metaStartCol: 11,
-    logoId,
-    logoExt: { width: 122, height: 22.875 }, // exact 480:90 ratio scaled to 200-char canvas
-    logoTl: { col: 0.1, row: 0.35 },
-    eyebrowText: 'HR&GA WORKSPACE · TRACKING DETAIL',
-    titleText: 'Detailed Candidate Recruitment Tracking',
-    titleSize: 19,
-    eyebrowSize: 10,
-    metaRichText: [
-      { text: 'Candidate Register\n', font: { name: FONT_NAME, size: 12, bold: true, color: { argb: COLORS.white } } },
-      { text: `${periodText}\n`, font: { name: FONT_NAME, size: 11.5, bold: true, color: { argb: COLORS.amberPeriod } } },
-      { text: `${rows.length} Candidates`, font: { name: FONT_NAME, size: 10, color: { argb: COLORS.metaSoft } } }
-    ],
-    row1Height: 30,
-    row2Height: 36
-  });
-
-  wsDet.getRow(3).height = 10;
-
-  // Detail Table Header (Row 4 — exact A4:N4 layout)
-  const detHeaders = [
-    'NAME',
-    'POSITION',
-    'SOURCE',
-    'INVITE',
-    'FORM SUB.',
-    'HR TEST',
-    'HR 1 INT',
-    'HR 2 INT',
-    'USER 1 INT',
-    'USER 2 INT',
-    'FINAL INT',
-    'DECISION',
-    'DEC. DATE',
-    'JOIN DATE'
-  ];
-  const detHdrRow = wsDet.getRow(4);
-  detHdrRow.height = 28;
-  detHeaders.forEach((hdr, i) => {
-    const cell = detHdrRow.getCell(i + 1);
-    cell.value = hdr;
-    cell.font = { name: FONT_NAME, size: 8.5, bold: true, color: { argb: COLORS.navy } };
-    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: COLORS.headerBg } };
-    cell.alignment = { vertical: 'middle', horizontal: 'left', wrapText: true };
-    cell.border = {
-      top: { style: 'thin', color: { argb: COLORS.borderMid } },
-      bottom: { style: 'medium', color: { argb: COLORS.borderHeader } }
-    };
-  });
-
-  let detRowIdx = 5;
-  if (rows.length) {
-    rows.forEach((r, idx) => {
-      const baseBg = idx % 2 === 1 ? COLORS.zebraBg : COLORS.white;
-
-      // Resolve badge + date + note payloads for columns 3..11 (D..L)
-      const invStatus = r.inviteStatus || '-';
-      const invTone = invStatus === 'Responded' ? 'green' : invStatus === 'Lead Register' ? 'blue' : 'gray';
-
-      const hrTestLabel = r.hrTestLabel || (r.hrTestDone ? 'DISC Completed' : '');
-      const hrTestTone = r.hrTestTone || (r.hrTestDone ? 'green' : inferDecisionTone(hrTestLabel));
-
-      const stageSpec = sc => {
-        if (sc && (sc.decision || sc.date || sc.notes)) {
-          return {
-            label: sc.decision || '-',
-            tone: stageTone(sc),
-            sub: sc.date ? formatDmyDash(sc.date) : '',
-            note: sc.notes ? String(sc.notes).trim() : ''
-          };
-        }
-        return { label: '-', tone: 'gray', sub: '', note: '' };
-      };
-
-      const decLabel = r.decision || '-';
-      const decTone = r.decisionTone || inferDecisionTone(decLabel);
-      const decReason = r.rejectionReason ? String(r.rejectionReason).trim() : '';
-
-      const stageCols = [
-        { ci: 3,  label: invStatus,            tone: invTone,                             sub: r.inviteDate ? formatDmyDash(r.inviteDate) : '',          note: '' },
-        { ci: 4,  label: r.formSubmittedDate ? 'Submitted' : '-', tone: r.formSubmittedDate ? 'green' : 'gray', sub: r.formSubmittedDate ? formatDmyDash(r.formSubmittedDate) : '', note: '' },
-        { ci: 5,  label: hrTestLabel || '-',   tone: hrTestLabel ? hrTestTone : 'gray',   sub: hrTestLabel && r.hrTestDate ? formatDmyDash(r.hrTestDate) : '', note: '' },
-        { ci: 6,  ...stageSpec(r.hr1) },
-        { ci: 7,  ...stageSpec(r.hr2) },
-        { ci: 8,  ...stageSpec(r.user1) },
-        { ci: 9,  ...stageSpec(r.user2) },
-        { ci: 10, ...stageSpec(r.finalInt) },
-        { ci: 11, label: decLabel,             tone: decTone,                             sub: decReason, subIsReason: Boolean(decReason),                 note: '' }
-      ];
-
-      const hasSubRow = stageCols.some(s => Boolean(s.sub));
-      const hasNoteRow = stageCols.some(s => Boolean(s.note));
-      const bandStart = detRowIdx;
-      const subRowIdx = hasSubRow ? bandStart + 1 : -1;
-      const noteRowIdx = hasNoteRow ? (hasSubRow ? bandStart + 2 : bandStart + 1) : -1;
-      const bandEnd = bandStart + (hasSubRow ? 1 : 0) + (hasNoteRow ? 1 : 0);
-
-      // Paint clean alternating row background across the whole band first
-      applyRangeFillAndBorder(wsDet, bandStart, bandEnd, 1, 14, baseBg, null);
-
-      // Plain merged columns: NAME (A), POSITION (B), SOURCE (C), DEC. DATE (M), JOIN DATE (N)
-      const plainDefs = [
-        { ci: 0, text: r.name || '-', bold: true, mono: false, color: COLORS.ink },
-        { ci: 1, text: r.position || '-', bold: false, mono: false, color: COLORS.ink },
-        { ci: 2, text: r.inviteSource || '-', bold: false, mono: false, color: COLORS.inkSoft },
-        { ci: 12, text: r.decisionDate ? formatDmyDash(r.decisionDate) : '-', bold: false, mono: true, color: COLORS.inkSoft },
-        { ci: 13, text: r.joinDate ? formatDmyDash(r.joinDate) : '-', bold: false, mono: true, color: COLORS.inkSoft }
-      ];
-      let plainMinHeight = 0;
-      for (const p of plainDefs) {
-        const col = p.ci + 1;
-        if (bandEnd > bandStart) {
-          wsDet.mergeCells(bandStart, col, bandEnd, col);
-        }
-        const cell = wsDet.getCell(bandStart, col);
-        const val = String(p.text || '-').trim() || '-';
-        cell.value = val;
-        cell.font = {
-          name: p.mono ? MONO_FONT : FONT_NAME,
-          size: p.mono ? 8.2 : 9,
-          bold: p.bold,
-          color: { argb: p.color }
-        };
-        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: baseBg } };
-        cell.alignment = { vertical: 'top', horizontal: 'left', wrapText: true };
-        const lines = estimateLines(val, detWidths[p.ci]);
-        plainMinHeight = Math.max(plainMinHeight, lines * 12 + 4);
-      }
-
-      // Row 1: real bordered tinted badge chips on top of the clean row bg
-      let badgeMaxLines = 1;
-      for (const s of stageCols) {
-        const cell = wsDet.getCell(bandStart, s.ci + 1);
-        writeBadgeCell(cell, s.label, s.tone, { fontSize: 8.2, emptyBg: baseBg });
-        badgeMaxLines = Math.max(badgeMaxLines, estimateLines(s.label, detWidths[s.ci] - 1));
-      }
-      wsDet.getRow(bandStart).height = Math.max(17, badgeMaxLines * 11.5 + 5);
-
-      // Row 2 (optional): subdates & rejection reason cleanly on baseBg (white/zebra)
-      if (hasSubRow) {
-        let subMaxLines = 1;
-        for (const s of stageCols) {
-          if (!s.sub) continue;
-          const cell = wsDet.getCell(subRowIdx, s.ci + 1);
-          cell.value = s.sub;
-          cell.font = s.subIsReason
-            ? { name: FONT_NAME, size: 7.8, bold: true, color: { argb: COLORS.goldText } }
-            : { name: MONO_FONT, size: 7.6, color: { argb: COLORS.muted } };
-          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: baseBg } };
-          cell.alignment = { vertical: 'top', horizontal: 'left', wrapText: Boolean(s.subIsReason) };
-          subMaxLines = Math.max(subMaxLines, estimateLines(s.sub, detWidths[s.ci]));
-        }
-        wsDet.getRow(subRowIdx).height = Math.max(13, subMaxLines * 10.5 + 2.5);
-      }
-
-      // Row 3 (optional): interview notes cleanly on baseBg (white/zebra)
-      if (hasNoteRow) {
-        let noteMaxLines = 1;
-        for (const s of stageCols) {
-          if (!s.note) continue;
-          const cell = wsDet.getCell(noteRowIdx, s.ci + 1);
-          cell.value = s.note;
-          cell.font = { name: FONT_NAME, size: 7.6, color: { argb: COLORS.inkSoft } };
-          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: baseBg } };
-          cell.alignment = { vertical: 'top', horizontal: 'left', wrapText: true };
-          noteMaxLines = Math.max(noteMaxLines, estimateLines(s.note, detWidths[s.ci]));
-        }
-        wsDet.getRow(noteRowIdx).height = Math.max(12.5, Math.min(72, noteMaxLines * 10.2 + 3));
-      }
-
-      // Guarantee tall candidate NAME/POSITION never gets clipped by a 1-row band
-      const currentBandHeight =
-        wsDet.getRow(bandStart).height +
-        (hasSubRow ? wsDet.getRow(subRowIdx).height : 0) +
-        (hasNoteRow ? wsDet.getRow(noteRowIdx).height : 0);
-      if (plainMinHeight > currentBandHeight) {
-        const lastRow = wsDet.getRow(bandEnd);
-        lastRow.height = (lastRow.height || 13) + (plainMinHeight - currentBandHeight);
-      }
-
-      // Crisp horizontal divider strictly at the bottom of each candidate band
-      for (let c = 1; c <= 14; c++) {
-        const bottomCell = wsDet.getCell(bandEnd, c);
-        bottomCell.border = {
-          ...(bottomCell.border || {}),
-          bottom: { style: 'thin', color: { argb: COLORS.borderLight } }
-        };
-      }
-
-      detRowIdx = bandEnd + 1;
-    });
-  } else {
-    wsDet.mergeCells(detRowIdx, 1, detRowIdx, 14);
-    applyRangeFillAndBorder(wsDet, detRowIdx, detRowIdx, 1, 14, COLORS.white, {
-      bottom: { style: 'thin', color: { argb: COLORS.borderLight } }
-    });
-    const emptyCell = wsDet.getCell(detRowIdx, 1);
-    emptyCell.value = 'No candidate tracking records match this view.';
-    emptyCell.font = { name: FONT_NAME, size: 10, italic: true, color: { argb: COLORS.muted } };
-    emptyCell.alignment = { vertical: 'middle', horizontal: 'center' };
-    wsDet.getRow(detRowIdx).height = 30;
-    detRowIdx++;
-  }
-
-  // Footer
-  wsDet.getRow(detRowIdx).height = 10;
-  const detFootRow = detRowIdx + 1;
-  wsDet.getRow(detFootRow).height = 20;
-  wsDet.mergeCells(detFootRow, 1, detFootRow, 10);
-  wsDet.mergeCells(detFootRow, 11, detFootRow, 14);
-  applyRangeFillAndBorder(wsDet, detFootRow, detFootRow, 1, 14, null, {
-    top: { style: 'thin', color: { argb: COLORS.borderLight } }
-  });
-  const dfL = wsDet.getCell(detFootRow, 1);
-  dfL.value = 'PT. Mitra Binamandiri Makmur · Confidential Recruitment Document';
-  dfL.font = { name: FONT_NAME, size: 9, bold: true, color: { argb: COLORS.muted } };
-  dfL.alignment = { vertical: 'middle', horizontal: 'left' };
-  const dfR = wsDet.getCell(detFootRow, 11);
-  dfR.value = `Generated ${generatedAt}`;
-  dfR.font = { name: FONT_NAME, size: 8.5, color: { argb: COLORS.mutedLight } };
-  dfR.alignment = { vertical: 'middle', horizontal: 'right' };
 
   const rawBuf = await wb.xlsx.writeBuffer();
   return Buffer.from(rawBuf);

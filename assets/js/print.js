@@ -1383,7 +1383,6 @@ export async function renderApplicationHtmlToClientPdfBytes(html) {
 }
 
 export async function buildApplicationPrintDocument(record, options = {}) {
-  if (!supabase) throw new Error('Supabase is not configured yet.');
   const brandKey = resolvePrintBrand(options.brand);
   const includeToolbar = options.includeToolbar !== false;
   const cfg = BRAND_CONFIGS[brandKey];
@@ -1405,19 +1404,31 @@ export async function buildApplicationPrintDocument(record, options = {}) {
   doc.body.classList.add('combined-print');
 
   let cvPages = [];
-  if (record.cv_path) {
-    const { data: signed, error } = await supabase.storage.from(CV_BUCKET).createSignedUrl(record.cv_path, 180);
-    if (error) throw error;
-    cvPages = await renderPdfPages(signed.signedUrl);
+  let cvWarning = '';
+  if (record.cv_path && supabase) {
+    try {
+      const { data: signed, error } = await supabase.storage.from(CV_BUCKET).createSignedUrl(record.cv_path, 180);
+      if (error || !signed?.signedUrl) {
+        throw error || new Error('Signed URL CV tidak tersedia.');
+      }
+      cvPages = await Promise.race([
+        renderPdfPages(signed.signedUrl),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Waktu muat CV habis.')), 15000))
+      ]);
+    } catch (cvErr) {
+      console.warn('CV render skipped for candidate:', record.full_name || record.id, cvErr);
+      cvPages = [];
+      cvWarning = 'CV tidak dapat dimuat pada arsip.';
+    }
   }
   const cvSection = cvPages.length
     ? cvPages.map((src, index) => `<section class="aux-sheet cv-page-sheet"><img src="${src}" alt="CV page ${index + 1}"><span>CV · ${index + 1} / ${cvPages.length}</span></section>`).join('')
-    : '<section class="aux-sheet cv-page-sheet cv-missing"><div><h1>CURRICULUM VITAE</h1><p>CV is not available yet.</p></div></section>';
+    : `<section class="aux-sheet cv-page-sheet cv-missing"><div><h1>CURRICULUM VITAE</h1><p>${esc(cvWarning || 'CV is not available yet.')}</p></div></section>`;
 
   let discSection = discEmptyHtml(brandKey);
   let workingRecord = record;
   let answerRows = getDiscSubmission(workingRecord)?.answers;
-  if ((!Array.isArray(answerRows) || answerRows.length !== 24) && workingRecord?.nik) {
+  if ((!Array.isArray(answerRows) || answerRows.length !== 24) && workingRecord?.nik && supabase) {
     const cleanNik = String(workingRecord.nik).replace(/\D/g, '');
     if (cleanNik) {
       const { data: siblingDisc } = await supabase
@@ -1582,7 +1593,7 @@ export async function exportBulkApplicationsZip(records = [], options = {}) {
 
   const usedNames = new Set();
   const results = new Array(records.length).fill(null);
-  const workerCount = Math.min(2, records.length);
+  const workerCount = Math.min(3, records.length);
   let cursor = 0;
   let completedCount = 0;
   let fatalError = null;
@@ -1603,17 +1614,26 @@ export async function exportBulkApplicationsZip(records = [], options = {}) {
         let pdfBytes = null;
         if (useServerPdf && accessToken && options?.renderMode !== 'client') {
           try {
-            const resp = await fetch('./api/applicants/render-pdf', {
+            const doServerRender = token => fetch('./api/applicants/render-pdf', {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
-                Authorization: `Bearer ${accessToken}`
+                Authorization: `Bearer ${token}`
               },
               body: JSON.stringify({
                 html: built.html,
                 fileName: pdfFileName
               })
             });
+            let resp = await doServerRender(accessToken);
+            if (resp.status === 401 && supabase?.auth?.refreshSession) {
+              const refreshed = await supabase.auth.refreshSession().catch(() => null);
+              const freshToken = refreshed?.data?.session?.access_token || '';
+              if (freshToken) {
+                accessToken = freshToken;
+                resp = await doServerRender(accessToken);
+              }
+            }
             const ctype = (resp.headers.get('content-type') || '').toLowerCase();
             if (resp.ok && ctype.includes('application/pdf')) {
               const rawBytes = new Uint8Array(await resp.arrayBuffer());
@@ -1622,14 +1642,8 @@ export async function exportBulkApplicationsZip(records = [], options = {}) {
               } else {
                 useServerPdf = false;
               }
-            } else if (resp.ok || [404, 405, 500, 501, 502, 503, 504].includes(resp.status)) {
-              useServerPdf = false;
             } else {
-              const errJson = await resp.json().catch(() => null);
-              const msg = errJson?.error || `HTTP ${resp.status}`;
-              results[idx] = { ok: false, name: hydrated.full_name || pdfFileName, error: msg };
-              completedCount++;
-              continue;
+              useServerPdf = false;
             }
           } catch {
             useServerPdf = false;
@@ -1638,7 +1652,7 @@ export async function exportBulkApplicationsZip(records = [], options = {}) {
 
         if (!pdfBytes) {
           if (options?.renderMode === 'server') {
-            throw new Error('Server render PDF tidak tersedia (HTTP 405/501).');
+            throw new Error('Server render PDF tidak tersedia.');
           }
           pdfBytes = await enqueueClientPdfRender(() => renderApplicationHtmlToClientPdfBytes(built.html));
         }

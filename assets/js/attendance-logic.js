@@ -4018,5 +4018,155 @@ export function parseHrmsLeavePullRows(rawRows = [], employees = [], settings = 
   return { rows, unmatched, underOneYearCount };
 }
 
+const CUTI_HRMS_MONTH_NAMES = [
+  'Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni',
+  'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'
+];
+
+export const CUTI_HRMS_SHEET_MERGES = [
+  { s: { r: 0, c: 0 }, e: { r: 1, c: 0 } },
+  { s: { r: 0, c: 1 }, e: { r: 1, c: 1 } },
+  { s: { r: 0, c: 2 }, e: { r: 1, c: 2 } },
+  { s: { r: 0, c: 3 }, e: { r: 1, c: 3 } },
+  { s: { r: 0, c: 4 }, e: { r: 1, c: 4 } },
+  { s: { r: 0, c: 5 }, e: { r: 1, c: 5 } },
+  { s: { r: 0, c: 6 }, e: { r: 1, c: 6 } },
+  { s: { r: 0, c: 7 }, e: { r: 1, c: 7 } },
+  { s: { r: 0, c: 8 }, e: { r: 0, c: 13 } },
+  { s: { r: 0, c: 14 }, e: { r: 1, c: 14 } },
+  { s: { r: 0, c: 15 }, e: { r: 1, c: 15 } },
+  { s: { r: 0, c: 16 }, e: { r: 1, c: 16 } }
+];
+
+export const CUTI_HRMS_COL_WIDTHS = [
+  { wch: 6 },
+  { wch: 28 },
+  { wch: 14 },
+  { wch: 15 },
+  { wch: 14 },
+  { wch: 13 },
+  { wch: 15 },
+  { wch: 22 },
+  { wch: 13 },
+  { wch: 13 },
+  { wch: 13 },
+  { wch: 13 },
+  { wch: 13 },
+  { wch: 13 },
+  { wch: 12 },
+  { wch: 16 },
+  { wch: 26 }
+];
+
+export function buildCutiHrmsExportAoa(records = [], settings = DEFAULT_OPS_SETTINGS) {
+  const cfg = normalizeSettingsFast(settings).cuti;
+  const headerRow1 = [
+    'NO',
+    'NAMA',
+    'DEPARTEMENT',
+    'TANGGAL MASUK',
+    'BULAN MASUK',
+    'JUMLAH CUTI',
+    'CUTI BERJALAN',
+    'CUTI YANG BISA DIAMBIL',
+    'TANGGAL CUTI YANG DIAMBIL',
+    '',
+    '',
+    '',
+    '',
+    '',
+    'SISA CUTI',
+    'TERBIT CUTI BARU',
+    'PERIODE CUTI'
+  ];
+  const headerRow2 = [
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    'CT1',
+    'CT2',
+    'CT3',
+    'CT4',
+    'CT5',
+    'CT6',
+    '',
+    '',
+    ''
+  ];
+
+  const rows = [];
+  let seq = 0;
+  for (const rec of (Array.isArray(records) ? records : [])) {
+    if (!rec || typeof rec !== 'object') continue;
+    const empName = String(rec.employee_name || rec.full_name || '').trim();
+    if (!empName) continue;
+    seq += 1;
+
+    const joinIso = parseExcelOrTextDate(rec.join_date || '') || '';
+    const joinMonthIdx = joinIso ? Math.max(0, Math.min(11, Number(joinIso.slice(5, 7)) - 1)) : -1;
+    const bulanMasuk = joinMonthIdx >= 0 ? (CUTI_HRMS_MONTH_NAMES[joinMonthIdx] || '') : '';
+    const tglMasuk = joinIso ? formatDmyDash(joinIso) : '';
+
+    const renewalIso = parseExcelOrTextDate(rec.renewal_date || '') || '';
+    const terbitCutiBaru = renewalIso ? formatDmyDash(renewalIso) : '';
+
+    const deptEntity = normalizeCompanyEntity(rec.pt_entity || rec.company_entity || 'MITRA') === 'REHOLZ'
+      ? 'RADIN'
+      : 'MITRA';
+
+    const rawCt = Array.isArray(rec.diambil_dates) ? rec.diambil_dates : [];
+    const ctDates = [...new Set(
+      rawCt
+        .map(d => parseExcelOrTextDate(typeof d === 'object' ? d?.date : d))
+        .filter(Boolean)
+    )].sort().slice(0, 6);
+
+    const eligible = rec.eligible_for_leave !== undefined
+      ? Boolean(rec.eligible_for_leave)
+      : Number(rec.annual_quota || 0) > 0;
+    const jumlahCuti = eligible
+      ? Math.max(0, Number.isFinite(Number(rec.annual_quota)) ? Number(rec.annual_quota) : Number(cfg.defaultAnnualQuota || 12))
+      : 0;
+    const cutiBerjalan = eligible
+      ? Math.max(0, Number.isFinite(Number(rec.cuti_bersama_used)) ? Number(rec.cuti_bersama_used) : Number(cfg.cutiBersamaDeduction || 0))
+      : 0;
+    const cutiBisaDiambil = Math.max(0, jumlahCuti - cutiBerjalan);
+    const sisaCuti = Math.max(
+      0,
+      Number.isFinite(Number(rec.remaining_leave))
+        ? Number(rec.remaining_leave)
+        : (cutiBisaDiambil - ctDates.length)
+    );
+
+    rows.push([
+      seq,
+      empName,
+      deptEntity,
+      tglMasuk,
+      bulanMasuk,
+      jumlahCuti,
+      cutiBerjalan,
+      cutiBisaDiambil,
+      ctDates[0] ? formatDmyDash(ctDates[0]) : '',
+      ctDates[1] ? formatDmyDash(ctDates[1]) : '',
+      ctDates[2] ? formatDmyDash(ctDates[2]) : '',
+      ctDates[3] ? formatDmyDash(ctDates[3]) : '',
+      ctDates[4] ? formatDmyDash(ctDates[4]) : '',
+      ctDates[5] ? formatDmyDash(ctDates[5]) : '',
+      sisaCuti,
+      terbitCutiBaru,
+      String(rec.period_label || '')
+    ]);
+  }
+
+  return [headerRow1, headerRow2, ...rows];
+}
+
+
 
 

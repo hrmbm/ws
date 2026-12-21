@@ -2800,4 +2800,51 @@ export function openHrmsSyncModal({
   }
 }
 
+export function openTrackingExportFormatModal() {
+  return new Promise(resolve => {
+    let modal = $('#tracking-export-format-modal');
+    if (!modal) {
+      modal = document.createElement('div');
+      modal.id = 'tracking-export-format-modal';
+      modal.className = 'modal-backdrop hidden';
+      modal.innerHTML = `<section class="employee-modal-card" role="dialog" aria-modal="true" aria-labelledby="trk-fmt-title" style="max-width:420px">
+        <div class="employee-modal-head">
+          <div>
+            <small>TRACKING &amp; REPORT</small>
+            <h2 id="trk-fmt-title">Pilih Format XLSX</h2>
+          </div>
+          <button type="button" class="modal-close" id="trk-fmt-close" aria-label="Close">×</button>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;padding:16px 20px">
+          <button type="button" class="btn btn-secondary" data-trk-fmt="ringkas" style="justify-content:center;padding:14px 12px;font-weight:700">Ringkas</button>
+          <button type="button" class="btn btn-primary" data-trk-fmt="lengkap" style="justify-content:center;padding:14px 12px;font-weight:700">Lengkap</button>
+        </div>
+      </section>`;
+      document.body.append(modal);
+    }
+
+    let settled = false;
+    const finish = val => {
+      if (settled) return;
+      settled = true;
+      modal.classList.add('hidden');
+      resolve(val);
+    };
+
+    $('#trk-fmt-close', modal).onclick = () => finish('');
+    modal.querySelectorAll('[data-trk-fmt]').forEach(btn => {
+      btn.onclick = () => finish(btn.dataset.trkFmt || 'lengkap');
+    });
+    modal.onkeydown = event => {
+      if (event.key === 'Escape') finish('');
+    };
+    modal.onclick = event => {
+      if (event.target === modal) finish('');
+    };
+
+    modal.classList.remove('hidden');
+    modal.querySelector('[data-trk-fmt="lengkap"]')?.focus();
+  });
+}
+
 export { maskPin };

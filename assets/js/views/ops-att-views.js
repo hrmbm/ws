@@ -20,7 +20,10 @@ import {
   reconcileAnnualLeaveRecords,
   parseHrmsLeavePullRows,
   isAutoDayOffEvent,
-  normalizeStaffAttendanceCode
+  normalizeStaffAttendanceCode,
+  buildCutiHrmsExportAoa,
+  CUTI_HRMS_SHEET_MERGES,
+  CUTI_HRMS_COL_WIDTHS
 } from '../attendance-logic.js?v=20261124-hrga-workspace-22';
 import {
   parseEmployeeWorksheetAoa,
@@ -1662,6 +1665,7 @@ export async function renderStaffLeaveView(host, ctx) {
           <div class="ops-actions">
             <button type="button" class="btn btn-secondary" id="ops-leave-refresh">&#8635; Refresh</button>
             <button type="button" class="btn btn-secondary" id="ops-leave-add-toggle">+ Input Cuti (CT)</button>
+            <button type="button" class="btn btn-secondary" id="ops-leave-export-xlsx">Export XLSX &#8595;</button>
             <button type="button" class="btn btn-secondary" id="ops-leave-pull-hrms">Tarik Cuti HRMS</button>
             ${canPostLeave ? '<button type="button" class="btn btn-secondary" id="ops-leave-post-hrms">Post Cuti HRMS</button>' : ''}
             <input id="ops-leave-file" type="file" accept=".xls,.xlsx" class="input" style="max-width:210px" aria-label="Import file Cuti.xlsx">
@@ -1698,30 +1702,6 @@ export async function renderStaffLeaveView(host, ctx) {
         </div>
       </div>
 
-      <div id="ops-leave-add-card" class="card ops-card hidden">
-        <div class="ops-head" style="margin-bottom:10px">
-          <h3>Input Cuti Tahunan (CT) Terencana</h3>
-          <button type="button" class="btn btn-sm btn-secondary" id="ops-leave-add-close">Tutup</button>
-        </div>
-        <div class="ops-form-grid">
-          <label class="ops-field"><span>Karyawan (NIK)</span>
-            <select id="ops-leave-add-emp" class="input">${empSelectOptsHtml}</select>
-          </label>
-          <label class="ops-field"><span>Tanggal Mulai Cuti (CT)</span>
-            <input id="ops-leave-add-from" type="date" class="input" value="${esc(todayIso)}">
-          </label>
-          <label class="ops-field"><span>Tanggal Selesai (Opsional)</span>
-            <input id="ops-leave-add-to" type="date" class="input" value="${esc(todayIso)}">
-          </label>
-          <label class="ops-field"><span>Catatan / Alasan</span>
-            <input id="ops-leave-add-note" type="text" class="input" placeholder="Contoh: Pengajuan cuti tahunan">
-          </label>
-          <div class="ops-field ops-field-end">
-            <button type="button" class="btn btn-primary" id="ops-leave-save-ct">Simpan Cuti (CT)</button>
-          </div>
-        </div>
-      </div>
-
       <div id="ops-leave-kpis" class="kpi-grid ops-kpi-4"></div>
 
       <div class="card ops-card">
@@ -1749,8 +1729,32 @@ export async function renderStaffLeaveView(host, ctx) {
     </div>
   `;
 
-  const empPickSel = host.querySelector('#ops-leave-add-emp');
-  enhanceSearchableSelect(empPickSel, { placeholder: 'Cari NIK / nama karyawan…' });
+  document.getElementById('ops-leave-add-modal')?.remove();
+
+  const getFilteredLeaveRecords = () => {
+    const qLower = (host.dataset.leaveQuery || '').trim().toLowerCase();
+    const ent = host.dataset.leaveEntity || 'ALL';
+    const st = host.dataset.leaveStatus || 'ALL';
+    let list = buildRecords();
+    if (ent !== 'ALL') {
+      list = list.filter(r => normalizeCompanyEntity(r.pt_entity || 'MITRA') === ent);
+    }
+    if (st === 'ELIGIBLE') list = list.filter(r => r.eligible_for_leave);
+    else if (st === 'BELUM_1_TAHUN') list = list.filter(r => !r.eligible_for_leave);
+    if (qLower) {
+      list = list.filter(r => {
+        const companyTag = normalizeCompanyEntity(r.pt_entity || 'MITRA') === 'REHOLZ' ? 'radin reholz' : 'mitra';
+        return (
+          String(r.employee_no || '').toLowerCase().includes(qLower) ||
+          String(r.employee_name || '').toLowerCase().includes(qLower) ||
+          String(r.department || '').toLowerCase().includes(qLower) ||
+          String(r.plant || r.home_base || '').toLowerCase().includes(qLower) ||
+          companyTag.includes(qLower)
+        );
+      });
+    }
+    return list;
+  };
 
   host.querySelector('#ops-leave-refresh')?.addEventListener('click', async ev => {
     const btn = ev.currentTarget;
@@ -1885,22 +1889,198 @@ export async function renderStaffLeaveView(host, ctx) {
 
   paintLeaveTable();
 
-  const addCard = host.querySelector('#ops-leave-add-card');
+  const expandIsoDates = (fromIso, toIso) => {
+    const start = String(fromIso || '').slice(0, 10);
+    const end = String(toIso || fromIso || '').slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(start)) return [];
+    const safeEnd = /^\d{4}-\d{2}-\d{2}$/.test(end) && end >= start ? end : start;
+    const out = [];
+    let cur = start;
+    for (let i = 0; i < 31 && cur <= safeEnd; i++) {
+      const dt = new Date(`${cur}T00:00:00Z`);
+      if (dt.getUTCDay() !== 0) out.push(cur);
+      cur = shiftIsoDate(cur, 1);
+    }
+    return out.length ? out : [start];
+  };
+
   const openAddCardForNik = (nik = '') => {
-    addCard?.classList.remove('hidden');
+    document.getElementById('ops-leave-add-modal')?.remove();
+    const matchedRec = nik
+      ? allRecords.find(r => compactNik(r.employee_no) === compactNik(nik))
+      : null;
+
+    const modal = document.createElement('div');
+    modal.id = 'ops-leave-add-modal';
+    modal.className = 'modal-backdrop';
+    modal.innerHTML = `
+      <section class="employee-modal-card ops-leave-modal-card" style="max-width:560px" role="dialog" aria-modal="true" aria-labelledby="ops-leave-add-title">
+        <div class="employee-modal-head">
+          <div><h2 id="ops-leave-add-title">Input Cuti Tahunan (CT)</h2></div>
+          <button type="button" class="modal-close" id="ops-leave-add-close" aria-label="Tutup">&times;</button>
+        </div>
+        <form id="ops-leave-add-form" class="ops-stack" autocomplete="off">
+          <label class="ops-field"><span>Karyawan (NIK)</span>
+            <select id="ops-leave-add-emp" class="input">${empSelectOptsHtml}</select>
+          </label>
+          <div class="ops-form-grid" style="grid-template-columns:repeat(2,minmax(0,1fr))">
+            <label class="ops-field"><span>Tanggal Mulai Cuti (CT)</span>
+              <input id="ops-leave-add-from" type="date" class="input" value="${esc(todayIso)}">
+            </label>
+            <label class="ops-field"><span>Tanggal Selesai (Opsional)</span>
+              <input id="ops-leave-add-to" type="date" class="input" value="${esc(todayIso)}">
+            </label>
+          </div>
+          <label class="ops-field"><span>Catatan / Alasan</span>
+            <textarea id="ops-leave-add-note" class="input" rows="3" placeholder="Masukkan alasan atau catatan cuti">${esc(matchedRec?.notes || '')}</textarea>
+          </label>
+          <div id="ops-leave-add-err" class="form-error"></div>
+          <div class="employee-modal-actions" style="justify-content:flex-end;margin-top:4px">
+            <button type="button" class="btn btn-secondary" id="ops-leave-add-cancel">Batal</button>
+            <button type="submit" class="btn btn-primary" id="ops-leave-save-ct">Simpan Cuti (CT)</button>
+          </div>
+        </form>
+      </section>
+    `;
+
+    document.body.append(modal);
+    const empPickSel = modal.querySelector('#ops-leave-add-emp');
+    enhanceSearchableSelect(empPickSel, { placeholder: 'Cari NIK / nama karyawan…' });
     if (nik && empPickSel) {
       empPickSel.value = nik;
       empPickSel.dispatchEvent(new Event('change', { bubbles: true }));
     }
-    addCard?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+
+    const noteEl = modal.querySelector('#ops-leave-add-note');
+    empPickSel?.addEventListener('change', () => {
+      const selRec = allRecords.find(r => compactNik(r.employee_no) === compactNik(empPickSel.value || ''));
+      if (noteEl && selRec && !noteEl.dataset.dirty) {
+        noteEl.value = String(selRec.notes || '');
+      }
+    });
+    noteEl?.addEventListener('input', () => {
+      noteEl.dataset.dirty = '1';
+    });
+
+    const closeModal = () => {
+      document.removeEventListener('keydown', onKeyDown);
+      modal.remove();
+    };
+    const onKeyDown = ev => {
+      if (ev.key === 'Escape') closeModal();
+    };
+    document.addEventListener('keydown', onKeyDown);
+
+    let pointerDownOnBackdrop = false;
+    modal.addEventListener('mousedown', ev => {
+      pointerDownOnBackdrop = ev.target === modal;
+    });
+    modal.addEventListener('click', ev => {
+      if (pointerDownOnBackdrop && ev.target === modal) closeModal();
+      pointerDownOnBackdrop = false;
+    });
+
+    modal.querySelector('#ops-leave-add-close')?.addEventListener('click', closeModal);
+    modal.querySelector('#ops-leave-add-cancel')?.addEventListener('click', closeModal);
+
+    const formEl = modal.querySelector('#ops-leave-add-form');
+    const errEl = modal.querySelector('#ops-leave-add-err');
+    const saveBtn = modal.querySelector('#ops-leave-save-ct');
+
+    formEl?.addEventListener('submit', async ev => {
+      ev.preventDefault();
+      const selectedNik = empPickSel?.value || '';
+      const dFrom = modal.querySelector('#ops-leave-add-from')?.value || '';
+      const dTo = modal.querySelector('#ops-leave-add-to')?.value || dFrom;
+      const note = String(noteEl?.value || '').trim();
+      if (errEl) errEl.textContent = '';
+
+      if (!selectedNik || !dFrom) {
+        if (errEl) errEl.textContent = 'Pilih karyawan (NIK) dan tanggal cuti terlebih dahulu.';
+        return;
+      }
+      const targetRec = allRecords.find(r => compactNik(r.employee_no) === compactNik(selectedNik));
+      if (!targetRec) {
+        if (errEl) errEl.textContent = `Karyawan dengan NIK ${selectedNik} tidak ditemukan.`;
+        return;
+      }
+      if (!targetRec.eligible_for_leave) {
+        if (errEl) errEl.textContent = `${targetRec.employee_name} belum genap 1 tahun kerja (hak cuti belum timbul). Gunakan kode PC/I di Attendance jika perlu.`;
+        return;
+      }
+
+      const datesToAdd = expandIsoDates(dFrom, dTo);
+      const mergedCt = [...new Set([...(targetRec.diambil_dates || []), ...datesToAdd])].sort();
+      const totalUsed = mergedCt.length + Number(targetRec.pc_count || 0);
+      const nextRemaining = Math.max(0, Number(targetRec.annual_quota || 0) - Number(targetRec.cuti_bersama_used || 0) - totalUsed);
+      const rowToSave = {
+        ...targetRec,
+        diambil_dates: mergedCt,
+        remaining_leave: nextRemaining,
+        notes: note
+      };
+
+      if (saveBtn) {
+        saveBtn.disabled = true;
+        saveBtn.textContent = 'Menyimpan…';
+      }
+      try {
+        await persistLeaveBalanceRows(ctx, state, [rowToSave]);
+        void recordWorkspaceActivity(ctx, {
+          module: 'leave',
+          action: 'save_leave_ct',
+          status: 'success',
+          target_id: targetRec.employee_no,
+          summary: `Input cuti (CT) ${targetRec.employee_name} (${datesToAdd.join(', ')})`
+        });
+        closeModal();
+        paintLeaveTable();
+        showInlineBanner(host, `Cuti (CT) ${targetRec.employee_name} (${datesToAdd.map(formatDmyDash).join(', ')}) tersimpan & otomatis masuk Attendance Management.`, 'ok');
+      } catch (err) {
+        const msg = formatAppError(err);
+        void recordWorkspaceActivity(ctx, { module: 'leave', action: 'save_leave_ct', status: 'failed', target_id: targetRec.employee_no, summary: `Gagal menyimpan cuti ${targetRec.employee_name}`, error_message: msg });
+        if (errEl) errEl.textContent = `Gagal menyimpan cuti: ${msg}`;
+      } finally {
+        if (saveBtn && saveBtn.isConnected) {
+          saveBtn.disabled = false;
+          saveBtn.textContent = 'Simpan Cuti (CT)';
+        }
+      }
+    });
   };
 
   host.querySelector('#ops-leave-add-toggle')?.addEventListener('click', () => {
-    if (addCard?.classList.contains('hidden')) openAddCardForNik('');
-    else addCard?.classList.add('hidden');
+    openAddCardForNik('');
   });
-  host.querySelector('#ops-leave-add-close')?.addEventListener('click', () => {
-    addCard?.classList.add('hidden');
+
+  host.querySelector('#ops-leave-export-xlsx')?.addEventListener('click', async e => {
+    const btn = e.currentTarget;
+    if (btn) btn.disabled = true;
+    try {
+      const exportList = getFilteredLeaveRecords();
+      if (!exportList.length) {
+        showInlineBanner(host, 'Belum ada data Annual Leave untuk diekspor.', 'warn');
+        return;
+      }
+      const XLSX = await loadXlsx();
+      const aoa = buildCutiHrmsExportAoa(exportList, state.settings);
+      const ws = XLSX.utils.aoa_to_sheet(aoa);
+      ws['!merges'] = CUTI_HRMS_SHEET_MERGES.map(m => ({ s: { ...m.s }, e: { ...m.e } }));
+      ws['!cols'] = CUTI_HRMS_COL_WIDTHS.map(c => ({ ...c }));
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, 'Cuti');
+      XLSX.writeFile(wb, `Cuti_HRMS_${todayIso}.xlsx`);
+      void recordWorkspaceActivity(ctx, {
+        module: 'leave',
+        action: 'export_leave_xlsx',
+        status: 'success',
+        summary: `Ekspor ${exportList.length} baris Annual Leave format HRMS`
+      });
+    } catch (err) {
+      showInlineBanner(host, `Gagal ekspor XLSX Annual Leave: ${formatAppError(err)}`, 'error');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
   });
 
   host.querySelector('#ops-leave-entity')?.addEventListener('change', e => {
@@ -1919,69 +2099,6 @@ export async function renderStaffLeaveView(host, ctx) {
     host.dataset.leavePage = '1';
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => paintLeaveTable(), 100);
-  });
-
-  const expandIsoDates = (fromIso, toIso) => {
-    const start = String(fromIso || '').slice(0, 10);
-    const end = String(toIso || fromIso || '').slice(0, 10);
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(start)) return [];
-    const safeEnd = /^\d{4}-\d{2}-\d{2}$/.test(end) && end >= start ? end : start;
-    const out = [];
-    let cur = start;
-    for (let i = 0; i < 31 && cur <= safeEnd; i++) {
-      const dt = new Date(`${cur}T00:00:00Z`);
-      if (dt.getUTCDay() !== 0) out.push(cur);
-      cur = shiftIsoDate(cur, 1);
-    }
-    return out.length ? out : [start];
-  };
-
-  host.querySelector('#ops-leave-save-ct')?.addEventListener('click', async () => {
-    const nik = empPickSel?.value || '';
-    const dFrom = host.querySelector('#ops-leave-add-from')?.value || '';
-    const dTo = host.querySelector('#ops-leave-add-to')?.value || dFrom;
-    const note = host.querySelector('#ops-leave-add-note')?.value?.trim() || '';
-    if (!nik || !dFrom) {
-      showInlineBanner(host, 'Pilih karyawan (NIK) dan tanggal cuti terlebih dahulu.', 'error');
-      return;
-    }
-    const targetRec = allRecords.find(r => compactNik(r.employee_no) === compactNik(nik));
-    if (!targetRec) {
-      showInlineBanner(host, `Karyawan dengan NIK ${nik} tidak ditemukan.`, 'error');
-      return;
-    }
-    if (!targetRec.eligible_for_leave) {
-      showInlineBanner(host, `${targetRec.employee_name} belum genap 1 tahun kerja (hak cuti belum timbul). Gunakan kode PC/I di Attendance jika perlu.`, 'warn');
-      return;
-    }
-    const datesToAdd = expandIsoDates(dFrom, dTo);
-    const mergedCt = [...new Set([...(targetRec.diambil_dates || []), ...datesToAdd])].sort();
-    const totalUsed = mergedCt.length + Number(targetRec.pc_count || 0);
-    const nextRemaining = Math.max(0, Number(targetRec.annual_quota || 0) - Number(targetRec.cuti_bersama_used || 0) - totalUsed);
-    const rowToSave = {
-      ...targetRec,
-      diambil_dates: mergedCt,
-      remaining_leave: nextRemaining,
-      notes: note || targetRec.notes || ''
-    };
-
-    try {
-      await persistLeaveBalanceRows(ctx, state, [rowToSave]);
-      void recordWorkspaceActivity(ctx, {
-        module: 'leave',
-        action: 'save_leave_ct',
-        status: 'success',
-        target_id: targetRec.employee_no,
-        summary: `Input cuti (CT) ${targetRec.employee_name} (${datesToAdd.join(', ')})`
-      });
-      addCard?.classList.add('hidden');
-      paintLeaveTable();
-      showInlineBanner(host, `Cuti (CT) ${targetRec.employee_name} (${datesToAdd.map(formatDmyDash).join(', ')}) tersimpan & otomatis masuk Attendance Management.`, 'ok');
-    } catch (err) {
-      const msg = formatAppError(err);
-      void recordWorkspaceActivity(ctx, { module: 'leave', action: 'save_leave_ct', status: 'failed', target_id: targetRec.employee_no, summary: `Gagal menyimpan cuti ${targetRec.employee_name}`, error_message: msg });
-      showInlineBanner(host, `Gagal menyimpan cuti: ${msg}`, 'error');
-    }
   });
 
   host.querySelector('#ops-leave-tbody')?.addEventListener('click', async event => {

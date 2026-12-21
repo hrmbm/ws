@@ -2859,37 +2859,46 @@ export function parseDiscImportRows(rawRows = []) {
   return { rows, errors };
 }
 
-export function buildTrackingExportRows(rows = []) {
-  return (rows || []).map((row, idx) => {
-    const formSubmitted = row.formSubmittedDate
-      ? formatDmyDash(row.formSubmittedDate)
-      : (row.formSubmitted ? 'Submitted' : '-');
-    const hrTestLabel = row.hrTestLabel || (row.hrTestDone ? 'DISC Completed' : '');
-    const hrTest = hrTestLabel
-      ? (row.hrTestDate ? `${hrTestLabel} (${formatDmyDash(row.hrTestDate)})` : hrTestLabel)
-      : (row.discTrait ? `${row.discTrait}${row.discPattern ? ` (${row.discPattern})` : ''}` : '-');
-    const fmtStage = cell => cell ? `${cell.decision || ''}${cell.date ? ` (${formatDmyDash(cell.date)})` : ''}`.trim() : '-';
+export function buildTrackingExportRows(rows = [], { compact = false } = {}) {
+  const fmtRingkas = (label, dt) => {
+    const clean = String(label || '-').trim() || '-';
+    if (clean === '-') return '-';
+    return dt ? `${clean}\n${formatDmyDash(dt)}` : clean;
+  };
+  const fmtLengkap = (label, dt, notes) => {
+    const clean = String(label || '-').trim() || '-';
+    if (clean === '-') return '-';
+    const parts = [clean];
+    if (dt) parts.push(formatDmyDash(dt));
+    if (notes && String(notes).trim()) parts.push(String(notes).trim());
+    return parts.join('\n');
+  };
+  const fmt = compact ? fmtRingkas : fmtLengkap;
+
+  return (rows || []).map(row => {
+    const formSubDate = row.formSubmittedDate || '';
+    const formSubLabel = formSubDate ? 'Submitted' : (row.formSubmitted ? 'Submitted' : '-');
+    const hrTestLabel = row.hrTestLabel || (row.hrTestDone ? 'DISC Completed' : (row.discTrait ? `${row.discTrait}${row.discPattern ? ` (${row.discPattern})` : ''}` : '-'));
+    const decLabel = row.decision || row.progress?.label || '-';
+    const decReason = row.rejectionReason || row.finalRow?.rejection_reason || '';
 
     return {
-      No: idx + 1,
-      'Candidate Name': row.name || row.fullName || '',
-      Position: row.position || '',
-      Source: row.inviteSource || row.source || '',
-      'Invite Status': row.inviteStatus || row.inviteNote || '',
-      'Invite Date': (row.inviteDate || row.invitedAt) ? formatDmyDash(row.inviteDate || row.invitedAt) : '',
-      'Form Submitted': formSubmitted,
-      'HR Test (DISC)': hrTest,
-      'HR 1 Interview': fmtStage(row.hr1),
-      'HR 2 Interview': fmtStage(row.hr2),
-      'User 1 Interview': fmtStage(row.user1),
-      'User 2 Interview': fmtStage(row.user2),
-      'Final Interview': row.finalInt ? fmtStage(row.finalInt) : (row.finalRow?.final_decision || '-'),
-      Decision: row.decision || row.progress?.label || '',
-      'Rejection Reason': row.rejectionReason || row.finalRow?.rejection_reason || '',
-      'Decision Date': row.decisionDate ? formatDmyDash(row.decisionDate) : '',
-      'Join Date': row.joinDate
+      NAME: row.name || row.fullName || '-',
+      POSITION: row.position || '-',
+      SOURCE: row.inviteSource || row.source || '-',
+      INVITE: fmt(row.inviteStatus || row.inviteNote || '-', row.inviteDate || row.invitedAt),
+      'FORM SUB.': fmt(formSubLabel, formSubDate),
+      'HR TEST': fmt(hrTestLabel, row.hrTestDate),
+      'HR 1 INT': fmt(row.hr1?.decision || '-', row.hr1?.date, row.hr1?.notes),
+      'HR 2 INT': fmt(row.hr2?.decision || '-', row.hr2?.date, row.hr2?.notes),
+      'USER 1 INT': fmt(row.user1?.decision || '-', row.user1?.date, row.user1?.notes),
+      'USER 2 INT': fmt(row.user2?.decision || '-', row.user2?.date, row.user2?.notes),
+      'FINAL INT': fmt(row.finalInt?.decision || row.finalRow?.final_decision || '-', row.finalInt?.date, row.finalInt?.notes),
+      DECISION: (!compact && decReason && decLabel !== '-') ? `${decLabel}\n${decReason}` : decLabel,
+      'DEC. DATE': row.decisionDate ? formatDmyDash(row.decisionDate) : '-',
+      'JOIN DATE': row.joinDate
         ? formatDmyDash(row.joinDate)
-        : (row.finalRow?.contract_start_date ? formatDmyDash(row.finalRow.contract_start_date) : '')
+        : (row.finalRow?.contract_start_date ? formatDmyDash(row.finalRow.contract_start_date) : '-')
     };
   });
 }

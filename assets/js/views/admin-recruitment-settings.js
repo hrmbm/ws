@@ -579,10 +579,6 @@ function renderRecruitApplyFieldsTab(host, ctx) {
 
 function syncRecruitFormDraftFromDom(host) {
   if (!recruitDraftForm) return;
-  const posInputs = $$('.schema-pos-input[data-pos-list="positions"]', host);
-  if (posInputs.length) {
-    recruitDraftForm.positions = posInputs.map(el => el.value.trim()).filter(Boolean);
-  }
   const srcInputs = $$('.schema-pos-input[data-pos-list="infoSources"]', host);
   if (srcInputs.length) {
     recruitDraftForm.infoSources = srcInputs.map(el => el.value.trim()).filter(Boolean);
@@ -652,18 +648,6 @@ function renderRecruitFormFieldsTab(host, ctx) {
   const mandatorySec = MANDATORY_STAGE2_SECTIONS.has(recruitActiveFormSecTab);
   const recruitOcrEnabled = Boolean(ctx.getRecruitOcrEnabled());
   const recruitTemplateError = ctx.getRecruitTemplateError();
-
-  const positionsRows = recruitDraftForm.positions.map((pos, idx) => `
-    <div class="schema-pos-row">
-      <span class="schema-order-num">${idx + 1}</span>
-      <input class="input schema-pos-input" data-pos-list="positions" data-pos-idx="${idx}" value="${esc(pos)}" placeholder="Position name">
-      <div class="schema-row-btns">
-        <button type="button" class="icon-btn" data-pos-move="positions:${idx}:-1" ${idx === 0 ? 'disabled' : ''} title="Move Up">↑</button>
-        <button type="button" class="icon-btn" data-pos-move="positions:${idx}:1" ${idx === recruitDraftForm.positions.length - 1 ? 'disabled' : ''} title="Move Down">↓</button>
-        <button type="button" class="icon-btn danger-action" data-pos-del="positions:${idx}" ${recruitDraftForm.positions.length <= 1 ? 'disabled' : ''}>&times;</button>
-      </div>
-    </div>
-  `).join('');
 
   const sourceRows = recruitDraftForm.infoSources.map((src, idx) => `
     <div class="schema-pos-row">
@@ -789,8 +773,8 @@ function renderRecruitFormFieldsTab(host, ctx) {
     <div id="form-tab-root">
       <div class="vacancy-toolbar">
         <div class="vacancy-toolbar-meta">
-          <h2>/form Stage 2 Sections, Positions, OCR &amp; Master HTML</h2>
-          <span class="vacancy-count">${recruitDraftForm.positions.length} position(s) · ${STAGE2_SECTION_META.length} sections</span>
+          <h2>/form Stage 2 Sections, OCR &amp; Master HTML</h2>
+          <span class="vacancy-count">${STAGE2_SECTION_META.length} sections · Posisi mengikuti /apply</span>
         </div>
         <div class="vacancy-toolbar-actions">
           <button type="button" class="btn btn-secondary" id="form-reset-btn">Reset Default</button>
@@ -811,33 +795,16 @@ function renderRecruitFormFieldsTab(host, ctx) {
         </div>
       </section>
 
-      <div class="schema-grid-2">
-        <div class="schema-panel">
-          <div class="schema-panel-head">
-            <div>
-              <h3>/form Position Dropdown (Open Positions)</h3>
-              <span class="schema-panel-meta">Shared across /form, Invited Candidates, Lead Edit &amp; Candidate Duplication</span>
-            </div>
-            <span class="schema-panel-meta">${recruitDraftForm.positions.length} options</span>
-          </div>
-          <div class="schema-add-bar">
-            <input id="new-form-pos-input" class="input" placeholder="Add new /form position...">
-            <button type="button" class="btn btn-secondary btn-xs" id="add-form-pos-btn">+ Add</button>
-          </div>
-          <div class="schema-pos-list">${positionsRows}</div>
+      <div class="schema-panel" style="margin-bottom:16px">
+        <div class="schema-panel-head">
+          <h3>/form Information Sources</h3>
+          <span class="schema-panel-meta">${recruitDraftForm.infoSources.length} sources</span>
         </div>
-
-        <div class="schema-panel">
-          <div class="schema-panel-head">
-            <h3>/form Information Sources</h3>
-            <span class="schema-panel-meta">${recruitDraftForm.infoSources.length} sources</span>
-          </div>
-          <div class="schema-add-bar">
-            <input id="new-form-src-input" class="input" placeholder="Add new information source...">
-            <button type="button" class="btn btn-secondary btn-xs" id="add-form-src-btn">+ Add</button>
-          </div>
-          <div class="schema-pos-list">${sourceRows}</div>
+        <div class="schema-add-bar">
+          <input id="new-form-src-input" class="input" placeholder="Add new information source...">
+          <button type="button" class="btn btn-secondary btn-xs" id="add-form-src-btn">+ Add</button>
         </div>
+        <div class="schema-pos-list">${sourceRows}</div>
       </div>
 
       <div class="schema-panel">
@@ -986,10 +953,7 @@ function renderRecruitFormFieldsTab(host, ctx) {
 
   root.addEventListener('keydown', event => {
     if (event.key !== 'Enter') return;
-    if (event.target.id === 'new-form-pos-input') {
-      event.preventDefault();
-      $('#add-form-pos-btn', root)?.click();
-    } else if (event.target.id === 'new-form-src-input') {
+    if (event.target.id === 'new-form-src-input') {
       event.preventDefault();
       $('#add-form-src-btn', root)?.click();
     } else if (event.target.matches('[data-f2-new-opt]')) {
@@ -1006,19 +970,6 @@ function renderRecruitFormFieldsTab(host, ctx) {
     if (!btn) return;
     if (btn.closest('#form-template-slot')) return;
 
-    if (btn.id === 'add-form-pos-btn') {
-      syncRecruitFormDraftFromDom(host);
-      const input = $('#new-form-pos-input', root);
-      const name = input.value.trim();
-      if (!name) return;
-      if (recruitDraftForm.positions.some(p => p.toLowerCase() === name.toLowerCase())) {
-        ctx.say(`Position "${name}" already exists.`);
-        return;
-      }
-      recruitDraftForm.positions.push(name);
-      renderRecruitFormFieldsTab(host, ctx);
-      return;
-    }
     if (btn.id === 'add-form-src-btn') {
       syncRecruitFormDraftFromDom(host);
       const input = $('#new-form-src-input', root);

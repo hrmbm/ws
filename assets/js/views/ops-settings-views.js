@@ -21,13 +21,16 @@ import {
   resolvePaScopeForProfile
 } from '../workspace-logic.js?v=20261124-hrga-workspace-22';
 import {
+  PA_ASPECTS,
   filterEmployeesForPaScope,
   toProperCaseName,
   normalizePaEvaluatorMappings
 } from '../pa-logic.js?v=20261124-hrga-workspace-22';
 import {
   DEFAULT_CANONICAL_SLOCS,
-  normalizeOpsSettings
+  DEFAULT_PA_RUBRIC_CONFIG,
+  normalizeOpsSettings,
+  normalizePaSettings
 } from '../ops-settings-logic.js?v=20261124-hrga-workspace-22';
 import {
   formatAppError,
@@ -820,6 +823,126 @@ export async function renderOpsSettingsView(host, ctx) {
             </table>
           </div>
         </div>
+
+        ${(() => {
+          const paCfg = normalizePaSettings(s.pa || DEFAULT_PA_RUBRIC_CONFIG);
+          const dr = paCfg.disiplinRules;
+          const st = paCfg.stepThresholds;
+          return `
+            <div class="ops-subbox" style="margin-top:16px" id="ops-pa-rubric-box">
+              <div class="ops-head" style="margin-bottom:8px">
+                <div>
+                  <h4>Konfigurasi Kelompok Nilai &amp; Rumus PA</h4>
+                </div>
+                <div class="ops-actions">
+                  <button type="button" class="btn btn-secondary btn-sm" id="ops-pa-rubric-reset">Reset Default</button>
+                  <button type="button" class="btn btn-primary btn-sm" id="ops-pa-rubric-save">Simpan Rumus PA</button>
+                </div>
+              </div>
+              <div class="table-wrap">
+                <table data-no-filter="true">
+                  <thead>
+                    <tr>
+                      <th>Aspek Penilaian</th>
+                      <th>Kelompok Kurang (Min – Max)</th>
+                      <th>Kelompok Cukup (Min – Max)</th>
+                      <th>Kelompok Baik (Min – Max)</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${PA_ASPECTS.map(asp => {
+                      const b = paCfg.aspects[asp.key] || DEFAULT_PA_RUBRIC_CONFIG.aspects[asp.key];
+                      const cell = tierKey => `
+                        <div style="display:flex;align-items:center;gap:4px">
+                          <input type="number" min="0" max="100" class="input" style="width:62px" data-pa-bound="${asp.key}|${tierKey}|min" value="${b[tierKey].min}">
+                          <span>–</span>
+                          <input type="number" min="0" max="100" class="input" style="width:62px" data-pa-bound="${asp.key}|${tierKey}|max" value="${b[tierKey].max}">
+                        </div>
+                      `;
+                      return `
+                        <tr>
+                          <td><b>${asp.number}. ${esc(asp.title)}</b></td>
+                          <td>${cell('kurang')}</td>
+                          <td>${cell('cukup')}</td>
+                          <td>${cell('baik')}</td>
+                        </tr>
+                      `;
+                    }).join('')}
+                  </tbody>
+                </table>
+              </div>
+
+              <div class="ops-form-grid" style="margin-top:12px">
+                <label class="ops-field">
+                  <span>Maks Mangkir Baik (hr/thn)</span>
+                  <input type="number" min="0" max="365" class="input" id="pa-dr-a-baik" value="${dr.aMaxBaik}">
+                </label>
+                <label class="ops-field">
+                  <span>Maks P. Gaji Baik (hr/thn)</span>
+                  <input type="number" min="0" max="365" class="input" id="pa-dr-pg-baik" value="${dr.pgMaxBaik}">
+                </label>
+                <label class="ops-field">
+                  <span>Maks ITB Baik (hr/thn)</span>
+                  <input type="number" min="0" max="365" class="input" id="pa-dr-i-baik" value="${dr.iMaxBaik}">
+                </label>
+                <label class="ops-field">
+                  <span>Maks Terlambat/bln Baik</span>
+                  <input type="number" step="0.05" min="0" max="31" class="input" id="pa-dr-t-baik" value="${dr.tRateBaik}">
+                </label>
+                <label class="ops-field">
+                  <span>Maks Plg Awal/bln Baik</span>
+                  <input type="number" step="0.05" min="0" max="31" class="input" id="pa-dr-pa-baik" value="${dr.paRateBaik}">
+                </label>
+                <label class="ops-field">
+                  <span>Maks Bobot Izin/bln Baik</span>
+                  <input type="number" step="0.05" min="0" max="31" class="input" id="pa-dr-izin-baik" value="${dr.izinRateBaik}">
+                </label>
+                <label class="ops-field">
+                  <span>Min Mangkir Kurang (hr/thn)</span>
+                  <input type="number" min="1" max="365" class="input" id="pa-dr-a-kurang" value="${dr.aMinKurang}">
+                </label>
+                <label class="ops-field">
+                  <span>Ambang Terlambat/bln Kurang</span>
+                  <input type="number" step="0.1" min="0.1" max="31" class="input" id="pa-dr-t-kurang" value="${dr.tRateKurang}">
+                </label>
+                <label class="ops-field">
+                  <span>Ambang Izin/bln Kurang</span>
+                  <input type="number" step="0.1" min="0.1" max="31" class="input" id="pa-dr-izin-kurang" value="${dr.izinRateKurang}">
+                </label>
+                <label class="ops-field">
+                  <span>Ambang Plg Awal/bln Kurang</span>
+                  <input type="number" step="0.1" min="0.1" max="31" class="input" id="pa-dr-pa-kurang" value="${dr.paRateKurang}">
+                </label>
+                <label class="ops-field">
+                  <span>Min Total Step +3</span>
+                  <input type="number" min="0" max="100" class="input" id="pa-st-p3" value="${st.plus3}">
+                </label>
+                <label class="ops-field">
+                  <span>Min Total Step +2</span>
+                  <input type="number" min="0" max="100" class="input" id="pa-st-p2" value="${st.plus2}">
+                </label>
+                <label class="ops-field">
+                  <span>Min Total Step +1</span>
+                  <input type="number" min="0" max="100" class="input" id="pa-st-p1" value="${st.plus1}">
+                </label>
+                <label class="ops-field">
+                  <span>Min Total Step 0</span>
+                  <input type="number" min="0" max="100" class="input" id="pa-st-zero" value="${st.zero}">
+                </label>
+              </div>
+              <div style="display:flex;flex-wrap:wrap;gap:18px;margin-top:10px">
+                <label class="ops-check" style="margin:0">
+                  <input type="checkbox" id="pa-dr-sp23-kurang" ${dr.sp2Sp3TriggersKurang !== false ? 'checked' : ''}>
+                  <span>SP 2 / SP 3 otomatis Kelompok Kurang</span>
+                </label>
+                <label class="ops-check" style="margin:0">
+                  <input type="checkbox" id="pa-dr-sp1-nobaik" ${dr.tgrnSp1DisallowsBaik !== false ? 'checked' : ''}>
+                  <span>TgrnTertulis / SP 1 tidak masuk Kelompok Baik</span>
+                </label>
+              </div>
+            </div>
+          `;
+        })()}
       </div>
 
       <!-- TAB 8: LOG AKTIVITAS -->
@@ -1549,6 +1672,102 @@ export async function renderOpsSettingsView(host, ctx) {
     }
   });
 
+  const collectPaRubricFromForm = () => {
+    const rawAspects = {};
+    for (const asp of PA_ASPECTS) {
+      const readB = (tk, edge, fb) => {
+        const inp = host.querySelector(`[data-pa-bound="${asp.key}|${tk}|${edge}"]`);
+        return inp ? Number(inp.value) : fb;
+      };
+      const defB = DEFAULT_PA_RUBRIC_CONFIG.aspects[asp.key];
+      rawAspects[asp.key] = {
+        kurang: { min: readB('kurang', 'min', defB.kurang.min), max: readB('kurang', 'max', defB.kurang.max) },
+        cukup: { min: readB('cukup', 'min', defB.cukup.min), max: readB('cukup', 'max', defB.cukup.max) },
+        baik: { min: readB('baik', 'min', defB.baik.min), max: readB('baik', 'max', defB.baik.max) }
+      };
+    }
+    return normalizePaSettings({
+      aspects: rawAspects,
+      disiplinRules: {
+        aMaxBaik: host.querySelector('#pa-dr-a-baik')?.value,
+        pgMaxBaik: host.querySelector('#pa-dr-pg-baik')?.value,
+        iMaxBaik: host.querySelector('#pa-dr-i-baik')?.value,
+        tRateBaik: host.querySelector('#pa-dr-t-baik')?.value,
+        paRateBaik: host.querySelector('#pa-dr-pa-baik')?.value,
+        izinRateBaik: host.querySelector('#pa-dr-izin-baik')?.value,
+        aMinKurang: host.querySelector('#pa-dr-a-kurang')?.value,
+        tRateKurang: host.querySelector('#pa-dr-t-kurang')?.value,
+        izinRateKurang: host.querySelector('#pa-dr-izin-kurang')?.value,
+        paRateKurang: host.querySelector('#pa-dr-pa-kurang')?.value,
+        sp2Sp3TriggersKurang: Boolean(host.querySelector('#pa-dr-sp23-kurang')?.checked),
+        tgrnSp1DisallowsBaik: Boolean(host.querySelector('#pa-dr-sp1-nobaik')?.checked)
+      },
+      stepThresholds: {
+        plus3: host.querySelector('#pa-st-p3')?.value,
+        plus2: host.querySelector('#pa-st-p2')?.value,
+        plus1: host.querySelector('#pa-st-p1')?.value,
+        zero: host.querySelector('#pa-st-zero')?.value
+      }
+    });
+  };
+
+  host.querySelector('#ops-pa-rubric-reset')?.addEventListener('click', () => {
+    const def = DEFAULT_PA_RUBRIC_CONFIG;
+    for (const asp of PA_ASPECTS) {
+      const b = def.aspects[asp.key];
+      for (const tk of ['kurang', 'cukup', 'baik']) {
+        const minInp = host.querySelector(`[data-pa-bound="${asp.key}|${tk}|min"]`);
+        const maxInp = host.querySelector(`[data-pa-bound="${asp.key}|${tk}|max"]`);
+        if (minInp) minInp.value = String(b[tk].min);
+        if (maxInp) maxInp.value = String(b[tk].max);
+      }
+    }
+    const setVal = (sel, v) => { const el = host.querySelector(sel); if (el) el.value = String(v); };
+    setVal('#pa-dr-a-baik', def.disiplinRules.aMaxBaik);
+    setVal('#pa-dr-pg-baik', def.disiplinRules.pgMaxBaik);
+    setVal('#pa-dr-i-baik', def.disiplinRules.iMaxBaik);
+    setVal('#pa-dr-t-baik', def.disiplinRules.tRateBaik);
+    setVal('#pa-dr-pa-baik', def.disiplinRules.paRateBaik);
+    setVal('#pa-dr-izin-baik', def.disiplinRules.izinRateBaik);
+    setVal('#pa-dr-a-kurang', def.disiplinRules.aMinKurang);
+    setVal('#pa-dr-t-kurang', def.disiplinRules.tRateKurang);
+    setVal('#pa-dr-izin-kurang', def.disiplinRules.izinRateKurang);
+    setVal('#pa-dr-pa-kurang', def.disiplinRules.paRateKurang);
+    setVal('#pa-st-p3', def.stepThresholds.plus3);
+    setVal('#pa-st-p2', def.stepThresholds.plus2);
+    setVal('#pa-st-p1', def.stepThresholds.plus1);
+    setVal('#pa-st-zero', def.stepThresholds.zero);
+    const sp23 = host.querySelector('#pa-dr-sp23-kurang');
+    const sp1 = host.querySelector('#pa-dr-sp1-nobaik');
+    if (sp23) sp23.checked = def.disiplinRules.sp2Sp3TriggersKurang !== false;
+    if (sp1) sp1.checked = def.disiplinRules.tgrnSp1DisallowsBaik !== false;
+    showInlineBanner(host, 'Nilai input rumus PA dikembalikan ke default. Klik Simpan Rumus PA untuk menerapkan.', 'ok');
+  });
+
+  host.querySelector('#ops-pa-rubric-save')?.addEventListener('click', async ev => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const nextPa = collectPaRubricFromForm();
+      const next = normalizeOpsSettings({ ...state.settings, pa: nextPa });
+      state.settings = next;
+      if (ctx.isDemoMode) saveDemoOpsState(state);
+      else {
+        const { error } = await savePortalSettingsBatch(ctx.supabase, [{ key: OPS_SETTINGS_KEY, value: next }]);
+        if (error) throw error;
+        invalidateOpsDomain(['settings']);
+        syncOpsStateCache(state, ctx);
+      }
+      invalidatePaWorkspaceCaches();
+      await renderOpsSettingsView(host, ctx);
+      showInlineBanner(host, 'Rumus kelompok nilai PA berhasil disimpan.', 'ok');
+    } catch (err) {
+      showInlineBanner(host, formatAppError(err, 'Gagal menyimpan rumus PA.'), 'error');
+    } finally {
+      if (btn.isConnected) btn.disabled = false;
+    }
+  });
+
   const paInitPromise = initPaConfigPanel();
   if (activeTab === 'pa') {
     await paInitPromise;
@@ -2222,7 +2441,8 @@ export async function renderOpsSettingsView(host, ctx) {
             defaultApprovedName: prR.name || 'SAMSUL HARIYADI',
             defaultApprovedTitle: prR.title || 'HR & GA MANAGER'
           }
-        }
+        },
+        pa: collectPaRubricFromForm()
       });
 
       const nextHrms = collectHrmsConfigFromForm();
@@ -2248,6 +2468,7 @@ export async function renderOpsSettingsView(host, ctx) {
         ]);
         if (error) throw error;
         invalidateOpsDomain(['settings']);
+        invalidatePaWorkspaceCaches();
         syncOpsStateCache(state, ctx);
       }
       if (isCallerRoot && paConfigLoaded && paConfigDirty) {

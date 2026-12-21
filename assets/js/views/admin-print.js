@@ -14,6 +14,11 @@ let defaultMasterSyncPromise = null;
 let pendingPrintRecord = null;
 let pendingPrintSourceButton = null;
 let pendingBulkPrintRecords = null;
+const selectedPrintIds = new Set();
+
+export function hasSelectedPrintIds() {
+  return selectedPrintIds.size > 0;
+}
 
 export function resetPrintState() {
   printTemplates = [];
@@ -21,6 +26,7 @@ export function resetPrintState() {
   pendingPrintRecord = null;
   pendingPrintSourceButton = null;
   pendingBulkPrintRecords = null;
+  selectedPrintIds.clear();
   document.getElementById('bulk-zip-ready-toast')?.remove();
 }
 
@@ -415,6 +421,12 @@ export function bindPrintRows(ctx) {
 
 export function renderPrintView(ctx) {
   const applicants = ctx.getApplicants();
+  const validApplicantIds = new Set(applicants.map(a => String(a.id)));
+  for (const existingId of [...selectedPrintIds]) {
+    if (!validApplicantIds.has(String(existingId))) {
+      selectedPrintIds.delete(existingId);
+    }
+  }
   const idx = ctx.getWorkspaceIndexes();
   const availableMonths = collectAvailableMonthKeys(applicants.map(a => a.created_at));
   const periodApplicants = filterRecordsByMonthPeriod(applicants, printPeriodMonth, a => a.created_at);
@@ -434,37 +446,45 @@ export function renderPrintView(ctx) {
       <tbody id="candidate-rows"></tbody>
     </table></div><div id="print-pager"></div></section>`;
 
-  const selectedIds = new Set();
   let currentFiltered = periodApplicants;
   let currentVisible = periodApplicants;
 
   const syncBulkUi = () => {
     const bulkBtn = $('#bulk-print-zip');
     if (bulkBtn) {
-      bulkBtn.classList.toggle('hidden', selectedIds.size === 0);
-      if (!bulkBtn.disabled) bulkBtn.textContent = `Print ZIP (${selectedIds.size})`;
+      bulkBtn.classList.toggle('hidden', selectedPrintIds.size === 0);
+      if (!bulkBtn.disabled) bulkBtn.textContent = `Print ZIP (${selectedPrintIds.size})`;
     }
     const selAll = $('#print-select-all');
     if (selAll) {
-      const checkedCount = currentVisible.filter(a => selectedIds.has(a.id)).length;
+      const checkedCount = currentVisible.filter(a => selectedPrintIds.has(String(a.id))).length;
       selAll.checked = currentVisible.length > 0 && checkedCount === currentVisible.length;
       selAll.indeterminate = checkedCount > 0 && checkedCount < currentVisible.length;
     }
   };
 
-  $('#refresh-print')?.addEventListener('click', () => ctx.loadView('print', true));
+  $('#refresh-print')?.addEventListener('click', () => {
+    selectedPrintIds.clear();
+    ctx.loadView('print', true);
+  });
   $('#print-month-filter')?.addEventListener('change', e => {
     printPeriodMonth = e.target.value || 'all';
+    selectedPrintIds.clear();
     renderPrintView(ctx);
   });
   $('#print-select-all')?.addEventListener('change', e => {
     const on = Boolean(e.target.checked);
-    currentVisible.forEach(a => { if (on) selectedIds.add(a.id); else selectedIds.delete(a.id); });
-    $$('[data-print-check]', $('#candidate-rows')).forEach(cb => { cb.checked = on; });
+    const tbody = $('#candidate-rows');
+    tbody?._flushChunks?.();
+    currentVisible.forEach(a => {
+      const sid = String(a.id);
+      if (on) selectedPrintIds.add(sid); else selectedPrintIds.delete(sid);
+    });
+    $$('[data-print-check]', tbody).forEach(cb => { cb.checked = on; });
     syncBulkUi();
   });
   $('#bulk-print-zip')?.addEventListener('click', () => {
-    const recs = periodApplicants.filter(a => selectedIds.has(a.id));
+    const recs = applicants.filter(a => selectedPrintIds.has(String(a.id)));
     if (!recs.length) return;
     openBulkPrintBrandModal(ctx, recs, $('#bulk-print-zip'));
   });
@@ -480,19 +500,30 @@ export function renderPrintView(ctx) {
     const paged = paginateRows(currentFiltered, printPage, printPageSize);
     printPage = paged.page;
     currentVisible = paged.items;
-    renderChunkedRows($('#candidate-rows'), paged.items, applicant => printRowHtml(ctx, applicant, idx, selectedIds.has(applicant.id)), {
+    renderChunkedRows($('#candidate-rows'), paged.items, applicant => printRowHtml(ctx, applicant, idx, selectedPrintIds.has(String(applicant.id))), {
       initialCount: 25,
       chunkSize: 35,
-      emptyHtml: ctx.emptyRow(5, printPeriodMonth === 'all' ? 'No data available' : 'No application records in this period')
+      emptyHtml: ctx.emptyRow(5, printPeriodMonth === 'all' ? 'No data available' : 'No application records in this period'),
+      onComplete: syncBulkUi
     });
     const tbody = $('#candidate-rows');
     if (tbody && tbody.dataset.checkBound !== '1') {
       tbody.dataset.checkBound = '1';
+      tbody.addEventListener('click', event => {
+        if (event.target.closest('input[data-print-check], [data-print], button, a')) return;
+        const cell = event.target.closest('td.print-col-check');
+        if (!cell) return;
+        const cb = cell.querySelector('input[data-print-check]');
+        if (!cb) return;
+        cb.checked = !cb.checked;
+        cb.dispatchEvent(new Event('change', { bubbles: true }));
+      });
       tbody.addEventListener('change', event => {
         const cb = event.target.closest('[data-print-check]');
         if (!cb) return;
-        const id = cb.dataset.printCheck;
-        if (cb.checked) selectedIds.add(id); else selectedIds.delete(id);
+        const id = String(cb.dataset.printCheck || '');
+        if (!id) return;
+        if (cb.checked) selectedPrintIds.add(id); else selectedPrintIds.delete(id);
         syncBulkUi();
       });
     }

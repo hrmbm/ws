@@ -6,7 +6,9 @@ import {
   DEFAULT_HOLIDAY_OVERTIME_TARIFF,
   STAFF_ATTENDANCE_CODE_ORDER,
   DEFAULT_STAFF_CODEBOOK,
+  DEFAULT_PA_RUBRIC_CONFIG,
   normalizeOpsSettings,
+  normalizePaSettings,
   calculateEkstraMeal,
   calculateEkstraMealUnits
 } from '../ops-settings-logic.js?v=20261124-hrga-workspace-22';
@@ -2059,14 +2061,14 @@ export async function savePaEvaluatorMappings(ctx, rawMappings = {}) {
   return normalized;
 }
 
-export async function loadPerformanceAppraisals(ctx, { year = 2026, evaluatorMappings = null, force = false } = {}) {
+export async function loadPerformanceAppraisals(ctx, { year = 2026, evaluatorMappings = null, paSettings = null, force = false } = {}) {
   const numYear = Number(year) || 2026;
   if (ctx?.isDemoMode || !ctx?.supabase) {
     try {
       const raw = JSON.parse(localStorage.getItem(PA_RECORDS_SETTINGS_KEY) || '[]');
       return (Array.isArray(raw) ? raw : [])
         .filter(r => Number(r?.appraisal_year || 2026) === numYear)
-        .map(r => buildPaRecordSummary(r, null, null, evaluatorMappings));
+        .map(r => buildPaRecordSummary(r, null, null, evaluatorMappings, paSettings));
     } catch {
       return [];
     }
@@ -2075,17 +2077,15 @@ export async function loadPerformanceAppraisals(ctx, { year = 2026, evaluatorMap
   const cacheKey = `live|${numYear}`;
   const cached = paRecordsCache.get(cacheKey);
   if (!force && cached && cached.sb === ctx.supabase && Date.now() - cached.at < STAFF_RPC_TTL_MS) {
-    return evaluatorMappings
-      ? cached.raw.map(r => buildPaRecordSummary(r, null, null, evaluatorMappings))
+    return (evaluatorMappings || paSettings)
+      ? cached.raw.map(r => buildPaRecordSummary(r, null, null, evaluatorMappings, paSettings))
       : cached.summarized;
   }
   if (!force && paRecordsInflight.has(cacheKey)) {
     const inflight = paRecordsInflight.get(cacheKey);
     if (inflight.sb === ctx.supabase) {
       const rawRows = await inflight.promise;
-      return evaluatorMappings
-        ? rawRows.map(r => buildPaRecordSummary(r, null, null, evaluatorMappings))
-        : rawRows.map(r => buildPaRecordSummary(r, null, null, null));
+      return rawRows.map(r => buildPaRecordSummary(r, null, null, evaluatorMappings, paSettings));
     }
   }
 
@@ -2132,7 +2132,7 @@ export async function loadPerformanceAppraisals(ctx, { year = 2026, evaluatorMap
         }
       } catch {}
     }
-    const summarized = rows.map(r => buildPaRecordSummary(r, null, null, null));
+    const summarized = rows.map(r => buildPaRecordSummary(r, null, null, null, paSettings));
     paRecordsCache.set(cacheKey, { sb: ctx.supabase, raw: rows, summarized, at: Date.now() });
     return rows;
   })().finally(() => {
@@ -2141,9 +2141,9 @@ export async function loadPerformanceAppraisals(ctx, { year = 2026, evaluatorMap
   paRecordsInflight.set(cacheKey, { sb: ctx.supabase, promise: task });
 
   const rawRows = await task;
-  return evaluatorMappings
-    ? rawRows.map(r => buildPaRecordSummary(r, null, null, evaluatorMappings))
-    : (paRecordsCache.get(cacheKey)?.summarized || rawRows.map(r => buildPaRecordSummary(r, null, null, null)));
+  return (evaluatorMappings || paSettings)
+    ? rawRows.map(r => buildPaRecordSummary(r, null, null, evaluatorMappings, paSettings))
+    : (paRecordsCache.get(cacheKey)?.summarized || rawRows.map(r => buildPaRecordSummary(r, null, null, null, paSettings)));
 }
 
 export async function loadPaWorkspaceBundle(ctx, { year = 2026, force = false } = {}) {
@@ -2165,11 +2165,14 @@ export async function loadPaWorkspaceBundle(ctx, { year = 2026, force = false } 
       if (!rpcRes?.error && rpcRes?.data && typeof rpcRes.data === 'object' && Array.isArray(rpcRes.data.monthlyRecaps)) {
         const raw = rpcRes.data;
         const evaluatorMappings = normalizePaEvaluatorMappings(raw.evaluatorMappings || {});
+        const opsSettings = normalizeOpsSettings(raw.opsSettings || {});
+        const paSettings = opsSettings.pa;
         const monthlyRecaps = normalizeMonthlyRecapList(raw.monthlyRecaps).filter(r => r.year === numYear);
         const paRaw = Array.isArray(raw.paRecords) ? raw.paRecords : [];
-        const paRecords = paRaw.map(r => buildPaRecordSummary(r, null, null, evaluatorMappings));
+        const paRecords = paRaw.map(r => buildPaRecordSummary(r, null, null, evaluatorMappings, paSettings));
         const decemberRows = Array.isArray(raw.decemberRows) ? raw.decemberRows : [];
-        const bundle = { evaluatorMappings, monthlyRecaps, paRecords, decemberRows, source: 'rpc' };
+        const assistanceRecords = Array.isArray(raw.assistanceRecords) ? raw.assistanceRecords : [];
+        const bundle = { evaluatorMappings, monthlyRecaps, paRecords, decemberRows, assistanceRecords, opsSettings, source: 'rpc' };
 
         paMappingsCache = evaluatorMappings;
         paMappingsCacheAt = Date.now();
@@ -2178,7 +2181,7 @@ export async function loadPaWorkspaceBundle(ctx, { year = 2026, force = false } 
         paRecordsCache.set(cacheKey, {
           sb: ctx.supabase,
           raw: paRaw,
-          summarized: paRaw.map(r => buildPaRecordSummary(r, null, null, null)),
+          summarized: paRaw.map(r => buildPaRecordSummary(r, null, null, null, paSettings)),
           at: Date.now()
         });
         paBundleCache.set(cacheKey, { sb: ctx.supabase, data: bundle, at: Date.now() });
@@ -2194,11 +2197,30 @@ export async function loadPaWorkspaceBundle(ctx, { year = 2026, force = false } 
     if (rpcBundle) return rpcBundle;
   }
 
-  const decWindow = getStaffPayrollPeriodWindow(`${numYear}-12`);
+  let opsSettings = DEFAULT_OPS_SETTINGS;
+  let assistanceRecords = [];
+  if (ctx?.isDemoMode || !ctx?.supabase) {
+    try {
+      const demo = JSON.parse(localStorage.getItem(DEMO_OPS_STORAGE_KEY) || '{}');
+      opsSettings = normalizeOpsSettings(demo?.settings || {});
+      assistanceRecords = Array.isArray(demo?.employeeAssistanceRecords) ? demo.employeeAssistanceRecords : [];
+    } catch {}
+  } else {
+    try {
+      const [{ data: setRow }, { data: eaRows }] = await Promise.all([
+        ctx.supabase.from('portal_settings').select('value').eq('key', OPS_SETTINGS_KEY).maybeSingle(),
+        ctx.supabase.from('employee_assistance_records').select('*').neq('status', 'dismissed')
+      ]);
+      if (setRow?.value) opsSettings = normalizeOpsSettings(setRow.value);
+      if (Array.isArray(eaRows)) assistanceRecords = eaRows;
+    } catch {}
+  }
+
+  const decWindow = getStaffPayrollPeriodWindow(`${numYear}-12`, opsSettings);
   const [evaluatorMappings, monthlyRecaps, paRecords, decRpcRes] = await Promise.all([
     loadPaEvaluatorMappings(ctx, force),
     loadMonthlyAttendanceRecaps(ctx, { year: numYear, force }),
-    loadPerformanceAppraisals(ctx, { year: numYear, force }),
+    loadPerformanceAppraisals(ctx, { year: numYear, paSettings: opsSettings.pa, force }),
     isLiveRpc
       ? Promise.resolve(callStaffComputedRpc(ctx.supabase, {
           startDate: decWindow.startDate,
@@ -2214,11 +2236,12 @@ export async function loadPaWorkspaceBundle(ctx, { year = 2026, force = false } 
     : (Array.isArray(decRpcRes?.rows)
       ? decRpcRes.rows
       : (Array.isArray(decRpcRes?.data?.rows) ? decRpcRes.data.rows : []));
-  return { evaluatorMappings, monthlyRecaps, paRecords, decemberRows, source: 'fallback' };
+  return { evaluatorMappings, monthlyRecaps, paRecords, decemberRows, assistanceRecords, opsSettings, source: 'fallback' };
 }
 
-export async function savePerformanceAppraisal(ctx, rawRecord = {}) {
-  const summary = buildPaRecordSummary(rawRecord);
+export async function savePerformanceAppraisal(ctx, rawRecord = {}, { paSettings = null } = {}) {
+  const effPaSettings = paSettings || rawRecord?._paSettings || null;
+  const summary = buildPaRecordSummary(rawRecord, {}, null, null, effPaSettings);
   const nowIso = new Date().toISOString();
   const payload = {
     appraisal_year: summary.appraisal_year,
@@ -2277,7 +2300,7 @@ export async function savePerformanceAppraisal(ctx, rawRecord = {}) {
     next.push(payload);
     try { localStorage.setItem(PA_RECORDS_SETTINGS_KEY, JSON.stringify(next)); } catch {}
     bumpOpsDataRevision();
-    return buildPaRecordSummary(payload);
+    return buildPaRecordSummary(payload, {}, null, null, effPaSettings);
   }
 
   let savedToTable = false;
@@ -2290,7 +2313,7 @@ export async function savePerformanceAppraisal(ctx, rawRecord = {}) {
     if (!error) {
       savedToTable = true;
       bumpOpsDataRevision();
-      if (data) return buildPaRecordSummary(data);
+      if (data) return buildPaRecordSummary(data, {}, null, null, effPaSettings);
     }
   } catch {}
 
@@ -2309,8 +2332,8 @@ export async function savePerformanceAppraisal(ctx, rawRecord = {}) {
     await savePortalSettingsBatch(ctx.supabase, [{ key: PA_RECORDS_SETTINGS_KEY, value: next }]);
   }
   bumpOpsDataRevision();
-  return buildPaRecordSummary(payload);
+  return buildPaRecordSummary(payload, {}, null, null, effPaSettings);
 }
 
-export { DEFAULT_OPS_SETTINGS, DEFAULT_WEEKDAY_OVERTIME_TARIFF, DEFAULT_HOLIDAY_OVERTIME_TARIFF, STAFF_ATTENDANCE_CODE_ORDER, DEFAULT_STAFF_CODEBOOK, consolidateCrossSourceEvents, isEmployeeExcludedFromAttendance };
+export { DEFAULT_OPS_SETTINGS, DEFAULT_PA_RUBRIC_CONFIG, normalizePaSettings, DEFAULT_WEEKDAY_OVERTIME_TARIFF, DEFAULT_HOLIDAY_OVERTIME_TARIFF, STAFF_ATTENDANCE_CODE_ORDER, DEFAULT_STAFF_CODEBOOK, consolidateCrossSourceEvents, isEmployeeExcludedFromAttendance };
 

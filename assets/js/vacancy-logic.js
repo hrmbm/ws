@@ -982,6 +982,13 @@ export function extractActivePositionNames(vacancies = []) {
     .map(item => item.name);
 }
 
+export function extractAllPositionNames(vacancies = []) {
+  const list = normalizeVacancyList(vacancies);
+  const active = list.filter(item => item.active !== false).map(item => item.name);
+  const inactive = list.filter(item => item.active === false).map(item => item.name);
+  return [...new Set([...active, ...inactive])];
+}
+
 function findMatchingDefaultVacancy(name) {
   const lower = String(name || '').trim().toLocaleLowerCase('id');
   if (!lower) return null;

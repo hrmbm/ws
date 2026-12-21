@@ -1847,3 +1847,75 @@
 - [x] **Segment 4 — Verifikasi Log Aktivitas UI, Tes Regresi, Double-Stamp & Uji Live (`assets/js/views/ops-settings-views.js`, `tests/perf-arch.test.mjs`)**:
   - Memperbarui tampilan **Dashboard → System Settings → Log Aktivitas** (`ops-settings-views.js`) agar menampilkan detail diagnostik ringkas (`brand`, `/portal`, nama/ukuran/MIME file, kode HTTP, jumlah percobaan).
   - Menambahkan uji kontrak & integrasi Phase 47 di `tests/perf-arch.test.mjs` (`107/107` tes `perf-arch`, `ops-logic`, `pa-logic` lolos), verifikasi sintaks `node --check`, double-stamp `node scripts/stamp-version.mjs`, build & lint, serta uji live endpoint publik beserta pembersihan data uji.
+
+---
+
+## Phase 48: Penyelarasan Posisi, Assistance, Annual Leave, PG, Vacancy Toggle, Master Tracking XLSX, ZIP Print, & Sinkronisasi PA
+### Plan & Checkpoints
+- [x] **48.1 — Satu Sumber Posisi (`/apply` → `/form`) & Toggle Aktif/Nonaktif Lowongan**:
+  - [x] Tambahkan tombol `Aktifkan` / `Nonaktifkan` langsung pada setiap lowongan di Recruitment Settings → `/apply Vacancies` (`admin-recruit-vacancies.js`), dengan proteksi minimal 1 lowongan aktif tetap terjaga.
+  - [x] Jadikan daftar posisi `/apply` (`job_vacancies_config`) sebagai satu-satunya sumber posisi untuk `/form`, `/reholz/form`, `applicant.js`, dan dropdown admin (`loadPositionList()`, `loadRecruitmentConfig()`, `persistRecruitVacancies` di `admin.js`), serta hapus panel pengaturan posisi terpisah di `/form` (`admin-recruitment-settings.js`).
+  - [x] Periksa `submit_candidate_application_public` agar validasi posisi membaca `job_vacancies_config`. (Data historis kandidat tidak diubah sebelum konfirmasi user.)
+- [x] **48.2 — Employee Assistance Auto `Sakit >= 3 Hari` Berturut-Turut**:
+  - [x] Perbarui `assets/js/assistance-logic.js` (`buildAutoAssistanceAlerts` / `detectAssistanceCandidatesFromPeriodResult`) agar hanya memicu `S >= 3` jika kode `S` terjadi **≥ 3 hari kalender berturut-turut** tanpa lompat tanggal.
+  - [x] Perbarui RPC live `get_employee_assistance_bundle_rpc` dengan logika streak berturut-turut yang sama.
+- [x] **48.3 — Popup Annual Leave Proper + Bisa Seleksi/Ketik + Ekspor XLSX Format HRMS**:
+  - [x] Pindahkan form tambah cuti (`#ops-leave-add-card`) menjadi popup modal `.modal-backdrop` di `document.body` (`ops-att-views.js`) dan pastikan field catatan/alasan (`#ops-leave-add-note`) dapat diblok maupun diketik bebas (`workspace.css`).
+  - [x] Tambahkan tombol `Export XLSX ↓` di Annual Leave menggunakan format persis sheet `Cuti` HRMS (17 kolom `A..Q`, 2 baris header sesuai `parseCutiSpreadsheetRows` & `buildHrmsLeavePostPayload`).
+- [x] **48.4 — `PG - Potong Gaji` di Attendance Management & Terhubung ke Report**:
+  - [x] Pastikan `PG — Potong Gaji` tersedia di dropdown penyesuaian (`STAFF_ATTENDANCE_CODE_ORDER` + fallback `DEFAULT_STAFF_CODEBOOK`), `updateRowSummaryState` menyinkronkan `sum.counts.PG`, serta bulk save memicu `invalidateStaffRpcCaches()` & `invalidatePaWorkspaceCaches()` agar kolom `PG` di Staff Report (live & historis via `pg_days`) dan PA langsung terbarukan.
+- [x] **48.5 — Master Tracking & Report XLSX (`Ringkas.xlsx` & `Lengkap.xlsx`)**:
+  - [x] Implementasikan kedua template presisi (`ringkas` & `lengkap`) pada `scripts/tracking-xlsx-exporter.mjs`, teruskan `templateFormat` di `server.js` (`/api/tracking/export-xlsx`), dan tampilkan pilihan `Ringkas` / `Lengkap` saat klik `Export XLSX ↓` di `admin.js`.
+- [x] **48.6 — Diagnosa, Perbaikan, & Trial Nyata Multi-Select ZIP Application Print**:
+  - [x] Menjaga state pilihan `selectedPrintIds` di level modul (`admin-print.js` + guard re-render `admin.js`) agar centang tidak terhapus saat background refresh/pencarian, menambah klik seluruh sel `.print-col-check`, flush chunked rows sebelum `select-all`, membungkus render CV (`print.js`) agar kegagalan 1 CV tidak menggagalkan PDF pelamar, memperbarui refresh token + client fallback penuh, dan meningkatkan paralelisme ke 3 worker (`applicant-pdf-renderer.mjs`).
+  - [x] Menjalankan **trial nyata** di Chromium headless (`http://localhost:3000`) pada 3 pelamar tercentang (`Herlinda Widyastari`, `dian anggraeni hastutik`, `Dahlia Feriyani`): menghasilkan `21-12-2026.zip` (`3.861.255` byte dalam `8,1` detik) dengan 3/3 file `%PDF-1.4` + `%%EOF` valid (`943 KB`, `1.059 KB`, `1.858 KB`) tanpa error.
+- [x] **48.7 — Sinkronisasi Penuh PA ↔ Staff Report + PDF (`ITB` & `Cuti Ist`) + Rumus 3 Kelompok Fleksibel**:
+  - [x] Sinkronkan kolom absensi & peringatan PA (`Mangkir=A, SDR=S, ITB=I, P. Gaji=PG, P. Cuti=PC, Plg awal/Stgh hari=PA, Cuti=CT, Cuti Ist=CI, TgrnTertulis=T. Lisan, SP 1=SP1, SP 2=SP2, SP 3=SP3`), tambahkan `ITB (I)` & `Cuti Ist (CI)` ke tampilan PA & PDF (`ops-pa-views.js`, `pa-logic.js`, `pa-portal.js`), serta pasok data peringatan Employee Assistance dari `get_pa_workspace_bundle_rpc`.
+  - [x] Terapkan pengelompokan skor ketat 3 rentang diskret per aspek (mis. Disiplin hanya `1–4`, `9–12`, `17–20`) yang dapat dikonfigurasi di Operations Settings Tab PA (`ops-settings-logic.js`, `ops-settings-views.js`), dan dokumentasikan rumus lengkap di `PROGRESS.md`.
+- [x] **48.8 — UI Clean Audit, Stamping, & Verifikasi Menyeluruh**:
+  - [x] Audit penghapusan teks panduan yang tidak perlu, jalankan verifikasi sintaks (`57` file OK; `admin.js=353.0KB`, `ops-views.js=4.5KB`), uji logika Phase 48 (3-kelompok PA, `ITB`/`Cuti Ist`, peringatan EA, streak `S >= 3` berturut-turut, exporter `Ringkas`/`Lengkap`), inventarisasi posisi historis vs kanonis (read-only), `stamp-version.mjs` 2x (`20261124-hrga-workspace-22-7f2569f7b5`), `compile_applet` + `lint_applet`, dan `restart_dev_server`.
+
+### Rumus & Sinkronisasi PA ↔ Staff Report (Referensi Koreksi)
+Semua batas rentang nilai dan ambang rumus di bawah ini bersifat **fleksibel** dan dapat diubah sewaktu-waktu melalui **Dashboard → Operations → System Settings → Tab Portal /PA & Penilai → Konfigurasi Kelompok Nilai & Rumus PA** (`hrga_ops_settings_v1.pa`):
+
+1. **Pemetaan 1:1 PA ↔ Staff Report & Employee Assistance** (`pa-logic.js`, `get_pa_workspace_bundle_rpc`):
+   - **Absensi 1 Tahun (`PA_ABSENCE_FIELDS`, 9 kolom termasuk PDF)**:
+     `Mangkir = A`, `SDR = S`, `ITB = I`, `P. Gaji = PG`, `P. Cuti = PC`, `Plg awal / Stgh hari = PA`, `Cuti = CT`, `Cuti Ist = CI`, `Terlambat = T`.
+   - **Peringatan Disiplin (`resolvePaWarningsIndex`, periode `YYYY-01-01` s/d `(YYYY+1)-01-05`)**:
+     `TgrnTertulis = Teguran Lisan`, `SP 1 = SP1`, `SP 2 = SP2`, `SP 3 = SP3` (otomatis ditarik dari `employee_assistance_records` non-dismissed; untuk record berstatus `empty/draft/submitted`, data absensi & peringatan live ikut tersinkron).
+
+2. **Kelompok Skor Diskret 3 Rentang Tanpa Nilai Tengah** (`normalizePaSettings` + `clampAspectScore`):
+   - Setiap aspek hanya mengizinkan bilangan bulat di dalam 3 rentang terpisah dengan paksaan jeda ketat (`cukup.min >= kurang.max + 1` dan `baik.min >= cukup.max + 1`):
+     - **Aspek 1 & 2** (*Output & Kualitas*): Kurang `1–5` | Cukup `11–15` | Baik `21–25` (tanpa `6–10` dan `16–20`).
+     - **Aspek 3, 4, & 5** (*Problem Solving, Kepatuhan, Kolaborasi*): Kurang `1–2` | Cukup `5–6` | Baik `9–10` (tanpa `3–4` dan `7–8`).
+     - **Aspek 6** (*Disiplin — HR Auto*): Kurang `1–4` | Cukup `9–12` | Baik `17–20` (tanpa `5–8` dan `13–16`).
+   - Nilai input di luar rentang atau berada di celah tengah otomatis di-clamp ke nilai valid terdekat oleh `clampAspectScore()`.
+
+3. **Rumus Skor Otomatis Aspek 6 — Disiplin** (`calculateDisciplineScore`):
+   - `normMonths = clamp(months_covered.length || 12, 1, 12)`
+   - `tRate = terlambat / normMonths`
+   - `paRate = pulang_awal / normMonths`
+   - `izinCountRate = (mangkir + itb + p_gaji + p_cuti) / normMonths`
+   - `weightedIzinRate = (mangkir * 2 + itb * 1 + p_gaji * 1.5 + p_cuti * 0.5) / normMonths`
+   - *(Catatan: `SDR (S)`, `Cuti (CT)`, dan `Cuti Ist (CI)` tidak mengurangi poin Disiplin secara langsung kecuali diekalasi melalui Teguran Lisan / SP).*
+   - **Kelompok Kurang (`kMin..kMax`, default `1..4`)** jika salah satu terpenuhi:
+     - `(sp2Sp3TriggersKurang && (sp2 > 0 || sp3 > 0))` *(default aktif)*, atau
+     - `mangkir >= aMinKurang` *(default `3`)*, atau
+     - `tRate > tRateKurang` *(default `3.5`/bln)*, atau
+     - `izinCountRate >= izinRateKurang` *(default `3`/bln)*, atau
+     - `paRate >= paRateKurang` *(default `3`/bln)*, atau
+     - `sp1 > 0 && (tRate > 2 || mangkir >= 1 || paRate > 1.5)`.
+     - Skor dalam kelompok: `kMax - min(kMax - kMin, round(load))`, dengan `load = max(0,(tRate-tRateKurang)/2.5) + max(0,(paRate-max(0.5,paRateKurang-0.5))/2) + max(0,(izinCountRate-max(0.5,izinRateKurang-0.5))/2) + (mangkir>=aMinKurang ? (mangkir-aMinKurang+1)*0.35 : 0) + (sp2?1.2:0) + (sp3?2.5:0)`.
+   - **Kelompok Baik (`bMin..bMax`, default `17..20`)** jika semua terpenuhi:
+     - `(!tgrnSp1DisallowsBaik || (!sp1 && !tgrn_tertulis)) && !sp2 && !sp3` *(default wajib bebas T.Lisan/SP)*, dan
+     - `mangkir <= aMaxBaik (0)`, `p_gaji <= pgMaxBaik (0)`, `itb <= iMaxBaik (0)`,
+     - `tRate <= tRateBaik (1.05)`, `paRate <= paRateBaik (1.05)`, `weightedIzinRate <= izinRateBaik (0.25)`.
+     - Bila 0 pelanggaran semua kolom → `bMax` (`20`); selain itu `bMax - min(bMax - bMin, ceil(tRate*1.6 + paRate*1.4 + weightedIzinRate*4.0))`.
+   - **Kelompok Cukup (`cMin..cMax`, default `9..12`)** untuk seluruh kondisi di luar Kurang & Baik:
+     - `cMax - min(cMax - cMin, floor((tRate/max(1,tRateKurang) + paRate/max(1,paRateKurang) + izinCountRate/max(1,izinRateKurang) + mangkir*0.45 + itb*0.12 + (tgrn?0.35:0) + (sp1?0.65:0)) * 1.35))`.
+
+4. **Rumus Rekomendasi Step (`suggestPaStepFromScore`)**:
+   - `total_score = aspect_1 + aspect_2 + aspect_3 + aspect_4 + aspect_5 + aspect_6`
+   - Default ambang: `>= 92 → +3`, `>= 84 → +2`, `>= 75 → +1`, `>= 65 → 0`, `< 65 → -1` (dapat diubah di `stepThresholds`).
+
+

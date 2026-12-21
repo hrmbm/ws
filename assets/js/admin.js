@@ -121,6 +121,7 @@ import {
   normalizeVacancyList,
   normalizeRecruitmentScoringConfig,
   extractActivePositionNames,
+  extractAllPositionNames,
   normalizeDistrictToken,
   recalculateLeadScore
 } from './vacancy-logic.js?v=20261124-hrga-workspace-22';
@@ -2006,7 +2007,7 @@ function triggerBackgroundRevalidate() {
         else if (activeView === 'tracking') renderTrackingView();
         else if (activeView === 'employees') renderEmployees();
         else if (activeView === 'contracts') renderContractsView();
-        else if (activeView === 'print') await renderPrint();
+        else if (activeView === 'print' && !adminPrintModRef?.hasSelectedPrintIds?.()) await renderPrint();
       }
     })
     .catch(() => {})
@@ -3752,15 +3753,16 @@ function bindStage2DocumentActions() {
 
 async function loadPositionList() {
   if (stage2PositionsCache.length) return stage2PositionsCache;
+  if (recruitConfigLoaded && Array.isArray(recruitVacancies) && recruitVacancies.length) {
+    stage2PositionsCache = extractAllPositionNames(recruitVacancies);
+    return stage2PositionsCache;
+  }
   if (isDemoMode || !supabase) {
     const stored = readDemoRecruitmentStore();
-    const savedList = Array.isArray(stored.application_positions) && stored.application_positions.length
-      ? stored.application_positions
-      : stored.stage2_form_schema?.positions;
-    const baseList = Array.isArray(savedList) && savedList.length
-      ? savedList
-      : DEFAULT_VACANCIES.map(v => v.name);
-    stage2PositionsCache = [...new Set(baseList.map(v => String(v || '').trim()).filter(Boolean))];
+    const rawVacs = Array.isArray(stored.job_vacancies_config) && stored.job_vacancies_config.length
+      ? stored.job_vacancies_config
+      : DEFAULT_VACANCIES;
+    stage2PositionsCache = extractAllPositionNames(rawVacs);
     return stage2PositionsCache;
   }
   const cached = await cacheGet('positions_list', { maxAgeMs: 10 * 60 * 1000 });
@@ -3768,10 +3770,10 @@ async function loadPositionList() {
     stage2PositionsCache = cached.value;
     return stage2PositionsCache;
   }
-  const { data, error } = await supabase.from('portal_settings').select('value').eq('key', 'application_positions').maybeSingle();
+  const { data, error } = await supabase.from('portal_settings').select('value').eq('key', 'job_vacancies_config').maybeSingle();
   if (error) throw error;
-  const values = Array.isArray(data?.value) ? data.value : [];
-  stage2PositionsCache = [...new Set(values.map(value => String(value || '').trim()).filter(Boolean))];
+  const rawVacs = Array.isArray(data?.value) && data.value.length ? data.value : DEFAULT_VACANCIES;
+  stage2PositionsCache = extractAllPositionNames(rawVacs);
   cacheSet('positions_list', stage2PositionsCache).catch(() => {});
   return stage2PositionsCache;
 }
@@ -5413,6 +5415,10 @@ function renderTrackingView() {
 
   $('#refresh-tracking')?.addEventListener('click', () => loadView('tracking', true));
   $('#export-tracking')?.addEventListener('click', async () => {
+    const { openTrackingExportFormatModal } = await loadAdminModalsModule();
+    const templateFormat = await openTrackingExportFormatModal();
+    if (!templateFormat) return;
+    const isRingkas = templateFormat === 'ringkas';
     const button = $('#export-tracking');
     if (button) {
       button.disabled = true;
@@ -5445,7 +5451,7 @@ function renderTrackingView() {
             startDate: trackingDateRange.startDate,
             endDate: trackingDateRange.endDate
           });
-      const fileName = `Tracking_Report_${new Date().toISOString().slice(0, 10)}.xlsx`;
+      const fileName = `Tracking_${isRingkas ? 'Ringkas' : 'Lengkap'}_${new Date().toISOString().slice(0, 10)}.xlsx`;
       const dateRangeLabel = formatDateRangeLabel(trackingDateRange);
 
       let exportedStyled = false;
@@ -5465,6 +5471,7 @@ function renderTrackingView() {
               rows: outputRows,
               filterQuery: filterLabel,
               dateRangeLabel,
+              templateFormat,
               fileName
             })
           }).catch(() => null);
@@ -5479,7 +5486,7 @@ function renderTrackingView() {
             a.remove();
             setTimeout(() => URL.revokeObjectURL(url), 1000);
             exportedStyled = true;
-            say(`Exported ${outputRows.length} tracking row(s) to styled XLSX.`);
+            say(`Exported ${outputRows.length} tracking row(s) (${isRingkas ? 'Ringkas' : 'Lengkap'}).`);
           } else if (resp && resp.status !== 404 && resp.status !== 405 && resp.status !== 501) {
             const errJson = await resp.json().catch(() => null);
             throw new Error(errJson?.error || `HTTP ${resp.status}`);
@@ -5489,28 +5496,28 @@ function renderTrackingView() {
 
       if (!exportedStyled) {
         const XLSX = await loadXlsxLib();
-        const trackingRowsData = buildTrackingExportRows(outputRows);
+        const trackingRowsData = buildTrackingExportRows(outputRows, { compact: isRingkas });
         const summaryRowsData = buildConclusionExportRows(summary);
         const workbook = XLSX.utils.book_new();
         const summarySheet = XLSX.utils.json_to_sheet(
           summaryRowsData.length ? summaryRowsData : [{ No: '', Position: 'No summary rows' }]
         );
         const trackingSheet = XLSX.utils.json_to_sheet(
-          trackingRowsData.length ? trackingRowsData : [{ No: '', 'Candidate Name': 'No records matching filter' }]
+          trackingRowsData.length ? trackingRowsData : [{ NAME: 'No records matching filter' }]
         );
         summarySheet['!cols'] = [
-          { wch: 8 }, { wch: 24 }, { wch: 14 }, { wch: 10 }, { wch: 10 },
+          { wch: 8 }, { wch: 30 }, { wch: 14 }, { wch: 10 }, { wch: 10 },
           { wch: 14 }, { wch: 15 }, { wch: 15 }, { wch: 12 }
         ];
         trackingSheet['!cols'] = [
-          { wch: 6 }, { wch: 24 }, { wch: 20 }, { wch: 15 }, { wch: 14 }, { wch: 14 },
-          { wch: 15 }, { wch: 24 }, { wch: 22 }, { wch: 22 }, { wch: 22 }, { wch: 22 },
-          { wch: 22 }, { wch: 16 }, { wch: 24 }, { wch: 14 }, { wch: 14 }
+          { wch: 22 }, { wch: 20 }, { wch: 13 }, { wch: 15 }, { wch: 15 }, { wch: 20 },
+          { wch: 15 }, { wch: 15 }, { wch: 15 }, { wch: 15 }, { wch: 15 }, { wch: 17 },
+          { wch: 13 }, { wch: 13 }
         ];
-        XLSX.utils.book_append_sheet(workbook, summarySheet, 'Summary');
-        XLSX.utils.book_append_sheet(workbook, trackingSheet, 'Tracking');
+        XLSX.utils.book_append_sheet(workbook, summarySheet, isRingkas ? 'Summary' : 'Conclusion Overview');
+        XLSX.utils.book_append_sheet(workbook, trackingSheet, isRingkas ? 'Tracking' : 'Candidate Register');
         XLSX.writeFile(workbook, fileName);
-        say(`Exported ${trackingRowsData.length} tracking row(s) to XLSX.`);
+        say(`Exported ${trackingRowsData.length} tracking row(s) (${isRingkas ? 'Ringkas' : 'Lengkap'}).`);
       }
     } catch (err) {
       say(formatAppError(err, 'Failed to export Tracking & Report XLSX.'));
@@ -7091,10 +7098,17 @@ async function loadRecruitmentConfig(force = false, { includeTemplates = false }
       recruitVacancies = normalizeVacancyList(Array.isArray(stored.job_vacancies_config) && stored.job_vacancies_config.length ? stored.job_vacancies_config : DEFAULT_VACANCIES);
       recruitScoringConfig = normalizeRecruitmentScoringConfig(stored.recruitment_scoring_config || DEFAULT_RECRUITMENT_SCORING_CONFIG);
       recruitApplySchema = normalizeApplySchema(stored.apply_form_schema || DEFAULT_APPLY_SCHEMA);
-      const demoForm = stored.stage2_form_schema || (Array.isArray(stored.application_positions) && stored.application_positions.length
-        ? { ...structuredClone(DEFAULT_STAGE2_SCHEMA), positions: stored.application_positions }
-        : DEFAULT_STAGE2_SCHEMA);
+      const activeVacPositions = extractActivePositionNames(recruitVacancies);
+      const allVacPositions = extractAllPositionNames(recruitVacancies);
+      const syncedPositions = activeVacPositions.length ? activeVacPositions : allVacPositions;
+      let demoForm = stored.stage2_form_schema || structuredClone(DEFAULT_STAGE2_SCHEMA);
+      if (syncedPositions.length) {
+        demoForm = { ...demoForm, positions: syncedPositions };
+      }
       recruitFormSchema = normalizeStage2Schema(demoForm);
+      if (allVacPositions.length) {
+        stage2PositionsCache = [...allVacPositions];
+      }
       recruitOcrEnabled = stored.ktp_ocr_enabled === true;
       recruitPermanentMapPins = stored.leads_map_permanent_pins === undefined
         ? FALLBACK_PERMANENT_MAP_PINS.map(p => ({ ...p }))
@@ -7129,14 +7143,17 @@ async function loadRecruitmentConfig(force = false, { includeTemplates = false }
     recruitScoringConfig = normalizeRecruitmentScoringConfig(settingsMap.recruitment_scoring_config || DEFAULT_RECRUITMENT_SCORING_CONFIG);
     recruitApplySchema = normalizeApplySchema(settingsMap.apply_form_schema || DEFAULT_APPLY_SCHEMA);
 
-    const sbFormPositions = Array.isArray(settingsMap.application_positions)
-      ? settingsMap.application_positions.filter(v => typeof v === 'string' && v.trim()).map(v => v.trim())
-      : [];
+    const activeVacPositions = extractActivePositionNames(recruitVacancies);
+    const allVacPositions = extractAllPositionNames(recruitVacancies);
+    const syncedPositions = activeVacPositions.length ? activeVacPositions : allVacPositions;
     let baseForm = settingsMap.stage2_form_schema || structuredClone(DEFAULT_STAGE2_SCHEMA);
-    if (!settingsMap.stage2_form_schema && sbFormPositions.length) {
-      baseForm = { ...baseForm, positions: sbFormPositions };
+    if (syncedPositions.length) {
+      baseForm = { ...baseForm, positions: syncedPositions };
     }
     recruitFormSchema = normalizeStage2Schema(baseForm);
+    if (allVacPositions.length) {
+      stage2PositionsCache = [...allVacPositions];
+    }
     recruitOcrEnabled = settingsMap.ktp_ocr_enabled === true;
     recruitPermanentMapPins = settingsMap.leads_map_permanent_pins === undefined
       ? FALLBACK_PERMANENT_MAP_PINS.map(p => ({ ...p }))
@@ -7168,19 +7185,33 @@ async function persistRecruitScoringConfig(nextScoring) {
 async function persistRecruitVacancies(nextList) {
   const clean = normalizeVacancyList(nextList);
   if (!clean.length) throw new Error('At least one vacancy is required.');
-  if (!extractActivePositionNames(clean).length) {
+  const activePositions = extractActivePositionNames(clean);
+  if (!activePositions.length) {
     throw new Error('At least one vacancy must stay Active for /apply.');
   }
+  const allPositions = extractAllPositionNames(clean);
+  const nextFormSchema = normalizeStage2Schema({
+    ...(recruitFormSchema || DEFAULT_STAGE2_SCHEMA),
+    positions: activePositions
+  });
   if (isDemoMode || !supabase) {
-    writeDemoRecruitmentStore({ job_vacancies_config: clean });
-  } else {
-    const { error } = await savePortalSettingsBatch(supabase, {
-      key: 'job_vacancies_config',
-      value: clean
+    writeDemoRecruitmentStore({
+      job_vacancies_config: clean,
+      application_positions: allPositions,
+      stage2_form_schema: nextFormSchema
     });
+  } else {
+    const { error } = await savePortalSettingsBatch(supabase, [
+      { key: 'job_vacancies_config', value: clean },
+      { key: 'application_positions', value: allPositions },
+      { key: 'stage2_form_schema', value: nextFormSchema }
+    ]);
     if (error) throw error;
   }
   recruitVacancies = clean;
+  recruitFormSchema = nextFormSchema;
+  stage2PositionsCache = [...allPositions];
+  cacheSet('positions_list', stage2PositionsCache).catch(() => {});
   recruitConfigRevision += 1;
 }
 
@@ -7200,24 +7231,26 @@ async function persistRecruitApplySchema(nextSchema) {
 }
 
 async function persistRecruitFormSchema(nextSchema) {
-  const clean = normalizeStage2Schema(nextSchema);
-  if (!clean.positions.length) throw new Error('At least one /form position option is required.');
+  const activePositions = extractActivePositionNames(recruitVacancies.length ? recruitVacancies : DEFAULT_VACANCIES);
+  const allPositions = extractAllPositionNames(recruitVacancies.length ? recruitVacancies : DEFAULT_VACANCIES);
+  const clean = normalizeStage2Schema({
+    ...(nextSchema || {}),
+    positions: activePositions.length ? activePositions : allPositions
+  });
   if (!clean.infoSources.length) throw new Error('At least one /form information source is required.');
 
   if (isDemoMode || !supabase) {
     writeDemoRecruitmentStore({
-      application_positions: clean.positions,
       stage2_form_schema: clean
     });
   } else {
     const { error } = await savePortalSettingsBatch(supabase, [
-      { key: 'application_positions', value: clean.positions },
       { key: 'stage2_form_schema', value: clean }
     ]);
     if (error) throw error;
   }
   recruitFormSchema = clean;
-  stage2PositionsCache = [...clean.positions];
+  stage2PositionsCache = [...allPositions];
   recruitConfigRevision += 1;
 }
 

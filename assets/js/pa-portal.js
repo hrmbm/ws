@@ -16,6 +16,8 @@ import {
   PA_ASPECTS,
   PA_ABSENCE_FIELDS,
   PA_DEFAULT_HRD_REVIEWER,
+  resolveConfiguredPaAspects,
+  resolvePaWarningsIndex,
   clampAspectScore,
   aggregateOneYearAttendanceForEmployee,
   buildPaRecordSummary,
@@ -23,6 +25,9 @@ import {
   toProperCaseName
 } from './pa-logic.js?v=20261124-hrga-workspace-22';
 import {
+  OPS_SETTINGS_KEY,
+  DEMO_OPS_STORAGE_KEY,
+  normalizeOpsSettings,
   callStaffComputedRpc,
   loadMonthlyAttendanceRecaps,
   loadPerformanceAppraisals,
@@ -36,8 +41,9 @@ import { SEED_EMPLOYEES } from './ops-seed-data.js?v=20261124-hrga-workspace-22'
 
 const USER_MENU_PERMISSIONS_KEY = 'user_menu_permissions_v1';
 const USER_PA_SCOPES_KEY = 'user_pa_scopes_v1';
-const PA_SUBJECTIVE_ASPECTS = PA_ASPECTS.slice(0, 5);
-const PA_DISCIPLINE_ASPECT = PA_ASPECTS[5];
+let configuredAspects = resolveConfiguredPaAspects(null);
+const getSubjectiveAspects = () => configuredAspects.slice(0, 5);
+const getDisciplineAspect = () => configuredAspects[5];
 
 const isDemoMode = (() => {
   try {
@@ -54,6 +60,9 @@ let allEmployees = [];
 let scopedEmployees = [];
 let evaluatorMappings = { byDept: {}, byEmployeeNik: {} };
 let monthlyRecaps = [];
+let paSettings = null;
+let opsSettingsFull = null;
+let warningsByNik = new Map();
 let decRowByNik = new Map();
 let paByNik = new Map();
 let selectedYear = 2026;
@@ -141,10 +150,36 @@ async function loadScopedEmployeesAndPa(force = false) {
   }
   scopedEmployees = filterEmployeesForPaScope(allEmployees, currentPaScope);
   const useLiveRpc = !isDemoMode && Boolean(supabase);
-  const decWindow = getStaffPayrollPeriodWindow(`${selectedYear}-12`);
+
+  let assistanceRecords = [];
+  if (isDemoMode || !supabase) {
+    try {
+      const demo = JSON.parse(localStorage.getItem(DEMO_OPS_STORAGE_KEY) || '{}');
+      opsSettingsFull = normalizeOpsSettings(demo?.settings || {});
+      assistanceRecords = Array.isArray(demo?.employeeAssistanceRecords) ? demo.employeeAssistanceRecords : [];
+    } catch {
+      opsSettingsFull = normalizeOpsSettings({});
+    }
+  } else {
+    try {
+      const [{ data: setRow }, { data: eaRows }] = await Promise.all([
+        supabase.from('portal_settings').select('value').eq('key', OPS_SETTINGS_KEY).maybeSingle(),
+        supabase.from('employee_assistance_records').select('norm_nik,employee_no,status,follow_ups,period_key').neq('status', 'dismissed')
+      ]);
+      opsSettingsFull = normalizeOpsSettings(setRow?.value || {});
+      assistanceRecords = Array.isArray(eaRows) ? eaRows : [];
+    } catch {
+      opsSettingsFull = normalizeOpsSettings({});
+    }
+  }
+  paSettings = opsSettingsFull?.pa || null;
+  configuredAspects = resolveConfiguredPaAspects(paSettings);
+  warningsByNik = resolvePaWarningsIndex(assistanceRecords, selectedYear);
+
+  const decWindow = getStaffPayrollPeriodWindow(`${selectedYear}-12`, opsSettingsFull);
   const [loadedMappings, paRows, recapsRes, decRpcRes] = await Promise.all([
     loadPaEvaluatorMappings({ isDemoMode, supabase }, force),
-    loadPerformanceAppraisals({ isDemoMode, supabase, profile: currentProfile }, { year: selectedYear, force }),
+    loadPerformanceAppraisals({ isDemoMode, supabase, profile: currentProfile }, { year: selectedYear, paSettings, force }),
     Promise.resolve(loadMonthlyAttendanceRecaps({ isDemoMode, supabase }, { year: selectedYear, force })).then(r => r, () => []),
     useLiveRpc
       ? Promise.resolve(callStaffComputedRpc(supabase, {
@@ -206,17 +241,21 @@ function loadDraftForSelected() {
     monthlyRecaps,
     decemberSummaryRow: decRowByNik.get(selectedNik) || null
   });
+  const syncedWarn = warningsByNik.get(selectedNik) || { tgrn_tertulis: 0, sp1: 0, sp2: 0, sp3: 0 };
+  const isFinal = existing?.status === 'finalized';
   const summary = buildPaRecordSummary(
     existing
       ? {
           ...existing,
-          aspect_6: existing.status === 'finalized' ? existing.aspect_6 : null,
-          attendance_1yr: existing.status === 'finalized' ? existing.attendance_1yr : oneYearAtt
+          aspect_6: isFinal ? existing.aspect_6 : null,
+          attendance_1yr: isFinal ? existing.attendance_1yr : oneYearAtt,
+          warnings: isFinal ? existing.warnings : syncedWarn
         }
-      : {},
+      : { warnings: syncedWarn },
     emp,
     oneYearAtt,
-    evaluatorMappings
+    evaluatorMappings,
+    paSettings
   );
   draftState = {
     employee: emp,
@@ -227,6 +266,7 @@ function loadDraftForSelected() {
     aspect_5: summary.aspect_5,
     aspect_6: summary.aspect_6,
     attendance_1yr: summary.attendance_1yr,
+    warnings: summary.warnings,
     months_covered: oneYearAtt.months_covered || [],
     penilai_1: toProperCaseName(summary.penilai_1 || ''),
     penilai_2: summary.penilai_2 || '',
@@ -237,7 +277,7 @@ function loadDraftForSelected() {
 
 function computeDraftSubtotal() {
   if (!draftState) return 0;
-  return PA_SUBJECTIVE_ASPECTS.reduce((sum, asp) => sum + (Number(draftState[asp.key]) || 0), 0);
+  return getSubjectiveAspects().reduce((sum, asp) => sum + (Number(draftState[asp.key]) || 0), 0);
 }
 
 function renderPortal() {
@@ -350,7 +390,9 @@ function renderPortal() {
     const totalScore = subtotal + (a6Val ?? 0);
     const isFinalized = draftState.status === 'finalized';
 
-    const aspectCardsHtml = PA_SUBJECTIVE_ASPECTS.map(asp => {
+    const subjectiveAspects = getSubjectiveAspects();
+    const discAspect = getDisciplineAspect();
+    const aspectCardsHtml = subjectiveAspects.map(asp => {
       const val = draftState[asp.key];
       const numVal = val === null || val === undefined || val === '' ? '' : Number(val);
       const optionGroupsHtml = asp.tiers.map(t => {
@@ -407,16 +449,16 @@ function renderPortal() {
       <article class="pa-aspect-card is-locked" data-aspect-card="aspect_6" aria-label="Aspek 6 Disiplin (Read-Only)">
         <div class="pa-aspect-head">
           <div class="pa-aspect-title-group">
-            <span class="pa-aspect-num">${PA_DISCIPLINE_ASPECT.number}</span>
+            <span class="pa-aspect-num">${discAspect.number}</span>
             <div>
-              <h3>${esc(PA_DISCIPLINE_ASPECT.title)}</h3>
-              <p class="pa-aspect-sub">${esc(PA_DISCIPLINE_ASPECT.subtitle)}</p>
+              <h3>${esc(discAspect.title)}</h3>
+              <p class="pa-aspect-sub">${esc(discAspect.subtitle)}</p>
             </div>
           </div>
-          <span class="pa-aspect-max">Terkunci · Maks ${PA_DISCIPLINE_ASPECT.max}</span>
+          <span class="pa-aspect-max">Terkunci · Maks ${discAspect.max}</span>
         </div>
         <div class="pa-tiers-grid">
-          ${PA_DISCIPLINE_ASPECT.tiers.map(t => {
+          ${discAspect.tiers.map(t => {
             const active = a6Val !== null && a6Val >= t.min && a6Val <= t.max;
             return `
               <div class="pa-tier-btn is-readonly ${active ? 'is-selected' : ''}">
@@ -439,7 +481,7 @@ function renderPortal() {
         </div>
         <div class="pa-locked-score-row">
           <span>Nilai Aspek 6 (Read-Only)</span>
-          <span class="pa-locked-score-val">${a6Val !== null ? `${a6Val} / 20` : '— / 20'}</span>
+          <span class="pa-locked-score-val">${a6Val !== null ? `${a6Val} / ${discAspect.max}` : `— / ${discAspect.max}`}</span>
         </div>
       </article>
     `;
@@ -495,7 +537,7 @@ function renderPortal() {
 
 function syncScoreDomOnly(aspectKey) {
   if (!draftState) return;
-  const asp = PA_SUBJECTIVE_ASPECTS.find(a => a.key === aspectKey);
+  const asp = getSubjectiveAspects().find(a => a.key === aspectKey);
   if (!asp) return;
   const val = draftState[aspectKey];
   const numVal = val === null || val === undefined || val === '' ? '' : Number(val);
@@ -524,7 +566,7 @@ function syncScoreDomOnly(aspectKey) {
 
 async function handleSavePa(targetStatus) {
   if (!draftState || !draftState.employee) return;
-  const missingAspects = PA_SUBJECTIVE_ASPECTS.filter(a => draftState[a.key] === null || draftState[a.key] === undefined || draftState[a.key] === '');
+  const missingAspects = getSubjectiveAspects().filter(a => draftState[a.key] === null || draftState[a.key] === undefined || draftState[a.key] === '');
   if (targetStatus === 'submitted' && missingAspects.length) {
     showPaToast(`Lengkapi nilai ${missingAspects.map(a => `Aspek ${a.number}`).join(', ')} sebelum mengirim ke HR.`, true);
     return;
@@ -556,13 +598,15 @@ async function handleSavePa(targetStatus) {
         aspect_5: draftState.aspect_5,
         aspect_6: existing.status === 'finalized' ? (existing.aspect_6 ?? draftState.aspect_6) : draftState.aspect_6,
         attendance_1yr: existing.status === 'finalized' ? (existing.attendance_1yr ?? draftState.attendance_1yr) : draftState.attendance_1yr,
+        warnings: existing.status === 'finalized' ? (existing.warnings ?? draftState.warnings) : draftState.warnings,
         penilai_1: toProperCaseName(draftState.penilai_1 || ''),
         penilai_2: existing.penilai_2 || draftState.penilai_2 || '',
         hrd_reviewer: existing.hrd_reviewer || draftState.hrd_reviewer || PA_DEFAULT_HRD_REVIEWER,
         evaluator_nik: currentProfile?.employeeNik || currentProfile?.username || '',
         evaluator_name: toProperCaseName(currentProfile?.displayName || ''),
         status: targetStatus === 'submitted' ? 'submitted' : (existing.status === 'submitted' ? 'submitted' : 'draft')
-      }
+      },
+      { paSettings }
     );
     paByNik.set(compactNik(emp.employee_no), saved);
     loadDraftForSelected();
@@ -618,7 +662,7 @@ function bindPortalEvents() {
       if (!draftState) return;
       const key = btn.dataset.pickAspect;
       const score = Number(btn.dataset.pickScore);
-      draftState[key] = clampAspectScore(key, score);
+      draftState[key] = clampAspectScore(key, score, paSettings);
       syncScoreDomOnly(key);
     });
   });
@@ -630,7 +674,7 @@ function bindPortalEvents() {
       if (inp.value === '') {
         draftState[key] = null;
       } else {
-        draftState[key] = clampAspectScore(key, inp.value);
+        draftState[key] = clampAspectScore(key, inp.value, paSettings);
       }
       syncScoreDomOnly(key);
     });

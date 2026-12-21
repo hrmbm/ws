@@ -7704,8 +7704,8 @@ thead th.th-has-filter {
 
 .pa-master-footer-grid {
   display: grid;
-  grid-template-columns: 1.25fr 1.5fr 0.42fr;
-  gap: 8px;
+  grid-template-columns: 1.08fr 1.76fr 0.38fr;
+  gap: 7px;
   margin-top: 8px;
   align-items: start;
 }
@@ -7717,7 +7717,7 @@ thead th.th-has-filter {
 .pa-m-total-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 9.2px;
+  font-size: 8.8px;
   font-variant-numeric: tabular-nums;
 }
 
@@ -7747,7 +7747,7 @@ thead th.th-has-filter {
 .pa-m-total-table th,
 .pa-m-total-table td {
   border: 1px solid #000000;
-  padding: 3px 4px;
+  padding: 2.5px 3.5px;
   text-align: center;
 }
 
@@ -7755,8 +7755,8 @@ thead th.th-has-filter {
 .pa-m-warn-table thead tr:nth-child(2) th { background: #f8fafc; font-weight: 700; }
 .pa-m-att-table { margin-top: 6px; }
 .pa-m-att-title { background: #ddebf7; font-weight: 700; }
-.pa-m-att-table thead tr:nth-child(2) th { background: #f8fafc; font-weight: 700; font-size: 8.4px; }
-.pa-m-att-table tbody td { background: #ddebf7; font-weight: 700; }
+.pa-m-att-table thead tr:nth-child(2) th { background: #f8fafc; font-weight: 700; font-size: 7.5px; line-height: 1.15; padding: 2px 2.5px; }
+.pa-m-att-table tbody td { background: #ddebf7; font-weight: 700; padding: 2.5px 2.5px; }
 .pa-m-total-table th { background: #d9d9d9; font-weight: 700; }
 
 .pa-m-total-val,
@@ -8250,3 +8250,17 @@ thead th.th-has-filter {
   color: #ffffff;
 }
 
+.modal-backdrop,
+.modal-backdrop input,
+.modal-backdrop textarea,
+.modal-backdrop select,
+.ops-leave-modal-card textarea,
+.ops-leave-modal-card input {
+  user-select: text;
+  -webkit-user-select: text;
+}
+.ops-leave-modal-card textarea.input {
+  min-height: 76px;
+  resize: vertical;
+  line-height: 1.45;
+}

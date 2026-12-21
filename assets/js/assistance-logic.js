@@ -158,6 +158,38 @@ export function buildAutoAlertKey({ norm_nik = '', employee_no = '', period_key 
   return `${nik}::${pKey}::${code}`;
 }
 
+function isoDateToUtcDayNumber(iso = '') {
+  const s = normIsoDateToken(iso);
+  if (!s) return NaN;
+  const [y, m, d] = s.split('-').map(Number);
+  if (!y || !m || !d) return NaN;
+  return Math.floor(Date.UTC(y, m - 1, d) / 86400000);
+}
+
+export function extractConsecutiveDateStreakDates(dates = [], minDays = 3) {
+  const minLen = Math.max(1, Number(minDays || 1));
+  const uniqueDates = [...new Set((Array.isArray(dates) ? dates : []).map(normIsoDateToken).filter(Boolean))].sort();
+  if (!uniqueDates.length) return [];
+
+  const streaks = [];
+  let current = [uniqueDates[0]];
+  let prevDay = isoDateToUtcDayNumber(uniqueDates[0]);
+
+  for (let i = 1; i < uniqueDates.length; i++) {
+    const dt = uniqueDates[i];
+    const dayNum = isoDateToUtcDayNumber(dt);
+    if (Number.isFinite(dayNum) && Number.isFinite(prevDay) && dayNum === prevDay + 1) {
+      current.push(dt);
+    } else {
+      if (current.length >= minLen) streaks.push(...current);
+      current = [dt];
+    }
+    prevDay = dayNum;
+  }
+  if (current.length >= minLen) streaks.push(...current);
+  return streaks;
+}
+
 export function detectAssistanceCandidatesFromPeriodResult(periodResult = {}, { periodKey = '' } = {}) {
   const summaries = Array.isArray(periodResult?.summaries) ? periodResult.summaries : [];
   const pKey = String(
@@ -180,16 +212,16 @@ export function detectAssistanceCandidatesFromPeriodResult(periodResult = {}, { 
 
     for (const d of days) {
       const code = String(d?.code || d?.final_code || d?.auto_code || '').trim().toUpperCase();
-      const dt = String(d?.work_date || '').trim();
+      const dt = normIsoDateToken(d?.work_date || '');
       if (!dt) continue;
       if (code === 'S') sDates.push(dt);
       else if (code === 'A') aDates.push(dt);
     }
 
-    sDates.sort();
-    aDates.sort();
+    const consecutiveSDates = extractConsecutiveDateStreakDates(sDates, ASSISTANCE_ALERT_RULES.S.minDays);
+    const uniqueADates = [...new Set(aDates)].sort();
 
-    if (sDates.length >= ASSISTANCE_ALERT_RULES.S.minDays) {
+    if (consecutiveSDates.length >= ASSISTANCE_ALERT_RULES.S.minDays) {
       out.push({
         employee_id: s.employee_id || null,
         employee_no: empNo,
@@ -199,13 +231,13 @@ export function detectAssistanceCandidatesFromPeriodResult(periodResult = {}, { 
         alert_type: ASSISTANCE_ALERT_RULES.S.label,
         alert_source: 'auto',
         trigger_code: 'S',
-        trigger_count: sDates.length,
-        trigger_dates: sDates,
+        trigger_count: consecutiveSDates.length,
+        trigger_dates: consecutiveSDates,
         period_key: pKey
       });
     }
 
-    if (aDates.length >= ASSISTANCE_ALERT_RULES.A.minDays) {
+    if (uniqueADates.length >= ASSISTANCE_ALERT_RULES.A.minDays) {
       out.push({
         employee_id: s.employee_id || null,
         employee_no: empNo,
@@ -215,8 +247,8 @@ export function detectAssistanceCandidatesFromPeriodResult(periodResult = {}, { 
         alert_type: ASSISTANCE_ALERT_RULES.A.label,
         alert_source: 'auto',
         trigger_code: 'A',
-        trigger_count: aDates.length,
-        trigger_dates: aDates,
+        trigger_count: uniqueADates.length,
+        trigger_dates: uniqueADates,
         period_key: pKey
       });
     }

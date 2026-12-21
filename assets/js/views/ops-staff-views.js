@@ -356,7 +356,7 @@ export async function renderStaffManagementView(host, ctx) {
     if (codeSelectOptsCache.has(cleanSel)) return codeSelectOptsCache.get(cleanSel);
     const promptOpt = !cleanSel ? '<option value="" selected disabled>-- Pilih Kode --</option>' : '';
     const html = promptOpt + STAFF_ATTENDANCE_CODE_ORDER.map(c =>
-      `<option value="${c}" ${cleanSel === c ? 'selected' : ''}>${c} — ${esc(codebook[c] || c)}</option>`
+      `<option value="${c}" ${cleanSel === c ? 'selected' : ''}>${c} — ${esc(codebook[c] || DEFAULT_STAFF_CODEBOOK[c] || c)}</option>`
     ).join('') +
       `<option value="LEWAT_HARI" ${cleanSel === 'LEWAT_HARI' ? 'selected' : ''}>Lewat Hari (Transaksi Hari Ini)</option>`;
     codeSelectOptsCache.set(cleanSel, html);
@@ -967,6 +967,18 @@ export async function renderStaffManagementView(host, ctx) {
     if (sum) {
       const dayObj = sum.days.find(d => d.work_date === workDate);
       if (dayObj) {
+        const oldCode = String(dayObj.code || '').trim().toUpperCase();
+        const newCode = String(nextCode || '').trim().toUpperCase();
+        if (sum.counts && typeof sum.counts === 'object' && oldCode !== newCode) {
+          const oldKey = oldCode === 'PERLU_PEMERIKSAAN_HR' ? 'PENDING' : oldCode;
+          const newKey = newCode === 'PERLU_PEMERIKSAAN_HR' ? 'PENDING' : newCode;
+          if (oldKey && Object.prototype.hasOwnProperty.call(sum.counts, oldKey)) {
+            sum.counts[oldKey] = Math.max(0, Number(sum.counts[oldKey] || 0) - 1);
+          }
+          if (newKey && Object.prototype.hasOwnProperty.call(sum.counts, newKey)) {
+            sum.counts[newKey] = Number(sum.counts[newKey] || 0) + 1;
+          }
+        }
         dayObj.code = nextCode;
         if (checkIn !== undefined) dayObj.check_in = checkIn;
         if (checkOut !== undefined) dayObj.check_out = checkOut;
@@ -1327,6 +1339,8 @@ export async function renderStaffManagementView(host, ctx) {
 
     if (ctx.isDemoMode) saveDemoOpsState(state);
     else syncOpsStateCache(state, ctx);
+    invalidateStaffRpcCaches();
+    invalidatePaWorkspaceCaches();
 
     bulkBtn.classList.remove('is-loading');
     lastBulkCount = -1;

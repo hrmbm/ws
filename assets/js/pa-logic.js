@@ -7,6 +7,8 @@ import {
   normalizeLoginIdentifier,
   isEmployeeActive
 } from './workspace-logic.js?v=20261124-hrga-workspace-22';
+import { DEFAULT_PA_RUBRIC_CONFIG, normalizePaSettings } from './ops-settings-logic.js?v=20261124-hrga-workspace-22';
+import { summarizeAssistanceDisciplinaryCountsByNik } from './assistance-logic.js?v=20261124-hrga-workspace-22';
 
 export const PA_DEFAULT_HRD_REVIEWER = 'Diana Anita Sari';
 export const PA_EVALUATOR_MAPPINGS_KEY = 'pa_evaluator_mappings_v1';
@@ -202,10 +204,12 @@ export const PA_ABSENCE_FIELDS = [
   { key: 'terlambat', label: 'Terlambat' },
   { key: 'mangkir', label: 'Mangkir' },
   { key: 'sdr', label: 'SDR' },
+  { key: 'itb', label: 'ITB' },
   { key: 'p_gaji', label: 'P. Gaji' },
   { key: 'p_cuti', label: 'P. Cuti' },
-  { key: 'pulang_awal', label: 'Plg Awal' },
-  { key: 'cuti', label: 'Cuti' }
+  { key: 'pulang_awal', label: 'Plg awal / Stgh hari' },
+  { key: 'cuti', label: 'Cuti' },
+  { key: 'cuti_ist', label: 'Cuti Ist' }
 ];
 
 export const PA_WARNING_TYPES = [
@@ -214,6 +218,58 @@ export const PA_WARNING_TYPES = [
   { key: 'sp2', label: 'SP 2' },
   { key: 'sp3', label: 'SP 3' }
 ];
+
+export function extractPaRubricConfig(paSettingsOrOps = null) {
+  if (!paSettingsOrOps || typeof paSettingsOrOps !== 'object') return DEFAULT_PA_RUBRIC_CONFIG;
+  if (paSettingsOrOps.pa && typeof paSettingsOrOps.pa === 'object') {
+    return normalizePaSettings(paSettingsOrOps.pa);
+  }
+  if (paSettingsOrOps.aspects || paSettingsOrOps.disiplinRules || paSettingsOrOps.stepThresholds) {
+    return normalizePaSettings(paSettingsOrOps);
+  }
+  return DEFAULT_PA_RUBRIC_CONFIG;
+}
+
+export function resolveConfiguredPaAspects(paSettingsOrOps = null) {
+  const cfg = extractPaRubricConfig(paSettingsOrOps);
+  return PA_ASPECTS.map(base => {
+    const bounds = cfg.aspects?.[base.key];
+    if (!bounds) return base;
+    const tiers = (base.tiers || []).map(t => {
+      const b = bounds[t.key];
+      return b ? { ...t, min: b.min, max: b.max } : t;
+    });
+    const excelGroups = (base.excelGroups || []).map((g, idx) => {
+      const t = tiers[idx];
+      return t ? { ...g, rangeText: `${t.min} - ${t.max}` } : g;
+    });
+    return {
+      ...base,
+      min: tiers[0]?.min ?? base.min,
+      max: tiers[tiers.length - 1]?.max ?? base.max,
+      tiers,
+      excelGroups
+    };
+  });
+}
+
+export function resolvePaWarningsIndex(assistanceRecords = [], year = 2026) {
+  const numYear = Number(year) || 2026;
+  const rawMap = summarizeAssistanceDisciplinaryCountsByNik(assistanceRecords, {
+    startDate: `${numYear}-01-01`,
+    endDate: `${numYear + 1}-01-05`
+  });
+  const byNik = new Map();
+  for (const [nk, counts] of rawMap.entries()) {
+    byNik.set(compactNik(nk), {
+      tgrn_tertulis: Number(counts?.teguranLisan || 0),
+      sp1: Number(counts?.sp1 || 0),
+      sp2: Number(counts?.sp2 || 0),
+      sp3: Number(counts?.sp3 || 0)
+    });
+  }
+  return byNik;
+}
 
 export function parseIndonesianMonthIndex(raw = '') {
   if (typeof raw === 'number' && Number.isFinite(raw)) {
@@ -270,6 +326,7 @@ export function normalizeMonthlyRecapRow(raw = {}, fallbackMeta = {}) {
     t_days: toNum(safe.t_days ?? safe.T ?? safe.t ?? 0),
     pa_days: toNum(safe.pa_days ?? safe.PA ?? safe.pa ?? 0),
     ct_days: toNum(safe.ct_days ?? safe.CT ?? safe.ct ?? 0),
+    ci_days: toNum(safe.ci_days ?? safe.CI ?? safe.ci ?? 0),
     pc_days: toNum(safe.pc_days ?? safe.PC ?? safe.pc ?? 0),
     l_days: toNum(safe.l_days ?? safe.L ?? safe.l ?? 0),
     ds_days: toNum(safe.ds_days ?? safe.DS ?? safe.ds ?? 0),
@@ -293,10 +350,11 @@ export function normalizeMonthlyRecapList(rows = [], fallbackMeta = {}) {
   );
 }
 
-export function getAllowedAspectScores(aspectOrKey = '') {
+export function getAllowedAspectScores(aspectOrKey = '', paSettings = null) {
+  const aspects = resolveConfiguredPaAspects(paSettings);
   const spec = typeof aspectOrKey === 'object' && aspectOrKey
     ? aspectOrKey
-    : PA_ASPECTS.find(a => a.key === aspectOrKey);
+    : aspects.find(a => a.key === aspectOrKey);
   if (!spec) return [];
   const allowed = [];
   for (const tier of (spec.tiers || [])) {
@@ -307,8 +365,9 @@ export function getAllowedAspectScores(aspectOrKey = '') {
   return allowed;
 }
 
-export function clampAspectScore(aspectKey = '', val) {
-  const spec = PA_ASPECTS.find(a => a.key === aspectKey);
+export function clampAspectScore(aspectKey = '', val, paSettings = null) {
+  const aspects = resolveConfiguredPaAspects(paSettings);
+  const spec = aspects.find(a => a.key === aspectKey);
   if (!spec) return null;
   if (val === null || val === undefined || val === '') return null;
   const raw = Math.round(Number(val));
@@ -328,19 +387,21 @@ export function clampAspectScore(aspectKey = '', val) {
   return best;
 }
 
-export function suggestPaStepFromScore(totalScore = 0) {
+export function suggestPaStepFromScore(totalScore = 0, paSettings = null) {
   const n = Number(totalScore);
   if (!Number.isFinite(n) || n <= 0) return '';
-  if (n >= 92) return '+3';
-  if (n >= 84) return '+2';
-  if (n >= 75) return '+1';
-  if (n >= 65) return '0';
+  const st = extractPaRubricConfig(paSettings).stepThresholds;
+  if (n >= st.plus3) return '+3';
+  if (n >= st.plus2) return '+2';
+  if (n >= st.plus1) return '+1';
+  if (n >= st.zero) return '0';
   return '-1';
 }
 
-export function calculateDisciplineScore(att1Yr = {}, { monthsWithData = 12, warnings = {} } = {}) {
+export function calculateDisciplineScore(att1Yr = {}, { monthsWithData = 12, warnings = {}, paSettings = null } = {}) {
   const t = Math.max(0, Number(att1Yr?.terlambat || 0));
   const a = Math.max(0, Number(att1Yr?.mangkir || 0));
+  const itb = Math.max(0, Number(att1Yr?.itb || 0));
   const pgRaw = att1Yr?.p_gaji;
   const pg = pgRaw === null || pgRaw === undefined || pgRaw === '' ? 0 : Math.max(0, Number(pgRaw) || 0);
   const pc = Math.max(0, Number(att1Yr?.p_cuti || 0));
@@ -352,55 +413,68 @@ export function calculateDisciplineScore(att1Yr = {}, { monthsWithData = 12, war
   const hasSp1 = Number(w.sp1 || 0) > 0;
   const hasTgrn = Number(w.tgrn_tertulis || 0) > 0;
 
-  // Resmi mengikuti 3 kategori skor Master Form PA Aspect 6:
-  // - Kurang (1 - 4): >=5x T/bulan (atau >3x/bln), izin tidak bekerja >=3x/bln, PA >=3x/bln, mangkir berat, atau SP2/SP3
-  // - Cukup (9 - 12): T <=3x/bln, izin tidak bekerja <=2x/bln, PA <=2x/bln, atau TgrnTertulis / SP1 ringan
-  // - Baik (17 - 20): T <=1x/bln, tanpa mangkir/PG & izin minimal (<=0.25/bln), PA <=1x/bln, tanpa surat teguran/SP
+  const cfg = extractPaRubricConfig(paSettings);
+  const bands = cfg.aspects?.aspect_6 || DEFAULT_PA_RUBRIC_CONFIG.aspects.aspect_6;
+  const dr = cfg.disiplinRules || DEFAULT_PA_RUBRIC_CONFIG.disiplinRules;
+  const kMin = Number(bands.kurang.min);
+  const kMax = Number(bands.kurang.max);
+  const cMin = Number(bands.cukup.min);
+  const cMax = Number(bands.cukup.max);
+  const bMin = Number(bands.baik.min);
+  const bMax = Number(bands.baik.max);
+
+  // Resmi mengikuti 3 kelompok terpisah (tanpa nilai di tengah antar kelompok):
+  // Default Aspect 6: Kurang (1-4), Cukup (9-12), Baik (17-20)
   const normMonths = Math.max(1, Math.min(12, Number(monthsWithData || 12)));
   const tRate = t / normMonths;
   const paRate = pa / normMonths;
-  const izinCountRate = (a + pg + pc) / normMonths;
-  const weightedIzinRate = (a * 2 + pg + pc * 0.5) / normMonths;
+  const izinCountRate = (a + itb + pg + pc) / normMonths;
+  const weightedIzinRate = (a * 2 + itb * 1 + pg * 1.5 + pc * 0.5) / normMonths;
 
-  const isKurang = hasSp3
-    || hasSp2
-    || a >= 3
-    || tRate > 3.5
-    || izinCountRate >= 3
-    || paRate >= 3
+  const isKurang = (dr.sp2Sp3TriggersKurang !== false && (hasSp3 || hasSp2))
+    || a >= dr.aMinKurang
+    || tRate > dr.tRateKurang
+    || izinCountRate >= dr.izinRateKurang
+    || paRate >= dr.paRateKurang
     || (hasSp1 && (tRate > 2 || a >= 1 || paRate > 1.5));
 
   if (isKurang) {
-    const load = Math.max(0, (tRate - 3.5) / 2.5)
-      + Math.max(0, (paRate - 2.5) / 2)
-      + Math.max(0, (izinCountRate - 2.5) / 2)
-      + (a >= 3 ? (a - 2) * 0.35 : 0)
+    const kSpan = Math.max(0, kMax - kMin);
+    const load = Math.max(0, (tRate - dr.tRateKurang) / 2.5)
+      + Math.max(0, (paRate - Math.max(0.5, dr.paRateKurang - 0.5)) / 2)
+      + Math.max(0, (izinCountRate - Math.max(0.5, dr.izinRateKurang - 0.5)) / 2)
+      + (a >= dr.aMinKurang ? (a - dr.aMinKurang + 1) * 0.35 : 0)
       + (hasSp2 ? 1.2 : 0)
       + (hasSp3 ? 2.5 : 0);
-    return Math.max(1, Math.min(4, 4 - Math.min(3, Math.round(load))));
+    return Math.max(kMin, Math.min(kMax, kMax - Math.min(kSpan, Math.round(load))));
   }
 
-  const isBaik = !hasSp1
-    && !hasTgrn
-    && a === 0
-    && pg === 0
-    && tRate <= 1.05
-    && paRate <= 1.05
-    && weightedIzinRate <= 0.25;
+  const isBaik = (!dr.tgrnSp1DisallowsBaik || (!hasSp1 && !hasTgrn))
+    && !hasSp2
+    && !hasSp3
+    && a <= dr.aMaxBaik
+    && pg <= dr.pgMaxBaik
+    && itb <= dr.iMaxBaik
+    && tRate <= dr.tRateBaik
+    && paRate <= dr.paRateBaik
+    && weightedIzinRate <= dr.izinRateBaik;
 
   if (isBaik) {
-    if (t === 0 && pg === 0 && pc === 0 && pa === 0) return 20;
+    if (t === 0 && a === 0 && itb === 0 && pg === 0 && pc === 0 && pa === 0) return bMax;
+    const bSpan = Math.max(0, bMax - bMin);
     const rawPen = (tRate * 1.6) + (paRate * 1.4) + (weightedIzinRate * 4.0);
-    return Math.max(17, Math.min(20, 20 - Math.min(3, Math.ceil(rawPen))));
+    return Math.max(bMin, Math.min(bMax, bMax - Math.min(bSpan, Math.ceil(rawPen))));
   }
 
-  const cukupLoad = (tRate / 3.5)
-    + (paRate / 3)
-    + (izinCountRate / 3)
+  const cSpan = Math.max(0, cMax - cMin);
+  const cukupLoad = (tRate / Math.max(1, dr.tRateKurang))
+    + (paRate / Math.max(1, dr.paRateKurang))
+    + (izinCountRate / Math.max(1, dr.izinRateKurang))
     + (a * 0.45)
+    + (itb * 0.12)
     + (hasTgrn ? 0.35 : 0)
     + (hasSp1 ? 0.65 : 0);
-  return Math.max(9, Math.min(12, 12 - Math.min(3, Math.floor(cukupLoad * 1.35))));
+  return Math.max(cMin, Math.min(cMax, cMax - Math.min(cSpan, Math.floor(cukupLoad * 1.35))));
 }
 
 export function indexMonthlyRecapsByNik(monthlyRecaps = [], year = 2026) {
@@ -456,10 +530,12 @@ export function aggregateOneYearAttendanceForEmployee(arg1 = {}, arg2 = null) {
     terlambat: 0,
     mangkir: 0,
     sdr: 0,
+    itb: 0,
     p_gaji: null,
     p_cuti: 0,
     pulang_awal: 0,
     cuti: 0,
+    cuti_ist: 0,
     present_days: 0,
     off_days: 0,
     months_covered: []
@@ -496,9 +572,10 @@ export function aggregateOneYearAttendanceForEmployee(arg1 = {}, arg2 = null) {
     const rec = monthMap.get(m);
     if (!rec) continue;
     totals.months_covered.push(m);
-    totals.terlambat += Number(rec.t_days || 0);
-    totals.mangkir += Number(rec.a_days || 0);
-    totals.sdr += Number(rec.s_days || 0);
+    totals.terlambat += Number(rec.t_days ?? rec.T ?? 0);
+    totals.mangkir += Number(rec.a_days ?? rec.A ?? 0);
+    totals.sdr += Number(rec.s_days ?? rec.S ?? 0);
+    totals.itb += Number(rec.i_days ?? rec.I ?? 0);
     const recPg = rec.pg_days ?? rec.PG ?? rec.pg;
     if (recPg !== null && recPg !== undefined && recPg !== '') {
       const nPg = Number(recPg);
@@ -507,11 +584,12 @@ export function aggregateOneYearAttendanceForEmployee(arg1 = {}, arg2 = null) {
         pgTotal += Math.max(0, nPg);
       }
     }
-    totals.p_cuti += Number(rec.pc_days || 0);
-    totals.pulang_awal += Number(rec.pa_days || 0);
-    totals.cuti += Number(rec.ct_days || 0);
-    totals.present_days += Number(rec.h_days || 0);
-    totals.off_days += Number(rec.l_days || 0);
+    totals.p_cuti += Number(rec.pc_days ?? rec.PC ?? 0);
+    totals.pulang_awal += Number(rec.pa_days ?? rec.PA ?? 0);
+    totals.cuti += Number(rec.ct_days ?? rec.CT ?? 0);
+    totals.cuti_ist += Number(rec.ci_days ?? rec.CI ?? 0);
+    totals.present_days += Number(rec.h_days ?? rec.H ?? 0);
+    totals.off_days += Number(rec.l_days ?? rec.L ?? 0);
   }
 
   // Merge December Workspace daily attendance if summaryRow wasn't precomputed (Periode Des YYYY: 6 Des YYYY - 5 Jan YYYY+1)
@@ -538,6 +616,7 @@ export function aggregateOneYearAttendanceForEmployee(arg1 = {}, arg2 = null) {
     totals.terlambat += Number(c.T || 0);
     totals.mangkir += Number(c.A || 0);
     totals.sdr += Number(c.S || 0);
+    totals.itb += Number(c.I || 0);
     const decPg = c.PG ?? c.pg ?? c.P_GAJI;
     if (decPg !== null && decPg !== undefined && decPg !== '') {
       const nDecPg = Number(decPg);
@@ -549,11 +628,12 @@ export function aggregateOneYearAttendanceForEmployee(arg1 = {}, arg2 = null) {
     totals.p_cuti += Number(c.PC || 0);
     totals.pulang_awal += Number(c.PA || 0);
     totals.cuti += Number(c.CT || 0);
+    totals.cuti_ist += Number(c.CI || 0);
     totals.present_days += Number(c.H || 0);
     totals.off_days += Number(c.L || 0);
   }
 
-  for (const k of ['terlambat', 'mangkir', 'sdr', 'p_cuti', 'pulang_awal', 'cuti', 'present_days', 'off_days']) {
+  for (const k of ['terlambat', 'mangkir', 'sdr', 'itb', 'p_cuti', 'pulang_awal', 'cuti', 'cuti_ist', 'present_days', 'off_days']) {
     totals[k] = Math.round((Number(totals[k]) || 0) * 100) / 100;
   }
   totals.p_gaji = hasPgData ? Math.round(pgTotal * 100) / 100 : null;
@@ -561,13 +641,13 @@ export function aggregateOneYearAttendanceForEmployee(arg1 = {}, arg2 = null) {
   return totals;
 }
 
-export function buildPaRecordSummary(record = {}, employee = {}, oneYearAttendance = null, evaluatorMappings = null) {
+export function buildPaRecordSummary(record = {}, employee = {}, oneYearAttendance = null, evaluatorMappings = null, paSettings = null) {
   const scores = record?.scores && typeof record.scores === 'object' ? record.scores : {};
-  const a1 = clampAspectScore('aspect_1', record?.aspect_1 ?? scores.aspect_1);
-  const a2 = clampAspectScore('aspect_2', record?.aspect_2 ?? scores.aspect_2);
-  const a3 = clampAspectScore('aspect_3', record?.aspect_3 ?? scores.aspect_3);
-  const a4 = clampAspectScore('aspect_4', record?.aspect_4 ?? scores.aspect_4);
-  const a5 = clampAspectScore('aspect_5', record?.aspect_5 ?? scores.aspect_5);
+  const a1 = clampAspectScore('aspect_1', record?.aspect_1 ?? scores.aspect_1, paSettings);
+  const a2 = clampAspectScore('aspect_2', record?.aspect_2 ?? scores.aspect_2, paSettings);
+  const a3 = clampAspectScore('aspect_3', record?.aspect_3 ?? scores.aspect_3, paSettings);
+  const a4 = clampAspectScore('aspect_4', record?.aspect_4 ?? scores.aspect_4, paSettings);
+  const a5 = clampAspectScore('aspect_5', record?.aspect_5 ?? scores.aspect_5, paSettings);
 
   const recPg = record?.attendance_1yr?.p_gaji;
   const rawPg = (recPg !== null && recPg !== undefined && recPg !== '')
@@ -581,10 +661,12 @@ export function buildPaRecordSummary(record = {}, employee = {}, oneYearAttendan
     terlambat: Number(record?.attendance_1yr?.terlambat ?? oneYearAttendance?.terlambat ?? 0),
     mangkir: Number(record?.attendance_1yr?.mangkir ?? oneYearAttendance?.mangkir ?? 0),
     sdr: Number(record?.attendance_1yr?.sdr ?? oneYearAttendance?.sdr ?? 0),
+    itb: Number(record?.attendance_1yr?.itb ?? oneYearAttendance?.itb ?? 0),
     p_gaji: pgVal,
     p_cuti: Number(record?.attendance_1yr?.p_cuti ?? oneYearAttendance?.p_cuti ?? 0),
     pulang_awal: Number(record?.attendance_1yr?.pulang_awal ?? oneYearAttendance?.pulang_awal ?? 0),
-    cuti: Number(record?.attendance_1yr?.cuti ?? oneYearAttendance?.cuti ?? 0)
+    cuti: Number(record?.attendance_1yr?.cuti ?? oneYearAttendance?.cuti ?? 0),
+    cuti_ist: Number(record?.attendance_1yr?.cuti_ist ?? oneYearAttendance?.cuti_ist ?? 0)
   };
   const warnings = {
     tgrn_tertulis: Number(record?.warnings?.tgrn_tertulis || 0),
@@ -596,8 +678,8 @@ export function buildPaRecordSummary(record = {}, employee = {}, oneYearAttendan
   const monthsCount = Array.isArray(oneYearAttendance?.months_covered)
     ? Math.max(1, oneYearAttendance.months_covered.length)
     : 12;
-  const autoA6 = calculateDisciplineScore(att, { monthsWithData: monthsCount, warnings });
-  const a6 = clampAspectScore('aspect_6', record?.aspect_6 ?? scores.aspect_6) ?? autoA6;
+  const autoA6 = calculateDisciplineScore(att, { monthsWithData: monthsCount, warnings, paSettings });
+  const a6 = clampAspectScore('aspect_6', record?.aspect_6 ?? scores.aspect_6, paSettings) ?? autoA6;
 
   const userSubtotal = (a1 || 0) + (a2 || 0) + (a3 || 0) + (a4 || 0) + (a5 || 0);
   const userComplete = [a1, a2, a3, a4, a5].every(v => v !== null);
@@ -605,7 +687,7 @@ export function buildPaRecordSummary(record = {}, employee = {}, oneYearAttendan
   const totalScore = userComplete
     ? (userSubtotal + a6)
     : (hasAnyScore ? (userSubtotal + a6) : (record?.total_score !== null && record?.total_score !== undefined ? Number(record.total_score) : null));
-  const autoStep = totalScore !== null ? suggestPaStepFromScore(totalScore) : '';
+  const autoStep = totalScore !== null ? suggestPaStepFromScore(totalScore, paSettings) : '';
   const stepPlus = String(record?.step_plus ?? autoStep).trim() || autoStep;
 
   const mappedEvaluators = resolveEvaluatorNamesForEmployee(

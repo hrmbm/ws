@@ -16,6 +16,12 @@ import {
   MANDATORY_STAGE2_SECTIONS,
   normalizeStage2Schema
 } from './form-schema.js?v=20261124-hrga-workspace-22';
+import {
+  DEFAULT_VACANCIES,
+  normalizeVacancyList,
+  extractActivePositionNames,
+  extractAllPositionNames
+} from './vacancy-logic.js?v=20261124-hrga-workspace-22';
 
 const UPLOAD_RELAY_URL = new URL('../../api/public/candidate-upload', import.meta.url).href;
 const LOG_RELAY_URL = new URL('../../api/public/candidate-log', import.meta.url).href;
@@ -1759,7 +1765,15 @@ async function loadStage2Config(){
     const baseSchema = demoCfg?.stage2Schema && typeof demoCfg.stage2Schema === 'object'
       ? demoCfg.stage2Schema
       : DEFAULT_STAGE2_SCHEMA;
-    stage2Schema = normalizeStage2Schema(baseSchema);
+    const demoVacancies = Array.isArray(demoCfg?.job_vacancies_config) && demoCfg.job_vacancies_config.length
+      ? normalizeVacancyList(demoCfg.job_vacancies_config)
+      : DEFAULT_VACANCIES;
+    const activeVacPos = extractActivePositionNames(demoVacancies);
+    const unifiedPositions = activeVacPos.length ? activeVacPos : extractAllPositionNames(demoVacancies);
+    stage2Schema = normalizeStage2Schema({
+      ...baseSchema,
+      ...(unifiedPositions.length ? { positions: unifiedPositions } : {})
+    });
     availablePositions = stage2Schema.positions.slice();
     availableInfoSources = stage2Schema.infoSources.slice();
     return;
@@ -1772,7 +1786,7 @@ async function loadStage2Config(){
       const { data, error } = await publicClient
         .from('portal_settings')
         .select('key,value')
-        .in('key', ['stage2_form_schema', 'application_positions']);
+        .in('key', ['job_vacancies_config', 'stage2_form_schema']);
       if (error) throw error;
       sbSettingsRes = Object.fromEntries((data || []).map(row => [row.key, row.value]));
     } catch (error) {
@@ -1784,13 +1798,17 @@ async function loadStage2Config(){
   const sbSchema = sbSettingsRes?.stage2_form_schema && typeof sbSettingsRes.stage2_form_schema === 'object'
     ? sbSettingsRes.stage2_form_schema
     : (demoFallback?.stage2Schema || null);
-  const sbPositions = Array.isArray(sbSettingsRes?.application_positions)
-    ? sbSettingsRes.application_positions.filter(x => typeof x === 'string' && x.trim()).map(x => x.trim())
-    : [];
+  const sbVacancies = Array.isArray(sbSettingsRes?.job_vacancies_config) && sbSettingsRes.job_vacancies_config.length
+    ? normalizeVacancyList(sbSettingsRes.job_vacancies_config)
+    : (Array.isArray(demoFallback?.job_vacancies_config) && demoFallback.job_vacancies_config.length
+        ? normalizeVacancyList(demoFallback.job_vacancies_config)
+        : DEFAULT_VACANCIES);
+  const activeVacPositions = extractActivePositionNames(sbVacancies);
+  const unifiedPositions = activeVacPositions.length ? activeVacPositions : extractAllPositionNames(sbVacancies);
 
   const nextSchema = normalizeStage2Schema(sbSchema || DEFAULT_STAGE2_SCHEMA);
-  if (!sbSchema && sbPositions.length) {
-    nextSchema.positions = [...new Set(sbPositions)];
+  if (unifiedPositions.length) {
+    nextSchema.positions = [...new Set(unifiedPositions)];
   }
 
   stage2Schema = nextSchema;

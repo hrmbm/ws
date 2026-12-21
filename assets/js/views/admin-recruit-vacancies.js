@@ -1141,6 +1141,25 @@ async function duplicateRecruitVacancy(id, host, ctx) {
   }
 }
 
+async function toggleRecruitVacancyActive(id, host, ctx) {
+  const recruitVacancies = ctx.getRecruitVacancies();
+  const target = recruitVacancies.find(v => v.id === id);
+  if (!target) return;
+  const nextActive = target.active === false;
+  const nextList = recruitVacancies.map(v => (v.id === id ? { ...v, active: nextActive } : v));
+  if (!nextActive && !extractActivePositionNames(nextList).length) {
+    ctx.say('Minimal satu lowongan harus tetap aktif.');
+    return;
+  }
+  try {
+    await ctx.persistRecruitVacancies(nextList);
+    renderRecruitVacanciesTab(host, ctx);
+    ctx.say(nextActive ? `Lowongan "${target.name}" diaktifkan.` : `Lowongan "${target.name}" dinonaktifkan.`);
+  } catch (error) {
+    ctx.say(formatAppError(error, 'Gagal mengubah status lowongan.'));
+  }
+}
+
 async function deleteRecruitVacancy(id, host, ctx) {
   const recruitVacancies = ctx.getRecruitVacancies();
   const target = recruitVacancies.find(v => v.id === id);
@@ -1212,6 +1231,7 @@ export function renderRecruitVacanciesTab(host, ctx) {
             <td class="col-actions">
               <div class="vacancy-row-actions">
                 <button type="button" class="icon-btn primary-action" data-vac-action="edit" data-id="${esc(v.id)}">Edit</button>
+                <button type="button" class="icon-btn" data-vac-action="toggle-active" data-id="${esc(v.id)}">${v.active === false ? 'Aktifkan' : 'Nonaktifkan'}</button>
                 <button type="button" class="icon-btn" data-vac-action="share" data-id="${esc(v.id)}">Share</button>
                 <button type="button" class="icon-btn" data-vac-action="duplicate" data-id="${esc(v.id)}">Duplicate</button>
                 <button type="button" class="icon-btn danger" data-vac-action="delete" data-id="${esc(v.id)}">Delete</button>
@@ -1303,6 +1323,7 @@ export function renderRecruitVacanciesTab(host, ctx) {
     const id = btn.dataset.id;
     const action = btn.dataset.vacAction;
     if (action === 'edit') openRecruitVacancyModal(id, host, ctx);
+    else if (action === 'toggle-active') toggleRecruitVacancyActive(id, host, ctx);
     else if (action === 'duplicate') duplicateRecruitVacancy(id, host, ctx);
     else if (action === 'delete') deleteRecruitVacancy(id, host, ctx);
     else if (action === 'share') openRecruitShareModal(id, ctx);

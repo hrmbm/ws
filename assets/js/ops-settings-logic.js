@@ -270,6 +270,37 @@ export const DEFAULT_SIGNATORIES = {
   }
 };
 
+export const DEFAULT_PA_RUBRIC_CONFIG = {
+  aspects: {
+    aspect_1: { kurang: { min: 1, max: 5 }, cukup: { min: 11, max: 15 }, baik: { min: 21, max: 25 } },
+    aspect_2: { kurang: { min: 1, max: 5 }, cukup: { min: 11, max: 15 }, baik: { min: 21, max: 25 } },
+    aspect_3: { kurang: { min: 1, max: 2 }, cukup: { min: 5, max: 6 }, baik: { min: 9, max: 10 } },
+    aspect_4: { kurang: { min: 1, max: 2 }, cukup: { min: 5, max: 6 }, baik: { min: 9, max: 10 } },
+    aspect_5: { kurang: { min: 1, max: 2 }, cukup: { min: 5, max: 6 }, baik: { min: 9, max: 10 } },
+    aspect_6: { kurang: { min: 1, max: 4 }, cukup: { min: 9, max: 12 }, baik: { min: 17, max: 20 } }
+  },
+  disiplinRules: {
+    tRateKurang: 3.5,
+    paRateKurang: 3,
+    izinRateKurang: 3,
+    aMinKurang: 3,
+    tRateBaik: 1.05,
+    paRateBaik: 1.05,
+    izinRateBaik: 0.25,
+    aMaxBaik: 0,
+    pgMaxBaik: 0,
+    iMaxBaik: 0,
+    sp2Sp3TriggersKurang: true,
+    tgrnSp1DisallowsBaik: true
+  },
+  stepThresholds: {
+    plus3: 92,
+    plus2: 84,
+    plus1: 75,
+    zero: 65
+  }
+};
+
 export const DEFAULT_OPS_SETTINGS = {
   attendance: {
     timezone: 'Asia/Jakarta',
@@ -412,7 +443,8 @@ export const DEFAULT_OPS_SETTINGS = {
       defaultApprovedTitle: 'HR & GA MANAGER',
       qtyPrintMode: 'purchase_unit'
     }
-  }
+  },
+  pa: structuredClone(DEFAULT_PA_RUBRIC_CONFIG)
 };
 
 function sanitizeNum(val, fallback, min = -Infinity, max = Infinity) {
@@ -596,12 +628,60 @@ function normalizeSignatories(raw = {}) {
   };
 }
 
+export function normalizePaSettings(rawPa = {}) {
+  const src = rawPa && typeof rawPa === 'object' ? rawPa : {};
+  const def = DEFAULT_PA_RUBRIC_CONFIG;
+  const srcAspects = src.aspects && typeof src.aspects === 'object' ? src.aspects : {};
+  const aspects = {};
+  for (const [key, fb] of Object.entries(def.aspects)) {
+    const inp = srcAspects[key] && typeof srcAspects[key] === 'object' ? srcAspects[key] : {};
+    const kMin = Math.round(sanitizeNum(inp.kurang?.min, fb.kurang.min, 0, 100));
+    const kMax = Math.max(kMin, Math.round(sanitizeNum(inp.kurang?.max, fb.kurang.max, kMin, 100)));
+    const cMin = Math.max(kMax + 1, Math.round(sanitizeNum(inp.cukup?.min, fb.cukup.min, 0, 100)));
+    const cMax = Math.max(cMin, Math.round(sanitizeNum(inp.cukup?.max, fb.cukup.max, cMin, 100)));
+    const bMin = Math.max(cMax + 1, Math.round(sanitizeNum(inp.baik?.min, fb.baik.min, 0, 100)));
+    const bMax = Math.max(bMin, Math.round(sanitizeNum(inp.baik?.max, fb.baik.max, bMin, 100)));
+    aspects[key] = {
+      kurang: { min: kMin, max: kMax },
+      cukup: { min: cMin, max: cMax },
+      baik: { min: bMin, max: bMax }
+    };
+  }
+  const dr = src.disiplinRules && typeof src.disiplinRules === 'object' ? src.disiplinRules : {};
+  const defDr = def.disiplinRules;
+  const st = src.stepThresholds && typeof src.stepThresholds === 'object' ? src.stepThresholds : {};
+  const defSt = def.stepThresholds;
+  const zero = Math.round(sanitizeNum(st.zero, defSt.zero, 0, 100));
+  const plus1 = Math.max(zero + 1, Math.round(sanitizeNum(st.plus1, defSt.plus1, 0, 100)));
+  const plus2 = Math.max(plus1 + 1, Math.round(sanitizeNum(st.plus2, defSt.plus2, 0, 100)));
+  const plus3 = Math.max(plus2 + 1, Math.round(sanitizeNum(st.plus3, defSt.plus3, 0, 100)));
+  return {
+    aspects,
+    disiplinRules: {
+      tRateKurang: sanitizeNum(dr.tRateKurang, defDr.tRateKurang, 0.1, 31),
+      paRateKurang: sanitizeNum(dr.paRateKurang, defDr.paRateKurang, 0.1, 31),
+      izinRateKurang: sanitizeNum(dr.izinRateKurang, defDr.izinRateKurang, 0.1, 31),
+      aMinKurang: Math.round(sanitizeNum(dr.aMinKurang, defDr.aMinKurang, 1, 365)),
+      tRateBaik: sanitizeNum(dr.tRateBaik, defDr.tRateBaik, 0, 31),
+      paRateBaik: sanitizeNum(dr.paRateBaik, defDr.paRateBaik, 0, 31),
+      izinRateBaik: sanitizeNum(dr.izinRateBaik, defDr.izinRateBaik, 0, 31),
+      aMaxBaik: Math.round(sanitizeNum(dr.aMaxBaik, defDr.aMaxBaik, 0, 365)),
+      pgMaxBaik: Math.round(sanitizeNum(dr.pgMaxBaik, defDr.pgMaxBaik, 0, 365)),
+      iMaxBaik: Math.round(sanitizeNum(dr.iMaxBaik, defDr.iMaxBaik, 0, 365)),
+      sp2Sp3TriggersKurang: dr.sp2Sp3TriggersKurang !== false,
+      tgrnSp1DisallowsBaik: dr.tgrnSp1DisallowsBaik !== false
+    },
+    stepThresholds: { plus3, plus2, plus1, zero }
+  };
+}
+
 export function normalizeOpsSettings(raw = {}) {
   const src = raw && typeof raw === 'object' ? raw : {};
   const att = src.attendance || {};
   const cuti = src.cuti || {};
   const drv = src.driver || {};
   const stk = src.stationery || {};
+  const paCfg = normalizePaSettings(src.pa || {});
 
   const defAtt = DEFAULT_OPS_SETTINGS.attendance;
   const defCuti = DEFAULT_OPS_SETTINGS.cuti;
@@ -820,7 +900,8 @@ export function normalizeOpsSettings(raw = {}) {
           qtyPrintMode: pr.qtyPrintMode === 'converted_unit' ? 'converted_unit' : 'purchase_unit'
         };
       })()
-    }
+    },
+    pa: paCfg
   };
 }
 

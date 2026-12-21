@@ -621,7 +621,7 @@ export async function renderEmployeeAssistanceView(host, ctx) {
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
             <button type="button" class="btn btn-secondary" id="ast-refresh-btn">&#8635; Refresh</button>
             <button type="button" class="btn btn-secondary hidden" id="ast-sync-auto-btn">Simpan Auto-Alert</button>
-            <button type="button" class="btn btn-secondary" id="ast-export-btn">Export Excel</button>
+            <button type="button" class="btn btn-primary" id="ast-export-btn">Export Excel</button>
             <button type="button" class="btn btn-primary" id="ast-add-manual-btn">+ Tambah Manual</button>
           </div>
         </div>

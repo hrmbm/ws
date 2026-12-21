@@ -1156,10 +1156,10 @@ export async function renderDriverReportsView(host, ctx, helpers) {
 
   const renderUpahActionHtml = () => {
     if (activeUpahTab === 'summary') {
-      return '<button type="button" class="btn btn-secondary" id="drv-print-summary">Print Summary</button>';
+      return '<button type="button" class="btn btn-primary" id="drv-print-summary">Print Summary</button>';
     }
     if (['Support', 'Indoor', 'Outdoor', 'Radin'].includes(activeUpahTab)) {
-      return `<button type="button" class="btn btn-secondary" id="drv-print-dept" data-sec="${esc(activeUpahTab)}">Print ${esc(activeUpahTab)}</button>`;
+      return `<button type="button" class="btn btn-primary" id="drv-print-dept" data-sec="${esc(activeUpahTab)}">Print ${esc(activeUpahTab)}</button>`;
     }
     if (activeUpahTab === 'kurang_gaji') {
       return '<button type="button" class="btn btn-primary" id="drv-adj-save-all">Simpan Penyesuaian</button>';
@@ -1284,7 +1284,7 @@ export async function renderDriverReportsView(host, ctx, helpers) {
               <option value="P2" ${halfPeriod === 'P2' ? 'selected' : ''}>16 – Akhir Bulan (Pot. BPJS)</option>
               <option value="FULL" ${halfPeriod === 'FULL' ? 'selected' : ''}>1 – Akhir Bulan (Pot. BPJS)</option>
             </select>
-            <button type="button" class="btn btn-secondary" id="drv-rep-xlsx">Download Excel</button>
+            <button type="button" class="btn btn-primary" id="drv-rep-xlsx">Download Excel</button>
             <button type="button" class="btn btn-primary" id="drv-rep-print-all">Print Semua</button>
           </div>
         </div>

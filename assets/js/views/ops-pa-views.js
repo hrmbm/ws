@@ -922,7 +922,7 @@ export async function renderStaffPerformanceAppraisalView(host, ctx) {
               <h3>PA Conclusion (<span id="paConclCount">${ctrl.filteredEntries.length}</span>)</h3>
             </div>
             <div class="ops-actions">
-              <button type="button" class="btn btn-secondary btn-sm" id="paConclPrintBatchBtn">Print Batch PDF</button>
+              <button type="button" class="btn btn-primary btn-sm" id="paConclPrintBatchBtn">Print Batch PDF</button>
             </div>
           </div>
           <div class="table-wrap">
@@ -1105,7 +1105,7 @@ export async function renderStaffPerformanceAppraisalView(host, ctx) {
             <div class="ops-actions">
               <button type="button" class="btn btn-secondary btn-sm" id="paRefreshBtn">&#8635; Refresh</button>
               <a class="btn btn-ghost btn-sm" href="./pa/" target="_blank" rel="noopener">Buka Portal /PA ↗</a>
-              <button type="button" class="btn btn-secondary btn-sm" id="paPrintBatchAllBtn">Print Batch PDF (Semua)</button>
+              <button type="button" class="btn btn-primary btn-sm" id="paPrintBatchAllBtn">Print Batch PDF (Semua)</button>
               <button type="button" class="btn btn-primary btn-sm" id="paExportBatchBtn">Export Batch Excel (.xlsx)</button>
             </div>
           </div>
@@ -1516,7 +1516,7 @@ function renderPaDetailPaneHtml(entry, paSettings = null) {
           </p>
         </div>
         <div class="ops-actions">
-          <button type="button" class="btn btn-secondary btn-sm" id="paPrintLegalBtn">Print / PDF Legal Landscape</button>
+          <button type="button" class="btn btn-primary btn-sm" id="paPrintLegalBtn">Print / PDF Legal Landscape</button>
           <button type="button" class="btn btn-primary btn-sm" id="paDownloadSingleXlsxBtn">Download Excel (.xlsx)</button>
         </div>
       </div>

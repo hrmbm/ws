@@ -1974,7 +1974,7 @@ export function buildConclusionSummaryFromTrackingRows({
     const key = (clean && clean !== '—' ? clean : 'Unspecified').toLowerCase();
     const bucket = buckets.get(key);
     if (bucket) {
-      bucket.cvScreeningCount += Math.max(0, Number.parseInt(scr.screening_count, 10) || 0);
+      bucket.cvScreeningCount += Math.max(0, Number.parseInt(scr.screening_count ?? scr.screeningCount, 10) || 0);
     }
   }
 

@@ -2005,4 +2005,25 @@ Semua batas rentang nilai dan ambang rumus di bawah ini bersifat **fleksibel** d
   - [x] Jalankan uji unit/node untuk `formatDmyTyping`, `parseDmyToIso`, OOXML generator `Ringkas.xlsx` & `Lengkap.xlsx`, `parseStationeryMasterImportRows` + `importStationeryMasterDataset` + `buildStationeryMasterExportRows`, serta `node --check` seluruh modul terkait (`SYNTAX_ALL_OK`).
   - [x] Jalankan double-stamp `node scripts/stamp-version.mjs`, ko-eksekusi `compile_applet` + `lint_applet`, `restart_dev_server`, serta verifikasi HTTP 200 di seluruh route utama (`/`, `/apply/`, `/reholz/apply/`, `/form/`, `/reholz/form/`, `/pa/`, `/Ringkas.xlsx`, `/Lengkap.xlsx`).
 
+---
+
+## Phase 52: Konsistensi Tombol Export XLSX & Print PDF, Perbaikan Tracking & Report (`BUILD_VERSION` & Auto+Manual CV Screening), Cleanup Material Management Import, & Password Reset ATK
+
+### Plan & Granular Checkpoints
+
+- [x] **52.1 — Fix `BUILD_VERSION is not defined` pada Export XLSX Tracking & Report (`admin.js`)**:
+  - [x] Tambahkan `loadTrackingXlsxClientModule()` memakai `?v=20261124-hrga-workspace-22` (otomatis ter-stamp oleh `stamp-version.mjs`) dan ganti dynamic import `./tracking-xlsx-client.js?v=${BUILD_VERSION}` di `#export-tracking`.
+- [x] **52.2 — Fix Tracking & Report Tidak Otomatis Membaca CV Screening Auto + Manual (`admin.js`, `workspace-logic.js`)**:
+  - [x] Sertakan slice `'screenings'` di `getRequiredSlicesForView('tracking')` serta guard fetch slice `'screenings'` pada `#export-tracking` dan `#print-tracking` agar `cvScreenings` selalu termuat saat membuka Tracking & Report.
+  - [x] Perbarui `buildConclusionSummaryFromTrackingRows` di `workspace-logic.js` untuk membaca `scr.screening_count ?? scr.screeningCount` secara konsisten pada jalur filter maupun non-filter.
+- [x] **52.3 — Samakan Warna Tombol `Export XLSX` dengan `Print Report (PDF)` di Semua Report**:
+  - [x] Samakan kelas tombol ke `.btn-primary` untuk `Export XLSX` / `Download Excel` dan `Print Report (PDF)` pada Tracking & Report (`admin.js`), Driver Reports (`driver-reports.js`), Staff Reports (`ops-staff-views.js`), Performance Appraisal (`ops-pa-views.js`), ATK Purchase Requisition & Purchase Plan (`ops-stationery-views.js`), Staff Leave (`ops-att-views.js`), dan Employee Assistance (`ops-assistance-views.js`).
+- [x] **52.4 — Pindahkan `Template ↓` & `Import XLSX/CSV ↑` dari Material Management ke `System Settings >> Data Import` (`ops-stationery-views.js`)**:
+  - [x] Hapus tombol `Template ↓`, `Import XLSX/CSV ↑`, input file, dan panel preview import dari `renderStationeryMaterialsView` (pertahankan UI Clean di Material Management serta seluruh fitur Template/Export/Import Material di Card 4 `System Settings >> Data Import`).
+- [x] **52.5 — Proteksi Password `8karakterH!` pada `Reset Stok & Transaksi ATK (0)` (`ops-stationery-views.js`)**:
+  - [x] Validasi password via `verifyPinRevealPassword(password)` di dalam `clearStationeryStockAndMovementsAction(ctx, password)` dan buka `openDangerPasswordModal` saat tombol `#mat-reset-stock-btn` ditekan.
+- [x] **52.6 — Verifikasi Akhir, Version Stamp, Build/Lint & Server Check**:
+  - [x] Jalankan uji Node (`mergeCvScreeningsWithAuto` + `buildRecruitmentConclusionSummary` + `buildConclusionSummaryFromTrackingRows` + `clearStationeryStockAndMovementsAction` password check), `node --check`, double-stamp `stamp-version.mjs`, ko-eksekusi `compile_applet` + `lint_applet`, `restart_dev_server`, dan cek HTTP `200`.
+
+
 

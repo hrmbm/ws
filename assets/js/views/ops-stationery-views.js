@@ -7,7 +7,8 @@ import {
   getLocalTodayIso,
   getLocalCurrentMonthKey,
   isRootAdminAccount,
-  formatDmyDash
+  formatDmyDash,
+  verifyPinRevealPassword
 } from '../workspace-logic.js?v=20261124-hrga-workspace-22';
 import {
   formatAppError,
@@ -48,7 +49,6 @@ import {
   exportSheetXlsx,
   exportMultiSheetAoaXlsx,
   exportMultiSheetObjectsXlsx,
-  readOpsSpreadsheetObjects,
   getOpsDataRevision
 } from './ops-core.js?v=20261124-hrga-workspace-22';
 
@@ -2222,7 +2222,7 @@ export async function renderStationeryReportsView(host, ctx) {
       ? `
           <button type="button" class="btn btn-secondary" id="ops-pr-back">&larr; Kembali ke Suggestion</button>
           ${isRootAdmin ? '<button type="button" class="btn btn-secondary" id="ops-pr-unpost">Unpost</button>' : ''}
-          <button type="button" class="btn btn-secondary" id="ops-pr-xlsx">Export XLSX</button>
+          <button type="button" class="btn btn-primary" id="ops-pr-xlsx">Export XLSX</button>
           <button type="button" class="btn btn-primary" id="ops-pr-print">Print Purchase Requisition</button>
         `
       : `
@@ -2230,8 +2230,8 @@ export async function renderStationeryReportsView(host, ctx) {
           ${host._prWorkingDraft?.id ? '<button type="button" class="btn btn-danger" id="ops-pr-delete-draft">Hapus</button>' : ''}
           <button type="button" class="btn btn-secondary" id="ops-pr-save-draft">Simpan Draft</button>
           <button type="button" class="btn btn-primary" id="ops-pr-post">Posting PR</button>
-          <button type="button" class="btn btn-secondary" id="ops-pr-xlsx">Export XLSX</button>
-          <button type="button" class="btn btn-secondary" id="ops-pr-print">Print Purchase Requisition</button>
+          <button type="button" class="btn btn-primary" id="ops-pr-xlsx">Export XLSX</button>
+          <button type="button" class="btn btn-primary" id="ops-pr-print">Print Purchase Requisition</button>
         `;
     const disableManualAdd = isWorkingPosted || !reqData.availableToAdd.length;
 
@@ -2349,8 +2349,8 @@ export async function renderStationeryReportsView(host, ctx) {
               <h3>Purchase Plan Suggestion</h3>
             </div>
             <div class="ops-actions">
-              <button type="button" class="btn btn-secondary" id="ops-srep-atk-print">Print Plan</button>
-              <button type="button" class="btn btn-secondary" id="ops-srep-atk-xlsx">Export Excel</button>
+              <button type="button" class="btn btn-primary" id="ops-srep-atk-print">Print Plan</button>
+              <button type="button" class="btn btn-primary" id="ops-srep-atk-xlsx">Export Excel</button>
             </div>
           </div>
           <div class="ops-form-grid" style="margin-top:10px">
@@ -3125,10 +3125,8 @@ export async function renderStationeryMaterialsView(host, ctx) {
     deriveDefaultPurchaseUnit,
     removeStationeryMaterialFromDataset,
     parseStationeryPriceNumber,
-    parseStationeryMasterImportRows,
     buildStationeryMasterExportRows,
-    STATIONERY_MASTER_IMPORT_HEADERS,
-    STATIONERY_MASTER_SAMPLE_ROW
+    STATIONERY_MASTER_IMPORT_HEADERS
   } = stkMod;
   const activeTab = host.dataset.matTab || 'materials';
   const items = normalizeStationeryItems(state.stationeryItems);
@@ -3298,14 +3296,10 @@ export async function renderStationeryMaterialsView(host, ctx) {
           <div class="ops-head">
             <h3>1. Daftar Material</h3>
             <div class="ops-actions">
-              <button type="button" class="btn btn-secondary btn-sm" id="mat-dl-tpl-xlsx">Template ↓</button>
-              <button type="button" class="btn btn-secondary btn-sm" id="mat-export-xlsx">Export XLSX ↓</button>
-              <button type="button" class="btn btn-secondary btn-sm" id="mat-import-btn">Import XLSX/CSV ↑</button>
-              <input id="mat-import-file" type="file" accept=".xlsx,.xls,.csv" hidden>
+              <button type="button" class="btn btn-primary btn-sm" id="mat-export-xlsx">Export XLSX ↓</button>
               <input id="mat-search" type="search" class="input" value="${esc(host.dataset.matSearch || '')}" placeholder="Cari kode atau nama material..." aria-label="Cari material">
             </div>
           </div>
-          <div id="mat-import-panel" class="upload-preview-box hidden" style="margin-top:10px"></div>
           <div class="table-wrap" style="margin-top:12px">
             <table>
               <thead>
@@ -3438,44 +3432,40 @@ export async function renderStationeryMaterialsView(host, ctx) {
   });
 
   host.querySelector('#mat-reset-stock-btn')?.addEventListener('click', async () => {
-    const btn = host.querySelector('#mat-reset-stock-btn');
-    if (!btn) return;
-    if (btn.dataset.armed !== '1') {
-      btn.dataset.armed = '1';
-      btn.textContent = 'Klik Lagi untuk Konfirmasi Reset (0)';
-      setTimeout(() => {
-        if (btn.isConnected) {
-          btn.dataset.armed = '';
-          btn.textContent = 'Reset Stok & Transaksi ATK (0)';
+    const { openDangerPasswordModal } = await import('../admin-modals.js?v=20261124-hrga-workspace-22');
+    openDangerPasswordModal({
+      kicker: 'ZONA BERBAHAYA · VERIFIKASI PASSWORD',
+      title: 'Reset Stok & Transaksi ATK (0)?',
+      message: 'Seluruh transaksi ATK dan saldo stok akan dikosongkan ke 0 (Daftar Material tetap aman).',
+      confirmLabel: 'Reset Stok ATK (0)',
+      onConfirm: async pwd => {
+        try {
+          const res = await clearStationeryStockAndMovementsAction(ctx, pwd);
+          clearStationeryMemos();
+          invalidateOpsDomain('stationery');
+          void recordWorkspaceActivity(ctx, {
+            module: 'stationery',
+            action: 'reset_atk_stock',
+            status: 'success',
+            target_type: 'stationery_stock',
+            summary: `Reset saldo & transaksi ATK (${res?.clearedItems || 0} item)`,
+            details: { cleared_items: res?.clearedItems || 0 }
+          });
+          await renderStationeryMaterialsView(host, ctx);
+          showInlineBanner(host, 'Seluruh transaksi ATK dan saldo stok berhasil dikosongkan ke 0 (Daftar Material tetap aman).', 'ok');
+        } catch (err) {
+          void recordWorkspaceActivity(ctx, {
+            module: 'stationery',
+            action: 'reset_atk_stock',
+            status: 'failed',
+            target_type: 'stationery_stock',
+            summary: 'Gagal reset stok & transaksi ATK',
+            error_message: formatAppError(err, 'Gagal mereset stok ATK.')
+          });
+          throw err;
         }
-      }, 4500);
-      return;
-    }
-    btn.disabled = true;
-    btn.textContent = 'Mereset...';
-    try {
-      const res = await clearStationeryStockAndMovementsAction(ctx);
-      void recordWorkspaceActivity(ctx, {
-        module: 'stationery',
-        action: 'reset_atk_stock',
-        status: 'success',
-        target_type: 'stationery_stock',
-        summary: `Reset saldo & transaksi ATK (${res?.clearedItems || 0} item)`,
-        details: { cleared_items: res?.clearedItems || 0 }
-      });
-      await renderStationeryMaterialsView(host, ctx);
-      showInlineBanner(host, 'Seluruh transaksi ATK dan saldo stok berhasil dikosongkan ke 0 (Daftar Material tetap aman).', 'ok');
-    } catch (err) {
-      void recordWorkspaceActivity(ctx, {
-        module: 'stationery',
-        action: 'reset_atk_stock',
-        status: 'failed',
-        target_type: 'stationery_stock',
-        summary: 'Gagal reset stok & transaksi ATK',
-        error_message: formatAppError(err, 'Gagal mereset stok ATK.')
-      });
-      showInlineBanner(host, formatAppError(err, 'Gagal mereset stok ATK.'), 'error');
-    }
+      }
+    });
   });
 
   let matSearchTimer = null;
@@ -3486,14 +3476,6 @@ export async function renderStationeryMaterialsView(host, ctx) {
     matSearchTimer = setTimeout(() => paintMaterialRowsOnly(), 120);
   });
 
-  host.querySelector('#mat-dl-tpl-xlsx')?.addEventListener('click', async () => {
-    await exportMultiSheetObjectsXlsx('Template_ATK_Master_Item.xlsx', [{
-      name: 'Master ATK',
-      headers: STATIONERY_MASTER_IMPORT_HEADERS,
-      rows: [STATIONERY_MASTER_SAMPLE_ROW]
-    }]);
-  });
-
   host.querySelector('#mat-export-xlsx')?.addEventListener('click', async () => {
     const rows = buildStationeryMasterExportRows(items);
     await exportMultiSheetObjectsXlsx(`Master_Material_ATK_${getLocalTodayIso()}.xlsx`, [{
@@ -3502,99 +3484,6 @@ export async function renderStationeryMaterialsView(host, ctx) {
       rows
     }]);
     showInlineBanner(host, `Master Material ATK (${rows.length} item) berhasil diexport ke XLSX.`, 'ok');
-  });
-
-  const matImportBtn = host.querySelector('#mat-import-btn');
-  const matImportFile = host.querySelector('#mat-import-file');
-  const matImportPanel = host.querySelector('#mat-import-panel');
-  let pendingMatImportRaw = [];
-
-  matImportBtn?.addEventListener('click', () => {
-    if (matImportFile) {
-      matImportFile.value = '';
-      matImportFile.click();
-    }
-  });
-
-  matImportFile?.addEventListener('change', async () => {
-    pendingMatImportRaw = [];
-    if (!matImportPanel) return;
-    const file = matImportFile.files?.[0];
-    if (!file) {
-      matImportPanel.classList.add('hidden');
-      matImportPanel.innerHTML = '';
-      return;
-    }
-    try {
-      const raw = await readOpsSpreadsheetObjects(file);
-      const { rows, errors } = parseStationeryMasterImportRows(raw);
-      if (!rows.length) {
-        showInlineBanner(host, errors.slice(0, 2).join(' ') || 'Tidak ada baris Master Material yang valid.', 'error');
-        matImportPanel.classList.add('hidden');
-        return;
-      }
-      pendingMatImportRaw = raw;
-      matImportPanel.classList.remove('hidden');
-      matImportPanel.innerHTML = `
-        <div class="ops-head" style="gap:10px;flex-wrap:wrap">
-          <div>
-            <b>${rows.length} material siap diimport</b>
-            ${errors.length ? `<span class="ops-muted" style="margin-left:8px">(${errors.length} baris dilewati)</span>` : ''}
-          </div>
-          <div class="ops-actions" style="gap:8px;flex-wrap:wrap">
-            <label class="confirm-box" style="margin:0;padding:4px 8px">
-              <input type="checkbox" id="mat-import-replace">
-              <span>Ganti seluruh master</span>
-            </label>
-            <button type="button" class="btn btn-primary btn-sm" id="mat-import-confirm">Proses Import</button>
-            <button type="button" class="btn btn-secondary btn-sm" id="mat-import-cancel">Batal</button>
-          </div>
-        </div>
-        <div style="margin-top:6px;max-height:110px;overflow:auto;font-size:12px">
-          ${rows.slice(0, 6).map(r => `<div>• <code>${esc(r.raw_code || 'AUTO')}</code> <b>${esc(r.item_name)}</b> — 1 ${esc(r.purchase_unit)} = ${r.conversion_qty} ${esc(r.unit)} · ${r.purchase_unit_price > 0 ? `Rp ${Number(r.purchase_unit_price).toLocaleString('id-ID')}` : '-'} · Kapasitas: ${r.warehouse_capacity > 0 ? `${r.warehouse_capacity} ${esc(r.unit)}` : 'Tak Terbatas'} · Saldo: ${r.opening_stock}</div>`).join('')}
-          ${rows.length > 6 ? `<div class="ops-muted">… dan ${rows.length - 6} item lainnya</div>` : ''}
-        </div>
-      `;
-      matImportPanel.querySelector('#mat-import-cancel')?.addEventListener('click', () => {
-        pendingMatImportRaw = [];
-        matImportFile.value = '';
-        matImportPanel.classList.add('hidden');
-        matImportPanel.innerHTML = '';
-      });
-      matImportPanel.querySelector('#mat-import-confirm')?.addEventListener('click', async ev => {
-        if (!pendingMatImportRaw.length) return;
-        const confirmBtn = ev.currentTarget;
-        const replaceExisting = Boolean(matImportPanel.querySelector('#mat-import-replace')?.checked);
-        confirmBtn.disabled = true;
-        confirmBtn.textContent = 'Mengimport...';
-        try {
-          const res = await importStationeryMasterAction(ctx, {
-            rawRows: pendingMatImportRaw,
-            replaceExisting
-          });
-          pendingMatImportRaw = [];
-          clearStationeryMemos();
-          invalidateOpsDomain('stationery');
-          void recordWorkspaceActivity(ctx, {
-            module: 'stationery',
-            action: 'import_atk_master',
-            status: 'success',
-            target_type: 'stationery_items',
-            summary: `Import ${res.parsedCount} Material ATK (${res.insertedCount} baru, ${res.updatedCount} diperbarui)`
-          });
-          await renderStationeryMaterialsView(host, ctx);
-          showInlineBanner(host, `Import selesai: ${res.insertedCount} material baru, ${res.updatedCount} diperbarui.`, 'ok');
-        } catch (err) {
-          showInlineBanner(host, formatAppError(err, 'Gagal mengimport Master Material.'), 'error');
-          if (confirmBtn.isConnected) {
-            confirmBtn.disabled = false;
-            confirmBtn.textContent = 'Proses Import';
-          }
-        }
-      });
-    } catch (err) {
-      showInlineBanner(host, formatAppError(err, 'Gagal membaca file spreadsheet.'), 'error');
-    }
   });
 
   host.querySelector('#mat-add-save')?.addEventListener('click', async () => {
@@ -4324,7 +4213,10 @@ export async function importStationeryMovementsAction(ctx, {
   };
 }
 
-export async function clearStationeryStockAndMovementsAction(ctx) {
+export async function clearStationeryStockAndMovementsAction(ctx, password = '') {
+  if (!verifyPinRevealPassword(password)) {
+    throw new Error('Password otorisasi salah.');
+  }
   const [state, { normalizeStationeryItems }] = await Promise.all([
     loadOpsState(ctx, true, { domain: 'stationery' }),
     loadStationeryLogicModule()

@@ -2312,9 +2312,9 @@ export async function renderStaffReportsView(host, ctx) {
     const printSlot = host.querySelector('#ops-srep-print-slot');
     if (printSlot) {
       printSlot.innerHTML = activeCard === 'absensi'
-        ? `${!isHistoricalView && canPostAtt ? '<button type="button" class="btn btn-secondary" id="ops-srep-post-hrms">Post ke HRMS</button>' : ''}<button type="button" class="btn btn-secondary" id="ops-srep-print">Cetak / PDF</button>`
-        : `<button type="button" class="btn btn-secondary" id="ops-srep-print-dept">Print Per Departemen</button>
-           <button type="button" class="btn btn-secondary" id="ops-srep-print-global">Print Global</button>`;
+        ? `${!isHistoricalView && canPostAtt ? '<button type="button" class="btn btn-secondary" id="ops-srep-post-hrms">Post ke HRMS</button>' : ''}<button type="button" class="btn btn-primary" id="ops-srep-print">Cetak / PDF</button>`
+        : `<button type="button" class="btn btn-primary" id="ops-srep-print-dept">Print Per Departemen</button>
+           <button type="button" class="btn btn-primary" id="ops-srep-print-global">Print Global</button>`;
     }
 
     const deptCardsHtml = activeCard === 'uang_makan'
@@ -2326,7 +2326,7 @@ export async function renderStaffReportsView(host, ctx) {
                     <h3>${esc(dept.department)}</h3>
                   </div>
                   <div class="ops-actions">
-                    <button type="button" class="btn btn-sm btn-secondary ops-meal-print-one-dept" data-dept="${esc(dept.department)}">Print Dept Ini</button>
+                    <button type="button" class="btn btn-sm btn-primary ops-meal-print-one-dept" data-dept="${esc(dept.department)}">Print Dept Ini</button>
                   </div>
                 </div>
                 <div class="table-wrap">

@@ -204,6 +204,9 @@ const loadLeadMapModule = () => (leadMapModPromise ??= import('./lead-map-logic.
 let printModPromise = null;
 const loadPrintModule = () => (printModPromise ??= import('./print.js?v=20261124-hrga-workspace-22'));
 
+let trackingXlsxClientPromise = null;
+const loadTrackingXlsxClientModule = () => (trackingXlsxClientPromise ??= import('./tracking-xlsx-client.js?v=20261124-hrga-workspace-22'));
+
 let applicantModPromise = null;
 const loadApplicantModule = () => (applicantModPromise ??= import('./applicant.js?v=20261124-hrga-workspace-22'));
 
@@ -919,7 +922,7 @@ function getRequiredSlicesForView(view = 'dashboard') {
   if (v === 'stage2') return ['applicants', 'employees', 'interviews', 'invited', 'stage1'];
   if (v === 'stage3') return ['applicants', 'employees', 'interviews', 'stage1', 'invited'];
   if (v === 'interview') return ['interviews', 'applicants', 'stage1', 'employees'];
-  if (v === 'tracking') return ['applicants', 'stage1', 'interviews', 'employees', 'invited'];
+  if (v === 'tracking') return ['applicants', 'stage1', 'interviews', 'employees', 'invited', 'screenings'];
   if (v === 'contracts' || v === 'contractSettings') return ['employees', 'interviews', 'applicants'];
   if (v === 'print') return ['applicants', 'employees', 'interviews', 'stage1', 'invited'];
   if (v === 'systemImport') return [...ALL_RECRUIT_SLICES];
@@ -5346,7 +5349,7 @@ function renderTrackingView() {
 
   content.innerHTML = header('Tracking & Report', '',
     '<button class="btn btn-secondary" id="refresh-tracking">Refresh ↻</button>' +
-    '<button type="button" class="btn btn-secondary" id="export-tracking">Export XLSX ↓</button>' +
+    '<button type="button" class="btn btn-primary" id="export-tracking">Export XLSX ↓</button>' +
     '<button type="button" class="btn btn-primary" id="print-tracking">Print Report ↗</button>'
   ) +
     `<section class="panel table-panel">${tableToolbar('Search name / position / source / status…', 'Tracking & Report', trackingDateFilterHtml)}
@@ -5441,6 +5444,9 @@ function renderTrackingView() {
       button.textContent = 'Preparing XLSX…';
     }
     try {
+      if (!loadedSlices.has('screenings') && !isDemoMode && supabase) {
+        await refreshWorkspaceSlices(['screenings']).catch(() => {});
+      }
       const positions = await loadPositionList().catch(() => stage2PositionsCache);
       const { outputRows, isSubFiltered, filterLabel } = getTrackingOutputContext();
       const activeVacancies = Array.isArray(recruitVacancies) && recruitVacancies.length
@@ -5477,7 +5483,7 @@ function renderTrackingView() {
       const fileName = `Tracking_${isRingkas ? 'Ringkas' : 'Lengkap'}_${new Date().toISOString().slice(0, 10)}.xlsx`;
       const dateRangeLabel = formatDateRangeLabel(trackingDateRange);
 
-      const { generateMasterTrackingXlsxBlob } = await import(`./tracking-xlsx-client.js?v=${BUILD_VERSION}`);
+      const { generateMasterTrackingXlsxBlob } = await loadTrackingXlsxClientModule();
       const blob = await generateMasterTrackingXlsxBlob({
         summary,
         rows: outputRows,
@@ -5505,6 +5511,9 @@ function renderTrackingView() {
   });
   $('#print-tracking')?.addEventListener('click', async () => {
     try {
+      if (!loadedSlices.has('screenings') && !isDemoMode && supabase) {
+        await refreshWorkspaceSlices(['screenings']).catch(() => {});
+      }
       const positions = await loadPositionList().catch(() => stage2PositionsCache);
       const { outputRows, isSubFiltered, filterLabel } = getTrackingOutputContext();
       const activeVacancies = Array.isArray(recruitVacancies) && recruitVacancies.length

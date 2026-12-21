@@ -1665,7 +1665,7 @@ export async function renderStaffLeaveView(host, ctx) {
           <div class="ops-actions">
             <button type="button" class="btn btn-secondary" id="ops-leave-refresh">&#8635; Refresh</button>
             <button type="button" class="btn btn-secondary" id="ops-leave-add-toggle">+ Input Cuti (CT)</button>
-            <button type="button" class="btn btn-secondary" id="ops-leave-export-xlsx">Export XLSX &#8595;</button>
+            <button type="button" class="btn btn-primary" id="ops-leave-export-xlsx">Export XLSX &#8595;</button>
             <button type="button" class="btn btn-secondary" id="ops-leave-pull-hrms">Tarik Cuti HRMS</button>
             ${canPostLeave ? '<button type="button" class="btn btn-secondary" id="ops-leave-post-hrms">Post Cuti HRMS</button>' : ''}
             <input id="ops-leave-file" type="file" accept=".xls,.xlsx" class="input" style="max-width:210px" aria-label="Import file Cuti.xlsx">

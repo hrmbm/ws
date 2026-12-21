@@ -1941,3 +1941,23 @@ Semua batas rentang nilai dan ambang rumus di bawah ini bersifat **fleksibel** d
   - [x] Verifikasi screenshot mengungkap & memperbaiki 2 bug kritis: (1) regex `<xf\b...>` di `pa-xlsx-exporter.mjs` & `pa-xlsx-client.js` yang sebelumnya terpotong di nested `<alignment .../>`, dan (2) regex `<x:row>` self-closing di `tracking-xlsx-exporter.mjs` yang sempat menelan baris 9 (`17 Positions Tracked`) di `Lengkap.xlsx`.
   - [x] Render ulang & verifikasi visual PNG lulus 100% pixel-exact untuk: Master vs Export `Form (2).xlsx`, Master PA vs Batch PDF (`gs`), Master vs Export `Ringkas.xlsx` (2 sheet), Master vs Export `Lengkap.xlsx` (2 sheet), serta UI + upload 11.5 MB PDF / DOCX tanpa ekstensi di `/apply` dan foto KTP + 12 MB PDF di `/form`.
   - [x] Verifikasi `node --check`, double-stamp `node scripts/stamp-version.mjs`, `compile_applet`, `lint_applet`, dan `restart_dev_server`.
+
+---
+
+## Phase 50: CV Screening Daily Auto-Header, Stock Movement Order Barang Type & Adjustment, dan Lead Register Disqualified
+
+### Plan & Granular Checkpoints
+- [x] **50.1 — Lead Register: Ganti `"Gugur"` → `"Disqualified"`**:
+  - [x] Ganti label `"Gugur"` / `"GUGUR"` menjadi `"Disqualified"` / `"DISQUALIFIED"` di `assets/js/admin.js`, `assets/js/vacancy-logic.js`, dan `assets/js/views/admin-recruit-vacancies.js` serta dukung alias kompatibilitas di `assets/js/workspace-logic.js`.
+- [x] **50.2 — Stock Movement Input (`Order Barang`): Kolom `Type` & Highlight Merah `Adjustment`**:
+  - [x] Tambah kolom `Type` pada tabel `Order Barang` (`No. Order Barang`, `Tanggal`, `Departemen`, `Type`, `Jumlah Item`, `Status`, `Aksi`) di `assets/js/views/ops-stationery-views.js`.
+  - [x] Tampilkan label `Barang Masuk`, `Barang Keluar`, atau `Adjustment` (ganti label `'Penyesuaian'` di Order Barang/Rincian Barang/Detail menjadi `'Adjustment'`), dan beri label badge merah + aksen baris merah pada baris `Adjustment` (`assets/css/workspace.css`).
+- [x] **50.3 — Dropdown `Adjustment` & Input Negatif (`< 0`) Terhubung Penuh**:
+  - [x] Tambahkan opsi `Adjustment` pada `#ops-atk-type` di modal Buat/Edit Order Barang (`ops-stationery-views.js`), izinkan input Qty `< 0` maupun `> 0` (non-nol), pertahankan tanda negatif saat simpan/edit draft Adjustment, dan sinkronkan fallback `notes`/Supabase post.
+  - [x] Perbarui `assets/js/stationery-logic.js` (`applyStationeryBatchTransactions`, `reversePostedOrderStockEffect`, `flattenStationeryOrderLines`) agar `ADJUSTMENT` tersambung penuh ke saldo inventory, laporan periodik, movement ledger, dan proses Unpost.
+- [x] **50.4 — CV Screening: Header Default Harian Otomatis `(Tanggal + Position + Source)` & Proteksi Manual**:
+  - [x] Bangun helper `buildAutoDailyCvScreenings` di `assets/js/workspace-logic.js` yang mengelompokkan pelamar unik (`/apply` & `/form`, deduplicated, fallback source default `'Other'`) per `(Tanggal + Position + Source)` dan menggabungkannya dengan entri manual `cv_screenings` tanpa pernah mengubah/menimpa data yang dibuat atau diedit manual.
+  - [x] Hubungkan ke `admin.js` (tab `CV Screening`, badge total, dropdown periode bulan, editor manual, serta `Tracking & Report` Summary/Export/Print).
+- [x] **50.5 — Verifikasi Fungsional, Visual Screenshot, Version Stamp, & Build/Lint Check**:
+  - [x] Verifikasi sintaks (`node --check`), uji skenario lengkap di Chromium/Node runner (Disqualified, Order Barang Adjustment `+/-` + Unpost + Draft Edit, Auto Daily CV Screening + proteksi edit manual), `stamp-version.mjs` (`20261124-hrga-workspace-22-feb6e5001a`), `compile_applet` + `lint_applet`, dan `restart_dev_server`.
+

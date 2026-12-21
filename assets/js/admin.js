@@ -34,6 +34,7 @@ import {
   resolveLeadUnifiedStatus,
   buildInvitedCandidatesViewRows,
   aggregateCvScreeningBySource,
+  mergeCvScreeningsWithAuto,
   resolveCvScreeningDate,
   filterTrackingRowsByDateRange,
   formatDateRangeLabel,
@@ -2481,7 +2482,7 @@ function getLeadScoreDisplay(row) {
         const qualified = Boolean(sc.recommended);
         const disqualified = Boolean(sc.disqualified);
         const badgeTone = disqualified ? 'gray' : (qualified ? (sc.needsReview ? 'blue' : 'green') : 'gold');
-        const badgeLabel = disqualified ? 'Gugur' : (qualified ? (sc.needsReview ? 'Lulus · Review' : 'Qualified') : 'Below Min');
+        const badgeLabel = disqualified ? 'Disqualified' : (qualified ? (sc.needsReview ? 'Lulus · Review' : 'Qualified') : 'Below Min');
         return {
           html: `<div class="score-cell-stack"><span><b>${esc(pts)}</b>/${esc(maxPts)} (${esc(pct)}%)</span><span class="status-pill ${badgeTone}">${badgeLabel}</span></div>`,
           searchText: `${pts} ${maxPts} ${pct}% ${badgeLabel}`,
@@ -4154,10 +4155,18 @@ function invitedCandidateRowHtml(row) {
 }
 
 function renderInvitedView() {
+  const idx = getWorkspaceIndexes();
   const allBuiltRows = getMemoizedInvitedRows();
+  const screeningMergedList = mergeCvScreeningsWithAuto({
+    manualScreenings: cvScreenings,
+    stage1Leads,
+    applicants,
+    invitedCandidates,
+    indexes: idx
+  });
   const availableMonths = collectAvailableMonthKeys([
     ...allBuiltRows.map(r => r.inviteDate),
-    ...cvScreenings.map(s => resolveCvScreeningDate(s)),
+    ...screeningMergedList.map(s => resolveCvScreeningDate(s)),
     cvScreeningDateRange.startDate,
     cvScreeningDateRange.endDate
   ]);
@@ -4174,7 +4183,14 @@ function renderInvitedView() {
     }
     return item._search;
   };
-  let screeningSummary = aggregateCvScreeningBySource(cvScreenings, cvScreeningDateRange);
+  const getAggregatedScreeningSummary = () => aggregateCvScreeningBySource(cvScreenings, {
+    ...cvScreeningDateRange,
+    stage1Leads,
+    applicants,
+    invitedCandidates,
+    indexes: idx
+  });
+  let screeningSummary = getAggregatedScreeningSummary();
   const linkedApplicantIds = new Set(invitedCandidates.map(i => i.linked_applicant_id).filter(Boolean));
 
   const migrationBanner = (!isDemoMode && (invitedTableMissing || cvScreeningsTableMissing))
@@ -4185,7 +4201,7 @@ function renderInvitedView() {
         <td style="white-space:nowrap" data-sort-value="${esc(item.screeningDate || '')}">${item.screeningDate ? `<span class="interview-date-meta">${esc(formatDmyDash(item.screeningDate))}</span>` : '-'}</td>
         <td><b>${esc(item.position || '-')}</b></td>
         <td><b>${esc(item.source)}</b>${item.notes ? `<small class="table-subline">${esc(item.notes)}</small>` : ''}</td>
-        <td><span class="status-pill blue">${item.screeningCount}</span></td>
+        <td><span class="status-pill blue">${item.screeningCount}</span> ${item.isAuto ? '<span class="status-pill teal">Auto</span>' : '<span class="status-pill gray">Manual</span>'}</td>
         <td><div class="row-actions">
           <button type="button" class="icon-btn" data-scr-edit="${esc(item.rowKey)}">Edit</button>
           ${item.id ? `<button type="button" class="icon-btn danger" data-scr-delete="${esc(item.id)}">Delete</button>` : ''}
@@ -4559,7 +4575,7 @@ function renderInvitedView() {
       };
 
       const paintScreenings = () => {
-        screeningSummary = aggregateCvScreeningBySource(cvScreenings, cvScreeningDateRange);
+        screeningSummary = getAggregatedScreeningSummary();
         const totalEl = $('#screening-total');
         if (totalEl) totalEl.textContent = String(screeningSummary.totalCount);
         const badgeEl = $('#screening-tab-badge');
@@ -5430,10 +5446,17 @@ function renderTrackingView() {
       const activeVacancies = Array.isArray(recruitVacancies) && recruitVacancies.length
         ? recruitVacancies
         : DEFAULT_VACANCIES;
+      const mergedScreenings = mergeCvScreeningsWithAuto({
+        manualScreenings: cvScreenings,
+        stage1Leads,
+        applicants,
+        invitedCandidates,
+        indexes: getWorkspaceIndexes()
+      });
       const summary = isSubFiltered
         ? buildConclusionSummaryFromTrackingRows({
             rows: outputRows,
-            cvScreenings,
+            cvScreenings: mergedScreenings,
             startDate: trackingDateRange.startDate,
             endDate: trackingDateRange.endDate
           })
@@ -5535,10 +5558,17 @@ function renderTrackingView() {
       const activeVacancies = Array.isArray(recruitVacancies) && recruitVacancies.length
         ? recruitVacancies
         : DEFAULT_VACANCIES;
+      const mergedScreenings = mergeCvScreeningsWithAuto({
+        manualScreenings: cvScreenings,
+        stage1Leads,
+        applicants,
+        invitedCandidates,
+        indexes: getWorkspaceIndexes()
+      });
       const summary = isSubFiltered
         ? buildConclusionSummaryFromTrackingRows({
             rows: outputRows,
-            cvScreenings,
+            cvScreenings: mergedScreenings,
             startDate: trackingDateRange.startDate,
             endDate: trackingDateRange.endDate
           })

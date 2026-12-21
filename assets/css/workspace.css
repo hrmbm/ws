@@ -5753,6 +5753,46 @@ tr.is-row-saved td {
   background: #faf8f4;
 }
 
+.status-pill.red {
+  background: #fef2f2;
+  border-color: #fecaca;
+  color: #b91c1c;
+}
+
+.status-pill.teal {
+  background: #f0fdfa;
+  border-color: #99f6e4;
+  color: #0f766e;
+}
+
+.ops-stack .pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface-subtle, #f8fafc);
+  color: var(--ink-2);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.ops-stack .pill.gold { background: #fffbeb; border-color: #fde68a; color: #b45309; }
+.ops-stack .pill.green { background: #f0fdf4; border-color: #bbf7d0; color: #15803d; }
+.ops-stack .pill.teal { background: #f0fdfa; border-color: #99f6e4; color: #0f766e; }
+.ops-stack .pill.red { background: #fef2f2; border-color: #fecaca; color: #b91c1c; }
+.ops-stack .pill.gray, .ops-stack .pill.muted { background: #f8fafc; border-color: #e2e8f0; color: #475569; }
+
+.ops-stack .atk-grid-table tbody tr.ops-atk-row-adjustment td {
+  background: #fff5f5;
+}
+
+.ops-stack .atk-grid-table tbody tr.ops-atk-row-adjustment:hover td {
+  background: #fee2e2;
+}
+
 /* ============================================================================
  * Lead Register 2-Card Switcher (Leads Record & Leads Map)
  * ============================================================================ */

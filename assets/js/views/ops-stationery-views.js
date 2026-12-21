@@ -155,9 +155,17 @@ export async function renderStationeryInputView(host, ctx) {
 
   const renderOrderRowHtml = ord => {
     const isDraft = ord.status === 'draft';
+    const ordType = String(ord.tx_type || ord.lines?.[0]?.tx_type || 'OUT').toUpperCase();
+    const isAdjustment = ordType === 'ADJUSTMENT';
+    const typeLabel = ordType === 'IN'
+      ? 'Barang Masuk'
+      : (isAdjustment ? 'Adjustment' : (ordType === 'MIXED' ? 'Campuran' : 'Barang Keluar'));
+    const typeBadgeCls = ordType === 'IN'
+      ? 'teal'
+      : (isAdjustment ? 'red' : (ordType === 'MIXED' ? 'gray' : 'gold'));
     const statusBadge = isDraft
-      ? '<span class="pill gold">draft</span>'
-      : '<span class="pill green">posted</span>';
+      ? '<span class="status-pill gold">draft</span>'
+      : '<span class="status-pill green">posted</span>';
     const editBtnHtml = isDraft
       ? `<button type="button" class="btn btn-sm btn-secondary ops-atk-order-edit" data-order-key="${esc(ord.key)}">Edit</button>`
       : '';
@@ -168,10 +176,11 @@ export async function renderStationeryInputView(host, ctx) {
       ? `<button type="button" class="btn btn-sm btn-danger ops-atk-order-delete" data-order-key="${esc(ord.key)}">Hapus</button>`
       : '';
     return `
-      <tr data-order-key="${esc(ord.key)}" class="emp-row-clickable">
+      <tr data-order-key="${esc(ord.key)}" class="emp-row-clickable${isAdjustment ? ' ops-atk-row-adjustment' : ''}">
         <td class="nowrap"><code>${esc(ord.order_no)}</code></td>
         <td class="nowrap" data-sort-value="${esc(ord.tx_date || '')}">${esc(formatDmyDash(ord.tx_date))}</td>
         <td class="nowrap"><b>${esc(ord.department)}</b></td>
+        <td class="nowrap"><span class="status-pill ${typeBadgeCls}">${esc(typeLabel)}</span></td>
         <td class="num nowrap"><b>${ord.item_count}</b> item</td>
         <td class="c nowrap">${statusBadge}</td>
         <td class="nowrap">
@@ -187,14 +196,15 @@ export async function renderStationeryInputView(host, ctx) {
   };
 
   const renderLineRowHtml = ln => {
-    const typePillCls = ln.tx_type === 'IN' ? 'teal' : (ln.tx_type === 'ADJUSTMENT' ? 'muted' : 'gold');
+    const isAdjustment = ln.tx_type === 'ADJUSTMENT';
+    const typePillCls = ln.tx_type === 'IN' ? 'teal' : (isAdjustment ? 'red' : 'gold');
     const statusBadge = ln.status === 'draft'
-      ? '<span class="pill gold">draft</span>'
-      : '<span class="pill green">posted</span>';
+      ? '<span class="status-pill gold">draft</span>'
+      : '<span class="status-pill green">posted</span>';
     return `
-      <tr data-order-key="${esc(ln.order_key)}" class="emp-row-clickable">
+      <tr data-order-key="${esc(ln.order_key)}" class="emp-row-clickable${isAdjustment ? ' ops-atk-row-adjustment' : ''}">
         <td class="nowrap">${esc(formatDmyDash(ln.tx_date))}</td>
-        <td class="nowrap"><span class="pill ${typePillCls}">${esc(ln.type_label)}</span></td>
+        <td class="nowrap"><span class="status-pill ${typePillCls}">${esc(ln.type_label)}</span></td>
         <td class="nowrap"><b>${esc(ln.department)}</b></td>
         <td><b>${esc(ln.item_name)}</b></td>
         <td class="num nowrap"><b>${ln.qty}</b></td>
@@ -216,16 +226,17 @@ export async function renderStationeryInputView(host, ctx) {
             <h3>Order Barang (<span id="ops-atk-mv-count">${filteredOrders.length}</span>)</h3>
           </div>
           <div class="ops-actions">
-            <input id="ops-atk-mv-search" type="search" class="input" value="${esc(mvSearchQuery)}" placeholder="Cari nomor order, tanggal, departemen, status, item..." aria-label="Cari order barang">
+            <input id="ops-atk-mv-search" type="search" class="input" value="${esc(mvSearchQuery)}" placeholder="Cari nomor order, tanggal, departemen, type, status, item..." aria-label="Cari order barang">
           </div>
         </div>
         <div class="table-wrap atk-grid-wrap" style="margin-top:12px">
           <table class="atk-grid-table">
             <thead>
               <tr>
-                <th>Nomor Order Barang</th>
+                <th>No. Order Barang</th>
                 <th>Tanggal</th>
                 <th>Departemen</th>
+                <th>Type</th>
                 <th class="num">Jumlah Item</th>
                 <th class="c">Status</th>
                 <th>Aksi</th>
@@ -322,7 +333,7 @@ export async function renderStationeryInputView(host, ctx) {
   const paintOrdersBody = list => renderChunkedRows(mvTbody, list, renderOrderRowHtml, {
     initialCount: 25,
     chunkSize: 35,
-    emptyHtml: `<tr><td colspan="6" class="empty">${mvSearchQuery.trim() ? 'Tidak ada order yang cocok dengan pencarian.' : 'Belum ada Order Barang.'}</td></tr>`
+    emptyHtml: `<tr><td colspan="7" class="empty">${mvSearchQuery.trim() ? 'Tidak ada order yang cocok dengan pencarian.' : 'Belum ada Order Barang.'}</td></tr>`
   });
   if (mvTbody) paintOrdersBody(filteredOrders);
 
@@ -391,13 +402,16 @@ export async function renderStationeryInputView(host, ctx) {
             <tbody>
               ${(ord.lines || []).map((l, idx) => {
                 const txT = String(l.tx_type || ord.tx_type || 'OUT').toUpperCase();
-                const typeLabel = txT === 'IN' ? 'Barang Masuk' : (txT === 'ADJUSTMENT' ? 'Penyesuaian' : 'Barang Keluar');
-                return `<tr>
+                const isAdjLine = txT === 'ADJUSTMENT';
+                const typeLabel = txT === 'IN' ? 'Barang Masuk' : (isAdjLine ? 'Adjustment' : 'Barang Keluar');
+                const typePillCls = txT === 'IN' ? 'teal' : (isAdjLine ? 'red' : 'gold');
+                const displayQty = isAdjLine ? Number(l.qty || 0) : Math.abs(Number(l.qty || 0));
+                return `<tr class="${isAdjLine ? 'ops-atk-row-adjustment' : ''}">
                   <td class="num">${idx + 1}</td>
                   <td><code>${esc(l.item_code || '-')}</code></td>
                   <td><b>${esc(l.item_name || '-')}</b></td>
-                  <td>${esc(typeLabel)}</td>
-                  <td class="num"><b>${Math.abs(Number(l.qty || 0))}</b></td>
+                  <td><span class="status-pill ${typePillCls}">${esc(typeLabel)}</span></td>
+                  <td class="num"><b>${displayQty}</b></td>
                   <td>${esc(l.unit || '-')}</td>
                   <td>${esc(l.notes || '-')}</td>
                 </tr>`;
@@ -597,7 +611,10 @@ export async function renderStationeryInputView(host, ctx) {
     document.getElementById('ops-atk-modal')?.remove();
     const isEditingDraft = Boolean(existingDraft && existingDraft.status === 'draft');
     const draftDate = isEditingDraft ? (existingDraft.tx_date || todayIso) : todayIso;
-    const draftType = isEditingDraft && existingDraft.tx_type === 'IN' ? 'IN' : 'OUT';
+    const rawDraftType = String(existingDraft?.tx_type || existingDraft?.lines?.[0]?.tx_type || 'OUT').toUpperCase();
+    const draftType = isEditingDraft
+      ? (rawDraftType === 'IN' ? 'IN' : (rawDraftType === 'ADJUSTMENT' ? 'ADJUSTMENT' : 'OUT'))
+      : 'OUT';
     const draftDept = isEditingDraft ? (existingDraft.department || 'HR GA') : (departments[0]?.name || 'HR GA');
     const allExistingOrderNos = allOrders.map(o => o.order_no);
     const modalOrderNo = isEditingDraft
@@ -611,13 +628,17 @@ export async function renderStationeryInputView(host, ctx) {
       label: `${it.item_code} — ${it.item_name}`
     }));
 
-    const buildBatchRowHtml = (idx, prefill = null) => {
+    const buildBatchRowHtml = (idx, prefill = null, activeType = draftType) => {
       const matchedItem = prefill?.item_id ? itemById.get(prefill.item_id) : null;
       const itemLabel = matchedItem
         ? `${matchedItem.item_code} — ${matchedItem.item_name}`
         : (prefill?.item_name ? `${prefill.item_code || ''} — ${prefill.item_name}`.trim() : '');
       const unitLabel = matchedItem?.unit || prefill?.unit || '-';
-      const qtyVal = prefill?.qty ? Math.abs(Number(prefill.qty)) : '';
+      const rawQtyNum = Number(prefill?.qty);
+      const hasQty = prefill?.qty !== undefined && prefill?.qty !== null && prefill?.qty !== '' && Number.isFinite(rawQtyNum) && rawQtyNum !== 0;
+      const qtyVal = hasQty ? (activeType === 'ADJUSTMENT' ? rawQtyNum : Math.abs(rawQtyNum)) : '';
+      const minAttr = activeType === 'ADJUSTMENT' ? '' : 'min="1"';
+      const qtyPh = activeType === 'ADJUSTMENT' ? '- / +' : '0';
       return `
       <tr class="atk-batch-row">
         <td class="num">${idx + 1}</td>
@@ -628,7 +649,7 @@ export async function renderStationeryInputView(host, ctx) {
           </div>
         </td>
         <td>
-          <input type="number" min="1" step="1" class="input atk-batch-qty" value="${esc(qtyVal)}" placeholder="0" aria-label="Qty baris ${idx + 1}">
+          <input type="number" ${minAttr} step="1" class="input atk-batch-qty" value="${esc(qtyVal)}" placeholder="${qtyPh}" aria-label="Qty baris ${idx + 1}">
         </td>
         <td class="atk-batch-unit-cell"><span class="pill atk-batch-unit">${esc(unitLabel)}</span></td>
         <td>
@@ -666,6 +687,7 @@ export async function renderStationeryInputView(host, ctx) {
             <select id="ops-atk-type" class="input">
               <option value="OUT" ${draftType === 'OUT' ? 'selected' : ''}>Barang Keluar</option>
               <option value="IN" ${draftType === 'IN' ? 'selected' : ''}>Barang Masuk</option>
+              <option value="ADJUSTMENT" ${draftType === 'ADJUSTMENT' ? 'selected' : ''}>Adjustment</option>
             </select>
           </label>
           <label class="ops-field"><span>Departemen</span>
@@ -770,10 +792,25 @@ export async function renderStationeryInputView(host, ctx) {
       });
     };
 
+    const typeSelect = modal.querySelector('#ops-atk-type');
+    const syncQtyConstraints = () => {
+      const isAdj = typeSelect?.value === 'ADJUSTMENT';
+      batchBody?.querySelectorAll('.atk-batch-qty').forEach(inp => {
+        if (isAdj) {
+          inp.removeAttribute('min');
+          inp.placeholder = '- / +';
+        } else {
+          inp.setAttribute('min', '1');
+          inp.placeholder = '0';
+        }
+      });
+    };
+    typeSelect?.addEventListener('change', syncQtyConstraints);
+
     const appendBlankRow = () => {
       const idx = batchBody?.querySelectorAll('.atk-batch-row').length || 0;
       const tmp = document.createElement('tbody');
-      tmp.innerHTML = buildBatchRowHtml(idx, null);
+      tmp.innerHTML = buildBatchRowHtml(idx, null, typeSelect?.value || draftType);
       const newRow = tmp.firstElementChild;
       if (newRow && batchBody) batchBody.appendChild(newRow);
       return newRow;
@@ -1019,9 +1056,15 @@ export async function renderStationeryInputView(host, ctx) {
         errBox.textContent = `Baris #${unresolvedRow.rowNo}: pilih item "${unresolvedRow.typedVal}" dari daftar saran terlebih dahulu.`;
         return null;
       }
-      const badQtyRow = selectedRows.find(r => !Number.isFinite(r.qty) || r.qty <= 0);
+      const isAdjustment = txType === 'ADJUSTMENT';
+      const badQtyRow = selectedRows.find(r =>
+        !Number.isFinite(r.qty) ||
+        (isAdjustment ? r.qty === 0 : r.qty <= 0)
+      );
       if (badQtyRow) {
-        errBox.textContent = `Baris #${badQtyRow.rowNo}: Qty harus lebih dari 0.`;
+        errBox.textContent = isAdjustment
+          ? `Baris #${badQtyRow.rowNo}: Qty Adjustment tidak boleh 0 (boleh negatif atau positif).`
+          : `Baris #${badQtyRow.rowNo}: Qty harus lebih dari 0.`;
         return null;
       }
 
@@ -1135,7 +1178,7 @@ export async function renderStationeryInputView(host, ctx) {
             if (seedErr) throw seedErr;
           }
           for (const entry of res.entries) {
-            const { error } = await ctx.supabase.rpc('record_stationery_transaction', {
+            let { error } = await ctx.supabase.rpc('record_stationery_transaction', {
               p_item_id: entry.item_id,
               p_tx_type: entry.tx_type,
               p_qty: entry.qty,
@@ -1146,11 +1189,44 @@ export async function renderStationeryInputView(host, ctx) {
               p_notes: entry.notes,
               p_created_by: entry.created_by
             });
+            if (error && entry.tx_type === 'ADJUSTMENT') {
+              const updatedItem = res.items.find(it => it.id === entry.item_id);
+              const { error: insErr } = await ctx.supabase
+                .from('stationery_movements')
+                .insert({
+                  tx_date: entry.tx_date,
+                  tx_type: entry.tx_type,
+                  item_id: entry.item_id,
+                  item_code: entry.item_code,
+                  item_name: entry.item_name,
+                  qty: entry.qty,
+                  unit: entry.unit,
+                  sloc_raw: entry.sloc_canonical,
+                  sloc_canonical: entry.sloc_canonical,
+                  reference_no: collected.targetOrderNo,
+                  notes: entry.notes,
+                  created_by: entry.created_by,
+                  balance_before: entry.balance_before,
+                  balance_after: entry.balance_after
+                });
+              if (!insErr && updatedItem) {
+                const { error: updErr } = await ctx.supabase
+                  .from('stationery_items')
+                  .update({
+                    current_stock: updatedItem.current_stock,
+                    updated_at: new Date().toISOString()
+                  })
+                  .eq('id', entry.item_id);
+                error = updErr || null;
+              } else {
+                error = insErr || error;
+              }
+            }
             if (error) throw error;
           }
-          state.stationeryItems = res.items;
-          state.stationeryMovements = res.ledger;
           await persistStockDrafts(nextDrafts);
+          clearStationeryMemos();
+          invalidateOpsDomain('stationery');
         }
         void recordWorkspaceActivity(ctx, {
           module: 'stationery',

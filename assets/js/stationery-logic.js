@@ -143,8 +143,8 @@ export function applyStationeryTransaction({
   if (!Number.isFinite(rawQty) || (txType !== 'ADJUSTMENT' && rawQty <= 0) || (txType === 'ADJUSTMENT' && rawQty === 0)) {
     throw new Error('Qty transaksi harus berupa angka valid lebih dari 0 (atau delta non-nol untuk Adjustment).');
   }
-  if (txType === 'ADJUSTMENT' && cfg.requireApprovalForAdjustment && !String(tx.notes || '').trim()) {
-    throw new Error('Stock Adjustment / Opname wajib menyertakan alasan / catatan audit.');
+  if (txType === 'ADJUSTMENT' && tx.requireNotes === true && cfg.requireApprovalForAdjustment && !String(tx.notes || '').trim()) {
+    throw new Error('Stock Adjustment wajib menyertakan alasan / catatan audit.');
   }
 
   const needleId = String(tx.item_id || '').trim();
@@ -211,8 +211,8 @@ export function applyStationeryBatchTransactions({
   settings = DEFAULT_OPS_SETTINGS
 }) {
   const cleanType = normText(txType || 'OUT');
-  if (!['IN', 'OUT'].includes(cleanType)) {
-    throw new Error('Pilih Type transaksi Barang Masuk atau Barang Keluar.');
+  if (!['IN', 'OUT', 'ADJUSTMENT'].includes(cleanType)) {
+    throw new Error('Pilih Type transaksi Barang Masuk, Barang Keluar, atau Adjustment.');
   }
   const cleanDate = String(txDate || new Date().toISOString().slice(0, 10)).slice(0, 10);
   const cleanDept = resolveCanonicalSloc(department || slocRaw || 'HR GA', settings);
@@ -311,8 +311,8 @@ export function updateStationeryMovementRecord({
   }
   const nextNotes = String(patch.notes !== undefined ? patch.notes : (oldMv.notes || '')).trim();
   const cfg = normalizeOpsSettings(settings).stationery;
-  if (nextType === 'ADJUSTMENT' && cfg.requireApprovalForAdjustment && !nextNotes) {
-    throw new Error('Stock Adjustment / Opname wajib menyertakan catatan.');
+  if (nextType === 'ADJUSTMENT' && patch.requireNotes === true && cfg.requireApprovalForAdjustment && !nextNotes) {
+    throw new Error('Stock Adjustment wajib menyertakan catatan.');
   }
 
   const nextDept = resolveCanonicalSloc(
@@ -1762,6 +1762,10 @@ export function filterStationeryOrders(orders = [], query = '') {
     const lineText = (ord.lines || [])
       .map(l => `${l.item_code || ''} ${l.item_name || ''} ${l.notes || ''} ${l.tx_type || ''} ${l.sloc_raw || ''} ${l.sloc_canonical || ''}`)
       .join(' ');
+    const ordType = normText(ord.tx_type || '');
+    const typeLabel = ordType === 'IN'
+      ? 'Barang Masuk'
+      : (ordType === 'ADJUSTMENT' ? 'Adjustment' : (ordType === 'MIXED' ? 'Campuran' : 'Barang Keluar'));
     const hay = [
       ord.order_no,
       ord.tx_date,
@@ -1769,6 +1773,7 @@ export function filterStationeryOrders(orders = [], query = '') {
       ord.item_count,
       ord.status,
       ord.tx_type,
+      typeLabel,
       ord.created_by,
       lineText
     ].map(v => String(v ?? '').toLowerCase()).join(' ');
@@ -1789,8 +1794,9 @@ export function flattenStationeryOrderLines(orders = [], settings = DEFAULT_OPS_
       const lineType = normText(l.tx_type || ord.tx_type || 'OUT');
       const typeLabel = lineType === 'IN'
         ? 'Barang Masuk'
-        : (lineType === 'ADJUSTMENT' ? 'Penyesuaian' : 'Barang Keluar');
+        : (lineType === 'ADJUSTMENT' ? 'Adjustment' : 'Barang Keluar');
       const dept = resolveCanonicalSloc(l.sloc_canonical || l.sloc_raw || ordDept, settings);
+      const rawQty = Number(l.qty || 0);
       flat.push({
         id: l.id || `${ord.key}-line-${idx + 1}`,
         order_key: ord.key,
@@ -1803,7 +1809,7 @@ export function flattenStationeryOrderLines(orders = [], settings = DEFAULT_OPS_
         item_id: l.item_id || '',
         item_code: String(l.item_code || '').trim(),
         item_name: String(l.item_name || '-').trim(),
-        qty: Math.abs(Number(l.qty || 0)),
+        qty: lineType === 'ADJUSTMENT' ? rawQty : Math.abs(rawQty),
         unit: String(l.unit || '-').trim() || '-',
         notes: String(l.notes || '').trim(),
         status: ordStatus
@@ -1885,7 +1891,7 @@ export function reversePostedOrderStockEffect({
 
   const nextLedger = (ledger || []).filter(mv => !lineIdSet.has(String(mv?.id || '')));
   const firstType = normText(order.lines[0]?.tx_type || 'OUT');
-  const draftType = firstType === 'IN' ? 'IN' : 'OUT';
+  const draftType = firstType === 'IN' ? 'IN' : (firstType === 'ADJUSTMENT' ? 'ADJUSTMENT' : 'OUT');
   const draftOrder = {
     id: `draft-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     order_no: order.order_no,
@@ -1893,15 +1899,19 @@ export function reversePostedOrderStockEffect({
     department: resolveCanonicalSloc(order.department || 'HR GA', settings),
     tx_type: draftType,
     status: 'draft',
-    lines: order.lines.map(l => ({
-      item_id: l.item_id,
-      item_code: l.item_code,
-      item_name: l.item_name,
-      qty: Math.abs(Number(l.qty || 0)),
-      unit: l.unit,
-      tx_type: normText(l.tx_type || draftType),
-      notes: String(l.notes || '').trim()
-    })),
+    lines: order.lines.map(l => {
+      const lineType = normText(l.tx_type || draftType);
+      const rawLineQty = Number(l.qty || 0);
+      return {
+        item_id: l.item_id,
+        item_code: l.item_code,
+        item_name: l.item_name,
+        qty: lineType === 'ADJUSTMENT' ? rawLineQty : Math.abs(rawLineQty),
+        unit: l.unit,
+        tx_type: lineType,
+        notes: String(l.notes || '').trim()
+      };
+    }),
     created_by: order.created_by || 'HR Admin',
     updated_at: new Date().toISOString()
   };

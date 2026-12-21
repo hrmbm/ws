@@ -216,7 +216,7 @@ export function normalizeLeadRecommendation(value = '') {
   const key = raw.toLowerCase();
   if (!key || key === 'belum ditentukan' || key === 'pending') return 'Pending';
   if (key === 'direkomendasikan' || key === 'recommended') return 'Recommended';
-  if (key === 'tidak direkomendasikan' || key === 'not recommended' || key === 'gugur') return 'Not Recommended';
+  if (key === 'tidak direkomendasikan' || key === 'not recommended' || key === 'gugur' || key === 'disqualified') return 'Not Recommended';
   return raw;
 }
 
@@ -1171,35 +1171,211 @@ export function formatDateRangeLabel({ startDate = '', endDate = '' } = {}) {
   return `Sampai ${formatDmyDash(to)}`;
 }
 
+export const DEFAULT_CV_SCREENING_SOURCE = 'Other';
+
+export function canonicalCvScreeningSource(rawSource = '') {
+  const clean = String(rawSource ?? '').trim();
+  if (!clean) return DEFAULT_CV_SCREENING_SOURCE;
+  const lc = clean.toLowerCase();
+  if (lc === 'lainnya' || lc === 'other' || lc === '-') return DEFAULT_CV_SCREENING_SOURCE;
+  if (lc === 'saluran whatsapp' || lc === 'whatsapp channel' || lc === 'wa channel') return 'WhatsApp Channel';
+  const matched = INVITE_SOURCES.find(s => s.toLowerCase() === lc);
+  return matched || clean;
+}
+
 export function resolveCvScreeningDate(row = {}) {
   return normalizeIsoDateOnly(row?.screening_date || row?.updated_at || row?.created_at || '');
 }
 
+function buildCvScreeningBucketKey({ position = '', source = '', screeningDate = '' } = {}) {
+  const posKey = String(position || '').trim().toLowerCase();
+  const srcKey = canonicalCvScreeningSource(source).toLowerCase();
+  const dateKey = normalizeIsoDateOnly(screeningDate);
+  return dateKey ? `${posKey}||${srcKey}||${dateKey}` : `${posKey}||${srcKey}`;
+}
+
+export function buildAutoDailyCvScreenings({
+  stage1Leads = [],
+  applicants = [],
+  invitedCandidates = [],
+  indexes = null
+} = {}) {
+  const hasLeads = Array.isArray(stage1Leads) && stage1Leads.length > 0;
+  const hasApps = Array.isArray(applicants) && applicants.length > 0;
+  if (!hasLeads && !hasApps) return [];
+
+  const idx = indexes || buildWorkspaceIndexes({ applicants, invitedCandidates, stage1Leads });
+  const matchedApplicantIds = new Set();
+  const dailyMap = new Map();
+
+  const addCandidateToBucket = ({ screeningDate = '', position = '', source = '' } = {}) => {
+    const cleanDate = normalizeIsoDateOnly(screeningDate);
+    if (!cleanDate) return;
+    const cleanPos = String(position || '').trim() || 'Unspecified';
+    const cleanSrc = canonicalCvScreeningSource(source);
+    const key = buildCvScreeningBucketKey({ position: cleanPos, source: cleanSrc, screeningDate: cleanDate });
+    const prev = dailyMap.get(key);
+    if (prev) {
+      prev.screening_count += 1;
+      prev.screeningCount += 1;
+    } else {
+      dailyMap.set(key, {
+        id: null,
+        isAuto: true,
+        isManual: false,
+        rowKey: key,
+        position: cleanPos,
+        source: cleanSrc,
+        screening_date: cleanDate,
+        screeningDate: cleanDate,
+        screening_count: 1,
+        screeningCount: 1,
+        notes: ''
+      });
+    }
+  };
+
+  for (const lead of (stage1Leads || [])) {
+    if (!lead || typeof lead !== 'object') continue;
+    const matchedApp = findMatchingApplicantForLead(lead, {
+      applicants,
+      invitedCandidates,
+      indexes: idx
+    });
+    if (matchedApp?.id) {
+      matchedApplicantIds.add(matchedApp.id);
+    }
+    const leadDate = normalizeIsoDateOnly(lead.created_at || matchedApp?.created_at || '');
+    const leadPos = String(lead.position || matchedApp?.position || matchedApp?.application_data?.posisi || '').trim();
+    const leadSrc = String(lead.source || matchedApp?.application_data?.sumber_informasi || '').trim();
+    addCandidateToBucket({
+      screeningDate: leadDate,
+      position: leadPos,
+      source: leadSrc
+    });
+  }
+
+  for (const app of (applicants || [])) {
+    if (!app || typeof app !== 'object') continue;
+    if (app.stage === 'stage1_pending') continue;
+    if (app.id && matchedApplicantIds.has(app.id)) continue;
+    if (app.duplicated_from) continue;
+    const appDate = normalizeIsoDateOnly(app.created_at || '');
+    const appPos = String(app.position || app.application_data?.posisi || '').trim();
+    const appSrc = String(app.application_data?.sumber_informasi || app.source || '').trim();
+    addCandidateToBucket({
+      screeningDate: appDate,
+      position: appPos,
+      source: appSrc
+    });
+  }
+
+  return [...dailyMap.values()];
+}
+
+export function mergeCvScreeningsWithAuto({
+  manualScreenings = [],
+  stage1Leads = [],
+  applicants = [],
+  invitedCandidates = [],
+  autoScreenings = null,
+  indexes = null
+} = {}) {
+  const safeManual = (Array.isArray(manualScreenings) ? manualScreenings : []).filter(Boolean);
+  const manualKeySet = new Set();
+  const normalizedManual = [];
+
+  for (const row of safeManual) {
+    const source = String(row.source || '').trim();
+    if (!source) continue;
+    const position = String(row.position || '').trim();
+    const effectiveDate = resolveCvScreeningDate(row);
+    const key = buildCvScreeningBucketKey({ position, source, screeningDate: effectiveDate });
+    manualKeySet.add(key);
+    normalizedManual.push({
+      ...row,
+      isAuto: false,
+      isManual: true
+    });
+  }
+
+  const resolvedAuto = Array.isArray(autoScreenings)
+    ? autoScreenings
+    : buildAutoDailyCvScreenings({ stage1Leads, applicants, invitedCandidates, indexes });
+
+  const merged = [...normalizedManual];
+  for (const autoRow of (resolvedAuto || [])) {
+    if (!autoRow || !autoRow.source) continue;
+    const key = buildCvScreeningBucketKey({
+      position: autoRow.position,
+      source: autoRow.source,
+      screeningDate: autoRow.screening_date || autoRow.screeningDate
+    });
+    if (manualKeySet.has(key)) continue;
+    merged.push({
+      ...autoRow,
+      isAuto: true,
+      isManual: false
+    });
+  }
+
+  return merged;
+}
+
 export function aggregateCvScreeningBySource(screenings = [], options = {}) {
-  const { startDate = '', endDate = '' } = options || {};
+  const {
+    startDate = '',
+    endDate = '',
+    stage1Leads = null,
+    applicants = null,
+    invitedCandidates = null,
+    autoScreenings = null,
+    indexes = null
+  } = options || {};
+  const hasAutoContext = Array.isArray(autoScreenings) || Array.isArray(stage1Leads) || Array.isArray(applicants);
+  const sourceList = hasAutoContext
+    ? mergeCvScreeningsWithAuto({
+        manualScreenings: screenings,
+        stage1Leads: stage1Leads || [],
+        applicants: applicants || [],
+        invitedCandidates: invitedCandidates || [],
+        autoScreenings,
+        indexes
+      })
+    : (screenings || []);
+
   const hasDateFilter = Boolean(normalizeIsoDateOnly(startDate) || normalizeIsoDateOnly(endDate));
   const byKey = new Map();
-  for (const row of (screenings || [])) {
+  for (const row of sourceList) {
     const position = String(row.position || '').trim();
     const source = String(row.source || '').trim();
     if (!source) continue;
-    const explicitDate = normalizeIsoDateOnly(row.screening_date || '');
+    const explicitDate = normalizeIsoDateOnly(row.screening_date || row.screeningDate || '');
     const effectiveDate = resolveCvScreeningDate(row);
     if (hasDateFilter && !isIsoDateInRange(effectiveDate, { startDate, endDate })) continue;
-    const key = explicitDate
-      ? `${position.toLowerCase()}||${source.toLowerCase()}||${explicitDate}`
-      : `${position.toLowerCase()}||${source.toLowerCase()}`;
-    const count = Math.max(0, Number.parseInt(row.screening_count, 10) || 0);
+    const key = buildCvScreeningBucketKey({
+      position,
+      source: row.isAuto ? canonicalCvScreeningSource(source) : source,
+      screeningDate: explicitDate || effectiveDate
+    });
+    const count = Math.max(0, Number.parseInt(row.screening_count ?? row.screeningCount, 10) || 0);
     const prev = byKey.get(key);
     if (prev) {
       prev.screeningCount += count;
       if (row.notes && !prev.notes) prev.notes = row.notes;
+      if (row.id && !prev.id) prev.id = row.id;
+      if (!row.isAuto) {
+        prev.isAuto = false;
+        prev.isManual = true;
+      }
       if (effectiveDate && (!prev.screeningDate || effectiveDate > prev.screeningDate)) {
         prev.screeningDate = effectiveDate;
       }
     } else {
       byKey.set(key, {
         id: row.id || null,
+        isAuto: Boolean(row.isAuto) && !row.id,
+        isManual: !Boolean(row.isAuto) || Boolean(row.id),
         rowKey: key,
         position,
         source,
@@ -1585,11 +1761,18 @@ export function buildRecruitmentConclusionSummary({
     }
   }
 
-  // 1. CV Screening tally per Position
-  for (const scr of (cvScreenings || [])) {
+  // 1. CV Screening tally per Position (manual + daily auto-headers)
+  const mergedScreenings = mergeCvScreeningsWithAuto({
+    manualScreenings: cvScreenings,
+    stage1Leads,
+    applicants,
+    invitedCandidates,
+    indexes: idx
+  });
+  for (const scr of mergedScreenings) {
     if (hasDateFilter && !isIsoDateInRange(resolveCvScreeningDate(scr), range)) continue;
     const b = ensureBucket(scr.position);
-    b.cvScreeningCount += Math.max(0, Number.parseInt(scr.screening_count, 10) || 0);
+    b.cvScreeningCount += Math.max(0, Number.parseInt(scr.screening_count ?? scr.screeningCount, 10) || 0);
   }
 
   // 2. Invited count per Position (deduplicated view rows)

@@ -79,7 +79,7 @@ function renderOptionRuleBadge(opt) {
   if (opt.skipToUpload) return ' <span class="q-branch-pill">Skip → Upload</span>';
   if (opt.outcome === 'pass') return ' <span class="status-pill green">LULUS</span>';
   if (opt.outcome === 'review') return ' <span class="status-pill blue">LULUS (Review)</span>';
-  if (opt.outcome === 'fail') return ' <span class="status-pill gray">GUGUR</span>';
+  if (opt.outcome === 'fail') return ' <span class="status-pill gray">DISQUALIFIED</span>';
   return '';
 }
 
@@ -373,7 +373,7 @@ function renderRecruitQuestionBuilder(modal) {
               <option value="skip_to_upload" ${ruleVal === 'skip_to_upload' ? 'selected' : ''}>Skip → Upload</option>
               <option value="pass" ${ruleVal === 'pass' ? 'selected' : ''}>LULUS</option>
               <option value="review" ${ruleVal === 'review' ? 'selected' : ''}>LULUS (Review)</option>
-              <option value="fail" ${ruleVal === 'fail' ? 'selected' : ''}>GUGUR</option>
+              <option value="fail" ${ruleVal === 'fail' ? 'selected' : ''}>DISQUALIFIED</option>
             </select>
           </td>
           <td class="q-opt-branch-cell">

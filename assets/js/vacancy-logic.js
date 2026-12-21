@@ -1319,7 +1319,7 @@ export function calculateCandidateScore(vacancy, city = '', district = '', answe
     : (maxScore > 0 && percentageScore >= threshold);
   const recommended = !disqualified && meetsThreshold;
   const recommendation = disqualified
-    ? 'Gugur'
+    ? 'Disqualified'
     : (recommended ? 'Direkomendasikan' : 'Belum Ditentukan');
 
   return {

@@ -1918,4 +1918,26 @@ Semua batas rentang nilai dan ambang rumus di bawah ini bersifat **fleksibel** d
    - `total_score = aspect_1 + aspect_2 + aspect_3 + aspect_4 + aspect_5 + aspect_6`
    - Default ambang: `>= 92 → +3`, `>= 84 → +2`, `>= 75 → +1`, `>= 65 → 0`, `< 65 → -1` (dapat diubah di `stepThresholds`).
 
+---
 
+## Phase 49: Master Form PA XLSX/PDF Pixel-Exact + Batch PDF, Tracking OOXML (`Ringkas.xlsx` & `Lengkap.xlsx`), Upload Tanpa Hambatan (`/apply` & `/form`), & Verifikasi Screenshot
+
+### Plan & Granular Checkpoints
+- [x] **49.1 — Audit Template OOXML, Print/PDF PA, & Route Upload (`/apply`, `/form`)**:
+  - [x] Inspect XML `Master Form PA/Form (2).xlsx` (`xl/worksheets/sheet2.xml` `Baru`, `xl/styles.xml`, `<cols>`, `<mergeCells>`, `Print_Area $B$2:$Y$63`), identifikasi pergeseran kolom nilai (`U16..U48`, `U53`, `U56`), peringatan (`L54,N54,P54,R54`), absensi 9 kolom (`K58..S58`), serta `N8` spacer.
+  - [x] Inspect XML `Ringkas.xlsx` & `Lengkap.xlsx` (`<x:worksheet>`, `<x:row>`, `<x:c>`, `xl/styles.xml`), konfirmasi `ExcelJS` gagal membaca namespace `<x:*>` dan putuskan injeksi ZIP/OOXML murni tanpa kehilangan style master.
+  - [x] Audit penuh hambatan upload & teks panduan di `/apply`, `/reholz/apply`, `/form`, `/reholz/form`, `common.js`, dan `server.js`.
+- [x] **49.2 — Master Form PA `.xlsx` Pixel-Exact (`scripts/pa-xlsx-exporter.mjs`, `assets/js/pa-xlsx-client.js`)**:
+  - [x] Sinkronkan `populatePaSheetXml`, `ensureCentered` (hapus `indent` sisa), fallback `Print_Area` (`$B$2:$Y$63`), merge aman non-overlapping (`F6:X9`, `F53:I55`, `U36:X39`, `U42:X45`, `U53:X54`, `U56:X57`), nilai ke `U16/U22/U30/U36/U42/U48/U53/U56`, teguran ke `L54/N54/P54/R54`, absensi 9 kolom `K58..S58`, serta bersihkan `N8`.
+- [x] **49.3 — PA Print/PDF Pixel-Exact & Tombol Print Batch PDF Semua Karyawan (`ops-pa-views.js`, `workspace.css`, `server.js`)**:
+  - [x] Kalibrasi ulang HTML/CSS `buildMasterPaSheetHtml` & Legal Landscape print styles agar presisi mengikuti struktur grid 21 kolom (`C..S, U..X`), font Bookman Old Style, warna `#FBE5D6`/`#C0C0C0` sesuai theme master, border, & footer `Master Form PA/Form (2).xlsx`.
+  - [x] Tambahkan tombol **Print Batch PDF (Semua Karyawan)** di header `#paWorkspaceRoot .ops-actions` (`#paPrintBatchAllBtn`) serta endpoint `POST /api/pa/render-pdf` (dengan fallback `openDomPrintPreview` di static hosting).
+- [x] **49.4 — Tracking & Report `.xlsx` OOXML Pixel-Exact (`scripts/tracking-xlsx-exporter.mjs`, `server.js`, `admin.js`)**:
+  - [x] Bangun ulang `scripts/tracking-xlsx-exporter.mjs` memakai injeksi OOXML ZIP murni langsung ke `/Ringkas.xlsx` dan `/Lengkap.xlsx` (Summary + Tracking / Candidate Register) lengkap dengan kalkulasi baris dinamis, pergeseran TOTAL/Footer + merges, serta mapping style ID asli master (`xl/styles.xml`).
+- [x] **49.5 — Perbaikan Upload `/form` & `/apply` Tanpa Batas Ukuran/Aturan KTP & UI Clean**:
+  - [x] Hilangkan aturan foto KTP (panduan jarak, mode framing/OCR wajib, batas 3x gagal, pesan "jarak lebih dekat", pembatasan 8 MB) pada `applicant.js` — langsung buka form bersih dengan upload foto reguler (`accept="image/*"`, resize otomatis aman tanpa penolakan).
+  - [x] Hapus batas ukuran CV & KTP di `/apply`, `/reholz/apply`, `/form`, `/reholz/form`, `apply-stage1.js`, `applicant.js`, `config.js`, `common.js`, dan `server.js` (`/api/public/candidate-upload`), perluas fallback relay upload, `upsert: true`, dan bersihkan teks panduan yang tidak perlu.
+- [x] **49.6 — Verifikasi Screenshot Menyeluruh, Bugfix XML, Version Stamp, & Build Check**:
+  - [x] Verifikasi screenshot mengungkap & memperbaiki 2 bug kritis: (1) regex `<xf\b...>` di `pa-xlsx-exporter.mjs` & `pa-xlsx-client.js` yang sebelumnya terpotong di nested `<alignment .../>`, dan (2) regex `<x:row>` self-closing di `tracking-xlsx-exporter.mjs` yang sempat menelan baris 9 (`17 Positions Tracked`) di `Lengkap.xlsx`.
+  - [x] Render ulang & verifikasi visual PNG lulus 100% pixel-exact untuk: Master vs Export `Form (2).xlsx`, Master PA vs Batch PDF (`gs`), Master vs Export `Ringkas.xlsx` (2 sheet), Master vs Export `Lengkap.xlsx` (2 sheet), serta UI + upload 11.5 MB PDF / DOCX tanpa ekstensi di `/apply` dan foto KTP + 12 MB PDF di `/form`.
+  - [x] Verifikasi `node --check`, double-stamp `node scripts/stamp-version.mjs`, `compile_applet`, `lint_applet`, dan `restart_dev_server`.

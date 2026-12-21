@@ -235,7 +235,7 @@ function resolveTargetWorksheetMeta(entryMap) {
   const fallback = {
     sheetPath: 'xl/worksheets/sheet2.xml',
     relsPath: 'xl/worksheets/_rels/sheet2.xml.rels',
-    printAreaRange: '$B$2:$X$63'
+    printAreaRange: '$B$2:$Y$63'
   };
 
   const wbEntry = entryMap.get('xl/workbook.xml');
@@ -327,7 +327,7 @@ function createStyleContext(stylesXmlText) {
   }
 
   const xfList = [];
-  for (const m of match[2].matchAll(/<xf\b[\s\S]*?(?:\/>|<\/xf>)/g)) {
+  for (const m of match[2].matchAll(/<xf\b[^/>]*(?:\/>|>[\s\S]*?<\/xf>)/g)) {
     xfList.push(m[0]);
   }
   const centeredCache = new Map();
@@ -339,7 +339,7 @@ function createStyleContext(stylesXmlText) {
     if (centeredCache.has(idx)) return centeredCache.get(idx);
 
     const xf = xfList[idx];
-    if (/horizontal\s*=\s*"center"/i.test(xf) && /vertical\s*=\s*"center"/i.test(xf)) {
+    if (/horizontal\s*=\s*"center"/i.test(xf) && /vertical\s*=\s*"center"/i.test(xf) && !/\bindent=/i.test(xf)) {
       centeredCache.set(idx, idx);
       return idx;
     }
@@ -368,7 +368,7 @@ function createStyleContext(stylesXmlText) {
       }
       if (/<alignment\b[^>]*\/>/.test(inner)) {
         inner = inner.replace(/<alignment\b([^>]*)\/>/, (_, alAttrs) => {
-          let updatedAl = alAttrs || '';
+          let updatedAl = (alAttrs || '').replace(/\s*\bindent="[^"]*"/g, '');
           updatedAl = /\bhorizontal=/.test(updatedAl)
             ? updatedAl.replace(/\bhorizontal="[^"]*"/, 'horizontal="center"')
             : `${updatedAl} horizontal="center"`;
@@ -457,7 +457,7 @@ function setCellValueInSheetXml(xmlText, cellRef, { value, type = 'auto', styleO
   let inserted = false;
   let resultInner = '';
   let lastIndex = 0;
-  for (const cm of rowInner.matchAll(/<c\s+r="([A-Z]+\d+)"[^>]*(?:\/>|>[\s\S]*?<\/c>)/g)) {
+  for (const cm of rowInner.matchAll(/<c\s+r="([A-Z]+\d+)"[^/>]*(?:\/>|>[\s\S]*?<\/c>)/g)) {
     const cParts = parseCellRefParts(cm[1]);
     if (!inserted && cParts && cParts.col > refParts.col) {
       resultInner += rowInner.slice(lastIndex, cm.index) + newCellTag;
@@ -530,15 +530,14 @@ function populatePaSheetXml(templateSheetXml, record = {}, styleCtx = null) {
     : null;
 
   xml = ensureMergesInSheetXml(xml, [
-    'F6:R6', 'F7:R7', 'F8:R8', 'F9:R9',
+    'F6:X6', 'F7:X7', 'F8:X8', 'F9:X9',
     'F53:I53', 'F54:I54', 'F55:I55',
-    'T36:W39', 'T42:W45',
-    'K54:L54', 'M54:N54', 'O54:P54', 'Q54:R54',
-    'P58:Q58',
-    'T53:W54', 'T56:W57'
+    'U36:X39', 'U42:X45',
+    'L54:M54', 'N54:O54', 'P54:Q54', 'R54:S54',
+    'U53:X54', 'U56:X57'
   ]);
 
-  xml = setCellValueInSheetXml(xml, 'M8', { value: '' });
+  xml = setCellValueInSheetXml(xml, 'N8', { value: '' });
 
   xml = setCellValueInSheetXml(xml, 'C3', { value: year, type: 'number' });
   xml = setCellValueInSheetXml(xml, 'F6', { value: String(record.employee_name || '-') });
@@ -547,12 +546,12 @@ function populatePaSheetXml(templateSheetXml, record = {}, styleCtx = null) {
   xml = setCellValueInSheetXml(xml, 'F9', { value: String(record.position || '-') });
 
   const numOrBlank = v => (v === null || v === undefined || v === '' ? '' : Number(v));
-  xml = setCellValueInSheetXml(xml, 'T16', { value: numOrBlank(record.aspect_1), type: 'number', styleResolver: centerResolver });
-  xml = setCellValueInSheetXml(xml, 'T22', { value: numOrBlank(record.aspect_2), type: 'number', styleResolver: centerResolver });
-  xml = setCellValueInSheetXml(xml, 'T30', { value: numOrBlank(record.aspect_3), type: 'number', styleResolver: centerResolver });
-  xml = setCellValueInSheetXml(xml, 'T36', { value: numOrBlank(record.aspect_4), type: 'number', styleResolver: centerResolver });
-  xml = setCellValueInSheetXml(xml, 'T42', { value: numOrBlank(record.aspect_5), type: 'number', styleResolver: centerResolver });
-  xml = setCellValueInSheetXml(xml, 'T48', { value: numOrBlank(record.aspect_6), type: 'number', styleResolver: centerResolver });
+  xml = setCellValueInSheetXml(xml, 'U16', { value: numOrBlank(record.aspect_1), type: 'number', styleResolver: centerResolver });
+  xml = setCellValueInSheetXml(xml, 'U22', { value: numOrBlank(record.aspect_2), type: 'number', styleResolver: centerResolver });
+  xml = setCellValueInSheetXml(xml, 'U30', { value: numOrBlank(record.aspect_3), type: 'number', styleResolver: centerResolver });
+  xml = setCellValueInSheetXml(xml, 'U36', { value: numOrBlank(record.aspect_4), type: 'number', styleResolver: centerResolver });
+  xml = setCellValueInSheetXml(xml, 'U42', { value: numOrBlank(record.aspect_5), type: 'number', styleResolver: centerResolver });
+  xml = setCellValueInSheetXml(xml, 'U48', { value: numOrBlank(record.aspect_6), type: 'number', styleResolver: centerResolver });
 
   const proper = s => String(s || '').trim().replace(/\s+/g, ' ').split(' ').filter(Boolean).map(w =>
     /^[A-Za-z]\.(?:[A-Za-z]\.)+$/.test(w) ? w.toUpperCase() : w.replace(/[A-Za-zÀ-ÖØ-öø-ÿ]+/g, seg => seg.charAt(0).toUpperCase() + seg.slice(1).toLowerCase())
@@ -569,18 +568,19 @@ function populatePaSheetXml(templateSheetXml, record = {}, styleCtx = null) {
   const prevStep = String(record.prev_year_step ?? '').trim();
   xml = setCellValueInSheetXml(xml, 'F58', {
     value: prevScore !== '' && Number.isFinite(Number(prevScore)) ? Number(prevScore) : prevScore,
-    type: prevScore !== '' && Number.isFinite(Number(prevScore)) ? 'number' : 'string'
+    type: prevScore !== '' && Number.isFinite(Number(prevScore)) ? 'number' : 'string',
+    styleResolver: centerResolver
   });
-  xml = setCellValueInSheetXml(xml, 'G58', { value: prevStep });
+  xml = setCellValueInSheetXml(xml, 'G58', { value: prevStep, styleResolver: centerResolver });
 
   const formatWarn = v => {
     const n = Number(v || 0);
     return n > 0 ? n : '-';
   };
-  xml = setCellValueInSheetXml(xml, 'K54', { value: formatWarn(warn.tgrn_tertulis), styleResolver: centerResolver });
-  xml = setCellValueInSheetXml(xml, 'M54', { value: formatWarn(warn.sp1), styleResolver: centerResolver });
-  xml = setCellValueInSheetXml(xml, 'O54', { value: formatWarn(warn.sp2), styleResolver: centerResolver });
-  xml = setCellValueInSheetXml(xml, 'Q54', { value: formatWarn(warn.sp3), styleResolver: centerResolver });
+  xml = setCellValueInSheetXml(xml, 'L54', { value: formatWarn(warn.tgrn_tertulis), styleResolver: centerResolver });
+  xml = setCellValueInSheetXml(xml, 'N54', { value: formatWarn(warn.sp1), styleResolver: centerResolver });
+  xml = setCellValueInSheetXml(xml, 'P54', { value: formatWarn(warn.sp2), styleResolver: centerResolver });
+  xml = setCellValueInSheetXml(xml, 'R54', { value: formatWarn(warn.sp3), styleResolver: centerResolver });
 
   const zeroOrNum = v => {
     const n = Number(v || 0);
@@ -589,13 +589,15 @@ function populatePaSheetXml(templateSheetXml, record = {}, styleCtx = null) {
   xml = setCellValueInSheetXml(xml, 'K58', { value: zeroOrNum(att.terlambat), type: 'number', styleResolver: centerResolver });
   xml = setCellValueInSheetXml(xml, 'L58', { value: zeroOrNum(att.mangkir), type: 'number', styleResolver: centerResolver });
   xml = setCellValueInSheetXml(xml, 'M58', { value: zeroOrNum(att.sdr), type: 'number', styleResolver: centerResolver });
-  xml = setCellValueInSheetXml(xml, 'N58', { value: numOrBlank(att.p_gaji), type: 'number', styleResolver: centerResolver });
-  xml = setCellValueInSheetXml(xml, 'O58', { value: zeroOrNum(att.p_cuti), type: 'number', styleResolver: centerResolver });
-  xml = setCellValueInSheetXml(xml, 'P58', { value: zeroOrNum(att.pulang_awal), type: 'number' });
+  xml = setCellValueInSheetXml(xml, 'N58', { value: zeroOrNum(att.itb), type: 'number', styleResolver: centerResolver });
+  xml = setCellValueInSheetXml(xml, 'O58', { value: zeroOrNum(att.p_gaji), type: 'number', styleResolver: centerResolver });
+  xml = setCellValueInSheetXml(xml, 'P58', { value: zeroOrNum(att.p_cuti), type: 'number', styleResolver: centerResolver });
+  xml = setCellValueInSheetXml(xml, 'Q58', { value: zeroOrNum(att.pulang_awal), type: 'number', styleResolver: centerResolver });
   xml = setCellValueInSheetXml(xml, 'R58', { value: zeroOrNum(att.cuti), type: 'number', styleResolver: centerResolver });
+  xml = setCellValueInSheetXml(xml, 'S58', { value: zeroOrNum(att.cuti_ist), type: 'number', styleResolver: centerResolver });
 
-  xml = setCellValueInSheetXml(xml, 'T53', { value: numOrBlank(record.total_score), type: 'number' });
-  xml = setCellValueInSheetXml(xml, 'T56', { value: String(record.step_plus ?? '') });
+  xml = setCellValueInSheetXml(xml, 'U53', { value: numOrBlank(record.total_score), type: 'number', styleResolver: centerResolver });
+  xml = setCellValueInSheetXml(xml, 'U56', { value: String(record.step_plus ?? ''), styleResolver: centerResolver });
 
   return xml;
 }
@@ -696,7 +698,7 @@ export function buildPaWorkbookBuffer(recordsInput = [], { rootDir = process.cwd
     stylesBaseEntry.data = Buffer.from(styleCtx.toXml(), 'utf8');
   }
 
-  const printAreaRange = targetMeta.printAreaRange || '$B$2:$X$63';
+  const printAreaRange = targetMeta.printAreaRange || '$B$2:$Y$63';
   const wbEntry = baseEntries.find(e => e.name === 'xl/workbook.xml');
   if (wbEntry) {
     let wbXml = wbEntry.data.toString('utf8');

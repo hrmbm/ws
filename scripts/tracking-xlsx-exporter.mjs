@@ -1,53 +1,40 @@
-import ExcelJS from 'exceljs';
+// Lossless OOXML ZIP Exporter for Tracking & Report (Ringkas.xlsx & Lengkap.xlsx)
+// Reads master template workbooks directly, preserves xl/styles.xml, theme, column widths,
+// freeze panes, conditional formatting, and hero headers pixel-by-pixel, and injects dynamic rows cleanly.
 
-const FONT_NAME = 'Arial';
+import fs from 'node:fs';
+import path from 'node:path';
+import { buildZipBuffer, parseZipEntries } from './pa-xlsx-exporter.mjs';
 
-const RINGKAS_THEME = {
-  navy: 'FF142541',
-  gold: 'FFE8CB73',
-  goldSoft: 'FFE7D08A',
-  headerBg: 'FFEAF0F7',
-  cardBg: 'FFF7F9FC',
-  rowAlt: 'FFF7F9FC',
-  detailRowAlt: 'FFFBFCFE',
-  white: 'FFFFFFFF',
-  ink: 'FF1D2939',
-  inkDark: 'FF17243A',
-  inkNavy: 'FF172B4D',
-  headerText: 'FF1B2A42',
-  muted: 'FF64748B',
-  mutedFooter: 'FF758399',
-  detailMuted: 'FF526274',
-  greenText: 'FF2F8A55',
-  tealAccent: 'FF0D5C6B',
-  borderLight: 'FFE2E8F0',
-  borderMid: 'FFCBD5E1',
-  borderStrong: 'FF94A3B8'
-};
+const LENGKAP_DET_WIDTHS = [18, 18, 13, 12, 12, 18, 10, 10, 10, 10, 10, 15, 11, 11];
+const RINGKAS_DET_WIDTHS = [23, 20, 13, 15, 15, 21, 15, 15, 15, 15, 15, 17, 13, 13];
 
-const LENGKAP_THEME = {
-  navy: 'FF0E1D36',
-  gold: 'FFD6C27F',
-  amberMeta: 'FFE1E8F0',
-  headerOverviewBg: 'FFEFF3F8',
-  headerDetailBg: 'FFEDF1F6',
-  cardBg: 'FFF8FAFC',
-  rowEmpty: 'FFFAFBFD',
-  white: 'FFFFFFFF',
-  ink: 'FF202B3B',
-  muted: 'FF758296',
-  borderLight: 'FFE2E8F0',
-  borderMid: 'FFCBD5E1',
-  borderStrong: 'FF94A3B8',
-  greenBg: 'FFE7F6EC',
-  greenFg: 'FF2F8A55',
-  blueBg: 'FFEAF3F9',
-  blueFg: 'FF3A718E',
-  goldBg: 'FFFFF3D6',
-  goldFg: 'FF8A6500',
-  grayBg: 'FFF0F3F7',
-  grayFg: 'FF64748B'
-};
+const templateCache = new Map();
+
+function loadTemplateZipEntries(templateFileName, rootDir = process.cwd()) {
+  const fullPath = path.resolve(rootDir, templateFileName);
+  const stat = fs.statSync(fullPath);
+  const cacheKey = `${fullPath}:${stat.mtimeMs}:${stat.size}`;
+  let baseEntries = templateCache.get(cacheKey);
+  if (!baseEntries) {
+    const rawBuf = fs.readFileSync(fullPath);
+    baseEntries = parseZipEntries(rawBuf);
+    templateCache.clear();
+    templateCache.set(cacheKey, baseEntries);
+  }
+  return baseEntries.map((e) => ({
+    ...e,
+    data: Buffer.from(e.data)
+  }));
+}
+
+function escapeXmlText(val = '') {
+  return String(val ?? '')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
 
 function formatDmyDash(raw = '') {
   if (!raw) return '-';
@@ -73,57 +60,26 @@ function estimateLines(text = '', colWidth = 14) {
     .reduce((sum, line) => sum + Math.max(1, Math.ceil(line.length / maxChars)), 0);
 }
 
-function applyRangeFillAndBorder(ws, startRow, endRow, startCol, endCol, fillColor, border) {
-  for (let r = startRow; r <= endRow; r++) {
-    for (let c = startCol; c <= endCol; c++) {
-      const cell = ws.getCell(r, c);
-      if (fillColor) {
-        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: fillColor } };
-      }
-      if (border) {
-        const b = {};
-        if (border.all) {
-          b.top = border.all;
-          b.bottom = border.all;
-          b.left = border.all;
-          b.right = border.all;
-        }
-        if (border.top && r === startRow) b.top = border.top;
-        if (border.bottom && r === endRow) b.bottom = border.bottom;
-        if (border.left && c === startCol) b.left = border.left;
-        if (border.right && c === endCol) b.right = border.right;
-        if (Object.keys(b).length) cell.border = { ...(cell.border || {}), ...b };
-      }
-    }
-  }
+function formatRingkasStage(label, dateRaw) {
+  const cleanLabel = String(label || '').trim();
+  if (!cleanLabel || cleanLabel === '-') return '-';
+  const d = dateRaw ? formatDmyDash(dateRaw) : '';
+  return d && d !== '-' ? `${cleanLabel}\n${d}` : cleanLabel;
 }
 
-function setupLetterLandscape(ws, { printTitlesRow = null, freezeY = 0 } = {}) {
-  ws.views = [
-    freezeY > 0
-      ? { showGridLines: true, state: 'frozen', ySplit: freezeY, topLeftCell: `A${freezeY + 1}` }
-      : { showGridLines: true }
-  ];
-  ws.pageSetup = {
-    paperSize: 1,
-    orientation: 'landscape',
-    fitToPage: true,
-    fitToWidth: 1,
-    fitToHeight: 0,
-    horizontalCentered: true,
-    verticalCentered: false,
-    margins: {
-      left: 0.3,
-      right: 0.3,
-      top: 0.3,
-      bottom: 0.3,
-      header: 0.15,
-      footer: 0.15
-    }
-  };
-  if (printTitlesRow) {
-    ws.pageSetup.printTitlesRow = printTitlesRow;
+function formatLengkapStage(label, dateRaw, noteRaw = '', { includeDashNote = false } = {}) {
+  const cleanLabel = String(label || '').trim();
+  if (!cleanLabel || cleanLabel === '-') return '-';
+  const lines = [cleanLabel];
+  const d = dateRaw ? formatDmyDash(dateRaw) : '';
+  if (d && d !== '-') lines.push(d);
+  const note = String(noteRaw || '').trim();
+  if (note && note !== '-') {
+    lines.push(note);
+  } else if (includeDashNote && d && d !== '-') {
+    lines.push('-');
   }
+  return lines.join('\n');
 }
 
 function inferLengkapTone(label = '', { isHrTest = false, isInvite = false, isFormSub = false } = {}) {
@@ -147,342 +103,206 @@ function inferLengkapTone(label = '', { isHrTest = false, isInvite = false, isFo
   return 'blue';
 }
 
-function lengkapPalette(tone) {
-  if (tone === 'green') return { bg: LENGKAP_THEME.greenBg, fg: LENGKAP_THEME.greenFg };
-  if (tone === 'blue') return { bg: LENGKAP_THEME.blueBg, fg: LENGKAP_THEME.blueFg };
-  if (tone === 'gold') return { bg: LENGKAP_THEME.goldBg, fg: LENGKAP_THEME.goldFg };
-  if (tone === 'gray') return { bg: LENGKAP_THEME.grayBg, fg: LENGKAP_THEME.grayFg };
-  return { bg: LENGKAP_THEME.rowEmpty, fg: LENGKAP_THEME.muted };
+function styleForLengkapTone(tone) {
+  if (tone === 'green') return 109;
+  if (tone === 'blue') return 113;
+  if (tone === 'gold') return 119;
+  if (tone === 'gray') return 127;
+  return 116;
 }
 
-function formatRingkasStage(label, dateRaw) {
-  const cleanLabel = String(label || '').trim();
-  if (!cleanLabel || cleanLabel === '-') return '-';
-  const d = dateRaw ? formatDmyDash(dateRaw) : '';
-  return d && d !== '-' ? `${cleanLabel}\n${d}` : cleanLabel;
-}
-
-function formatLengkapStage(label, dateRaw, noteRaw = '', { includeDashNote = false } = {}) {
-  const cleanLabel = String(label || '').trim();
-  if (!cleanLabel || cleanLabel === '-') return '-';
-  const lines = [cleanLabel];
-  const d = dateRaw ? formatDmyDash(dateRaw) : '';
-  if (d && d !== '-') lines.push(d);
-  const note = String(noteRaw || '').trim();
-  if (note && note !== '-') {
-    lines.push(note);
-  } else if (includeDashNote && d && d !== '-') {
-    lines.push('-');
+function xmlCellStr(ref, styleId, text = '', { selfCloseIfEmpty = true } = {}) {
+  const clean = text == null ? '' : String(text);
+  if (!clean && selfCloseIfEmpty) {
+    return `<x:c r="${ref}" s="${styleId}" t="str" />`;
   }
-  return lines.join('\n');
+  return `<x:c r="${ref}" s="${styleId}" t="str"><x:v>${escapeXmlText(clean)}</x:v></x:c>`;
 }
 
-function paintOverviewKpiAndTable(ws, {
-  summaryRows,
-  totals,
-  totalInterviews,
-  generatedAt,
-  theme,
-  headerBg,
-  cardFill,
-  altFill,
-  totalHeight,
-  totalPositionLabel,
-  footerCols,
-  footerLeftText
-}) {
-  ws.getRow(4).height = 8;
-  ws.getRow(5).height = 18;
-  ws.getRow(6).height = 21;
-  ws.getRow(7).height = 21;
+function xmlCellBlankStyle(ref, styleId) {
+  return `<x:c r="${ref}" s="${styleId}" />`;
+}
 
-  const kpiCards = [
-    { c1: 1, c2: 2, label: 'CV SCREENING', value: totals.cvScreeningCount, accent: theme.tealAccent || 'FF0D5C6B' },
-    { c1: 3, c2: 4, label: 'INVITED CANDIDATES', value: totals.invitedCount, accent: theme.tealAccent || 'FF0D5C6B' },
-    { c1: 5, c2: 6, label: 'HR TEST', value: totals.hrTestCount, accent: theme.tealAccent || 'FF0D5C6B' },
-    { c1: 7, c2: 8, label: 'TOTAL INTERVIEWS', value: totalInterviews, accent: theme.gold },
-    { c1: 9, c2: 10, label: 'ACCEPTED', value: totals.acceptedCount, accent: 'FF2F8A55' }
-  ];
-  for (const k of kpiCards) {
-    ws.mergeCells(5, k.c1, 5, k.c2);
-    ws.mergeCells(6, k.c1, 7, k.c2);
-    applyRangeFillAndBorder(ws, 5, 7, k.c1, k.c2, cardFill, {
-      top: { style: 'medium', color: { argb: k.accent } },
-      bottom: { style: 'thin', color: { argb: theme.borderLight } },
-      left: { style: 'thin', color: { argb: theme.borderLight } },
-      right: { style: 'thin', color: { argb: theme.borderLight } }
-    });
-    const lblCell = ws.getCell(5, k.c1);
-    lblCell.value = k.label;
-    lblCell.font = { name: FONT_NAME, size: 8, bold: true, color: { argb: theme.muted } };
-    lblCell.alignment = { vertical: 'center', horizontal: 'left', indent: 1 };
+function xmlCellNum(ref, styleId, num = 0) {
+  const n = Number(num);
+  return `<x:c r="${ref}" s="${styleId}" t="n"><x:v>${Number.isFinite(n) ? n : 0}</x:v></x:c>`;
+}
 
-    const valCell = ws.getCell(6, k.c1);
-    valCell.value = k.value;
-    valCell.numFmt = '#,##0';
-    valCell.font = { name: FONT_NAME, size: 19, bold: true, color: { argb: theme.inkNavy || theme.ink } };
-    valCell.alignment = { vertical: 'center', horizontal: 'left', indent: 1 };
+function extractRowsMap(sheetXml) {
+  const map = new Map();
+  const sheetDataMatch = sheetXml.match(/<x:sheetData>([\s\S]*?)<\/x:sheetData>/);
+  const body = sheetDataMatch ? sheetDataMatch[1] : '';
+  const rowRe = /<x:row\b(?:[^>"'/]|"[^"]*"|'[^']*'|\/(?!>))*\/>|<x:row\b(?:[^>"'/]|"[^"]*"|'[^']*'|\/(?!>))*>[\s\S]*?<\/x:row>/g;
+  for (const m of body.matchAll(rowRe)) {
+    const rMatch = m[0].match(/^<x:row\b[^>]*?\br="(\d+)"/);
+    if (!rMatch) continue;
+    map.set(Number(rMatch[1]), m[0]);
+  }
+  return map;
+}
+
+function patchCellInRowXml(rowXml, cellRef, newCellXml) {
+  const attrSafe = `(?:[^>"'/]|"[^"]*"|'[^']*'|\\/(?!>))`;
+  const fullOrSelfRe = new RegExp(`<x:c\\b${attrSafe}*\\br="${cellRef}"${attrSafe}*(?:\\/>|>[\\s\\S]*?<\\/x:c>)`);
+  if (fullOrSelfRe.test(rowXml)) {
+    return rowXml.replace(fullOrSelfRe, () => newCellXml);
+  }
+  return rowXml.replace('</x:row>', () => `${newCellXml}</x:row>`);
+}
+
+function getCellStyleIdFromRow(rowXml, cellRef, fallback = 0) {
+  const m = rowXml.match(new RegExp(`<x:c\\b[^>]*\\br="${cellRef}"[^>]*\\bs="(\\d+)"`));
+  return m ? Number(m[1]) : fallback;
+}
+
+function replaceSheetDataAndMerges(sheetXml, newSheetDataInnerXml, newMergesList, conditionalEndRow = null) {
+  let out = sheetXml.replace(
+    /<x:sheetData>[\s\S]*?<\/x:sheetData>/,
+    () => `<x:sheetData>${newSheetDataInnerXml}</x:sheetData>`
+  );
+  if (Array.isArray(newMergesList)) {
+    const mergesXml = newMergesList.length
+      ? `<x:mergeCells>${newMergesList.map((ref) => `<x:mergeCell ref="${ref}" />`).join('')}</x:mergeCells>`
+      : '';
+    if (/<x:mergeCells>[\s\S]*?<\/x:mergeCells>/.test(out)) {
+      out = out.replace(/<x:mergeCells>[\s\S]*?<\/x:mergeCells>/, () => mergesXml);
+    } else if (mergesXml) {
+      out = out.replace('</x:sheetData>', () => `</x:sheetData>${mergesXml}`);
+    }
+  }
+  if (conditionalEndRow != null) {
+    const safeEnd = Math.max(6, Number(conditionalEndRow) || 6);
+    out = out.replace(/(<x:conditionalFormatting\b[^>]*sqref="([A-Z]+)\d+:\2)\d+(")/g, `$1${safeEnd}$3`);
+  }
+  return out;
+}
+
+function populateRingkasSheet1(sheetXml, { summaryRows, totals, totalInterviews, periodLine, generatedAt }) {
+  const rowMap = extractRowsMap(sheetXml);
+  const headerRows = [];
+  for (let r = 1; r <= 10; r++) {
+    let rowXml = rowMap.get(r) || `<x:row r="${r}" />`;
+    if (r === 2) {
+      const sG2 = getCellStyleIdFromRow(rowXml, 'G2', 21);
+      rowXml = patchCellInRowXml(rowXml, 'G2', xmlCellStr('G2', sG2, periodLine));
+    } else if (r === 6) {
+      const kpiRefs = [
+        ['A6', totals.cvScreeningCount],
+        ['C6', totals.invitedCount],
+        ['E6', totals.hrTestCount],
+        ['G6', totalInterviews],
+        ['I6', totals.acceptedCount]
+      ];
+      for (const [ref, val] of kpiRefs) {
+        rowXml = patchCellInRowXml(rowXml, ref, xmlCellNum(ref, getCellStyleIdFromRow(rowXml, ref, 56), val));
+      }
+    } else if (r === 9) {
+      const sI9 = getCellStyleIdFromRow(rowXml, 'I9', 70);
+      rowXml = patchCellInRowXml(rowXml, 'I9', xmlCellStr('I9', sI9, `${summaryRows.length} Positions Tracked`));
+    }
+    headerRows.push(rowXml);
   }
 
-  ws.getRow(8).height = 10;
-
-  ws.getRow(9).height = 20;
-  ws.mergeCells(9, 1, 9, 8);
-  ws.mergeCells(9, 9, 9, 10);
-  const secL = ws.getCell(9, 1);
-  secL.value = 'PIPELINE CONCLUSION BY POSITION';
-  secL.font = { name: FONT_NAME, size: 9, bold: true, color: { argb: theme.inkNavy || theme.ink } };
-  secL.alignment = { vertical: 'center', horizontal: 'left' };
-
-  const secR = ws.getCell(9, 9);
-  secR.value = `${summaryRows.length} Positions Tracked`;
-  secR.font = { name: FONT_NAME, size: 8.5, bold: true, color: { argb: theme.muted } };
-  secR.alignment = { vertical: 'center', horizontal: 'right' };
-
-  // Row 10 Header: 9 logical columns over A..J (B:C merged for POSITION)
-  const hdrCols = [
-    { c1: 1, c2: 1, label: 'NO.' },
-    { c1: 2, c2: 3, label: 'POSITION' },
-    { c1: 4, c2: 4, label: 'CV SCREENING' },
-    { c1: 5, c2: 5, label: 'INVITED' },
-    { c1: 6, c2: 6, label: 'HR TEST' },
-    { c1: 7, c2: 7, label: 'HR INTERVIEW' },
-    { c1: 8, c2: 8, label: 'USER INTERVIEW' },
-    { c1: 9, c2: 9, label: 'FINAL INTERVIEW' },
-    { c1: 10, c2: 10, label: 'ACCEPTED' }
-  ];
-  ws.getRow(10).height = 28;
-  hdrCols.forEach(h => {
-    if (h.c2 > h.c1) ws.mergeCells(10, h.c1, 10, h.c2);
-    applyRangeFillAndBorder(ws, 10, 10, h.c1, h.c2, headerBg, {
-      top: { style: 'thin', color: { argb: theme.borderMid } },
-      bottom: { style: 'medium', color: { argb: theme.borderStrong } },
-      left: { style: 'thin', color: { argb: theme.borderLight } },
-      right: { style: 'thin', color: { argb: theme.borderLight } }
-    });
-    const cell = ws.getCell(10, h.c1);
-    cell.value = h.label;
-    cell.font = { name: FONT_NAME, size: 8, bold: true, color: { argb: theme.headerText || theme.ink } };
-    cell.alignment = { vertical: 'center', horizontal: 'center', wrapText: true };
-  });
-
+  const bodyRows = [];
+  const rowMerges = [];
   let rowIdx = 11;
   if (summaryRows.length) {
     summaryRows.forEach((r, idx) => {
-      const bg = idx % 2 === 1 ? altFill : theme.white;
-      ws.getRow(rowIdx).height = 21;
-      const vals = [
-        r.no ?? idx + 1,
-        r.position || 'Unspecified',
-        Number(r.cvScreeningCount || 0),
-        Number(r.invitedCount || 0),
-        Number(r.hrTestCount || 0),
-        Number(r.hrInterviewCount || 0),
-        Number(r.userInterviewCount || 0),
-        Number(r.finalInterviewCount || 0),
-        Number(r.acceptedCount || 0)
+      const odd = idx % 2 === 0;
+      const numStyle = odd ? 90 : 84;
+      const posStyle = odd ? 91 : 86;
+      const cells = [
+        xmlCellNum(`A${rowIdx}`, numStyle, r.no ?? idx + 1),
+        xmlCellStr(`B${rowIdx}`, posStyle, r.position || 'Unspecified'),
+        xmlCellStr(`C${rowIdx}`, posStyle, ''),
+        xmlCellNum(`D${rowIdx}`, numStyle, r.cvScreeningCount || 0),
+        xmlCellNum(`E${rowIdx}`, numStyle, r.invitedCount || 0),
+        xmlCellNum(`F${rowIdx}`, numStyle, r.hrTestCount || 0),
+        xmlCellNum(`G${rowIdx}`, numStyle, r.hrInterviewCount || 0),
+        xmlCellNum(`H${rowIdx}`, numStyle, r.userInterviewCount || 0),
+        xmlCellNum(`I${rowIdx}`, numStyle, r.finalInterviewCount || 0),
+        xmlCellNum(`J${rowIdx}`, numStyle, r.acceptedCount || 0)
       ];
-      hdrCols.forEach((h, ci) => {
-        if (h.c2 > h.c1) ws.mergeCells(rowIdx, h.c1, rowIdx, h.c2);
-        applyRangeFillAndBorder(ws, rowIdx, rowIdx, h.c1, h.c2, bg, {
-          bottom: { style: 'thin', color: { argb: theme.borderLight } },
-          left: { style: 'thin', color: { argb: theme.borderLight } },
-          right: { style: 'thin', color: { argb: theme.borderLight } }
-        });
-        const cell = ws.getCell(rowIdx, h.c1);
-        cell.value = vals[ci];
-        if (ci === 1) {
-          cell.font = { name: FONT_NAME, size: 8.5, color: { argb: theme.ink } };
-          cell.alignment = { vertical: 'center', horizontal: 'left', indent: 1 };
-        } else if (ci === 8) {
-          cell.font = { name: FONT_NAME, size: 8.5, bold: true, color: { argb: 'FF2F8A55' } };
-          cell.alignment = { vertical: 'center', horizontal: 'center' };
-          cell.numFmt = '#,##0';
-        } else {
-          cell.font = { name: FONT_NAME, size: 8.5, color: { argb: theme.ink } };
-          cell.alignment = { vertical: 'center', horizontal: 'center' };
-          cell.numFmt = '#,##0';
-        }
-      });
+      bodyRows.push(`<x:row r="${rowIdx}" ht="21" customHeight="1">${cells.join('')}</x:row>`);
+      rowMerges.push(`B${rowIdx}:C${rowIdx}`);
       rowIdx++;
     });
   } else {
-    ws.getRow(rowIdx).height = 24;
-    ws.mergeCells(rowIdx, 1, rowIdx, 10);
-    const cell = ws.getCell(rowIdx, 1);
-    cell.value = 'No position pipeline summary data available.';
-    cell.font = { name: FONT_NAME, size: 8.5, italic: true, color: { argb: theme.muted } };
-    cell.alignment = { vertical: 'center', horizontal: 'center' };
+    const emptyCells = [
+      xmlCellStr(`A${rowIdx}`, 91, 'No position pipeline summary data available.'),
+      ...['B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J'].map((col) => xmlCellBlankStyle(`${col}${rowIdx}`, 91))
+    ];
+    bodyRows.push(`<x:row r="${rowIdx}" ht="24" customHeight="1">${emptyCells.join('')}</x:row>`);
+    rowMerges.push(`A${rowIdx}:J${rowIdx}`);
     rowIdx++;
   }
 
-  // Total Row
-  ws.getRow(rowIdx).height = totalHeight;
-  const totVals = [
-    'TOTAL',
-    totalPositionLabel,
-    totals.cvScreeningCount,
-    totals.invitedCount,
-    totals.hrTestCount,
-    totals.hrInterviewCount,
-    totals.userInterviewCount,
-    totals.finalInterviewCount,
-    totals.acceptedCount
+  const totRow = rowIdx;
+  const totCells = [
+    xmlCellStr(`A${totRow}`, 108, 'TOTAL'),
+    xmlCellStr(`B${totRow}`, 110, 'All Positions'),
+    xmlCellStr(`C${totRow}`, 110, ''),
+    xmlCellNum(`D${totRow}`, 102, totals.cvScreeningCount),
+    xmlCellNum(`E${totRow}`, 102, totals.invitedCount),
+    xmlCellNum(`F${totRow}`, 102, totals.hrTestCount),
+    xmlCellNum(`G${totRow}`, 102, totals.hrInterviewCount),
+    xmlCellNum(`H${totRow}`, 102, totals.userInterviewCount),
+    xmlCellNum(`I${totRow}`, 102, totals.finalInterviewCount),
+    xmlCellNum(`J${totRow}`, 103, totals.acceptedCount)
   ];
-  hdrCols.forEach((h, ci) => {
-    if (h.c2 > h.c1) ws.mergeCells(rowIdx, h.c1, rowIdx, h.c2);
-    applyRangeFillAndBorder(ws, rowIdx, rowIdx, h.c1, h.c2, theme.navy, {
-      top: { style: 'medium', color: { argb: theme.gold } }
-    });
-    const cell = ws.getCell(rowIdx, h.c1);
-    cell.value = totVals[ci];
-    cell.font = { name: FONT_NAME, size: 8.5, bold: true, color: { argb: theme.white } };
-    cell.alignment = {
-      vertical: 'center',
-      horizontal: ci === 1 ? 'left' : 'center',
-      indent: ci === 1 ? 1 : 0
-    };
-    if (ci >= 2) cell.numFmt = '#,##0';
-  });
+  bodyRows.push(`<x:row r="${totRow}" ht="24" customHeight="1">${totCells.join('')}</x:row>`);
+  rowMerges.push(`B${totRow}:C${totRow}`);
 
-  // Footer
-  ws.getRow(rowIdx + 1).height = 8;
-  const footRow = rowIdx + 2;
-  ws.getRow(footRow).height = 16;
-  ws.mergeCells(footRow, 1, footRow, footerCols.leftEnd);
-  ws.mergeCells(footRow, footerCols.rightStart, footRow, 10);
-  const fL = ws.getCell(footRow, 1);
-  fL.value = footerLeftText;
-  fL.font = { name: FONT_NAME, size: 7.5, color: { argb: theme.mutedFooter || theme.muted } };
-  fL.alignment = { vertical: 'center', horizontal: 'left' };
-  const fR = ws.getCell(footRow, footerCols.rightStart);
-  fR.value = `Generated ${generatedAt}`;
-  fR.font = { name: FONT_NAME, size: 7.5, color: { argb: theme.mutedFooter || theme.muted } };
-  fR.alignment = { vertical: 'center', horizontal: 'right' };
+  const spacerRow = totRow + 1;
+  const spacerCells = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J'].map((col) => xmlCellBlankStyle(`${col}${spacerRow}`, 4));
+  bodyRows.push(`<x:row r="${spacerRow}" ht="8" customHeight="1">${spacerCells.join('')}</x:row>`);
+
+  const footRow = totRow + 2;
+  const footCells = [
+    xmlCellStr(`A${footRow}`, 114, 'PT. Mitra Binamandiri Makmur · HR&GA Workspace'),
+    xmlCellBlankStyle(`B${footRow}`, 114),
+    xmlCellBlankStyle(`C${footRow}`, 114),
+    xmlCellBlankStyle(`D${footRow}`, 114),
+    xmlCellBlankStyle(`E${footRow}`, 114),
+    xmlCellStr(`F${footRow}`, 116, `Generated ${generatedAt}`),
+    xmlCellBlankStyle(`G${footRow}`, 116),
+    xmlCellBlankStyle(`H${footRow}`, 116),
+    xmlCellBlankStyle(`I${footRow}`, 116),
+    xmlCellBlankStyle(`J${footRow}`, 116)
+  ];
+  bodyRows.push(`<x:row r="${footRow}" ht="16" customHeight="1">${footCells.join('')}</x:row>`);
+  rowMerges.push(`A${footRow}:E${footRow}`, `F${footRow}:J${footRow}`);
+
+  const fixedMerges = [
+    'A1:F1', 'G1:J1', 'A2:F2', 'G2:J2', 'A3:J3',
+    'A5:B5', 'A6:B7', 'C5:D5', 'C6:D7', 'E5:F5', 'E6:F7', 'G5:H5', 'G6:H7', 'I5:J5', 'I6:J7',
+    'A9:H9', 'I9:J9', 'B10:C10'
+  ];
+
+  return replaceSheetDataAndMerges(sheetXml, [...headerRows, ...bodyRows].join(''), [...fixedMerges, ...rowMerges]);
 }
 
-function buildRingkasWorkbook(wb, { summaryRows, totals, totalInterviews, rows, periodText, filterQuery, generatedAt }) {
-  const T = RINGKAS_THEME;
-  const periodLine = filterQuery ? `${periodText}  ·  Filter: ${filterQuery}` : periodText;
+function populateRingkasSheet2(sheetXml, { rows, periodLine }) {
+  const rowMap = extractRowsMap(sheetXml);
+  const headerRows = [];
+  for (let r = 1; r <= 5; r++) {
+    let rowXml = rowMap.get(r) || `<x:row r="${r}" />`;
+    if (r === 2) {
+      const sK2 = getCellStyleIdFromRow(rowXml, 'K2', 127);
+      rowXml = patchCellInRowXml(rowXml, 'K2', xmlCellStr('K2', sK2, `${periodLine}  ·  ${rows.length} Candidates`));
+    }
+    headerRows.push(rowXml);
+  }
 
-  // Sheet 1: Summary
-  const wsSum = wb.addWorksheet('Summary');
-  setupLetterLandscape(wsSum, { printTitlesRow: '10:10' });
-  wsSum.columns = [7, 18, 18, 13, 13, 13, 14, 14, 14, 12].map(width => ({ width }));
+  const colLetters = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N'];
+  const colStyles = [150, 146, 146, 148, 148, 148, 148, 148, 148, 148, 148, 146, 152, 152];
+  const bodyRows = [];
+  const fixedMerges = ['A1:J1', 'K1:N1', 'A2:J2', 'K2:N2', 'A3:N3'];
+  const extraMerges = [];
 
-  wsSum.getRow(1).height = 22;
-  wsSum.getRow(2).height = 30;
-  wsSum.getRow(3).height = 4;
-  applyRangeFillAndBorder(wsSum, 1, 2, 1, 10, T.navy, {
-    bottom: { style: 'medium', color: { argb: T.gold } }
-  });
-  wsSum.mergeCells(1, 1, 1, 6);
-  wsSum.mergeCells(1, 7, 1, 10);
-  wsSum.mergeCells(2, 1, 2, 6);
-  wsSum.mergeCells(2, 7, 2, 10);
-  wsSum.mergeCells(3, 1, 3, 10);
-
-  const sA1 = wsSum.getCell(1, 1);
-  sA1.value = 'MITRA  |  HR&GA WORKSPACE · EXECUTIVE REPORT';
-  sA1.font = { name: FONT_NAME, size: 9, bold: true, color: { argb: T.goldSoft } };
-  sA1.alignment = { vertical: 'center', horizontal: 'left', indent: 1 };
-
-  const sG1 = wsSum.getCell(1, 7);
-  sG1.value = 'CONCLUSION OVERVIEW';
-  sG1.font = { name: FONT_NAME, size: 9, bold: true, color: { argb: T.gold } };
-  sG1.alignment = { vertical: 'center', horizontal: 'right', indent: 1 };
-
-  const sA2 = wsSum.getCell(2, 1);
-  sA2.value = 'Recruitment Conclusion & Pipeline Summary';
-  sA2.font = { name: FONT_NAME, size: 16, bold: true, color: { argb: T.white } };
-  sA2.alignment = { vertical: 'center', horizontal: 'left', indent: 1 };
-
-  const sG2 = wsSum.getCell(2, 7);
-  sG2.value = periodLine;
-  sG2.font = { name: FONT_NAME, size: 9, bold: true, color: { argb: T.white } };
-  sG2.alignment = { vertical: 'center', horizontal: 'right', indent: 1 };
-
-  paintOverviewKpiAndTable(wsSum, {
-    summaryRows,
-    totals,
-    totalInterviews,
-    generatedAt,
-    theme: T,
-    headerBg: T.headerBg,
-    cardFill: T.cardBg,
-    altFill: T.rowAlt,
-    totalHeight: 24,
-    totalPositionLabel: 'All Positions',
-    footerCols: { leftEnd: 5, rightStart: 6 },
-    footerLeftText: 'PT. Mitra Binamandiri Makmur · HR&GA Workspace'
-  });
-
-  // Sheet 2: Tracking
-  const wsDet = wb.addWorksheet('Tracking');
-  setupLetterLandscape(wsDet, { printTitlesRow: '5:5', freezeY: 5 });
-  const detWidths = [23, 20, 13, 15, 15, 21, 15, 15, 15, 15, 15, 17, 13, 13];
-  wsDet.columns = detWidths.map(width => ({ width }));
-
-  wsDet.getRow(1).height = 22;
-  wsDet.getRow(2).height = 31;
-  wsDet.getRow(3).height = 4;
-  wsDet.getRow(4).height = 10;
-  applyRangeFillAndBorder(wsDet, 1, 2, 1, 14, T.navy, {
-    bottom: { style: 'medium', color: { argb: T.gold } }
-  });
-  wsDet.mergeCells(1, 1, 1, 10);
-  wsDet.mergeCells(1, 11, 1, 14);
-  wsDet.mergeCells(2, 1, 2, 10);
-  wsDet.mergeCells(2, 11, 2, 14);
-  wsDet.mergeCells(3, 1, 3, 14);
-
-  const dA1 = wsDet.getCell(1, 1);
-  dA1.value = 'MITRA  |  HR&GA WORKSPACE · TRACKING DETAIL';
-  dA1.font = { name: FONT_NAME, size: 9, bold: true, color: { argb: T.goldSoft } };
-  dA1.alignment = { vertical: 'center', horizontal: 'left', indent: 1 };
-
-  const dK1 = wsDet.getCell(1, 11);
-  dK1.value = 'CANDIDATE REGISTER';
-  dK1.font = { name: FONT_NAME, size: 9, bold: true, color: { argb: T.gold } };
-  dK1.alignment = { vertical: 'center', horizontal: 'right', indent: 1 };
-
-  const dA2 = wsDet.getCell(2, 1);
-  dA2.value = 'Detailed Candidate Recruitment Tracking';
-  dA2.font = { name: FONT_NAME, size: 16, bold: true, color: { argb: T.white } };
-  dA2.alignment = { vertical: 'center', horizontal: 'left', indent: 1 };
-
-  const dK2 = wsDet.getCell(2, 11);
-  dK2.value = `${periodLine}  ·  ${rows.length} Candidates`;
-  dK2.font = { name: FONT_NAME, size: 9, bold: true, color: { argb: T.white } };
-  dK2.alignment = { vertical: 'center', horizontal: 'right', indent: 1 };
-
-  const headers = [
-    'NAME', 'POSITION', 'SOURCE', 'INVITE', 'FORM SUB.', 'HR TEST',
-    'HR 1 INT', 'HR 2 INT', 'USER 1 INT', 'USER 2 INT', 'FINAL INT',
-    'DECISION', 'DEC. DATE', 'JOIN DATE'
-  ];
-  const hdrRow = wsDet.getRow(5);
-  hdrRow.height = 27;
-  headers.forEach((h, i) => {
-    const c = hdrRow.getCell(i + 1);
-    c.value = h;
-    c.font = { name: FONT_NAME, size: 7.5, bold: true, color: { argb: T.headerText } };
-    c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: T.headerBg } };
-    c.alignment = { vertical: 'center', horizontal: 'center', wrapText: true };
-    c.border = {
-      top: { style: 'thin', color: { argb: T.borderMid } },
-      bottom: { style: 'medium', color: { argb: T.borderStrong } },
-      left: { style: 'thin', color: { argb: T.borderLight } },
-      right: { style: 'thin', color: { argb: T.borderLight } }
-    };
-  });
-
-  let rIdx = 6;
   if (rows.length) {
     rows.forEach((r, idx) => {
-      const row = wsDet.getRow(rIdx);
-      row.height = 32;
-      const bg = idx % 2 === 0 ? T.detailRowAlt : T.white;
+      const rNum = 6 + idx;
       const hrTestLabel = r.hrTestLabel || (r.hrTestDone ? 'DISC Completed' : '');
       const vals = [
         r.name || '-',
@@ -500,193 +320,182 @@ function buildRingkasWorkbook(wb, { summaryRows, totals, totalInterviews, rows, 
         r.decisionDate ? formatDmyDash(r.decisionDate) : '-',
         r.joinDate ? formatDmyDash(r.joinDate) : '-'
       ];
-      vals.forEach((val, ci) => {
-        const cell = row.getCell(ci + 1);
-        cell.value = String(val || '-').trim() || '-';
-        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: bg } };
-        cell.border = {
-          bottom: { style: 'thin', color: { argb: T.borderLight } },
-          left: { style: 'thin', color: { argb: T.borderLight } },
-          right: { style: 'thin', color: { argb: T.borderLight } }
-        };
-        const isLeft = ci <= 2 || ci === 11;
-        const isDateCol = ci >= 12;
-        cell.font = {
-          name: FONT_NAME,
-          size: 7.5,
-          bold: ci === 0,
-          color: { argb: ci === 0 ? T.inkDark : (isDateCol ? T.detailMuted : T.ink) }
-        };
-        cell.alignment = {
-          vertical: 'center',
-          horizontal: isLeft ? 'left' : 'center',
-          wrapText: true
-        };
+      let maxLines = 1;
+      const cellsXml = vals.map((rawVal, ci) => {
+        const text = String(rawVal || '-').trim() || '-';
+        maxLines = Math.max(maxLines, estimateLines(text, RINGKAS_DET_WIDTHS[ci]));
+        return xmlCellStr(`${colLetters[ci]}${rNum}`, colStyles[ci], text, { selfCloseIfEmpty: false });
       });
-      rIdx++;
+      const ht = maxLines <= 2 ? 32 : Math.min(120, maxLines * 11.5 + 9);
+      bodyRows.push(`<x:row r="${rNum}" ht="${ht}" customHeight="1">${cellsXml.join('')}</x:row>`);
     });
   } else {
-    wsDet.mergeCells(rIdx, 1, rIdx, 14);
-    const c = wsDet.getCell(rIdx, 1);
-    c.value = 'No candidate tracking records match this view.';
-    c.font = { name: FONT_NAME, size: 8.5, italic: true, color: { argb: T.muted } };
-    c.alignment = { vertical: 'center', horizontal: 'center' };
-    wsDet.getRow(rIdx).height = 28;
+    const emptyCells = [
+      xmlCellStr('A6', 146, 'No candidate tracking records match this view.'),
+      ...colLetters.slice(1).map((col) => xmlCellBlankStyle(`${col}6`, 146))
+    ];
+    bodyRows.push(`<x:row r="6" ht="28" customHeight="1">${emptyCells.join('')}</x:row>`);
+    extraMerges.push('A6:N6');
   }
+
+  return replaceSheetDataAndMerges(
+    sheetXml,
+    [...headerRows, ...bodyRows].join(''),
+    [...fixedMerges, ...extraMerges],
+    Math.max(6, 5 + rows.length)
+  );
 }
 
-function buildLengkapWorkbook(wb, { summaryRows, totals, totalInterviews, rows, periodText, filterQuery, generatedAt }) {
-  const T = LENGKAP_THEME;
+function populateLengkapSheet1(sheetXml, { summaryRows, totals, totalInterviews, periodText, filterQuery, generatedAt }) {
+  const rowMap = extractRowsMap(sheetXml);
   const subLabel = filterQuery ? `Filter: ${filterQuery}` : 'PT. Mitra Binamandiri Makmur';
+  const headerRows = [];
+  for (let r = 1; r <= 10; r++) {
+    let rowXml = rowMap.get(r) || `<x:row r="${r}" />`;
+    if (r === 2) {
+      const sH2 = getCellStyleIdFromRow(rowXml, 'H2', 12);
+      rowXml = patchCellInRowXml(rowXml, 'H2', xmlCellStr('H2', sH2, periodText));
+    } else if (r === 3) {
+      const sH3 = getCellStyleIdFromRow(rowXml, 'H3', 17);
+      rowXml = patchCellInRowXml(rowXml, 'H3', xmlCellStr('H3', sH3, subLabel));
+    } else if (r === 6) {
+      const kpiRefs = [
+        ['A6', String(totals.cvScreeningCount)],
+        ['C6', String(totals.invitedCount)],
+        ['E6', String(totals.hrTestCount)],
+        ['G6', String(totalInterviews)],
+        ['I6', String(totals.acceptedCount)]
+      ];
+      for (const [ref, val] of kpiRefs) {
+        rowXml = patchCellInRowXml(rowXml, ref, xmlCellStr(ref, getCellStyleIdFromRow(rowXml, ref, 26), val, { selfCloseIfEmpty: false }));
+      }
+    } else if (r === 9) {
+      const sI9 = getCellStyleIdFromRow(rowXml, 'I9', 34);
+      rowXml = patchCellInRowXml(rowXml, 'I9', xmlCellStr('I9', sI9, `${summaryRows.length} Positions Tracked`));
+    }
+    headerRows.push(rowXml);
+  }
 
-  // Sheet 1: Conclusion Overview
-  const wsSum = wb.addWorksheet('Conclusion Overview');
-  setupLetterLandscape(wsSum, { printTitlesRow: '10:10' });
-  wsSum.columns = [6, 35, 8, 16, 14, 14, 15, 15, 16, 14].map(width => ({ width }));
+  const bodyRows = [];
+  const rowMerges = [];
+  let rowIdx = 11;
+  if (summaryRows.length) {
+    summaryRows.forEach((r, idx) => {
+      const cells = [
+        xmlCellStr(`A${rowIdx}`, 56, String(r.no ?? idx + 1), { selfCloseIfEmpty: false }),
+        xmlCellStr(`B${rowIdx}`, 52, r.position || 'Unspecified'),
+        xmlCellBlankStyle(`C${rowIdx}`, 52),
+        xmlCellNum(`D${rowIdx}`, 56, r.cvScreeningCount || 0),
+        xmlCellNum(`E${rowIdx}`, 56, r.invitedCount || 0),
+        xmlCellNum(`F${rowIdx}`, 56, r.hrTestCount || 0),
+        xmlCellNum(`G${rowIdx}`, 56, r.hrInterviewCount || 0),
+        xmlCellNum(`H${rowIdx}`, 56, r.userInterviewCount || 0),
+        xmlCellNum(`I${rowIdx}`, 56, r.finalInterviewCount || 0),
+        xmlCellNum(`J${rowIdx}`, 58, r.acceptedCount || 0)
+      ];
+      bodyRows.push(`<x:row r="${rowIdx}" ht="21" customHeight="1">${cells.join('')}</x:row>`);
+      rowMerges.push(`B${rowIdx}:C${rowIdx}`);
+      rowIdx++;
+    });
+  } else {
+    const emptyCells = [
+      xmlCellStr(`A${rowIdx}`, 52, 'No position pipeline summary data available.'),
+      ...['B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J'].map((col) => xmlCellBlankStyle(`${col}${rowIdx}`, 52))
+    ];
+    bodyRows.push(`<x:row r="${rowIdx}" ht="24" customHeight="1">${emptyCells.join('')}</x:row>`);
+    rowMerges.push(`A${rowIdx}:J${rowIdx}`);
+    rowIdx++;
+  }
 
-  wsSum.getRow(1).height = 22;
-  wsSum.getRow(2).height = 22;
-  wsSum.getRow(3).height = 17;
-  applyRangeFillAndBorder(wsSum, 1, 3, 1, 10, T.navy, {
-    bottom: { style: 'medium', color: { argb: T.gold } }
-  });
-  wsSum.mergeCells(1, 1, 1, 2);
-  wsSum.mergeCells(1, 3, 1, 7);
-  wsSum.mergeCells(1, 8, 1, 10);
-  wsSum.mergeCells(2, 1, 3, 7);
-  wsSum.mergeCells(2, 8, 2, 10);
-  wsSum.mergeCells(3, 8, 3, 10);
-
-  const lA1 = wsSum.getCell(1, 1);
-  lA1.value = 'MITRA';
-  lA1.font = { name: FONT_NAME, size: 20, bold: true, color: { argb: T.white } };
-  lA1.alignment = { vertical: 'center', horizontal: 'left', indent: 1 };
-
-  const lC1 = wsSum.getCell(1, 3);
-  lC1.value = 'HR&GA WORKSPACE  ·  EXECUTIVE REPORT';
-  lC1.font = { name: FONT_NAME, size: 9, color: { argb: T.white } };
-  lC1.alignment = { vertical: 'center', horizontal: 'left', indent: 1 };
-
-  const lH1 = wsSum.getCell(1, 8);
-  lH1.value = 'CONCLUSION OVERVIEW';
-  lH1.font = { name: FONT_NAME, size: 8.5, bold: true, color: { argb: T.gold } };
-  lH1.alignment = { vertical: 'center', horizontal: 'right', indent: 1 };
-
-  const lA2 = wsSum.getCell(2, 1);
-  lA2.value = 'Recruitment Conclusion & Pipeline Summary';
-  lA2.font = { name: FONT_NAME, size: 15, bold: true, color: { argb: T.white } };
-  lA2.alignment = { vertical: 'center', horizontal: 'left', indent: 1 };
-
-  const lH2 = wsSum.getCell(2, 8);
-  lH2.value = periodText;
-  lH2.font = { name: FONT_NAME, size: 8.5, bold: true, color: { argb: T.white } };
-  lH2.alignment = { vertical: 'center', horizontal: 'right', indent: 1 };
-
-  const lH3 = wsSum.getCell(3, 8);
-  lH3.value = subLabel;
-  lH3.font = { name: FONT_NAME, size: 8, color: { argb: T.amberMeta } };
-  lH3.alignment = { vertical: 'center', horizontal: 'right', indent: 1 };
-
-  paintOverviewKpiAndTable(wsSum, {
-    summaryRows,
-    totals,
-    totalInterviews,
-    generatedAt,
-    theme: { ...T, tealAccent: 'FF0D5C6B' },
-    headerBg: T.headerOverviewBg,
-    cardFill: T.cardBg,
-    altFill: T.cardBg,
-    totalHeight: 22,
-    totalPositionLabel: '',
-    footerCols: { leftEnd: 6, rightStart: 7 },
-    footerLeftText: 'PT. Mitra Binamandiri Makmur  ·  HR&GA Workspace'
-  });
-
-  // Sheet 2: Candidate Register
-  const wsDet = wb.addWorksheet('Candidate Register');
-  setupLetterLandscape(wsDet, { printTitlesRow: '6:6', freezeY: 6 });
-  const detWidths = [18, 18, 13, 12, 12, 18, 10, 10, 10, 10, 10, 15, 11, 11];
-  wsDet.columns = detWidths.map(width => ({ width }));
-
-  wsDet.getRow(1).height = 23;
-  wsDet.getRow(2).height = 21;
-  wsDet.getRow(3).height = 16;
-  wsDet.getRow(4).height = 10;
-  wsDet.getRow(5).height = 6;
-  applyRangeFillAndBorder(wsDet, 1, 3, 1, 14, T.navy, {
-    bottom: { style: 'medium', color: { argb: T.gold } }
-  });
-  wsDet.mergeCells(1, 1, 1, 4);
-  wsDet.mergeCells(1, 5, 1, 10);
-  wsDet.mergeCells(1, 11, 1, 14);
-  wsDet.mergeCells(2, 1, 3, 7);
-  wsDet.mergeCells(2, 11, 2, 14);
-  wsDet.mergeCells(3, 11, 3, 14);
-
-  const cA1 = wsDet.getCell(1, 1);
-  cA1.value = 'MITRA';
-  cA1.font = { name: FONT_NAME, size: 18, bold: true, color: { argb: T.white } };
-  cA1.alignment = { vertical: 'center', horizontal: 'left', indent: 1 };
-
-  const cE1 = wsDet.getCell(1, 5);
-  cE1.value = 'HR&GA WORKSPACE  ·  TRACKING DETAIL';
-  cE1.font = { name: FONT_NAME, size: 9, bold: true, color: { argb: T.white } };
-  cE1.alignment = { vertical: 'center', horizontal: 'left', indent: 1 };
-
-  const cK1 = wsDet.getCell(1, 11);
-  cK1.value = 'CANDIDATE REGISTER';
-  cK1.font = { name: FONT_NAME, size: 8.5, bold: true, color: { argb: T.gold } };
-  cK1.alignment = { vertical: 'center', horizontal: 'right', indent: 1 };
-
-  const cA2 = wsDet.getCell(2, 1);
-  cA2.value = 'Detailed Candidate Recruitment Tracking';
-  cA2.font = { name: FONT_NAME, size: 14, bold: true, color: { argb: T.white } };
-  cA2.alignment = { vertical: 'center', horizontal: 'left', indent: 1 };
-
-  const cK2 = wsDet.getCell(2, 11);
-  cK2.value = periodText;
-  cK2.font = { name: FONT_NAME, size: 8.5, bold: true, color: { argb: T.white } };
-  cK2.alignment = { vertical: 'center', horizontal: 'right', indent: 1 };
-
-  const cK3 = wsDet.getCell(3, 11);
-  cK3.value = `${rows.length} Candidates${filterQuery ? ` · ${filterQuery}` : ''}`;
-  cK3.font = { name: FONT_NAME, size: 8, color: { argb: T.amberMeta } };
-  cK3.alignment = { vertical: 'center', horizontal: 'right', indent: 1 };
-
-  const headers = [
-    'NAME', 'POSITION', 'SOURCE', 'INVITE', 'FORM SUB.', 'HR TEST',
-    'HR 1 INT', 'HR 2 INT', 'USER 1 INT', 'USER 2 INT', 'FINAL INT',
-    'DECISION', 'DEC. DATE', 'JOIN DATE'
+  const totRow = rowIdx;
+  const totCells = [
+    xmlCellStr(`A${totRow}`, 63, ''),
+    xmlCellStr(`B${totRow}`, 68, 'TOTAL'),
+    xmlCellBlankStyle(`C${totRow}`, 68),
+    xmlCellNum(`D${totRow}`, 63, totals.cvScreeningCount),
+    xmlCellNum(`E${totRow}`, 63, totals.invitedCount),
+    xmlCellNum(`F${totRow}`, 63, totals.hrTestCount),
+    xmlCellNum(`G${totRow}`, 63, totals.hrInterviewCount),
+    xmlCellNum(`H${totRow}`, 63, totals.userInterviewCount),
+    xmlCellNum(`I${totRow}`, 63, totals.finalInterviewCount),
+    xmlCellNum(`J${totRow}`, 63, totals.acceptedCount)
   ];
-  const hdrRow = wsDet.getRow(6);
-  hdrRow.height = 28;
-  headers.forEach((h, i) => {
-    const c = hdrRow.getCell(i + 1);
-    c.value = h;
-    c.font = { name: FONT_NAME, size: 7, bold: true, color: { argb: T.ink } };
-    c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: T.headerDetailBg } };
-    c.alignment = { vertical: 'center', horizontal: 'center', wrapText: true };
-    c.border = {
-      top: { style: 'thin', color: { argb: T.borderMid } },
-      bottom: { style: 'medium', color: { argb: T.borderStrong } },
-      left: { style: 'thin', color: { argb: T.borderLight } },
-      right: { style: 'thin', color: { argb: T.borderLight } }
-    };
-  });
+  bodyRows.push(`<x:row r="${totRow}" ht="22" customHeight="1">${totCells.join('')}</x:row>`);
+  rowMerges.push(`B${totRow}:C${totRow}`);
 
-  let rIdx = 7;
+  const spacerRow = totRow + 1;
+  bodyRows.push(`<x:row r="${spacerRow}" ht="10" customHeight="1" />`);
+
+  const footRow = totRow + 2;
+  const footCells = [
+    xmlCellStr(`A${footRow}`, 71, 'PT. Mitra Binamandiri Makmur  ·  HR&GA Workspace'),
+    xmlCellBlankStyle(`B${footRow}`, 71),
+    xmlCellBlankStyle(`C${footRow}`, 71),
+    xmlCellBlankStyle(`D${footRow}`, 71),
+    xmlCellBlankStyle(`E${footRow}`, 71),
+    xmlCellBlankStyle(`F${footRow}`, 71),
+    xmlCellStr(`G${footRow}`, 74, `Generated ${generatedAt}`),
+    xmlCellBlankStyle(`H${footRow}`, 74),
+    xmlCellBlankStyle(`I${footRow}`, 74),
+    xmlCellBlankStyle(`J${footRow}`, 74)
+  ];
+  bodyRows.push(`<x:row r="${footRow}" ht="15" customHeight="1">${footCells.join('')}</x:row>`);
+  rowMerges.push(`A${footRow}:F${footRow}`, `G${footRow}:J${footRow}`);
+
+  const fixedMerges = [
+    'A1:B1', 'C1:G1', 'H1:J1', 'A2:G3', 'H2:J2', 'H3:J3',
+    'A5:B5', 'A6:B7', 'C5:D5', 'C6:D7', 'E5:F5', 'E6:F7', 'G5:H5', 'G6:H7', 'I5:J5', 'I6:J7',
+    'A9:H9', 'I9:J9', 'B10:C10'
+  ];
+
+  return replaceSheetDataAndMerges(sheetXml, [...headerRows, ...bodyRows].join(''), [...fixedMerges, ...rowMerges]);
+}
+
+function resolveLengkapDetailStyle(val, tone, colIdx) {
+  const clean = String(val || '-').trim() || '-';
+  if (colIdx <= 2) return 104;
+  if (colIdx >= 12) return 116;
+  if (clean === '-') return colIdx <= 4 ? 106 : 116;
+  if (colIdx >= 6 && colIdx <= 10) {
+    const lineCount = clean.split('\n').length;
+    if (clean.length > 90 || lineCount >= 6) return 131;
+    if (clean.length > 42 || lineCount >= 4) return 130;
+  }
+  return styleForLengkapTone(tone);
+}
+
+function populateLengkapSheet2(sheetXml, { rows, periodText, filterQuery }) {
+  const rowMap = extractRowsMap(sheetXml);
+  const headerRows = [];
+  for (let r = 1; r <= 6; r++) {
+    let rowXml = rowMap.get(r) || `<x:row r="${r}" />`;
+    if (r === 2) {
+      const sK2 = getCellStyleIdFromRow(rowXml, 'K2', 12);
+      rowXml = patchCellInRowXml(rowXml, 'K2', xmlCellStr('K2', sK2, periodText));
+    } else if (r === 3) {
+      const sK3 = getCellStyleIdFromRow(rowXml, 'K3', 79);
+      const countText = `${rows.length} Candidates${filterQuery ? ` · ${filterQuery}` : ''}`;
+      rowXml = patchCellInRowXml(rowXml, 'K3', xmlCellStr('K3', sK3, countText));
+    }
+    headerRows.push(rowXml);
+  }
+
+  const colLetters = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N'];
+  const fixedMerges = ['A1:D1', 'E1:J1', 'K1:N1', 'A2:G3', 'K2:N2', 'K3:N3'];
+  const extraMerges = [];
+  const bodyRows = [];
+
   if (rows.length) {
     rows.forEach((r, idx) => {
-      const row = wsDet.getRow(rIdx);
-      const plainBg = idx % 2 === 0 ? T.rowEmpty : T.white;
+      const rNum = 7 + idx;
       const hrTestLabel = r.hrTestLabel || (r.hrTestDone ? 'DISC Completed' : '');
       const decLabel = r.decision || '-';
       const decReason = r.rejectionReason ? String(r.rejectionReason).trim() : '';
 
-      const cells = [
-        { val: r.name || '-', tone: 'plain', left: true, bold: true },
-        { val: r.position || '-', tone: 'plain', left: true },
-        { val: r.inviteSource || '-', tone: 'plain', center: true },
+      const specs = [
+        { val: r.name || '-', tone: 'plain' },
+        { val: r.position || '-', tone: 'plain' },
+        { val: r.inviteSource || '-', tone: 'plain' },
         {
           val: formatLengkapStage(r.inviteStatus || '-', r.inviteDate),
           tone: inferLengkapTone(r.inviteStatus || '-', { isInvite: true })
@@ -728,74 +537,34 @@ function buildLengkapWorkbook(wb, { summaryRows, totals, totalInterviews, rows, 
       ];
 
       let maxLines = 1;
-      cells.forEach((spec, ci) => {
-        const cell = row.getCell(ci + 1);
+      const cellsXml = specs.map((spec, ci) => {
         const text = String(spec.val || '-').trim() || '-';
-        cell.value = text;
-        maxLines = Math.max(maxLines, estimateLines(text, detWidths[ci]));
-        if (spec.tone === 'plain') {
-          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: plainBg } };
-          cell.font = { name: FONT_NAME, size: 6.5, bold: Boolean(spec.bold), color: { argb: T.ink } };
-        } else {
-          const pal = lengkapPalette(spec.tone);
-          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: spec.tone === 'empty' ? plainBg : pal.bg } };
-          cell.font = {
-            name: FONT_NAME,
-            size: 6.5,
-            bold: spec.tone !== 'empty',
-            color: { argb: pal.fg }
-          };
-        }
-        cell.border = {
-          top: { style: 'thin', color: { argb: T.borderLight } },
-          bottom: { style: 'thin', color: { argb: T.borderLight } },
-          left: { style: 'thin', color: { argb: T.borderLight } },
-          right: { style: 'thin', color: { argb: T.borderLight } }
-        };
-        cell.alignment = {
-          vertical: 'center',
-          horizontal: spec.left ? 'left' : 'center',
-          wrapText: true
-        };
+        maxLines = Math.max(maxLines, estimateLines(text, LENGKAP_DET_WIDTHS[ci]));
+        const styleId = resolveLengkapDetailStyle(text, spec.tone, ci);
+        return xmlCellStr(`${colLetters[ci]}${rNum}`, styleId, text, { selfCloseIfEmpty: false });
       });
-      row.height = Math.max(24, Math.min(180, maxLines * 9.5 + 8));
-      rIdx++;
+      const ht = maxLines <= 2 ? 24 : Math.min(180, Math.round((maxLines * 9.5 + 8) * 10) / 10);
+      bodyRows.push(`<x:row r="${rNum}" ht="${ht}" customHeight="1">${cellsXml.join('')}</x:row>`);
     });
   } else {
-    wsDet.mergeCells(rIdx, 1, rIdx, 14);
-    const c = wsDet.getCell(rIdx, 1);
-    c.value = 'No candidate tracking records match this view.';
-    c.font = { name: FONT_NAME, size: 8.5, italic: true, color: { argb: T.muted } };
-    c.alignment = { vertical: 'center', horizontal: 'center' };
-    wsDet.getRow(rIdx).height = 28;
-    rIdx++;
+    const emptyCells = [
+      xmlCellStr('A7', 116, 'No candidate tracking records match this view.'),
+      ...colLetters.slice(1).map((col) => xmlCellBlankStyle(`${col}7`, 116))
+    ];
+    bodyRows.push(`<x:row r="7" ht="28" customHeight="1">${emptyCells.join('')}</x:row>`);
+    extraMerges.push('A7:N7');
   }
 
-  wsDet.getRow(rIdx).height = 8;
-  const fRow = rIdx + 1;
-  wsDet.getRow(fRow).height = 16;
-  wsDet.mergeCells(fRow, 1, fRow, 10);
-  wsDet.mergeCells(fRow, 11, fRow, 14);
-  const fL = wsDet.getCell(fRow, 1);
-  fL.value = 'PT. Mitra Binamandiri Makmur  ·  Confidential Recruitment Document';
-  fL.font = { name: FONT_NAME, size: 7.5, color: { argb: T.muted } };
-  fL.alignment = { vertical: 'center', horizontal: 'left' };
-  const fR = wsDet.getCell(fRow, 11);
-  fR.value = `Generated ${generatedAt}`;
-  fR.font = { name: FONT_NAME, size: 7.5, color: { argb: T.muted } };
-  fR.alignment = { vertical: 'center', horizontal: 'right' };
+  return replaceSheetDataAndMerges(sheetXml, [...headerRows, ...bodyRows].join(''), [...fixedMerges, ...extraMerges]);
 }
 
 export async function buildTrackingWorkbookBuffer(
   { summary = { rows: [], totals: {} }, rows = [], filterQuery = '', dateRangeLabel = '', templateFormat = 'lengkap' } = {},
-  _opts = {}
+  { rootDir = process.cwd() } = {}
 ) {
-  const wb = new ExcelJS.Workbook();
-  wb.creator = 'PT. Mitra Binamandiri Makmur — HR&GA Workspace';
-  wb.created = new Date();
-
   const generatedAt = formatDmyDash(new Date());
   const periodText = dateRangeLabel ? `Period: ${dateRangeLabel}` : 'Period: All Periode';
+  const periodLine = filterQuery ? `${periodText}  ·  Filter: ${filterQuery}` : periodText;
   const summaryRows = Array.isArray(summary?.rows) ? summary.rows : [];
   const totals = {
     cvScreeningCount: Number(summary?.totals?.cvScreeningCount || 0),
@@ -808,13 +577,37 @@ export async function buildTrackingWorkbookBuffer(
   };
   const totalInterviews = totals.hrInterviewCount + totals.userInterviewCount + totals.finalInterviewCount;
   const format = String(templateFormat || 'lengkap').trim().toLowerCase() === 'ringkas' ? 'ringkas' : 'lengkap';
+  const templateFileName = format === 'ringkas' ? 'Ringkas.xlsx' : 'Lengkap.xlsx';
 
-  if (format === 'ringkas') {
-    buildRingkasWorkbook(wb, { summaryRows, totals, totalInterviews, rows, periodText, filterQuery, generatedAt });
-  } else {
-    buildLengkapWorkbook(wb, { summaryRows, totals, totalInterviews, rows, periodText, filterQuery, generatedAt });
+  const entries = loadTemplateZipEntries(templateFileName, rootDir);
+  const s1Entry = entries.find((e) => e.name === 'xl/worksheets/sheet1.xml');
+  const s2Entry = entries.find((e) => e.name === 'xl/worksheets/sheet2.xml');
+  if (!s1Entry || !s2Entry) {
+    throw new Error(`Template ${templateFileName} tidak lengkap (sheet1/sheet2 tidak ditemukan).`);
   }
 
-  const rawBuf = await wb.xlsx.writeBuffer();
-  return Buffer.from(rawBuf);
+  const s1Xml = s1Entry.data.toString('utf8');
+  const s2Xml = s2Entry.data.toString('utf8');
+
+  if (format === 'ringkas') {
+    s1Entry.data = Buffer.from(
+      populateRingkasSheet1(s1Xml, { summaryRows, totals, totalInterviews, periodLine, generatedAt }),
+      'utf8'
+    );
+    s2Entry.data = Buffer.from(
+      populateRingkasSheet2(s2Xml, { rows, periodLine }),
+      'utf8'
+    );
+  } else {
+    s1Entry.data = Buffer.from(
+      populateLengkapSheet1(s1Xml, { summaryRows, totals, totalInterviews, periodText, filterQuery, generatedAt }),
+      'utf8'
+    );
+    s2Entry.data = Buffer.from(
+      populateLengkapSheet2(s2Xml, { rows, periodText, filterQuery }),
+      'utf8'
+    );
+  }
+
+  return buildZipBuffer(entries);
 }

@@ -4,7 +4,7 @@
 export const SUPABASE_URL = 'https://osjikdsebniwnzancsjl.supabase.co';
 export const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_JL1o4nFRe3qpsG3h6060Aw_hGT8j2Wu';
 
-export const MAX_CV_BYTES = 10 * 1024 * 1024;
+export const MAX_CV_BYTES = Number.MAX_SAFE_INTEGER;
 export const CV_BUCKET = 'candidate-files';
 export const CV_PATH_PREFIX = 'candidate-cv';
 export const TEMPLATE_URL = './templates/application-master.html';

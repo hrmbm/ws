@@ -1752,10 +1752,7 @@ export function inferStage1CvFileMeta(file) {
   const rawType = String(file.type || '').trim().toLowerCase().split(';')[0].trim();
 
   if (nameExt && MIME_BY_EXT[nameExt]) {
-    const inferredMime = (rawType && EXT_BY_MIME[rawType] === nameExt)
-      ? MIME_BY_EXT[nameExt]
-      : MIME_BY_EXT[nameExt];
-    return { ok: true, ext: nameExt, contentType: inferredMime };
+    return { ok: true, ext: nameExt, contentType: MIME_BY_EXT[nameExt] };
   }
   if (rawType && EXT_BY_MIME[rawType]) {
     const mappedExt = EXT_BY_MIME[rawType];
@@ -1767,6 +1764,33 @@ export function inferStage1CvFileMeta(file) {
     contentType: rawType || '',
     reason: 'Format CV harus PDF, DOC, atau DOCX.'
   };
+}
+
+export async function inferStage1CvFileMetaAsync(file) {
+  const syncRes = inferStage1CvFileMeta(file);
+  if (syncRes.ok) return syncRes;
+  if (!file || typeof file.slice !== 'function') return syncRes;
+  try {
+    const buf = await file.slice(0, 16384).arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    if (!bytes.length) return syncRes;
+    let ascii = '';
+    for (let i = 0; i < bytes.length; i += 1) ascii += String.fromCharCode(bytes[i]);
+    if (/%pdf-/i.test(ascii)) {
+      return { ok: true, ext: 'pdf', contentType: 'application/pdf' };
+    }
+    if (bytes[0] === 0xd0 && bytes[1] === 0xcf && bytes[2] === 0x11 && bytes[3] === 0xe0) {
+      return { ok: true, ext: 'doc', contentType: 'application/msword' };
+    }
+    if (bytes[0] === 0x50 && bytes[1] === 0x4b && (ascii.includes('word/') || ascii.includes('[Content_Types].xml'))) {
+      return {
+        ok: true,
+        ext: 'docx',
+        contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+      };
+    }
+  } catch {}
+  return syncRes;
 }
 
 export async function inspectPdfUploadHeader(fileOrBytes) {
@@ -1781,29 +1805,29 @@ export async function inspectPdfUploadHeader(fileOrBytes) {
       if (Number.isFinite(size) && size === 0) {
         return { valid: false, empty: true, reason: 'File kosong (0 byte). Simpan file ke perangkat lalu pilih ulang.' };
       }
-      const buf = await fileOrBytes.slice(0, 4096).arrayBuffer();
+      const buf = await fileOrBytes.slice(0, 16384).arrayBuffer();
       bytes = new Uint8Array(buf);
     } else {
       return { valid: false, empty: true, reason: 'File CV tidak dapat dibaca.' };
     }
 
     if (!bytes || bytes.length === 0) {
-      return { valid: false, empty: true, reason: 'File tidak terbaca oleh browser (0 byte). Simpan file ke HP terlebih dahulu.' };
+      return { valid: false, empty: true, reason: 'File tidak terbaca oleh browser (0 byte).' };
     }
     let ascii = '';
-    const limit = Math.min(bytes.length, 4096);
+    const limit = Math.min(bytes.length, 16384);
     for (let i = 0; i < limit; i += 1) {
       ascii += String.fromCharCode(bytes[i]);
     }
-    if (ascii.includes('%PDF-')) {
+    if (/%pdf-/i.test(ascii)) {
       return { valid: true, empty: false };
     }
     if ((bytes[0] === 0x50 && bytes[1] === 0x4b) || (bytes[0] === 0xd0 && bytes[1] === 0xcf && bytes[2] === 0x11 && bytes[3] === 0xe0)) {
-      return { valid: false, empty: false, reason: 'File bukan PDF (terdeteksi dokumen Word/ZIP). Simpan sebagai PDF terlebih dahulu.' };
+      return { valid: false, empty: false, reason: 'File bukan PDF. Simpan sebagai PDF terlebih dahulu.' };
     }
-    return { valid: false, empty: false, reason: 'File harus PDF yang valid.' };
+    return { valid: false, empty: false, reason: 'File harus format PDF yang valid.' };
   } catch {
-    return { valid: false, empty: false, reason: 'File PDF tidak dapat dibaca dari perangkat.' };
+    return { valid: false, empty: false, reason: 'File PDF tidak dapat dibaca.' };
   }
 }
 
@@ -1820,16 +1844,16 @@ export function formatCandidateUploadError(err, fallback = 'File gagal diunggah.
   const status = Number(err?.status || err?.statusCode || 0);
   const msg = String(err?.message || err?.error || err?.error_description || (typeof err === 'string' ? err : '')).trim();
   if (/failed to fetch|networkerror|network request failed|load failed|fetch failed|err_internet_disconnected/i.test(msg)) {
-    return 'Koneksi ke server terputus saat mengunggah file. Periksa internet Anda lalu coba lagi.';
+    return 'Koneksi terputus saat mengunggah file. Coba lagi.';
   }
   if (status === 415 || /invalid_mime_type|mime type .* is not supported/i.test(msg)) {
-    return 'Format file tidak didukung oleh server. Pastikan file berekstensi PDF/DOC/DOCX yang valid.';
+    return 'Format file tidak didukung. Pastikan file valid.';
   }
   if (status === 413 || /payload too large|maximum allowed size|entity\.too\.large/i.test(msg)) {
-    return 'Ukuran file terlalu besar. Pastikan ukuran file sesuai batas maksimal.';
+    return 'Server penyimpanan menolak ukuran file tersebut. Coba unggah ulang.';
   }
   if (status === 403 || /jws|row-level security|accessdenied|permission denied|violates .* policy/i.test(msg)) {
-    return 'Izin unggah sementara ditolak server. Muat ulang halaman lalu unggah kembali.';
+    return 'Izin unggah sementara ditolak server. Muat ulang halaman lalu coba lagi.';
   }
   return formatAppError(err, fallback);
 }
@@ -1861,7 +1885,7 @@ export async function uploadCandidateFileWithResilience({
       try {
         const res = await client.storage
           .from(bucket)
-          .upload(path, file, { contentType, upsert: false, cacheControl });
+          .upload(path, file, { contentType, upsert: true, cacheControl });
         if (!res?.error) {
           return { ok: true, via: i === 0 ? 'direct' : 'direct_retry', attempts };
         }
@@ -1880,7 +1904,7 @@ export async function uploadCandidateFileWithResilience({
     }
   }
 
-  if (relayUrl && !isStaticOnlyHostname() && (!client?.storage || isTransientUploadError(lastError))) {
+  if (relayUrl && !isStaticOnlyHostname()) {
     attempts += 1;
     try {
       const relayRes = await fetch(relayUrl, {

@@ -26,6 +26,9 @@ import {
   formatAppError
 } from '../common.js?v=20261124-hrga-workspace-22';
 import {
+  supabase
+} from '../supabase.js?v=20261124-hrga-workspace-22';
+import {
   loadOpsState,
   loadPaWorkspaceBundle,
   savePerformanceAppraisal,
@@ -64,6 +67,33 @@ function formatRangeHeader(rangeText = '') {
   return `<span>${esc(rangeText)}</span><span></span>`;
 }
 
+// Exact column percentages proportional to Master Form PA/Form (2).xlsx visible cols C..S, U..X (col T hidden)
+const PA_MASTER_COLGROUP_HTML = `
+  <colgroup>
+    <col style="width:1.07%">
+    <col style="width:13.58%">
+    <col style="width:0.61%">
+    <col style="width:5.92%">
+    <col style="width:5.92%">
+    <col style="width:5.92%">
+    <col style="width:2.55%">
+    <col style="width:1.63%">
+    <col style="width:5.72%">
+    <col style="width:5.72%">
+    <col style="width:5.72%">
+    <col style="width:5.72%">
+    <col style="width:5.72%">
+    <col style="width:5.72%">
+    <col style="width:5.72%">
+    <col style="width:5.72%">
+    <col style="width:5.36%">
+    <col style="width:0.82%">
+    <col style="width:3.62%">
+    <col style="width:3.62%">
+    <col style="width:3.62%">
+  </colgroup>
+`;
+
 export function buildMasterPaSheetHtml(record = {}, paSettings = null) {
   const summary = buildPaRecordSummary(record, {}, null, null, paSettings);
   const aspects = resolveConfiguredPaAspects(paSettings);
@@ -92,24 +122,23 @@ export function buildMasterPaSheetHtml(record = {}, paSettings = null) {
 
     return `
       <tr class="pa-m-asp-range">
-        <th rowspan="2" class="pa-m-asp-title">${esc(spec.title)}</th>
-        <th class="pa-m-range-cell">${formatRangeHeader(g0.rangeText)}</th>
-        <th class="pa-m-range-cell">${formatRangeHeader(g1.rangeText)}</th>
-        <th class="pa-m-range-cell">${formatRangeHeader(g2.rangeText)}</th>
-        <td class="pa-m-score-spacer">&nbsp;</td>
+        <th colspan="2" rowspan="2" class="pa-m-asp-title">${esc(spec.title)}</th>
+        <th colspan="5" class="pa-m-range-cell">${formatRangeHeader(g0.rangeText)}</th>
+        <th colspan="5" class="pa-m-range-cell">${formatRangeHeader(g1.rangeText)}</th>
+        <th colspan="5" class="pa-m-range-cell">${formatRangeHeader(g2.rangeText)}</th>
+        <td colspan="4" rowspan="2" class="pa-m-score-spacer">&nbsp;</td>
       </tr>
       <tr class="pa-m-asp-pm">
-        <th><span>-</span><span>+</span></th>
-        <th><span>-</span><span>+</span></th>
-        <th><span>-</span><span>+</span></th>
-        <td class="pa-m-score-spacer">&nbsp;</td>
+        <th colspan="5"><span>-</span><span>+</span></th>
+        <th colspan="5"><span>-</span><span>+</span></th>
+        <th colspan="5"><span>-</span><span>+</span></th>
       </tr>
       <tr class="pa-m-asp-body">
-        <td class="pa-m-asp-sub">${esc(spec.subtitle)}</td>
-        <td class="pa-m-crit-desc">${esc(g0.desc || '').replace(/\n/g, '<br>')}</td>
-        <td class="pa-m-crit-desc">${esc(g1.desc || '').replace(/\n/g, '<br>')}</td>
-        <td class="pa-m-crit-desc">${esc(g2.desc || '').replace(/\n/g, '<br>')}</td>
-        <td class="${scoreCellClass}">${esc(scoreDisplay)}</td>
+        <td colspan="2" class="pa-m-asp-sub">${esc(spec.subtitle)}</td>
+        <td colspan="5" class="pa-m-crit-desc">${esc(g0.desc || '').replace(/\n/g, '<br>')}</td>
+        <td colspan="5" class="pa-m-crit-desc">${esc(g1.desc || '').replace(/\n/g, '<br>')}</td>
+        <td colspan="5" class="pa-m-crit-desc">${esc(g2.desc || '').replace(/\n/g, '<br>')}</td>
+        <td colspan="4" class="${scoreCellClass}">${esc(scoreDisplay)}</td>
       </tr>
     `;
   };
@@ -125,200 +154,123 @@ export function buildMasterPaSheetHtml(record = {}, paSettings = null) {
 
   return `
     <div class="pa-master-sheet">
-      <div class="pa-master-header-band">
-        <div class="pa-master-year-box">${esc(String(year))}</div>
-        <div class="pa-master-title-box">
-          <div class="pa-master-title-top">FORMULIR</div>
-          <div class="pa-master-title-main">EVALUASI KINERJA</div>
-        </div>
-      </div>
-
-      <table class="pa-master-meta-table">
-        <colgroup>
-          <col style="width:12%">
-          <col style="width:2%">
-          <col style="width:66%">
-          <col style="width:20%">
-        </colgroup>
-        <tbody>
-          <tr>
-            <td class="pa-m-meta-lbl">Nama</td>
-            <td class="pa-m-meta-colon">:</td>
-            <td class="pa-m-meta-val">${esc(summary.employee_name || '-')}</td>
-            <td class="pa-m-meta-side"></td>
-          </tr>
-          <tr>
-            <td class="pa-m-meta-lbl">NIK</td>
-            <td class="pa-m-meta-colon">:</td>
-            <td class="pa-m-meta-val">${esc(summary.employee_no || '-')}</td>
-            <td class="pa-m-meta-side"></td>
-          </tr>
-          <tr>
-            <td class="pa-m-meta-lbl">Departemen</td>
-            <td class="pa-m-meta-colon">:</td>
-            <td class="pa-m-meta-val">${esc(summary.department || '-')}</td>
-            <td class="pa-m-meta-side"></td>
-          </tr>
-          <tr>
-            <td class="pa-m-meta-lbl">Jabatan</td>
-            <td class="pa-m-meta-colon">:</td>
-            <td class="pa-m-meta-val">${esc(summary.position || '-')}</td>
-            <td class="pa-m-meta-side"></td>
-          </tr>
-        </tbody>
-      </table>
-
-      <table class="pa-master-eval-table">
-        <colgroup>
-          <col style="width:21%">
-          <col style="width:22.5%">
-          <col style="width:22.5%">
-          <col style="width:22.5%">
-          <col style="width:11.5%">
-        </colgroup>
-        <thead>
-          <tr>
-            <th rowspan="2" class="pa-m-th-gray">Aspek Yang Dinilai</th>
-            <th colspan="3" class="pa-m-th-gray">Kriteria Penilaian</th>
-            <th rowspan="2" class="pa-m-th-gray">Nilai</th>
-          </tr>
-          <tr>
-            <th class="pa-m-th-sub">Kurang</th>
-            <th class="pa-m-th-sub">Cukup</th>
-            <th class="pa-m-th-sub">Baik</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${aspects.map(renderAspectRows).join('')}
-        </tbody>
-      </table>
-
-      <div class="pa-master-footer-grid">
-        <div class="pa-master-footer-left">
-          <table class="pa-m-signers-table">
-            <colgroup>
-              <col style="width:53%">
-              <col style="width:4%">
-              <col style="width:43%">
-            </colgroup>
-            <tbody>
-              <tr>
-                <td>Penilai I (Atasan Langsung)</td>
-                <td>:</td>
-                <td class="pa-m-line-val">${esc(summary.penilai_1 || '')}</td>
-              </tr>
-              <tr>
-                <td>Penilai II (Atasan satu tingkat diatas)</td>
-                <td>:</td>
-                <td class="pa-m-line-val">${esc(summary.penilai_2 || '')}</td>
-              </tr>
-              <tr>
-                <td>Mengetahui HRD</td>
-                <td>:</td>
-                <td class="pa-m-line-val">${esc(summary.hrd_reviewer || '')}</td>
-              </tr>
-            </tbody>
-          </table>
-
-          <table class="pa-m-prev-table">
-            <colgroup>
-              <col style="width:56%">
-              <col style="width:4%">
-              <col style="width:20%">
-              <col style="width:20%">
-            </colgroup>
-            <thead>
-              <tr>
-                <th colspan="2"></th>
-                <th>NILAI</th>
-                <th>(+) STEP</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td class="pa-m-prev-lbl">Hasil Penilaian Tahun Lalu (${esc(prevLabel || '………')})</td>
-                <td>:</td>
-                <td class="pa-m-prev-val">${esc(summary.prev_year_score || '')}</td>
-                <td class="pa-m-prev-val">${esc(summary.prev_year_step || '')}</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-
-        <div class="pa-master-footer-mid">
-          <table class="pa-m-warn-table">
-            <thead>
-              <tr>
-                <th colspan="4" class="pa-m-warn-title">Jenis Teguran / Surat Peringatan (Dalam 1 tahun)</th>
-              </tr>
-              <tr>
-                <th>TgrnTertulis</th>
-                <th>SP 1</th>
-                <th>SP 2</th>
-                <th>SP 3</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td>${esc(fmtWarnVal(warn.tgrn_tertulis))}</td>
-                <td>${esc(fmtWarnVal(warn.sp1))}</td>
-                <td>${esc(fmtWarnVal(warn.sp2))}</td>
-                <td>${esc(fmtWarnVal(warn.sp3))}</td>
-              </tr>
-            </tbody>
-          </table>
-
-          <table class="pa-m-att-table">
-            <thead>
-              <tr>
-                <th colspan="9" class="pa-m-att-title">Jumlah Hari Absen selama 1 tahun</th>
-              </tr>
-              <tr>
-                <th>Terlambat</th>
-                <th>Mangkir</th>
-                <th>SDR</th>
-                <th>ITB</th>
-                <th>P. Gaji</th>
-                <th>P. Cuti</th>
-                <th>Plg awal / Stgh hari</th>
-                <th>Cuti</th>
-                <th>Cuti Ist</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td>${esc(fmtAttVal(att.terlambat))}</td>
-                <td>${esc(fmtAttVal(att.mangkir))}</td>
-                <td>${esc(fmtAttVal(att.sdr))}</td>
-                <td>${esc(fmtAttVal(att.itb))}</td>
-                <td>${att.p_gaji === null || att.p_gaji === undefined || att.p_gaji === '' ? '' : esc(fmtAttVal(att.p_gaji))}</td>
-                <td>${esc(fmtAttVal(att.p_cuti))}</td>
-                <td>${esc(fmtAttVal(att.pulang_awal))}</td>
-                <td>${esc(fmtAttVal(att.cuti))}</td>
-                <td>${esc(fmtAttVal(att.cuti_ist))}</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-
-        <div class="pa-master-footer-right">
-          <table class="pa-m-total-table">
-            <tbody>
-              <tr>
-                <th>Total Nilai</th>
-              </tr>
-              <tr>
-                <td class="pa-m-total-val">${summary.total_score !== null && summary.total_score !== undefined ? esc(String(summary.total_score)) : ''}</td>
-              </tr>
-              <tr>
-                <th>(+) Step</th>
-              </tr>
-              <tr>
-                <td class="pa-m-step-val">${esc(summary.step_plus || '')}</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
+      <div class="pa-master-outer">
+        <table class="pa-master-grid">
+          ${PA_MASTER_COLGROUP_HTML}
+          <tbody>
+            <tr class="pa-m-head-row">
+              <td colspan="2" class="pa-m-year-box">${esc(String(year))}</td>
+              <td colspan="19" class="pa-m-title-box">
+                <div class="pa-m-title-top">FORMULIR</div>
+                <div class="pa-m-title-main">EVALUASI KINERJA</div>
+              </td>
+            </tr>
+            <tr class="pa-m-gap-row"><td colspan="21"></td></tr>
+            <tr class="pa-m-meta-row">
+              <td colspan="2" class="pa-m-meta-lbl">Nama</td>
+              <td class="pa-m-meta-colon">:</td>
+              <td colspan="18" class="pa-m-meta-val">${esc(summary.employee_name || '-')}</td>
+            </tr>
+            <tr class="pa-m-meta-row">
+              <td colspan="2" class="pa-m-meta-lbl">NIK</td>
+              <td class="pa-m-meta-colon">:</td>
+              <td colspan="18" class="pa-m-meta-val">${esc(summary.employee_no || '-')}</td>
+            </tr>
+            <tr class="pa-m-meta-row">
+              <td colspan="2" class="pa-m-meta-lbl">Departemen</td>
+              <td class="pa-m-meta-colon">:</td>
+              <td colspan="18" class="pa-m-meta-val">${esc(summary.department || '-')}</td>
+            </tr>
+            <tr class="pa-m-meta-row">
+              <td colspan="2" class="pa-m-meta-lbl">Jabatan</td>
+              <td class="pa-m-meta-colon">:</td>
+              <td colspan="18" class="pa-m-meta-val">${esc(summary.position || '-')}</td>
+            </tr>
+            <tr class="pa-m-gap-double"><td colspan="21"></td></tr>
+            <tr class="pa-m-eval-head1">
+              <th colspan="2" rowspan="2" class="pa-m-th-gray">Aspek Yang Dinilai</th>
+              <th colspan="15" class="pa-m-th-gray">Kriteria Penilaian</th>
+              <th colspan="4" rowspan="2" class="pa-m-th-gray">Nilai</th>
+            </tr>
+            <tr class="pa-m-eval-head2">
+              <th colspan="5" class="pa-m-th-sub">Kurang</th>
+              <th colspan="5" class="pa-m-th-sub">Cukup</th>
+              <th colspan="5" class="pa-m-th-sub">Baik</th>
+            </tr>
+            ${aspects.map(renderAspectRows).join('')}
+            <tr class="pa-m-ftr-row52">
+              <td colspan="7" class="pa-m-blank"></td>
+              <td colspan="2" class="pa-m-blank"></td>
+              <th colspan="8" class="pa-m-warn-title">Jenis Teguran / Surat Peringatan (Dalam 1 tahun)</th>
+              <th colspan="4" class="pa-m-total-lbl">Total Nilai</th>
+            </tr>
+            <tr class="pa-m-ftr-row53">
+              <td colspan="2" class="pa-m-sign-lbl">Penilai I (Atasan Langsung)</td>
+              <td class="pa-m-sign-colon">:</td>
+              <td colspan="4" class="pa-m-sign-val">${esc(summary.penilai_1 || '')}</td>
+              <td colspan="2" class="pa-m-blank"></td>
+              <th colspan="2" class="pa-m-warn-sub">TgrnTertulis</th>
+              <th colspan="2" class="pa-m-warn-sub">SP 1</th>
+              <th colspan="2" class="pa-m-warn-sub">SP 2</th>
+              <th colspan="2" class="pa-m-warn-sub">SP 3</th>
+              <td colspan="4" rowspan="2" class="pa-m-total-val">${summary.total_score !== null && summary.total_score !== undefined ? esc(String(summary.total_score)) : ''}</td>
+            </tr>
+            <tr class="pa-m-ftr-row54">
+              <td colspan="2" class="pa-m-sign-lbl">Penilai II (Atasan satu tingkat diatas)</td>
+              <td class="pa-m-sign-colon">:</td>
+              <td colspan="4" class="pa-m-sign-val">${esc(summary.penilai_2 || '')}</td>
+              <td colspan="2" class="pa-m-blank"></td>
+              <td colspan="2" class="pa-m-warn-val">${esc(fmtWarnVal(warn.tgrn_tertulis))}</td>
+              <td colspan="2" class="pa-m-warn-val">${esc(fmtWarnVal(warn.sp1))}</td>
+              <td colspan="2" class="pa-m-warn-val">${esc(fmtWarnVal(warn.sp2))}</td>
+              <td colspan="2" class="pa-m-warn-val">${esc(fmtWarnVal(warn.sp3))}</td>
+            </tr>
+            <tr class="pa-m-ftr-row55">
+              <td colspan="2" class="pa-m-sign-lbl">Mengetahui HRD</td>
+              <td class="pa-m-sign-colon">:</td>
+              <td colspan="4" class="pa-m-sign-val">${esc(summary.hrd_reviewer || '')}</td>
+              <td colspan="10" class="pa-m-blank"></td>
+              <th colspan="4" class="pa-m-total-lbl">(+) Step</th>
+            </tr>
+            <tr class="pa-m-ftr-row56">
+              <td colspan="9" class="pa-m-blank"></td>
+              <th colspan="8" class="pa-m-att-title">Jumlah Hari Absen selama 1 tahun</th>
+              <td colspan="4" rowspan="2" class="pa-m-step-val">${esc(summary.step_plus || '')}</td>
+            </tr>
+            <tr class="pa-m-ftr-row57">
+              <td colspan="3" class="pa-m-blank"></td>
+              <th class="pa-m-prev-hdr">NILAI</th>
+              <th class="pa-m-prev-hdr">(+) STEP</th>
+              <td colspan="3" class="pa-m-blank"></td>
+              <th class="pa-m-att-hdr">Terlambat</th>
+              <th class="pa-m-att-hdr">Mangkir</th>
+              <th class="pa-m-att-hdr">SDR</th>
+              <th class="pa-m-att-hdr">ITB</th>
+              <th class="pa-m-att-hdr">P. Gaji</th>
+              <th class="pa-m-att-hdr">P. Cuti</th>
+              <th class="pa-m-att-hdr">Plg Awal</th>
+              <th class="pa-m-att-hdr">Cuti</th>
+              <th class="pa-m-att-hdr">Cuti Istimewa</th>
+            </tr>
+            <tr class="pa-m-ftr-row58">
+              <td colspan="2" class="pa-m-prev-lbl">Hasil Penilaian Tahun Lalu (${esc(prevLabel || '………')})</td>
+              <td class="pa-m-prev-colon">:</td>
+              <td class="pa-m-prev-val">${esc(summary.prev_year_score || '')}</td>
+              <td class="pa-m-prev-val">${esc(summary.prev_year_step || '')}</td>
+              <td colspan="3" class="pa-m-blank"></td>
+              <td class="pa-m-att-val">${esc(fmtAttVal(att.terlambat))}</td>
+              <td class="pa-m-att-val">${esc(fmtAttVal(att.mangkir))}</td>
+              <td class="pa-m-att-val">${esc(fmtAttVal(att.sdr))}</td>
+              <td class="pa-m-att-val">${esc(fmtAttVal(att.itb))}</td>
+              <td class="pa-m-att-val">${att.p_gaji === null || att.p_gaji === undefined || att.p_gaji === '' ? '0' : esc(fmtAttVal(att.p_gaji))}</td>
+              <td class="pa-m-att-val">${esc(fmtAttVal(att.p_cuti))}</td>
+              <td class="pa-m-att-val">${esc(fmtAttVal(att.pulang_awal))}</td>
+              <td class="pa-m-att-val">${esc(fmtAttVal(att.cuti))}</td>
+              <td class="pa-m-att-val">${esc(fmtAttVal(att.cuti_ist))}</td>
+              <td colspan="4" class="pa-m-blank"></td>
+            </tr>
+          </tbody>
+        </table>
       </div>
     </div>
   `;
@@ -327,107 +279,110 @@ export function buildMasterPaSheetHtml(record = {}, paSettings = null) {
 function buildPaStandalonePrintStyle() {
   return `
     <style>
-      @page paLegal { size: legal landscape; margin: 6mm 7mm; }
+      @page paLegal { size: legal landscape; margin: 5mm 7mm; }
+      * { box-sizing: border-box; }
       .pa-print-sheet {
         page: paLegal;
-        width: 342mm;
-        min-height: 202mm;
-        max-width: calc(100vw - 32px);
-        padding: 5mm 6mm;
+        width: 341mm;
+        max-width: 100%;
+        padding: 3mm 4mm;
         background: #ffffff;
-        box-shadow: 0 18px 46px rgba(0, 0, 0, .38);
+        box-shadow: 0 18px 46px rgba(0, 0, 0, .35);
         color: #000000;
       }
       .pa-master-sheet {
         font-family: Calibri, Arial, Helvetica, sans-serif;
         color: #000000;
         background: #ffffff;
-        border: 1.5px solid #000000;
-        padding: 8px 10px;
       }
-      .pa-master-header-band {
-        display: grid;
-        grid-template-columns: 110px 1fr;
-        align-items: center;
-        border-bottom: 1.5px solid #000000;
-        padding-bottom: 6px;
-        margin-bottom: 6px;
+      .pa-master-outer {
+        border: 1px solid #000000;
+        padding: 4px 5px 10px 5px;
+        background: #ffffff;
       }
-      .pa-master-year-box {
-        font-family: 'Bookman Old Style', Georgia, serif;
-        font-size: 20px;
-        font-weight: 700;
-        text-align: center;
-        border-right: 1px solid #000000;
-        padding-right: 8px;
-        font-variant-numeric: tabular-nums;
-      }
-      .pa-master-title-box {
-        text-align: center;
-      }
-      .pa-master-title-top {
-        font-family: 'Bookman Old Style', Georgia, serif;
-        font-size: 13px;
-        font-weight: 700;
-        letter-spacing: 0.08em;
-      }
-      .pa-master-title-main {
-        font-family: 'Bookman Old Style', Georgia, serif;
-        font-size: 17px;
-        font-weight: 700;
-        letter-spacing: 0.05em;
-      }
-      .pa-master-meta-table {
-        width: 100%;
-        border-collapse: collapse;
-        margin-bottom: 7px;
-        font-size: 10.5px;
-      }
-      .pa-master-meta-table td {
-        padding: 2px 6px;
-        border: 1px solid #94a3b8;
-      }
-      .pa-m-meta-lbl { font-weight: 700; background: #ffffff; }
-      .pa-m-meta-colon { text-align: center; font-weight: 700; background: #ffffff; }
-      .pa-m-meta-val { background: #ddebf7 !important; font-weight: 700; color: #000000; }
-      .pa-m-meta-side { border: 0 !important; background: transparent !important; }
-      .pa-master-eval-table {
+      .pa-master-grid {
         width: 100%;
         border-collapse: collapse;
         table-layout: fixed;
-        font-size: 9px;
-        line-height: 1.24;
+        font-size: 8.6px;
+        line-height: 1.22;
+        color: #000000;
+        font-variant-numeric: tabular-nums;
       }
-      .pa-master-eval-table th,
-      .pa-master-eval-table td {
-        border: 1px solid #000000;
-        padding: 3px 5px;
+      .pa-master-grid th,
+      .pa-master-grid td {
+        padding: 2px 4px;
         color: #000000;
         vertical-align: middle;
+        word-wrap: break-word;
       }
-      .pa-m-th-gray {
-        background: #d9d9d9 !important;
+      .pa-m-year-box {
+        font-family: 'Bookman Old Style', Georgia, serif;
+        font-size: 19px;
         font-weight: 700;
         text-align: center;
-        font-size: 10px;
+        border: 1px solid #000000;
+        background: #ffffff !important;
+        padding: 4px !important;
+      }
+      .pa-m-title-box {
+        text-align: center;
+        border: 1px solid #000000;
+        background: #ffffff !important;
+        padding: 3px 6px !important;
+      }
+      .pa-m-title-top {
+        font-family: 'Bookman Old Style', Georgia, serif;
+        font-size: 12px;
+        font-weight: 700;
+        letter-spacing: 0.08em;
+        line-height: 1.15;
+      }
+      .pa-m-title-main {
+        font-family: 'Bookman Old Style', Georgia, serif;
+        font-size: 16px;
+        font-weight: 700;
+        letter-spacing: 0.04em;
+        line-height: 1.15;
+      }
+      .pa-m-gap-row td { height: 5px; padding: 0 !important; border: 0 !important; }
+      .pa-m-gap-double td { height: 6px; padding: 0 !important; border: 0 !important; border-bottom: 3px double #000000 !important; }
+      .pa-m-meta-row td { padding: 2px 4px; font-size: 9px; border: 0; }
+      .pa-m-meta-lbl { font-weight: 400; background: #ffffff !important; }
+      .pa-m-meta-colon { text-align: center; font-weight: 400; background: #ffffff !important; padding: 2px 0 !important; }
+      .pa-m-meta-val { background: #fbe5d6 !important; font-weight: 700; color: #000000; }
+      .pa-m-th-gray {
+        background: #c0c0c0 !important;
+        font-weight: 700;
+        text-align: center;
+        font-size: 10.5px;
+        border: 1px solid #000000;
+        padding: 3px 4px;
       }
       .pa-m-th-sub {
-        background: #ededed !important;
+        background: #c0c0c0 !important;
         font-weight: 700;
         text-align: center;
-        font-size: 9.5px;
+        font-size: 10.5px;
+        border: 1px solid #000000;
+        padding: 2.5px 4px;
       }
       .pa-m-asp-range th {
-        background: #f8fafc !important;
+        border: 1px solid #000000;
+        padding: 1.5px 4px;
         font-size: 8.5px;
-        font-weight: 700;
-        padding: 2px 5px;
       }
       .pa-m-asp-title {
         text-align: left;
-        font-size: 9.5px !important;
+        font-size: 9px !important;
         font-weight: 700;
-        background: #f1f5f9 !important;
+        background: #c0c0c0 !important;
+        vertical-align: middle !important;
+      }
+      .pa-m-range-cell {
+        background: #ffffff !important;
+        font-weight: 400;
+        border-bottom: 0 !important;
       }
       .pa-m-range-cell > span,
       .pa-m-asp-pm th > span {
@@ -438,92 +393,161 @@ function buildPaStandalonePrintStyle() {
       .pa-m-asp-pm th {
         background: #ffffff !important;
         font-size: 8.5px;
-        font-weight: 700;
-        padding: 1px 5px;
+        font-weight: 400;
+        border: 1px solid #000000;
+        border-top: 0 !important;
+        padding: 0 4px 1.5px 4px !important;
+        line-height: 1.05;
       }
       .pa-m-score-spacer {
-        background: #f8fafc !important;
+        background: #ffffff !important;
+        border: 1px solid #000000;
         padding: 1px !important;
       }
       .pa-m-asp-sub {
         font-size: 8.5px;
         vertical-align: top !important;
+        border: 1px solid #000000;
+        background: #ffffff !important;
       }
       .pa-m-crit-desc {
         font-size: 8.4px;
         vertical-align: top !important;
+        border: 1px solid #000000;
+        background: #ffffff !important;
+        padding: 2.5px 4px;
       }
       .pa-m-score {
         text-align: center;
-        font-size: 14px;
+        font-size: 13px;
         font-weight: 700;
-        font-variant-numeric: tabular-nums;
+        border: 1px solid #000000;
         background: #ffffff !important;
+        vertical-align: middle !important;
       }
       .pa-m-score.is-blue {
-        background: #ddebf7 !important;
+        background: #fbe5d6 !important;
       }
-      .pa-master-footer-grid {
-        display: grid;
-        grid-template-columns: 1.08fr 1.76fr 0.38fr;
-        gap: 7px;
-        margin-top: 8px;
-        align-items: start;
-      }
-      .pa-m-signers-table,
-      .pa-m-prev-table,
-      .pa-m-warn-table,
-      .pa-m-att-table,
-      .pa-m-total-table {
-        width: 100%;
-        border-collapse: collapse;
+      .pa-m-blank { border: 0 !important; background: transparent !important; padding: 1px !important; }
+      .pa-m-ftr-row52 td, .pa-m-ftr-row52 th { padding-top: 4px; }
+      .pa-m-sign-lbl {
+        border: 1px solid #000000;
+        background: #ffffff !important;
+        text-align: left;
         font-size: 8.6px;
-        font-variant-numeric: tabular-nums;
-      }
-      .pa-m-signers-table td {
-        padding: 3px 4px;
-        border-bottom: 1px solid #cbd5e1;
-      }
-      .pa-m-line-val {
-        font-weight: 600;
-      }
-      .pa-m-prev-table {
-        margin-top: 6px;
-      }
-      .pa-m-prev-table th,
-      .pa-m-prev-table td {
-        border: 1px solid #000000;
         padding: 2.5px 4px;
-        text-align: center;
       }
-      .pa-m-prev-table thead th { background: #ededed !important; font-weight: 700; }
-      .pa-m-prev-lbl { text-align: left !important; font-weight: 600; }
-      .pa-m-prev-val { font-weight: 700; }
-      .pa-m-warn-table th,
-      .pa-m-warn-table td,
-      .pa-m-att-table th,
-      .pa-m-att-table td,
-      .pa-m-total-table th,
-      .pa-m-total-table td {
+      .pa-m-sign-colon {
+        border: 0 !important;
+        border-left: 1px solid #000000 !important;
+        border-right: 1px solid #000000 !important;
+        text-align: center;
+        background: #ffffff !important;
+        padding: 2px 0 !important;
+      }
+      .pa-m-sign-val {
         border: 1px solid #000000;
-        padding: 2.5px 3.5px;
-        text-align: center;
+        background: #ffffff !important;
+        font-size: 8.6px;
+        font-weight: 600;
+        text-align: left;
+        padding: 2.5px 4px;
       }
-      .pa-m-warn-title { background: #d9d9d9 !important; font-weight: 700; }
-      .pa-m-warn-table thead tr:nth-child(2) th { background: #f8fafc !important; font-weight: 700; }
-      .pa-m-att-table { margin-top: 6px; }
-      .pa-m-att-title { background: #ddebf7 !important; font-weight: 700; }
-      .pa-m-att-table thead tr:nth-child(2) th { background: #f8fafc !important; font-weight: 700; font-size: 7.4px; line-height: 1.15; padding: 2px 2.5px; }
-      .pa-m-att-table tbody td { background: #ddebf7 !important; font-weight: 700; padding: 2.5px 2.5px; }
-      .pa-m-total-table th { background: #d9d9d9 !important; font-weight: 700; }
-      .pa-m-total-val,
-      .pa-m-step-val {
-        font-size: 16px;
+      .pa-m-warn-title {
+        border-top: 1px solid #000000;
+        border-bottom: 1px solid #000000;
+        border-left: 0;
+        border-right: 0;
+        background: #ffffff !important;
         font-weight: 700;
-        height: 28px;
-        background: #ddebf7 !important;
+        text-align: center;
+        font-size: 9px;
+      }
+      .pa-m-warn-sub {
+        border: 1px solid #000000;
+        background: #c0c0c0 !important;
+        font-weight: 700;
+        text-align: center;
+        font-size: 8.8px;
+      }
+      .pa-m-warn-val {
+        border: 1px solid #000000;
+        background: #fbe5d6 !important;
+        text-align: center;
+        font-weight: 600;
+        font-size: 8.8px;
+      }
+      .pa-m-total-lbl {
+        border: 1px solid #000000;
+        border-bottom: 0 !important;
+        background: #ffffff !important;
+        font-weight: 700;
+        text-align: center;
+        font-size: 9px;
+        padding: 2px 4px;
+      }
+      .pa-m-total-val, .pa-m-step-val {
+        border: 1px solid #000000;
+        border-top: 0 !important;
+        background: #ffffff !important;
+        text-align: center;
+        font-size: 13px;
+        font-weight: 700;
+        height: 24px;
+        padding: 2px 4px;
+      }
+      .pa-m-att-title {
+        border-bottom: 1px solid #000000;
+        background: #ffffff !important;
+        font-weight: 700;
+        text-align: center;
+        font-size: 9px;
+      }
+      .pa-m-prev-hdr {
+        border: 1px solid #000000;
+        background: #c0c0c0 !important;
+        font-weight: 700;
+        text-align: center;
+        font-size: 8.2px;
+      }
+      .pa-m-att-hdr {
+        border: 1px solid #000000;
+        background: #c0c0c0 !important;
+        font-weight: 700;
+        text-align: center;
+        font-size: 7.5px;
+        line-height: 1.1;
+        padding: 2px 1.5px !important;
+      }
+      .pa-m-prev-lbl {
+        border: 0 !important;
+        background: #ffffff !important;
+        text-align: left;
+        font-size: 8.5px;
+      }
+      .pa-m-prev-colon {
+        border: 0 !important;
+        text-align: center;
+        background: #ffffff !important;
+        padding: 2px 0 !important;
+      }
+      .pa-m-prev-val {
+        border: 1px solid #000000;
+        background: #ffffff !important;
+        text-align: center;
+        font-weight: 700;
+        font-size: 8.8px;
+      }
+      .pa-m-att-val {
+        border: 1px solid #000000;
+        background: #fbe5d6 !important;
+        text-align: center;
+        font-weight: 600;
+        font-size: 8.6px;
+        padding: 2.5px 1.5px !important;
       }
       @media print {
+        body { margin: 0; background: #ffffff; }
         .pa-print-sheet {
           page: paLegal;
           width: 100% !important;
@@ -552,7 +576,71 @@ function triggerBlobDownload(blob, fileName = 'Performance_Appraisal.xlsx') {
   document.body.appendChild(a);
   a.click();
   a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1500);
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+
+async function printOrDownloadPaPdf(host, records = [], { year = 2026, title = '', fileName = '' } = {}) {
+  const cleanRecords = (Array.isArray(records) ? records : [records]).filter(Boolean);
+  if (!cleanRecords.length) {
+    showInlineBanner(host, 'Tidak ada data Performance Appraisal untuk dicetak.', 'error');
+    return;
+  }
+  const resolvedTitle = title || (cleanRecords.length === 1
+    ? `PA ${year} - ${cleanRecords[0].employee_name} (${cleanRecords[0].employee_no})`
+    : `PA Batch ${year} (${cleanRecords.length} Karyawan)`);
+  const resolvedFile = (fileName || (cleanRecords.length === 1
+    ? `PA_${year}_${cleanRecords[0].employee_no || ''}_${cleanRecords[0].employee_name || 'Karyawan'}.pdf`
+    : `PA_Batch_${year}_${cleanRecords.length}_Karyawan.pdf`)).replace(/[^A-Za-z0-9._-]+/g, '_');
+
+  const pagesMarkup = cleanRecords.map(rec =>
+    `<section class="pa-print-sheet">${buildMasterPaSheetHtml(rec, host.__paCtrl?.paSettings || null)}</section>`
+  ).join('');
+  const styleMarkup = buildPaStandalonePrintStyle();
+  const fullHtmlDoc = `<!doctype html><html lang="id"><head><meta charset="utf-8"><title>${esc(resolvedTitle)}</title>${styleMarkup}</head><body>${pagesMarkup}</body></html>`;
+
+  const isStaticHost = typeof location !== 'undefined' && /\.github\.io$/i.test(location.hostname || '');
+  let accessToken = '';
+  if (!isStaticHost && supabase?.auth?.getSession) {
+    const { data: sessData } = await supabase.auth.getSession().catch(() => ({ data: null }));
+    accessToken = sessData?.session?.access_token || '';
+  }
+
+  if (!isStaticHost && accessToken) {
+    try {
+      const doRender = token => fetch('./api/pa/render-pdf', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
+        },
+        body: JSON.stringify({ html: fullHtmlDoc, fileName: resolvedFile })
+      });
+      let resp = await doRender(accessToken);
+      if (resp.status === 401 && supabase?.auth?.refreshSession) {
+        const refreshed = await supabase.auth.refreshSession().catch(() => null);
+        const freshToken = refreshed?.data?.session?.access_token || '';
+        if (freshToken) resp = await doRender(freshToken);
+      }
+      const ctype = (resp.headers.get('content-type') || '').toLowerCase();
+      if (resp.ok && ctype.includes('application/pdf')) {
+        const rawBytes = new Uint8Array(await resp.arrayBuffer());
+        if (rawBytes.length > 4 && rawBytes[0] === 0x25 && rawBytes[1] === 0x50 && rawBytes[2] === 0x44 && rawBytes[3] === 0x46) {
+          triggerBlobDownload(new Blob([rawBytes], { type: 'application/pdf' }), resolvedFile);
+          showInlineBanner(host, `PDF Master PA (${cleanRecords.length} karyawan) berhasil diunduh.`, 'ok');
+          return;
+        }
+      }
+    } catch {
+      // Fall through cleanly to print preview fallback
+    }
+  }
+
+  const drvRep = await loadDriverReportsModule();
+  drvRep.openDomPrintPreview({
+    title: resolvedTitle,
+    pagesHtml: `${styleMarkup}${pagesMarkup}`,
+    mixed: true
+  });
 }
 
 async function exportPaRecordsToMasterXlsx(host, records = [], fileName = '') {
@@ -834,7 +922,7 @@ export async function renderStaffPerformanceAppraisalView(host, ctx) {
               <h3>PA Conclusion (<span id="paConclCount">${ctrl.filteredEntries.length}</span>)</h3>
             </div>
             <div class="ops-actions">
-              <button type="button" class="btn btn-secondary btn-sm" id="paConclPrintBatchBtn">Print Batch (Legal)</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="paConclPrintBatchBtn">Print Batch PDF</button>
             </div>
           </div>
           <div class="table-wrap">
@@ -1017,6 +1105,7 @@ export async function renderStaffPerformanceAppraisalView(host, ctx) {
             <div class="ops-actions">
               <button type="button" class="btn btn-secondary btn-sm" id="paRefreshBtn">&#8635; Refresh</button>
               <a class="btn btn-ghost btn-sm" href="./pa/" target="_blank" rel="noopener">Buka Portal /PA ↗</a>
+              <button type="button" class="btn btn-secondary btn-sm" id="paPrintBatchAllBtn">Print Batch PDF (Semua)</button>
               <button type="button" class="btn btn-primary btn-sm" id="paExportBatchBtn">Export Batch Excel (.xlsx)</button>
             </div>
           </div>
@@ -1145,24 +1234,55 @@ export async function renderStaffPerformanceAppraisalView(host, ctx) {
       await exportPaRecordsToMasterXlsx(host, recordsToExport);
     });
 
+    rootEl?.querySelector('#paPrintBatchAllBtn')?.addEventListener('click', async ev => {
+      const btn = ev.currentTarget;
+      const allRecords = (ctrl.allEntries || []).map(e => e.summary);
+      if (!allRecords.length) {
+        showInlineBanner(host, 'Belum ada data karyawan untuk dicetak.', 'error');
+        return;
+      }
+      const prevText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = `Membuat PDF (${allRecords.length})...`;
+      try {
+        await printOrDownloadPaPdf(host, allRecords, {
+          year: ctrl.year,
+          title: `Performance Appraisal Semua Karyawan ${ctrl.year} (${allRecords.length} Karyawan)`,
+          fileName: `PA_Batch_Semua_${ctrl.year}_${allRecords.length}_Karyawan.pdf`
+        });
+      } catch (err) {
+        showInlineBanner(host, `Gagal mencetak batch PDF PA: ${formatAppError(err)}`, 'error');
+      } finally {
+        if (btn.isConnected) {
+          btn.disabled = false;
+          btn.textContent = prevText;
+        }
+      }
+    });
+
     // Delegated Conclusion events (bound once)
     const conclSec = rootEl?.querySelector('#paConclusionSection');
     conclSec?.addEventListener('click', async ev => {
       if (ev.target.closest('#paConclPrintBatchBtn')) {
-        if (!ctrl.filteredEntries.length) return;
+        const list = ctrl.filteredEntries.map(e => e.summary);
+        if (!list.length) return;
+        const btn = ev.target.closest('#paConclPrintBatchBtn');
+        const prev = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = 'Membuat PDF...';
         try {
-          const drvRep = await loadDriverReportsModule();
-          const pagesHtml = `
-            ${buildPaStandalonePrintStyle()}
-            ${ctrl.filteredEntries.map(e => `<section class="pa-print-sheet">${buildMasterPaSheetHtml(e.summary, ctrl.paSettings)}</section>`).join('')}
-          `;
-          drvRep.openDomPrintPreview({
-            title: `Performance Appraisal Batch ${ctrl.year} (${ctrl.filteredEntries.length} Karyawan)`,
-            pagesHtml,
-            mixed: true
+          await printOrDownloadPaPdf(host, list, {
+            year: ctrl.year,
+            title: `Performance Appraisal Batch ${ctrl.year} (${list.length} Karyawan)`,
+            fileName: `PA_Batch_${ctrl.year}_${list.length}_Karyawan.pdf`
           });
         } catch (err) {
           showInlineBanner(host, `Gagal membuka cetak PDF PA: ${formatAppError(err)}`, 'error');
+        } finally {
+          if (btn.isConnected) {
+            btn.disabled = false;
+            btn.textContent = prev;
+          }
         }
         return;
       }
@@ -1282,19 +1402,23 @@ export async function renderStaffPerformanceAppraisalView(host, ctx) {
         const { detailPane, entry } = getActiveDetailEntry();
         if (!detailPane || !entry) return;
         const current = collectPaDraftFromDetailPane(detailPane, entry, ctrl.evaluatorMappings, ctrl.paSettings);
+        const btn = ev.target.closest('#paPrintLegalBtn');
+        const prev = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = 'Membuat PDF...';
         try {
-          const drvRep = await loadDriverReportsModule();
-          const pagesHtml = `
-            ${buildPaStandalonePrintStyle()}
-            <section class="pa-print-sheet">${buildMasterPaSheetHtml(current, ctrl.paSettings)}</section>
-          `;
-          drvRep.openDomPrintPreview({
+          await printOrDownloadPaPdf(host, [current], {
+            year: current.appraisal_year || ctrl.year,
             title: `Performance Appraisal ${current.appraisal_year} - ${current.employee_name} (${current.employee_no})`,
-            pagesHtml,
-            mixed: true
+            fileName: `PA_${current.appraisal_year || ctrl.year}_${current.employee_no || ''}_${current.employee_name || 'Karyawan'}.pdf`
           });
         } catch (err) {
           showInlineBanner(host, `Gagal membuka cetak PDF PA: ${formatAppError(err)}`, 'error');
+        } finally {
+          if (btn.isConnected) {
+            btn.disabled = false;
+            btn.textContent = prev;
+          }
         }
       }
     });

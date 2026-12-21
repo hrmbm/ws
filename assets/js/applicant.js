@@ -1,5 +1,5 @@
 import { supabase, isConfigured, createPublicSupabaseClient } from './supabase.js?v=20261124-hrga-workspace-22';
-import { MAX_CV_BYTES, CV_BUCKET, CV_PATH_PREFIX } from './config.js?v=20261124-hrga-workspace-22';
+import { CV_BUCKET, CV_PATH_PREFIX } from './config.js?v=20261124-hrga-workspace-22';
 import {
   $, esc, ageFrom, cacheCandidateNik, setBusy, formatDmyDash,
   safeUuidV4,
@@ -186,6 +186,7 @@ let activeStep = 0;
 let activeStepDefs = [];
 let mediaStream = null;
 let ktpPhotoDataUrl = '';
+let ktpUploadBlob = null;
 let ocrFieldConfidence = {};
 let ocrAttempts = 0;
 let ocrBusy = false;
@@ -398,14 +399,14 @@ async function initAddressDropdowns(form,values={}){
   const province=form.elements.namedItem('alamat_provinsi');if(!province)return;
   const regency=form.elements.namedItem('alamat_kota_nama'),district=form.elements.namedItem('alamat_kecamatan'),village=form.elements.namedItem('alamat_desa');
   const status=form.querySelector('#address-region-status');
-  if(status)status.textContent='Mencocokkan wilayah dari hasil KTP…';
+  if(status)status.textContent='';
   province.disabled=true;
   try{
     const provinces=await getRegionList('provinces.json');
     const p=setRegionOptions(province,provinces,values.alamat_provinsi,'Pilih provinsi');
     province.disabled=false;
     if(!p){
-      if(status)status.textContent=values.alamat_provinsi?`Provinsi “${values.alamat_provinsi}” belum cocok dengan daftar resmi. Pilih provinsi yang benar.`:'Provinsi belum terbaca dari KTP. Pilih provinsi untuk melanjutkan.';
+      if(status)status.textContent=values.alamat_provinsi?`Provinsi “${values.alamat_provinsi}” belum cocok dengan daftar resmi.`:'';
       return;
     }
     setRegionHidden(form,'alamat_provinsi_id',p.id);
@@ -413,7 +414,7 @@ async function initAddressDropdowns(form,values={}){
     const regencies=await getRegionList(`regencies/${p.id}.json`);
     const r=setRegionOptions(regency,regencies,values.alamat_kota_nama,'Pilih kabupaten / kota');
     if(!r){
-      if(status)status.textContent=values.alamat_kota_nama?`Kabupaten/kota “${values.alamat_kota_nama}” belum cocok. Pilih nama resmi dari daftar.`:'Pilih kabupaten/kota.';
+      if(status)status.textContent=values.alamat_kota_nama?`Kabupaten/kota “${values.alamat_kota_nama}” belum cocok.`:'';
       return;
     }
     setRegionHidden(form,'alamat_kota_id',r.id);
@@ -423,7 +424,7 @@ async function initAddressDropdowns(form,values={}){
     const districts=await getRegionList(`districts/${r.id}.json`);
     const d=setRegionOptions(district,districts,values.alamat_kecamatan,'Pilih kecamatan');
     if(!d){
-      if(status)status.textContent=values.alamat_kecamatan?`Kecamatan “${values.alamat_kecamatan}” belum cocok. Pilih nama resmi dari daftar.`:'Pilih kecamatan.';
+      if(status)status.textContent=values.alamat_kecamatan?`Kecamatan “${values.alamat_kecamatan}” belum cocok.`:'';
       return;
     }
     setRegionHidden(form,'alamat_kecamatan_id',d.id);
@@ -431,12 +432,12 @@ async function initAddressDropdowns(form,values={}){
     const villages=await getRegionList(`villages/${d.id}.json`);
     const v=setRegionOptions(village,villages,values.alamat_desa,'Pilih desa / kelurahan');
     if(!v){
-      if(status)status.textContent=values.alamat_desa?`Desa/kelurahan “${values.alamat_desa}” belum cocok. Pilih nama resmi dari daftar.`:'Pilih desa/kelurahan.';
+      if(status)status.textContent=values.alamat_desa?`Desa/kelurahan “${values.alamat_desa}” belum cocok.`:'';
       return;
     }
     setRegionHidden(form,'alamat_desa_id',v.id);
     const zip=form.elements.namedItem('alamat_kodepos');if(zip)zip.value=v.postal_code||'';
-    if(status)status.textContent='Nama wilayah cocok dengan daftar resmi. Kode pos diambil dari data desa/kelurahan.';
+    if(status)status.textContent='';
   }catch(error){
     province.disabled=false;
     console.warn('Region lookup failed:',error);
@@ -658,15 +659,12 @@ function renderForm(values={}, options={}){
 
   const step4=options.adminMode
     ? `<div class="form-step" data-form-step="4">${sectionHtml('J','PERNYATAAN',consentHtml)}<section class="form-section admin-attachment-note"><h2><span class="section-bullet">↗</span>LAMPIRAN</h2>${adminAttachments}</section></div>`
-    : `<div class="form-step" data-form-step="4">${sectionHtml('J','PERNYATAAN',consentHtml)}<section class="form-section"><h2><span class="section-bullet">KTP</span>FOTO KTP</h2><label class="upload-zone"><span class="upload-icon">↥</span><b id="ktp-upload-label">Unggah foto KTP</b><small>JPG, PNG, atau WebP · Maks. 8 MB</small><input type="file" id="ktp-photo-file" accept="image/jpeg,image/png,image/webp" capture="environment"></label><div class="cv-upload-state" id="ktp-upload-state" aria-live="polite"></div><img id="ktp-photo-preview" alt="Pratinjau foto KTP" hidden style="display:none;max-width:100%;width:240px;max-height:150px;object-fit:contain;border:1px solid #dce2ea;border-radius:10px;margin-top:12px"></section><section class="form-section"><h2><span class="section-bullet">CV</span>CURRICULUM VITAE</h2><label class="upload-zone cv-upload-zone"><span class="upload-icon">↥</span><b id="cv-filename">${esc(cvFilename||'Unggah CV (PDF)')}</b><small>PDF · Maks. 10 MB</small><input type="file" id="cv-file" accept="application/pdf,.pdf"></label><div class="cv-upload-state" id="cv-upload-state" aria-live="polite"></div></section></div>`;
-
-  const reviewCount=options.adminMode?0:Object.values(ocrFieldConfidence).filter(score=>score<0.84).length;
-  const reviewNotice=reviewCount?`<div class="ocr-review-summary" role="status">${reviewCount} bagian hasil OCR memiliki tingkat keyakinan teks rendah. Periksa penanda di samping kolom sebelum mengirim lamaran.</div>`:'';
+    : `<div class="form-step" data-form-step="4">${sectionHtml('J','PERNYATAAN',consentHtml)}<section class="form-section"><h2><span class="section-bullet">KTP</span>FOTO KTP</h2><label class="upload-zone"><span class="upload-icon">↥</span><b id="ktp-upload-label">Unggah foto KTP</b><input type="file" id="ktp-photo-file" accept="image/*"></label><div class="cv-upload-state" id="ktp-upload-state" aria-live="polite"></div><img id="ktp-photo-preview" alt="Pratinjau foto KTP" hidden style="display:none;max-width:100%;width:240px;max-height:150px;object-fit:contain;border:1px solid #dce2ea;border-radius:10px;margin-top:12px"></section><section class="form-section"><h2><span class="section-bullet">CV</span>CURRICULUM VITAE</h2><label class="upload-zone cv-upload-zone"><span class="upload-icon">↥</span><b id="cv-filename">${esc(cvFilename||'Unggah CV (PDF)')}</b><input type="file" id="cv-file" accept="application/pdf,.pdf"></label><div class="cv-upload-state" id="cv-upload-state" aria-live="polite"></div></section></div>`;
 
   if(options.adminMode){
     return `<div class="admin-candidate-wizard"><div class="step-top"><span class="stage-kicker">DATA KANDIDAT</span><span class="step-number" id="admin-wizard-count">01 / ${String(activeStepDefs.length).padStart(2,'0')}</span></div><div class="wizard-progress"><span id="admin-wizard-progress"></span></div><section class="candidate-card form-wizard-card"><div class="wizard-heading"><div><h1 class="candidate-title">Formulir kandidat</h1><div class="wizard-step-label" id="admin-wizard-step-label">${stepTitles[0]}</div></div><span class="admin-editor-state">MODE KOREKSI</span></div><form id="admin-candidate-form" novalidate>${contentStepsHtml}${step4}<div class="wizard-actions admin-wizard-actions"><button type="button" class="btn btn-secondary" id="admin-wizard-prev" disabled>Kembali</button><button type="button" class="btn btn-primary" id="admin-wizard-next">Lanjut</button></div></form></section></div>`;
   }
-  return `<div class="step-top"><span class="stage-kicker">FORMULIR LAMARAN KERJA</span><span class="step-number" id="wizard-count"></span></div><div class="wizard-progress"><span id="wizard-progress-bar"></span></div><section class="candidate-card form-wizard-card">${renderOcrMappingPanel(ocrMappingData)}${reviewNotice}<div class="wizard-heading"><div><h1 class="candidate-title">Data pelamar</h1><div class="wizard-step-label" id="wizard-step-label"></div></div><span class="wizard-save-state" id="draft-save-state" aria-live="polite">●</span></div><form id="application-form" novalidate>${contentStepsHtml}${step4}<div id="form-error" class="form-error" role="alert"></div><div class="wizard-actions"><button type="button" class="btn btn-secondary" id="wizard-prev">Kembali</button><button type="button" class="btn btn-primary" id="wizard-next">Lanjut</button></div></form></section>`;
+  return `<div class="step-top"><span class="stage-kicker">FORMULIR LAMARAN KERJA</span><span class="step-number" id="wizard-count"></span></div><div class="wizard-progress"><span id="wizard-progress-bar"></span></div><section class="candidate-card form-wizard-card"><div class="wizard-heading"><div><h1 class="candidate-title">Data pelamar</h1><div class="wizard-step-label" id="wizard-step-label"></div></div><span class="wizard-save-state" id="draft-save-state" aria-live="polite">●</span></div><form id="application-form" novalidate>${contentStepsHtml}${step4}<div id="form-error" class="form-error" role="alert"></div><div class="wizard-actions"><button type="button" class="btn btn-secondary" id="wizard-prev">Kembali</button><button type="button" class="btn btn-primary" id="wizard-next">Lanjut</button></div></form></section>`;
 }
 
 /**
@@ -989,17 +987,30 @@ async function logStage2Failure(action,errorMessage,details={},form=null,targetI
     });
   }catch{}
 }
+async function decodeSelectedImageSource(file){
+  if(typeof createImageBitmap==='function'){
+    try{
+      const bmp=await createImageBitmap(file);
+      return {source:bmp,width:bmp.width,height:bmp.height,cleanup:()=>bmp.close?.()};
+    }catch{}
+  }
+  const objectUrl=URL.createObjectURL(file);
+  try{
+    const img=await new Promise((resolve,reject)=>{
+      const element=new Image();
+      element.onload=()=>resolve(element);
+      element.onerror=()=>reject(new Error('Foto KTP gagal dibuka. Pilih file gambar yang valid.'));
+      element.src=objectUrl;
+    });
+    return {source:img,width:img.naturalWidth,height:img.naturalHeight,cleanup:()=>URL.revokeObjectURL(objectUrl)};
+  }catch(err){
+    URL.revokeObjectURL(objectUrl);
+    throw err;
+  }
+}
 async function uploadManualKtp(file,form){
   if(!file)return;
   const status=$('#ktp-upload-state',form);
-  const accepted=/^image\/(jpeg|png|webp)$/i.test(file.type)||/\.(jpe?g|png|webp)$/i.test(file.name||'');
-  if(!accepted){
-    const msg='Format foto harus JPG, PNG, atau WebP.';
-    setUploadStatus(status,msg,'error');
-    void logStage2Failure('upload_ktp_failed',msg,{phase:'client_validation',fileName:file.name,fileSize:file.size,fileType:file.type||''},form);
-    const input=$('#ktp-photo-file',form);if(input)input.value='';
-    return;
-  }
   if(file.size===0){
     const msg='File foto KTP kosong (0 byte). Pilih foto ulang.';
     setUploadStatus(status,msg,'error');
@@ -1007,26 +1018,22 @@ async function uploadManualKtp(file,form){
     const input=$('#ktp-photo-file',form);if(input)input.value='';
     return;
   }
-  if(file.size>8*1024*1024){
-    const msg='Ukuran foto KTP maksimal 8 MB.';
-    setUploadStatus(status,msg,'error');
-    void logStage2Failure('upload_ktp_failed',msg,{phase:'client_validation',fileName:file.name,fileSize:file.size,fileType:file.type||''},form);
-    const input=$('#ktp-photo-file',form);if(input)input.value='';
-    return;
-  }
   setUploadStatus(status,'Memproses foto KTP…','busy');
-  let objectUrl='';
+  let decoded=null;
   try{
-    objectUrl=URL.createObjectURL(file);
-    const image=await new Promise((resolve,reject)=>{
-      const element=new Image();element.onload=()=>resolve(element);element.onerror=()=>reject(new Error('Foto KTP tidak dapat dibuka.'));element.src=objectUrl;
-    });
-    const scale=Math.min(1,1800/Math.max(image.naturalWidth,image.naturalHeight));
+    decoded=await decodeSelectedImageSource(file);
+    const maxEdge=1800;
+    const scale=Math.min(1,maxEdge/Math.max(decoded.width||1,decoded.height||1));
     const canvas=document.createElement('canvas');
-    canvas.width=Math.max(1,Math.round(image.naturalWidth*scale));
-    canvas.height=Math.max(1,Math.round(image.naturalHeight*scale));
-    canvas.getContext('2d').drawImage(image,0,0,canvas.width,canvas.height);
+    canvas.width=Math.max(1,Math.round((decoded.width||1)*scale));
+    canvas.height=Math.max(1,Math.round((decoded.height||1)*scale));
+    const ctx=canvas.getContext('2d');
+    ctx.fillStyle='#ffffff';
+    ctx.fillRect(0,0,canvas.width,canvas.height);
+    ctx.drawImage(decoded.source,0,0,canvas.width,canvas.height);
     ktpPhotoDataUrl=canvasToKtpDataUrl(canvas);
+    ktpUploadBlob=await new Promise(resolve=>canvas.toBlob(b=>resolve(b), 'image/jpeg', 0.86));
+    if(!ktpUploadBlob)ktpUploadBlob=dataUrlToBlob(ktpPhotoDataUrl);
     initialData={...initialData,ktp_foto:ktpPhotoDataUrl};
     updateKtpUploadUI(form);
     queueDraftSave(form);
@@ -1036,14 +1043,14 @@ async function uploadManualKtp(file,form){
     setUploadStatus(status,msg,'error');
     void logStage2Failure('upload_ktp_failed',msg,{phase:'client_validation',fileName:file.name,fileSize:file.size,fileType:file.type||''},form);
   }finally{
-    if(objectUrl)URL.revokeObjectURL(objectUrl);
+    decoded?.cleanup?.();
     const input=$('#ktp-photo-file',form);if(input)input.value='';
   }
 }
 async function uploadKtpForSubmission(){
-  if(!ktpPhotoDataUrl)throw new Error('Foto KTP belum tersedia. Silakan ambil atau pilih foto KTP kembali.');
+  if(!ktpUploadBlob && !ktpPhotoDataUrl)throw new Error('Foto KTP belum dipilih.');
   const path=`candidate-identity/${safeUuidV4()}/ktp.jpg`;
-  const blob=dataUrlToBlob(ktpPhotoDataUrl);
+  const blob=ktpUploadBlob || dataUrlToBlob(ktpPhotoDataUrl);
   const res=await uploadCandidateFileWithResilience({
     client:getPublicClient(),
     bucket:'candidate-identity',
@@ -1267,14 +1274,31 @@ function withTimeout(promise,milliseconds,message){
   return Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error(message)),milliseconds);})]).finally(()=>clearTimeout(timer));
 }
 function canvasToKtpDataUrl(canvas){
-  const target=document.createElement('canvas');
-  const scale=Math.min(1,1100/canvas.width);
-  target.width=Math.round(canvas.width*scale);target.height=Math.round(canvas.height*scale);
-  target.getContext('2d').drawImage(canvas,0,0,target.width,target.height);
-  let quality=.68,data=target.toDataURL('image/jpeg',quality);
-  while(data.length>125000&&quality>.38){quality-=.08;data=target.toDataURL('image/jpeg',quality);}
-  if(data.length>145000)throw new Error('Ukuran foto KTP terlalu besar. Ambil ulang dengan jarak lebih dekat.');
-  return data;
+  const maxLen=140000;
+  const w=Math.max(1,canvas.width),h=Math.max(1,canvas.height);
+  const baseScale=Math.min(1,1100/Math.max(w,h));
+  for(let pass=0;pass<5;pass++){
+    const scale=baseScale*Math.pow(0.76,pass);
+    const target=document.createElement('canvas');
+    target.width=Math.max(120,Math.round(w*scale));
+    target.height=Math.max(80,Math.round(h*scale));
+    const ctx=target.getContext('2d');
+    ctx.fillStyle='#ffffff';
+    ctx.fillRect(0,0,target.width,target.height);
+    ctx.drawImage(canvas,0,0,target.width,target.height);
+    for(let quality=0.76;quality>=0.32;quality-=0.1){
+      const data=target.toDataURL('image/jpeg',Number(quality.toFixed(2)));
+      if(data.length<=maxLen)return data;
+    }
+  }
+  const tiny=document.createElement('canvas');
+  tiny.width=Math.min(480,w);
+  tiny.height=Math.max(80,Math.round(h*(tiny.width/w)));
+  const tctx=tiny.getContext('2d');
+  tctx.fillStyle='#ffffff';
+  tctx.fillRect(0,0,tiny.width,tiny.height);
+  tctx.drawImage(canvas,0,0,tiny.width,tiny.height);
+  return tiny.toDataURL('image/jpeg',0.32);
 }
 const OCR_REQUIRED_FIELDS=['nik','nama','tempat_lahir','tanggal_lahir','gender','alamat_jalan','alamat_rt','alamat_desa','alamat_kecamatan'];
 function parsedFieldCount(data){return OCR_REQUIRED_FIELDS.filter(key=>data?.[key]).length;}
@@ -1533,14 +1557,6 @@ async function uploadCv(file){
     if(input)input.value='';
     return;
   }
-  if(file.size>MAX_CV_BYTES){
-    const msg='Ukuran CV maksimal 10 MB.';
-    cvPath='';cvFilename='';if(name)name.textContent='Unggah CV (PDF)';writeLocalDraft(form);
-    setUploadStatus(status,msg,'error');
-    void logStage2Failure('upload_cv_failed',msg,{phase:'client_validation',fileName:file.name,fileSize:file.size,fileType:file.type||''},form);
-    if(input)input.value='';
-    return;
-  }
   const pdfCheck=await inspectPdfUploadHeader(file);
   if(!pdfCheck.valid){
     cvPath='';cvFilename='';if(name)name.textContent='Unggah CV (PDF)';writeLocalDraft(form);
@@ -1711,7 +1727,7 @@ async function submitApplication(form){
   if(isDemoQuery){
     cacheCandidateNik(data.nik);
     try{localStorage.removeItem(LOCAL_DRAFT_KEY);}catch{}
-    cvPath='';cvFilename='';
+    cvPath='';cvFilename='';ktpUploadBlob=null;ktpPhotoDataUrl='';
     renderSubmissionComplete(data.nama);
     return;
   }
@@ -1726,7 +1742,7 @@ async function submitApplication(form){
     if(submitError)throw submitError;
     cacheCandidateNik(data.nik);
     try{localStorage.removeItem(LOCAL_DRAFT_KEY);}catch{}
-    cvPath='';cvFilename='';
+    cvPath='';cvFilename='';ktpUploadBlob=null;ktpPhotoDataUrl='';
     renderSubmissionComplete(data.nama);
   }catch(err){
     const rawMsg=String(err?.message||err?.error||'');
@@ -1846,14 +1862,7 @@ async function init(){
   }
   if(matchedPos)initialData.posisi=matchedPos;
   if(matchedSrc)initialData.sumber_informasi=matchedSrc;
-  let ocrEnabled=false;
-  if(!isDemoQuery && isConfigured && publicClient){
-    try{
-      const {data:flag}=await publicClient.from('portal_settings').select('value').eq('key','ktp_ocr_enabled').maybeSingle();
-      ocrEnabled=flag?.value===true;
-    }catch(error){console.warn('OCR flag unavailable; manual mode remains active.',error);}
-  }
-  if(ocrEnabled)showEntryModeChoice();else showForm();
+  showForm();
 }
 
 if(root){

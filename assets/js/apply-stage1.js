@@ -15,7 +15,7 @@ import {
 } from './form-schema.js?v=20261124-hrga-workspace-22';
 import {
   safeUuidV4,
-  inferStage1CvFileMeta,
+  inferStage1CvFileMetaAsync,
   inspectPdfUploadHeader,
   formatCandidateUploadError,
   uploadCandidateFileWithResilience,
@@ -24,7 +24,6 @@ import {
 } from './common.js?v=20261124-hrga-workspace-22';
 
 const BUILD = '20261124-hrga-workspace-22';
-const MAX_STAGE1_CV_BYTES = 10 * 1024 * 1024;
 const UPLOAD_RELAY_URL = new URL('../../api/public/candidate-upload', import.meta.url).href;
 const LOG_RELAY_URL = new URL('../../api/public/candidate-log', import.meta.url).href;
 const DEMO_RECRUITMENT_KEY = 'hrga_demo_recruitment_v1';
@@ -521,14 +520,7 @@ async function validateSelectedCvFile(file, { reportFailure = false } = {}) {
     }
     return { ok: false, reason };
   }
-  if (file.size > MAX_STAGE1_CV_BYTES) {
-    const reason = `Ukuran CV (${formatCvSize(file.size)}) melebihi batas maksimal 10 MB.`;
-    if (reportFailure) {
-      void logStage1Failure('upload_cv_failed', reason, { phase: 'client_validation', fileName: file.name, fileSize: file.size, fileType: file.type || '' });
-    }
-    return { ok: false, reason };
-  }
-  const meta = inferStage1CvFileMeta(file);
+  const meta = await inferStage1CvFileMetaAsync(file);
   if (!meta.ok) {
     if (reportFailure) {
       void logStage1Failure('upload_cv_failed', meta.reason, { phase: 'client_validation', fileName: file.name, fileSize: file.size, fileType: file.type || '' });
@@ -827,7 +819,7 @@ form?.addEventListener('submit', async e => {
       if (uploadError && isRlsPolicyError(uploadError) && supabase) {
         const sess = await Promise.resolve(supabase.auth?.getSession?.()).catch(() => null);
         if (sess?.data?.session) {
-          ({ error: uploadError } = await supabase.storage.from('candidate-stage1-cv').upload(path, file, { contentType, upsert: false }));
+          ({ error: uploadError } = await supabase.storage.from('candidate-stage1-cv').upload(path, file, { contentType, upsert: true }));
         }
       }
       if (uploadError) throw uploadError;

@@ -6,7 +6,7 @@ import zlib from 'node:zlib';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { buildPaWorkbookBuffer } from './scripts/pa-xlsx-exporter.mjs';
 import { buildTrackingWorkbookBuffer } from './scripts/tracking-xlsx-exporter.mjs';
-import { renderApplicationHtmlToPdf } from './scripts/applicant-pdf-renderer.mjs';
+import { renderApplicationHtmlToPdf, renderPaHtmlToPdf } from './scripts/applicant-pdf-renderer.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1446,7 +1446,7 @@ export function createApp({ warmOnStart = true } = {}) {
     }
   });
 
-  app.use('/api/pa', express.json({ limit: '8mb' }));
+  app.use('/api/pa', express.json({ limit: '25mb' }));
   app.post('/api/pa/export-xlsx', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const authHeader = String(req.headers.authorization || '').trim();
@@ -1504,6 +1504,60 @@ export function createApp({ warmOnStart = true } = {}) {
       return res.status(200).end(xlsxBuffer);
     } catch (err) {
       return res.status(500).json({ ok: false, error: err?.message || 'Gagal menyusun file Master Form PA.' });
+    }
+  });
+
+  app.post('/api/pa/render-pdf', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const authHeader = String(req.headers.authorization || '').trim();
+    const bearerToken = authHeader.replace(/^Bearer\s+/i, '').trim();
+    if (!bearerToken) {
+      return res.status(401).json({ ok: false, error: 'Sesi login diperlukan untuk mencetak PDF PA.' });
+    }
+
+    try {
+      const cfgPath = path.join(__dirname, 'assets', 'js', 'config.js');
+      const cfgText = fs.existsSync(cfgPath) ? fs.readFileSync(cfgPath, 'utf8') : '';
+      const urlMatch = cfgText.match(/SUPABASE_URL\s*=\s*'([^']+)'/);
+      const keyMatch = cfgText.match(/SUPABASE_PUBLISHABLE_KEY\s*=\s*'([^']+)'/);
+      const supabaseUrl = process.env.SUPABASE_URL || urlMatch?.[1] || '';
+      const supabaseKey = process.env.SUPABASE_PUBLISHABLE_KEY || keyMatch?.[1] || '';
+      if (!supabaseUrl || !supabaseKey) {
+        return res.status(500).json({ ok: false, error: 'Konfigurasi Supabase belum tersedia di server.' });
+      }
+      const userRes = await fetch(`${supabaseUrl.replace(/\/$/, '')}/auth/v1/user`, {
+        method: 'GET',
+        headers: {
+          apikey: supabaseKey,
+          Authorization: `Bearer ${bearerToken}`
+        },
+        signal: AbortSignal.timeout(8000)
+      });
+      if (!userRes.ok) {
+        return res.status(401).json({ ok: false, error: 'Token sesi tidak valid atau sudah kedaluwarsa.' });
+      }
+      const user = await userRes.json().catch(() => null);
+      if (!user?.id || user?.is_anonymous === true) {
+        return res.status(403).json({ ok: false, error: 'Akun tidak memiliki izin cetak PDF PA.' });
+      }
+    } catch {
+      return res.status(502).json({ ok: false, error: 'Gagal memverifikasi sesi login.' });
+    }
+
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const html = String(body.html || '');
+    const rawName = String(body.fileName || 'PA_Batch.pdf').trim();
+    const safeUtf8Name = rawName.replace(/[\\/:*?"<>|\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().replace(/\.pdf$/i, '') || 'PA_Batch';
+    const safeAsciiName = safeUtf8Name.replace(/[^\x20-\x7E]+/g, '_').replace(/"/g, '').trim() || 'PA_Batch';
+    try {
+      const pdfBuffer = await renderPaHtmlToPdf(html);
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="${safeAsciiName}.pdf"; filename*=UTF-8''${encodeURIComponent(safeUtf8Name + '.pdf')}`);
+      res.setHeader('Content-Length', String(pdfBuffer.length));
+      return res.status(200).end(pdfBuffer);
+    } catch (err) {
+      const status = Number(err?.statusCode) || 500;
+      return res.status(status).json({ ok: false, error: err?.message || 'Gagal merender PDF PA.' });
     }
   });
 
@@ -1650,7 +1704,7 @@ export function createApp({ warmOnStart = true } = {}) {
     return next();
   });
 
-  app.post('/api/public/candidate-upload', express.raw({ type: '*/*', limit: '11mb' }), async (req, res) => {
+  app.post('/api/public/candidate-upload', express.raw({ type: '*/*', limit: '250mb' }), async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const bucket = String(req.headers['x-upload-bucket'] || req.query?.bucket || '').trim();
     const rawPath = String(req.headers['x-upload-path'] || req.query?.path || '').trim().replace(/^\/+/, '');
@@ -1659,7 +1713,6 @@ export function createApp({ warmOnStart = true } = {}) {
     const RULES = {
       'candidate-stage1-cv': {
         pattern: /^stage1-cv\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\/cv\.(pdf|docx?)$/,
-        maxBytes: 10 * 1024 * 1024,
         mimeByExt: {
           pdf: 'application/pdf',
           doc: 'application/msword',
@@ -1668,12 +1721,10 @@ export function createApp({ warmOnStart = true } = {}) {
       },
       'candidate-files': {
         pattern: /^candidate-cv\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\/cv\.(pdf)$/,
-        maxBytes: 10 * 1024 * 1024,
         mimeByExt: { pdf: 'application/pdf' }
       },
       'candidate-identity': {
         pattern: /^candidate-identity\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\/ktp\.(jpg)$/,
-        maxBytes: 8 * 1024 * 1024,
         mimeByExt: { jpg: 'image/jpeg' }
       }
     };
@@ -1689,10 +1740,6 @@ export function createApp({ warmOnStart = true } = {}) {
     const bodyBuf = Buffer.isBuffer(req.body) ? req.body : null;
     if (!bodyBuf || bodyBuf.length === 0) {
       return res.status(400).json({ ok: false, error: 'File kosong atau gagal dibaca.' });
-    }
-    if (bodyBuf.length > rule.maxBytes) {
-      const maxMb = Math.round(rule.maxBytes / (1024 * 1024));
-      return res.status(413).json({ ok: false, error: `Ukuran file maksimal ${maxMb} MB.` });
     }
 
     const ext = pathMatch[1];
@@ -1710,11 +1757,11 @@ export function createApp({ warmOnStart = true } = {}) {
           apikey: supabaseKey,
           Authorization: `Bearer ${supabaseKey}`,
           'Content-Type': resolvedMime,
-          'x-upsert': 'false',
+          'x-upsert': 'true',
           'cache-control': 'max-age=3600'
         },
         body: bodyBuf,
-        signal: AbortSignal.timeout(45000)
+        signal: AbortSignal.timeout(120000)
       });
       const text = await upstream.text();
       let parsed = null;

@@ -317,3 +317,73 @@ export async function renderApplicationHtmlToPdf(html, { timeoutMs = 30_000 } = 
     releaseSlot();
   }
 }
+
+export async function renderPaHtmlToPdf(html, { timeoutMs = 60_000 } = {}) {
+  const markup = String(html || '');
+  if (!markup || !markup.includes('pa-master-sheet')) {
+    const err = new Error('Konten HTML Performance Appraisal tidak valid.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  if (idleTimer) {
+    clearTimeout(idleTimer);
+    idleTimer = null;
+  }
+  await acquireSlot();
+  let context = null;
+  try {
+    const browser = await getBrowser();
+    context = await browser.newContext({
+      javaScriptEnabled: false,
+      viewport: { width: 1400, height: 900 }
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(timeoutMs);
+
+    await page.route('**/*', async route => {
+      const url = route.request().url();
+      if (isRemoteFontUrl(url)) {
+        const cached = await fetchCachedFontAsset(url);
+        if (cached) {
+          return route.fulfill({
+            status: 200,
+            contentType: cached.contentType,
+            headers: { 'Cache-Control': 'public, max-age=86400' },
+            body: cached.body
+          }).catch(() => route.abort());
+        }
+        return route.abort();
+      }
+      if (isAllowedAssetUrl(url)) {
+        return route.continue();
+      }
+      return route.abort();
+    });
+
+    await page.setContent(markup, { waitUntil: 'load', timeout: timeoutMs });
+    await page.emulateMedia({ media: 'print' });
+    await page.evaluate(async () => {
+      const fontWait = (document.fonts && document.fonts.ready)
+        ? document.fonts.ready.catch(() => {})
+        : Promise.resolve();
+      await Promise.race([
+        fontWait,
+        new Promise(resolve => setTimeout(resolve, 600))
+      ]);
+    });
+
+    const pdfBytes = await page.pdf({
+      preferCSSPageSize: true,
+      printBackground: true,
+      margin: { top: '0', right: '0', bottom: '0', left: '0' }
+    });
+    return Buffer.from(pdfBytes);
+  } finally {
+    if (context) {
+      await context.close().catch(() => {});
+    }
+    releaseSlot();
+  }
+}
+

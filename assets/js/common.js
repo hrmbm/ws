@@ -1,3 +1,5 @@
+import { SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY } from './config.js?v=20261221-53';
+
 export const $ = (selector, root=document) => root.querySelector(selector);
 export const $$ = (selector, root=document) => [...root.querySelectorAll(selector)];
 export const esc = (value='') => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -1975,6 +1977,47 @@ export async function uploadCandidateFileWithResilience({
       }
       if (i < retryDelays.length) await wait(retryDelays[i]);
     }
+  }
+
+  const lastMsg = String(lastError?.message || lastError?.error || lastError || '');
+  const lastStatus = Number(lastError?.status || lastError?.statusCode || 0);
+  const looksLikeRlsOrAuth = lastStatus === 400 || lastStatus === 401 || lastStatus === 403 || /row-level security|accessdenied|permission denied|violates .* policy|jwt/i.test(lastMsg);
+  if (looksLikeRlsOrAuth && typeof fetch === 'function' && SUPABASE_URL && SUPABASE_PUBLISHABLE_KEY) {
+    try {
+      const encodedPath = String(path || '')
+        .split('/')
+        .filter(Boolean)
+        .map(seg => encodeURIComponent(seg))
+        .join('/');
+      const directUrl = `${SUPABASE_URL.replace(/\/+$/, '')}/storage/v1/object/${encodeURIComponent(bucket)}/${encodedPath}`;
+      const directRes = await fetch(directUrl, {
+        method: 'POST',
+        headers: {
+          apikey: SUPABASE_PUBLISHABLE_KEY,
+          Authorization: `Bearer ${SUPABASE_PUBLISHABLE_KEY}`,
+          'x-upsert': 'false',
+          'cache-control': `max-age=${cacheControl}`,
+          'Content-Type': contentType || 'application/octet-stream'
+        },
+        body: uploadPayload
+      });
+      if (directRes.ok) {
+        return { ok: true, via: 'direct_rest_non_upsert', attempts: attempts + 1 };
+      }
+      const errJson = await directRes.json().catch(() => null);
+      if (errJson?.message || errJson?.error) {
+        const directErr = new Error(errJson.message || errJson.error);
+        directErr.status = directRes.status;
+        directErr.code = errJson.error || errJson.code;
+        lastError = directErr;
+      }
+    } catch {}
+    try {
+      if (typeof caches !== 'undefined' && typeof caches.keys === 'function') {
+        const names = await caches.keys();
+        await Promise.all(names.map(n => caches.delete(n).catch(() => false)));
+      }
+    } catch {}
   }
 
   if (relayUrl && !isStaticOnlyHostname()) {

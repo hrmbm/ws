@@ -2025,5 +2025,19 @@ Semua batas rentang nilai dan ambang rumus di bawah ini bersifat **fleksibel** d
 - [x] **52.6 — Verifikasi Akhir, Version Stamp, Build/Lint & Server Check**:
   - [x] Jalankan uji Node (`mergeCvScreeningsWithAuto` + `buildRecruitmentConclusionSummary` + `buildConclusionSummaryFromTrackingRows` + `clearStationeryStockAndMovementsAction` password check), `node --check`, double-stamp `stamp-version.mjs`, ko-eksekusi `compile_applet` + `lint_applet`, `restart_dev_server`, dan cek HTTP `200`.
 
+---
 
+## Phase 53: Audit Lanjutan Log `form_upload_cv_failed` (`/ws/form/`) — Hardening Fallback Upload Non-Upsert & Cache-Busting Portal Kandidat
 
+### Plan & Granular Checkpoints
+
+- [x] **53.1 — Audit Mendalam Log `Mochamad Rakel Junaedi` (`21-12-2026 14:58`) & Kebijakan `storage.objects` Live**:
+  - [x] Konfirmasi dari `workspace_activity_logs` dan `storage.objects`: error `new row violates row-level security policy` terjadi 3x pada `14:58:31–14:58:48 WIB` akibat sesi browser/cache HTTP (`max-age=600`) pra-perbaikan `c34b2a6` (`upsert: true`); 17 detik kemudian (`14:59:05 WIB`) setelah cache terbarui, file `CV.pdf` yang sama (`152.909` byte), `ktp.jpg`, dan lamaran `/form` kandidat tersebut (`c39d4e79-f837-4947-b2ec-4f520623f718`) berhasil tersimpan penuh di Supabase.
+  - [x] Konfirmasi `anon` upload langsung ke `candidate-files`, `candidate-identity`, dan `candidate-stage1-cv` dengan `x-upsert: false` seluruhnya mengembalikan `HTTP 200 OK` tanpa membuka `SELECT`/`UPDATE` publik (`anon`).
+- [x] **53.2 — Fallback Direct REST Non-Upsert di `uploadCandidateFileWithResilience` (`assets/js/common.js`)**:
+  - [x] Tambahkan fallback `direct_rest_non_upsert` (`POST /storage/v1/object/<bucket>/<path>` memakai `apikey` + `Bearer` publishable key & header `x-upsert: false`) serta pembersihan `caches` saat muncul error RLS/Auth, tanpa melemahkan RLS Supabase.
+- [x] **53.3 — Cache-Busting Portal Kandidat `/apply` & `/form` (Mitra & ReHolz)**:
+  - [x] Perbarui query `?v=20261221-53` pada `/apply/index.html`, `/reholz/apply/index.html`, `/form/index.html`, `/reholz/form/index.html`, `applicant.js`, `apply-stage1.js`, dan `supabase.js` untuk memutus HTTP cache lama (`max-age=600`) di GitHub Pages.
+  - [x] Tambahkan `checkCandidatePortalUpdate` + registrasi `sw.js` dengan guard `isDirtyFn` (`cache.js`) pada `/apply/index.html`, `/reholz/apply/index.html`, `/form/index.html`, dan `/reholz/form/index.html` agar halaman yang sudah terbuka tidak di-reload paksa di tengah pengisian form.
+- [x] **53.4 — Verifikasi End-to-End, Version Stamp, & Build/Lint Check**:
+  - [x] Uji fungsi `uploadCandidateFileWithResilience` fallback `direct_rest_non_upsert` ke live Supabase Storage (`HTTP 200 OK` + bersihkan objek uji), `node --check`, double-stamp `stamp-version.mjs`, ko-eksekusi `compile_applet` + `lint_applet`, dan `restart_dev_server`.

@@ -1,5 +1,5 @@
-import { supabase, isConfigured, createPublicSupabaseClient } from './supabase.js?v=20261124-hrga-workspace-22';
-import { CV_BUCKET, CV_PATH_PREFIX } from './config.js?v=20261124-hrga-workspace-22';
+import { supabase, isConfigured, createPublicSupabaseClient } from './supabase.js?v=20261221-53';
+import { CV_BUCKET, CV_PATH_PREFIX } from './config.js?v=20261221-53';
 import {
   $, esc, ageFrom, cacheCandidateNik, setBusy, formatDmyDash,
   parseDmyToIso,
@@ -9,20 +9,20 @@ import {
   uploadCandidateFileWithResilience,
   reportCandidatePortalEvent,
   flushPendingCandidatePortalLogs
-} from './common.js?v=20261124-hrga-workspace-22';
+} from './common.js?v=20261221-53';
 import {
   DEFAULT_STAGE2_SCHEMA,
   STEP_SECTION_DEFAULTS,
   STAGE2_SECTION_META,
   MANDATORY_STAGE2_SECTIONS,
   normalizeStage2Schema
-} from './form-schema.js?v=20261124-hrga-workspace-22';
+} from './form-schema.js?v=20261221-53';
 import {
   DEFAULT_VACANCIES,
   normalizeVacancyList,
   extractActivePositionNames,
   extractAllPositionNames
-} from './vacancy-logic.js?v=20261124-hrga-workspace-22';
+} from './vacancy-logic.js?v=20261221-53';
 
 const UPLOAD_RELAY_URL = new URL('../../api/public/candidate-upload', import.meta.url).href;
 const LOG_RELAY_URL = new URL('../../api/public/candidate-log', import.meta.url).href;
@@ -93,7 +93,7 @@ function applyReholzStage2BrandingIfNeeded() {
   if (!document.querySelector('link[href*="reholz-theme.css"]')) {
     const link = document.createElement('link');
     link.rel = 'stylesheet';
-    link.href = new URL('../css/reholz-theme.css?v=20261124-hrga-workspace-22', import.meta.url).href;
+    link.href = new URL('../css/reholz-theme.css?v=20261221-53', import.meta.url).href;
     document.head.appendChild(link);
   }
   const logoImg = document.querySelector('.candidate-topbar-brand img');
@@ -1432,8 +1432,8 @@ async function runOcr(canvas,generation){
   ktpPhotoDataUrl=canvasToKtpDataUrl(canvas);
   setOcrProgress('Menyiapkan mesin OCR lokal…');
   const [{ recognizeWithPaddle }, { extractKtpText }] = await Promise.all([
-    import('./ocr-engine.js?v=20261124-hrga-workspace-22'),
-    import('./ktp-ocr.js?v=20261124-hrga-workspace-22')
+    import('./ocr-engine.js?v=20261221-53'),
+    import('./ktp-ocr.js?v=20261221-53')
   ]);
   let result;
   try{

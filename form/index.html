@@ -15,12 +15,12 @@
   <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Outfit:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" media="print" onload="this.media='all'">
   <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Outfit:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"></noscript>
-  <link rel="stylesheet" href="../assets/css/app.css?v=20261124-hrga-workspace-22">
-  <link rel="stylesheet" href="../assets/css/mitra-theme.css?v=20261124-hrga-workspace-22">
-  <link rel="modulepreload" href="../assets/js/applicant.js?v=20261124-hrga-workspace-22">
-  <link rel="modulepreload" href="../assets/js/supabase.js?v=20261124-hrga-workspace-22">
-  <link rel="modulepreload" href="../assets/vendor/supabase-js.esm.js?v=20261124-hrga-workspace-22">
-  <link rel="modulepreload" href="../assets/js/common.js?v=20261124-hrga-workspace-22">
+  <link rel="stylesheet" href="../assets/css/app.css?v=20261221-53">
+  <link rel="stylesheet" href="../assets/css/mitra-theme.css?v=20261221-53">
+  <link rel="modulepreload" href="../assets/js/applicant.js?v=20261221-53">
+  <link rel="modulepreload" href="../assets/js/supabase.js?v=20261221-53">
+  <link rel="modulepreload" href="../assets/vendor/supabase-js.esm.js?v=20261221-53">
+  <link rel="modulepreload" href="../assets/js/common.js?v=20261221-53">
 </head>
 <body class="candidate-page">
   <header class="candidate-topbar">
@@ -66,16 +66,27 @@
       console.warn('Old application cache cleanup skipped:', error);
     }
 
+    const ASSET_TAG = '20261221-53';
     const freshSuffix = freshToken ? `&_fresh=${encodeURIComponent(freshToken)}` : '';
+    const bootStartedAt = Date.now();
+    const isFormDirty = () => {
+      try {
+        return Array.from(document.querySelectorAll('#application-form input, #application-form textarea'))
+          .some(el => el.type !== 'hidden' && el.type !== 'file' && (el.type === 'checkbox' ? el.checked : Boolean(String(el.value || '').trim())));
+      } catch {
+        return false;
+      }
+    };
     const [cacheMod] = await Promise.all([
-      import(`../assets/js/cache.js?v=${BUILD}${freshSuffix}`).catch(() => null),
-      import(`../assets/js/applicant.js?v=${BUILD}${freshSuffix}`)
+      import(`../assets/js/cache.js?v=${ASSET_TAG}${freshSuffix}`).catch(() => null),
+      import(`../assets/js/applicant.js?v=${ASSET_TAG}${freshSuffix}`)
     ]);
     if (cacheMod?.checkCandidatePortalUpdate) {
       void cacheMod.checkCandidatePortalUpdate({
         currentBuild: BUILD,
         apiVersionUrl: '../api/version',
-        staticVersionUrl: '../version.json'
+        staticVersionUrl: '../version.json',
+        isDirtyFn: isFormDirty
       });
     }
 
@@ -86,6 +97,7 @@
       Promise.resolve().then(async () => {
         const reloadKey = `portal-karir-sw-reloaded-${(() => { try { return localStorage.getItem('hrga-deployed-asset-version') || BUILD; } catch { return BUILD; } })()}`;
         navigator.serviceWorker.addEventListener('controllerchange', () => {
+          if (Date.now() - bootStartedAt > 12000 && isFormDirty()) return;
           if (sessionStorage.getItem(reloadKey) !== '1') {
             sessionStorage.setItem(reloadKey, '1');
             location.reload();

@@ -8,11 +8,11 @@ import {
   isQuestionVisible,
   shuffleQuestionOptions,
   buildStage1WhatsAppUrl
-} from './vacancy-logic.js?v=20261124-hrga-workspace-22';
+} from './vacancy-logic.js?v=20261221-53';
 import {
   DEFAULT_APPLY_SCHEMA,
   normalizeApplySchema
-} from './form-schema.js?v=20261124-hrga-workspace-22';
+} from './form-schema.js?v=20261221-53';
 import {
   safeUuidV4,
   inferStage1CvFileMetaAsync,
@@ -21,9 +21,9 @@ import {
   uploadCandidateFileWithResilience,
   reportCandidatePortalEvent,
   flushPendingCandidatePortalLogs
-} from './common.js?v=20261124-hrga-workspace-22';
+} from './common.js?v=20261221-53';
 
-const BUILD = '20261124-hrga-workspace-22';
+const BUILD = '20261221-53';
 const UPLOAD_RELAY_URL = new URL('../../api/public/candidate-upload', import.meta.url).href;
 const LOG_RELAY_URL = new URL('../../api/public/candidate-log', import.meta.url).href;
 const DEMO_RECRUITMENT_KEY = 'hrga_demo_recruitment_v1';

@@ -1,7 +1,7 @@
 /* HR&GA Workspace app cache worker — version 20261124-hrga-workspace-22. */
-/* pk-asset-version: 20261124-hrga-workspace-22-33901b6d43 */
+/* pk-asset-version: 20261124-hrga-workspace-22-4b24313c54 */
 const BUILD = '20261124-hrga-workspace-22';
-const ASSET_VERSION = '20261124-hrga-workspace-22-33901b6d43';
+const ASSET_VERSION = '20261124-hrga-workspace-22-4b24313c54';
 const APP_ASSET_CACHE = `hrga-workspace-app-assets-${ASSET_VERSION}`;
 const APP_CACHE_PREFIXES = ['hrga-workspace-app-assets-', 'hrga-workspace-app-shell-', 'portal-karir-app-assets-', 'portal-karir-app-shell-'];
 

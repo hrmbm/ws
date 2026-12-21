@@ -424,11 +424,18 @@ export async function checkCandidatePortalUpdate({
   apiVersionUrl = '../api/version',
   staticVersionUrl = '../version.json',
   currentHref = typeof location !== 'undefined' ? location.href : 'http://localhost/',
-  localStore = typeof localStorage !== 'undefined' ? localStorage : null
+  localStore = typeof localStorage !== 'undefined' ? localStorage : null,
+  isDirtyFn = null
 } = {}) {
   try {
+    if (typeof isDirtyFn === 'function' && isDirtyFn()) {
+      return { reloaded: false, reason: 'form_dirty' };
+    }
     const serverVer = await fetchServerAssetVersion({ versionUrl: apiVersionUrl });
     if (serverVer && hasBuildMismatch(currentBuild, serverVer)) {
+      if (typeof isDirtyFn === 'function' && isDirtyFn()) {
+        return { reloaded: false, reason: 'form_dirty' };
+      }
       return await performLoopSafeReload({
         currentBuild,
         nextVersion: serverVer.assetVersion,
@@ -444,6 +451,9 @@ export async function checkCandidatePortalUpdate({
         try { prev = localStore?.getItem?.(key) || ''; } catch {}
         try { localStore?.setItem?.(key, staticVer.assetVersion); } catch {}
         if (prev && hasBuildMismatch(prev, staticVer)) {
+          if (typeof isDirtyFn === 'function' && isDirtyFn()) {
+            return { reloaded: false, reason: 'form_dirty' };
+          }
           return await performLoopSafeReload({
             currentBuild: prev,
             nextVersion: staticVer.assetVersion,

@@ -508,7 +508,7 @@ async function postLeavesViaGasRpc(
   email: string,
   password: string,
   entries: Array<Record<string, unknown>> = [],
-  { skipExistingLookup = false }: { skipExistingLookup?: boolean } = {}
+  { skipExistingLookup = false, sequential = false }: { skipExistingLookup?: boolean; sequential?: boolean } = {}
 ) {
   const auth = await loginHrmsGas(webAppUrl, email, password);
   if (!auth.ok) return auth;
@@ -534,52 +534,95 @@ async function postLeavesViaGasRpc(
       }
     }
 
-    let updatedCount = 0;
-    let addedCount = 0;
-    const errors: Array<Record<string, unknown>> = [];
-    const chunkSize = 4;
-
-    for (let i = 0; i < entries.length; i += chunkSize) {
-      const slice = entries.slice(i, i + chunkSize);
-      const batchRes = await Promise.all(slice.map(async entry => {
-        const nik = String(entry.nik || '').trim();
-        const k = normNik(nik);
-        const existingRowNumber = Number(entry.rowNumber) || rowNumByNik.get(k) || 0;
-        const gasPayload = {
-          rowNumber: existingRowNumber,
-          nik,
-          nama: String(entry.nama || '').trim(),
-          department: String(entry.department || 'MITRA').trim(),
-          tanggalMasuk: String(entry.tanggalMasuk || ''),
-          bulanMasuk: String(entry.bulanMasuk || ''),
-          jumlahCuti: Number(entry.jumlahCuti || 0),
-          cutiBerjalan: Number(entry.cutiBerjalan || 0),
-          cutiBisaDiambil: Number(entry.cutiBisaDiambil || 0),
-          ct1: String(entry.ct1 || ''),
-          ct2: String(entry.ct2 || ''),
-          ct3: String(entry.ct3 || ''),
-          ct4: String(entry.ct4 || ''),
-          ct5: String(entry.ct5 || ''),
-          ct6: String(entry.ct6 || ''),
-          sisaCuti: Number(entry.sisaCuti || 0),
-          terbitCutiBaru: String(entry.terbitCutiBaru || ''),
-          periodeCuti: String(entry.periodeCuti || '')
-        };
+    const sendSingleEntry = async (entry: Record<string, unknown>) => {
+      const nik = String(entry.nik || '').trim();
+      const k = normNik(nik);
+      const existingRowNumber = Number(entry.rowNumber) || rowNumByNik.get(k) || 0;
+      const isUpdate = existingRowNumber > 0;
+      const gasPayload = {
+        rowNumber: existingRowNumber,
+        nik,
+        nama: String(entry.nama || '').trim(),
+        department: String(entry.department || 'MITRA').trim(),
+        tanggalMasuk: String(entry.tanggalMasuk || ''),
+        bulanMasuk: String(entry.bulanMasuk || ''),
+        jumlahCuti: Number(entry.jumlahCuti || 0),
+        cutiBerjalan: Number(entry.cutiBerjalan || 0),
+        cutiBisaDiambil: Number(entry.cutiBisaDiambil || 0),
+        ct1: String(entry.ct1 || ''),
+        ct2: String(entry.ct2 || ''),
+        ct3: String(entry.ct3 || ''),
+        ct4: String(entry.ct4 || ''),
+        ct5: String(entry.ct5 || ''),
+        ct6: String(entry.ct6 || ''),
+        sisaCuti: Number(entry.sisaCuti || 0),
+        terbitCutiBaru: String(entry.terbitCutiBaru || ''),
+        periodeCuti: String(entry.periodeCuti || '')
+      };
+      try {
         const res = await invokeHrmsGasRpc(webAppUrl, 'saveCutiKaryawan', [token, gasPayload]);
         const obj = res.result as Record<string, unknown> | null;
         if (!res.ok || obj?.success === false) {
-          return { ok: false, nik, isUpdate: existingRowNumber > 0, error: String(obj?.message || res.error || 'Gagal menyimpan cuti ke HRMS.') };
+          const isExplicitGasReject = res.code === 'HRMS_SCRIPT_ERROR' || obj?.success === false;
+          return {
+            ok: false,
+            nik,
+            isUpdate,
+            canInlineRetry: isUpdate || isExplicitGasReject,
+            entry,
+            error: String(obj?.message || res.error || 'Gagal menyimpan cuti ke HRMS.')
+          };
         }
-        return { ok: true, nik, isUpdate: existingRowNumber > 0 };
-      }));
+        return { ok: true, nik, isUpdate, entry };
+      } catch (err) {
+        const errObj = err as { name?: string; message?: string } | null;
+        const msg = errObj?.name === 'TimeoutError'
+          ? 'Permintaan saveCutiKaryawan ke HRMS timeout.'
+          : (errObj?.message || 'Gagal menghubungi saveCutiKaryawan HRMS.');
+        return {
+          ok: false,
+          nik,
+          isUpdate,
+          canInlineRetry: isUpdate,
+          entry,
+          error: msg
+        };
+      }
+    };
+
+    let updatedCount = 0;
+    let addedCount = 0;
+    const errors: Array<Record<string, unknown>> = [];
+    const inlineRetryQueue: Array<Record<string, unknown>> = [];
+    const chunkSize = sequential ? 1 : 2;
+
+    for (let i = 0; i < entries.length; i += chunkSize) {
+      const slice = entries.slice(i, i + chunkSize);
+      const batchRes = chunkSize === 1
+        ? [await sendSingleEntry(slice[0])]
+        : await Promise.all(slice.map(entry => sendSingleEntry(entry)));
 
       for (const item of batchRes) {
         if (item.ok) {
           if (item.isUpdate) updatedCount += 1;
           else addedCount += 1;
+        } else if (item.canInlineRetry) {
+          inlineRetryQueue.push(item.entry);
         } else {
           errors.push({ nik: item.nik, error: item.error });
         }
+      }
+    }
+
+    // Sequential retry pass (1-by-1) eliminates GAS LockService contention on transient lock timeouts
+    for (const retryEntry of inlineRetryQueue) {
+      await new Promise(resolve => setTimeout(resolve, 650));
+      const retried = await sendSingleEntry(retryEntry);
+      if (retried.ok) {
+        if (retried.isUpdate) updatedCount += 1;
+        else addedCount += 1;
+      } else {
+        errors.push({ nik: retried.nik, error: retried.error });
       }
     }
 
@@ -816,7 +859,8 @@ Deno.serve(async (req: Request) => {
         return jsonResponse({ ok: false, code: 'EMPTY_LEAVES', error: 'Tidak ada data Annual Leave untuk dikirim ke HRMS.' }, 400);
       }
       const skipExistingLookup = body.skipExistingLookup === true;
-      const leavePostRes = await postLeavesViaGasRpc(webAppUrl, email, password, entries, { skipExistingLookup });
+      const sequential = body.sequential === true;
+      const leavePostRes = await postLeavesViaGasRpc(webAppUrl, email, password, entries, { skipExistingLookup, sequential });
       if (!leavePostRes.ok) {
         return jsonResponse({
           ok: false,

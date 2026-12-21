@@ -2057,3 +2057,20 @@ Semua batas rentang nilai dan ambang rumus di bawah ini bersifat **fleksibel** d
   - [x] Pada `executeHrmsLeavePost`, tarik indeks `_rowNumber` sekali di awal via `callHrmsLeavePullEndpoint`, lalu kirim dalam batch kecil (`10` baris/request dengan `skipExistingLookup: true`), auto-split `5 -> 3` bila terjadi error resource/timeout, agregasi akurat `updatedCount` + `insertedCount ?? addedCount`, dan pembaruan progress bar per batch.
 - [x] **54.4 — Deploy Edge Function `hrms-proxy`, Version Stamp, & Build/Lint Verification**:
   - [x] Deploy versi terbaru `hrms-proxy` (`version: 4`, `--no-verify-jwt`) ke project `osjikdsebniwnzancsjl`, uji endpoint live & unit test `postLeavesViaGasRpc` (`skipExistingLookup`), jalankan `stamp-version.mjs`, `compile_applet` + `lint_applet`, dan `restart_dev_server`.
+
+---
+
+## Phase 55: Eliminasi 14 Gagal Baris `post_leave` HRMS (Kontensi Lock Apps Script, Retry Sekuensial & Logging Error)
+
+### Plan & Granular Checkpoints
+
+- [x] **55.1 — Audit 14 Kegagalan Baris `post_leave` pada 163 Data Annual Leave**:
+  - [x] Verifikasi data lokal (`163` entri `buildHrmsLeavePostPayload`) terhadap baris live HRMS `getCutiKaryawan` (`161` baris) serta hasil respon RPC langsung Google Apps Script `saveCutiKaryawan`: seluruh payload valid (termasuk `ST 120604` & `ST 260202` yang gagal di batch pararel berhasil 100% saat dipanggil berurutan; durasi ~5,6–8,4 dtk per RPC).
+  - [x] Terkonfirmasi akar masalah: `chunkSize = 4` `Promise.all` pada `postLeavesViaGasRpc` menumpuk 4 eksekusi `saveCutiKaryawan` bersamaan terhadap Google Sheets `ScriptLock`, memicu timeout lock/eksekusi pada baris ke-3/ke-4 di gelombang pararel tanpa retry maupun rincian error di log.
+- [x] **55.2 — Konkurensi Aman + Inline Sequential Retry di `hrms-proxy` & `server.js`**:
+  - [x] Turunkan konkurensi default `postLeavesViaGasRpc` dari `4` menjadi `2` (serta dukung flag `sequential: true` untuk eksekusi `1`-per-`1`), bungkus setiap `saveCutiKaryawan` dengan `try/catch` agar error jaringan satu baris tidak menggagalkan satu batch, dan tambahkan retry sekuensial otomatis (delay `650ms`) di dalam sesi token HRMS yang sama untuk baris update / penolakan eksplisit GAS.
+- [x] **55.3 — Recovery Pass Sekuensial & Log Rincian Error (`assets/js/views/ops-att-views.js`)**:
+  - [x] Tambahkan pass pemulihan otomatis (`sequential: true`, chunk `5`, serta refresh indeks `_rowNumber` bila ada kegagalan insert `rowNumber <= 0` agar tidak duplikat), izinkan auto-split hingga `1` baris bila terjadi error resource/timeout, dan simpan sampel error terstruktur (`errorSamples`) di `workspace_activity_logs` & ringkasan banner.
+- [x] **55.4 — Deploy Edge Function `hrms-proxy`, Unit Test, Version Stamp, & Build/Lint Verification**:
+  - [x] Deploy `hrms-proxy` versi terbaru (`version: 5`, `verify_jwt: false`) ke `osjikdsebniwnzancsjl`, uji unit `postLeavesViaGasRpc` (konkurensi `2`, retry inline, & mode `sequential`), jalankan `node --check`, double-stamp `stamp-version.mjs`, ko-eksekusi `compile_applet` + `lint_applet`, dan `restart_dev_server`.
+

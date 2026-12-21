@@ -687,7 +687,7 @@ export async function postLeavesViaGasRpc(
   email,
   password,
   entries = [],
-  { rpcFn = invokeHrmsGasRpc, skipExistingLookup = false } = {}
+  { rpcFn = invokeHrmsGasRpc, skipExistingLookup = false, sequential = false } = {}
 ) {
   const loginRes = await rpcFn(webAppUrl, 'login', [email, password, { source: 'HRGA_WORKSPACE_SYNC' }]);
   if (!loginRes.ok) {
@@ -729,51 +729,92 @@ export async function postLeavesViaGasRpc(
       }
     }
 
+    const sendSingleEntry = async entry => {
+      const nik = String(entry.nik || '').trim();
+      const k = normNik(nik);
+      const existingRowNumber = Number(entry.rowNumber) || rowNumByNik.get(k) || 0;
+      const isUpdate = existingRowNumber > 0;
+      const gasPayload = {
+        rowNumber: existingRowNumber,
+        nik,
+        nama: String(entry.nama || '').trim(),
+        department: String(entry.department || 'MITRA').trim(),
+        tanggalMasuk: String(entry.tanggalMasuk || ''),
+        bulanMasuk: String(entry.bulanMasuk || ''),
+        jumlahCuti: Number(entry.jumlahCuti || 0),
+        cutiBerjalan: Number(entry.cutiBerjalan || 0),
+        cutiBisaDiambil: Number(entry.cutiBisaDiambil || 0),
+        ct1: String(entry.ct1 || ''),
+        ct2: String(entry.ct2 || ''),
+        ct3: String(entry.ct3 || ''),
+        ct4: String(entry.ct4 || ''),
+        ct5: String(entry.ct5 || ''),
+        ct6: String(entry.ct6 || ''),
+        sisaCuti: Number(entry.sisaCuti || 0),
+        terbitCutiBaru: String(entry.terbitCutiBaru || ''),
+        periodeCuti: String(entry.periodeCuti || '')
+      };
+      try {
+        const r = await rpcFn(webAppUrl, 'saveCutiKaryawan', [token, gasPayload]);
+        if (!r.ok || r.result?.success === false) {
+          const isExplicitGasReject = r.code === 'HRMS_SCRIPT_ERROR' || r.result?.success === false;
+          return {
+            ok: false,
+            nik,
+            isUpdate,
+            canInlineRetry: isUpdate || isExplicitGasReject,
+            entry,
+            error: r.result?.message || r.error || 'Gagal menyimpan cuti ke HRMS.'
+          };
+        }
+        return { ok: true, nik, isUpdate, entry };
+      } catch (err) {
+        const msg = err?.name === 'TimeoutError'
+          ? 'Permintaan saveCutiKaryawan ke HRMS timeout.'
+          : (err?.message || 'Gagal menghubungi saveCutiKaryawan HRMS.');
+        return {
+          ok: false,
+          nik,
+          isUpdate,
+          canInlineRetry: isUpdate,
+          entry,
+          error: msg
+        };
+      }
+    };
+
     let updatedCount = 0;
     let addedCount = 0;
     const errors = [];
-    const chunkSize = 4;
+    const inlineRetryQueue = [];
+    const chunkSize = sequential ? 1 : 2;
 
     for (let i = 0; i < entries.length; i += chunkSize) {
       const slice = entries.slice(i, i + chunkSize);
-      const batchRes = await Promise.all(slice.map(async entry => {
-        const nik = String(entry.nik || '').trim();
-        const k = normNik(nik);
-        const existingRowNumber = Number(entry.rowNumber) || rowNumByNik.get(k) || 0;
-        const gasPayload = {
-          rowNumber: existingRowNumber,
-          nik,
-          nama: String(entry.nama || '').trim(),
-          department: String(entry.department || 'MITRA').trim(),
-          tanggalMasuk: String(entry.tanggalMasuk || ''),
-          bulanMasuk: String(entry.bulanMasuk || ''),
-          jumlahCuti: Number(entry.jumlahCuti || 0),
-          cutiBerjalan: Number(entry.cutiBerjalan || 0),
-          cutiBisaDiambil: Number(entry.cutiBisaDiambil || 0),
-          ct1: String(entry.ct1 || ''),
-          ct2: String(entry.ct2 || ''),
-          ct3: String(entry.ct3 || ''),
-          ct4: String(entry.ct4 || ''),
-          ct5: String(entry.ct5 || ''),
-          ct6: String(entry.ct6 || ''),
-          sisaCuti: Number(entry.sisaCuti || 0),
-          terbitCutiBaru: String(entry.terbitCutiBaru || ''),
-          periodeCuti: String(entry.periodeCuti || '')
-        };
-        const r = await rpcFn(webAppUrl, 'saveCutiKaryawan', [token, gasPayload]);
-        if (!r.ok || r.result?.success === false) {
-          return { ok: false, nik, isUpdate: existingRowNumber > 0, error: r.result?.message || r.error || 'Gagal menyimpan cuti ke HRMS.' };
-        }
-        return { ok: true, nik, isUpdate: existingRowNumber > 0 };
-      }));
+      const batchRes = chunkSize === 1
+        ? [await sendSingleEntry(slice[0])]
+        : await Promise.all(slice.map(entry => sendSingleEntry(entry)));
 
       for (const item of batchRes) {
         if (item.ok) {
           if (item.isUpdate) updatedCount += 1;
           else addedCount += 1;
+        } else if (item.canInlineRetry) {
+          inlineRetryQueue.push(item.entry);
         } else {
           errors.push({ nik: item.nik, error: item.error });
         }
+      }
+    }
+
+    for (const retryEntry of inlineRetryQueue) {
+      await new Promise(resolve => setTimeout(resolve, 650));
+      const retried = await sendSingleEntry(retryEntry);
+      if (retried.ok) {
+        if (retried.isUpdate) updatedCount += 1;
+        else addedCount += 1;
+      } else {
+        errors.push({ nik: retried.nik, error: retried.error });
       }
     }
 
@@ -1379,9 +1420,10 @@ export function createApp({ warmOnStart = true } = {}) {
     }
 
     const skipExistingLookup = body.skipExistingLookup === true;
+    const sequential = body.sequential === true;
 
     try {
-      const rpcRes = await postLeavesViaGasRpc(webAppUrl, email, password, entries, { skipExistingLookup });
+      const rpcRes = await postLeavesViaGasRpc(webAppUrl, email, password, entries, { skipExistingLookup, sequential });
       if (rpcRes.ok) {
         return res.json(rpcRes.data);
       }

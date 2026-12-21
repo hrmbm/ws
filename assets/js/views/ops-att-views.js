@@ -1416,7 +1416,7 @@ async function callHrmsLeavePullEndpoint(ctx, cfg) {
   });
 }
 
-async function callHrmsLeavePostEndpoint(ctx, cfg, entries = [], { skipExistingLookup = false } = {}) {
+async function callHrmsLeavePostEndpoint(ctx, cfg, entries = [], { skipExistingLookup = false, sequential = false } = {}) {
   const norm = normalizeHrmsConnectorConfig(cfg || {});
   const webAppUrl = String(norm.webAppUrl || '').trim();
   const email = String(norm.email || '').trim();
@@ -1435,6 +1435,7 @@ async function callHrmsLeavePostEndpoint(ctx, cfg, entries = [], { skipExistingL
       password,
       submittedBy: ctx?.profile?.employeeNik || ctx?.profile?.username || 'ADMIN',
       skipExistingLookup: Boolean(skipExistingLookup),
+      sequential: Boolean(sequential),
       entries
     },
     supabaseClient: ctx?.supabase || null,
@@ -2385,6 +2386,7 @@ export async function renderStaffLeaveView(host, ctx) {
     }
 
     const CHUNK_SIZE = 10;
+    const RECOVERY_CHUNK_SIZE = 5;
     const isNonRetryableAuthOrPerm = err => {
       const m = String(err?.message || '');
       return /email atau password hrms salah|izin|forbidden|tidak valid|wajib diisi|konfigurasi|sesi workspace/i.test(m);
@@ -2393,22 +2395,26 @@ export async function renderStaffLeaveView(host, ctx) {
       const m = String(err?.message || '');
       return /compute resources|worker|timeout|timed out|502|503|504|546|http 5\d\d|gagal menghubungi/i.test(m);
     };
+    const buildRowNumMap = async () => {
+      const pullRes = await callHrmsLeavePullEndpoint(ctx, cfgToUse);
+      const rawRows = Array.isArray(pullRes?.leaves) ? pullRes.leaves : [];
+      const map = new Map();
+      for (const r of rawRows) {
+        const nk = compactNik(r?.NIK ?? r?.nik ?? r?.employee_no ?? '');
+        const rn = Number(r?._rowNumber);
+        if (nk && Number.isFinite(rn) && rn > 0 && !map.has(nk)) {
+          map.set(nk, rn);
+        }
+      }
+      return map;
+    };
 
     try {
       setLeaveProgress(8, `Menyiapkan indeks HRMS (${entries.length} karyawan)…`);
       let hasRowIndex = false;
       let indexedEntries = entries;
       try {
-        const pullRes = await callHrmsLeavePullEndpoint(ctx, cfgToUse);
-        const rawRows = Array.isArray(pullRes?.leaves) ? pullRes.leaves : [];
-        const rowNumByNik = new Map();
-        for (const r of rawRows) {
-          const nk = compactNik(r?.NIK ?? r?.nik ?? r?.employee_no ?? '');
-          const rn = Number(r?._rowNumber);
-          if (nk && Number.isFinite(rn) && rn > 0 && !rowNumByNik.has(nk)) {
-            rowNumByNik.set(nk, rn);
-          }
-        }
+        const rowNumByNik = await buildRowNumMap();
         hasRowIndex = true;
         indexedEntries = entries.map(ent => ({
           ...ent,
@@ -2422,25 +2428,57 @@ export async function renderStaffLeaveView(host, ctx) {
       let insertedCount = 0;
       let skippedCount = 0;
       let processedCount = 0;
-      const allErrors = [];
+      const failedItemsQueue = [];
+      const finalErrors = [];
 
-      const sendChunkResilient = async chunk => {
+      const sendChunkResilient = async (chunk, { sequential = false, isRecovery = false } = {}) => {
         try {
-          const res = await callHrmsLeavePostEndpoint(ctx, cfgToUse, chunk, { skipExistingLookup: hasRowIndex });
+          const res = await callHrmsLeavePostEndpoint(ctx, cfgToUse, chunk, {
+            skipExistingLookup: hasRowIndex,
+            sequential
+          });
           updatedCount += Number(res?.updatedCount || 0);
           insertedCount += Number(res?.insertedCount ?? res?.addedCount ?? 0);
           skippedCount += Number(res?.skippedCount || 0);
-          if (Array.isArray(res?.errors) && res.errors.length) {
-            allErrors.push(...res.errors);
+          const chunkErrors = Array.isArray(res?.errors) ? res.errors : [];
+          if (chunkErrors.length) {
+            const chunkByNik = new Map(chunk.map(ent => [compactNik(ent.nik || ''), ent]));
+            for (const errObj of chunkErrors) {
+              const nk = compactNik(errObj?.nik || '');
+              const matched = (nk && chunkByNik.get(nk)) || null;
+              const errMsg = String(errObj?.error || 'Gagal menyimpan baris cuti ke HRMS.');
+              if (!isRecovery && matched) {
+                failedItemsQueue.push({ entry: matched, error: errMsg });
+              } else {
+                finalErrors.push({
+                  nik: String(errObj?.nik || matched?.nik || ''),
+                  nama: String(matched?.nama || ''),
+                  error: errMsg
+                });
+              }
+            }
           }
-          processedCount += chunk.length;
-          const pct = Math.min(96, 16 + Math.round((processedCount / indexedEntries.length) * 80));
-          setLeaveProgress(pct, `Mengirim ${processedCount} / ${indexedEntries.length} data Annual Leave ke HRMS…`);
+          if (!isRecovery) {
+            processedCount += chunk.length;
+            const pct = Math.min(90, 16 + Math.round((processedCount / indexedEntries.length) * 74));
+            setLeaveProgress(pct, `Mengirim ${processedCount} / ${indexedEntries.length} data Annual Leave ke HRMS…`);
+          }
         } catch (err) {
-          if (!isNonRetryableAuthOrPerm(err) && isBatchResourceError(err) && chunk.length > 3) {
+          if (!isNonRetryableAuthOrPerm(err) && isBatchResourceError(err) && chunk.length > 1) {
             const mid = Math.ceil(chunk.length / 2);
-            await sendChunkResilient(chunk.slice(0, mid));
-            await sendChunkResilient(chunk.slice(mid));
+            await sendChunkResilient(chunk.slice(0, mid), { sequential, isRecovery });
+            await sendChunkResilient(chunk.slice(mid), { sequential, isRecovery });
+            return;
+          }
+          if (!isNonRetryableAuthOrPerm(err) && isRecovery) {
+            const errMsg = formatAppError(err, 'Gagal menyimpan baris cuti ke HRMS.');
+            for (const item of chunk) {
+              finalErrors.push({
+                nik: String(item?.nik || ''),
+                nama: String(item?.nama || ''),
+                error: errMsg
+              });
+            }
             return;
           }
           throw err;
@@ -2450,13 +2488,42 @@ export async function renderStaffLeaveView(host, ctx) {
       const totalBatches = Math.ceil(indexedEntries.length / CHUNK_SIZE);
       setLeaveProgress(16, `Mengirim batch 1/${totalBatches} (${indexedEntries.length} karyawan)…`);
       for (let i = 0; i < indexedEntries.length; i += CHUNK_SIZE) {
-        await sendChunkResilient(indexedEntries.slice(i, i + CHUNK_SIZE));
+        await sendChunkResilient(indexedEntries.slice(i, i + CHUNK_SIZE), { sequential: false, isRecovery: false });
+      }
+
+      if (failedItemsQueue.length) {
+        setLeaveProgress(92, `Mengulang ${failedItemsQueue.length} baris secara berurutan…`);
+        let recoveryEntries = failedItemsQueue.map(item => item.entry);
+        const hasMissingRowNum = recoveryEntries.some(ent => !(Number(ent?.rowNumber) > 0));
+        if (hasMissingRowNum) {
+          try {
+            const refreshedMap = await buildRowNumMap();
+            hasRowIndex = true;
+            recoveryEntries = recoveryEntries.map(ent => ({
+              ...ent,
+              rowNumber: Number(ent.rowNumber) || refreshedMap.get(compactNik(ent.nik || '')) || 0
+            }));
+          } catch {}
+        }
+        for (let i = 0; i < recoveryEntries.length; i += RECOVERY_CHUNK_SIZE) {
+          await sendChunkResilient(recoveryEntries.slice(i, i + RECOVERY_CHUNK_SIZE), {
+            sequential: true,
+            isRecovery: true
+          });
+          const recPct = Math.min(98, 92 + Math.round(((i + RECOVERY_CHUNK_SIZE) / recoveryEntries.length) * 6));
+          setLeaveProgress(recPct, `Memulihkan ${Math.min(i + RECOVERY_CHUNK_SIZE, recoveryEntries.length)} / ${recoveryEntries.length} baris…`);
+        }
       }
 
       stopLeaveProgressTicker();
       setLeaveProgress(100, `Post Annual Leave ke HRMS selesai!`);
       hideLeaveProgress(2200);
-      const errCount = allErrors.length;
+      const errCount = finalErrors.length;
+      const errorSamples = finalErrors.slice(0, 15).map(e => ({
+        nik: String(e.nik || ''),
+        nama: String(e.nama || ''),
+        error: String(e.error || '').slice(0, 180)
+      }));
       const summary = `Post Cuti HRMS selesai: ${updatedCount} diperbarui, ${insertedCount} ditambahkan${skippedCount ? `, ${skippedCount} dilewati` : ''}${errCount ? `, ${errCount} gagal baris` : ''}.`;
       void recordWorkspaceActivity(ctx, {
         module: 'hrms',
@@ -2464,9 +2531,22 @@ export async function renderStaffLeaveView(host, ctx) {
         status: 'success',
         target_type: 'employee_leave_balances',
         summary,
-        details: { sentCount: entries.length, updatedCount, insertedCount, skippedCount, rowErrorsCount: errCount, hasRowIndex }
+        error_message: errCount ? errorSamples.slice(0, 3).map(e => `${e.nik}: ${e.error}`).join(' | ') : undefined,
+        details: {
+          sentCount: entries.length,
+          updatedCount,
+          insertedCount,
+          skippedCount,
+          retriedCount: failedItemsQueue.length,
+          rowErrorsCount: errCount,
+          errorSamples: errCount ? errorSamples : [],
+          hasRowIndex
+        }
       });
-      showInlineBanner(host, summary, errCount ? 'warn' : 'ok');
+      const bannerMsg = errCount && errorSamples[0]
+        ? `${summary} (${errorSamples[0].nik}: ${errorSamples[0].error})`
+        : summary;
+      showInlineBanner(host, bannerMsg, errCount ? 'warn' : 'ok');
     } catch (err) {
       void recordWorkspaceActivity(ctx, {
         module: 'hrms',

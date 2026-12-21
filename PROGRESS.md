@@ -1961,3 +1961,48 @@ Semua batas rentang nilai dan ambang rumus di bawah ini bersifat **fleksibel** d
 - [x] **50.5 — Verifikasi Fungsional, Visual Screenshot, Version Stamp, & Build/Lint Check**:
   - [x] Verifikasi sintaks (`node --check`), uji skenario lengkap di Chromium/Node runner (Disqualified, Order Barang Adjustment `+/-` + Unpost + Draft Edit, Auto Daily CV Screening + proteksi edit manual), `stamp-version.mjs` (`20261124-hrga-workspace-22-feb6e5001a`), `compile_applet` + `lint_applet`, dan `restart_dev_server`.
 
+---
+
+## Phase 51: Perbaikan Upload RLS `/apply` & `/form`, Audit Penuh UX & Date Picker iOS `/form` & `/apply`, Browser-Native Master XLSX Tracking (`Ringkas.xlsx` & `Lengkap.xlsx`), & Kolom `Harga per Satuan Pembelian` + Easy Data Import Material Management
+
+### Plan & Granular Checkpoints
+
+#### Segmen A — Perbaikan Upload & RLS `/apply` & `/form` (Backend Supabase + Client)
+- [x] **A.1 — Audit & Perbaikan RLS `storage.objects` & Bucket Limit Live Supabase (`osjikdsebniwnzancsjl`)**:
+  - [x] Nonaktifkan `upsert: true` (pakai `upsert: false` + UUID unik per upload) pada `common.js`, `apply-stage1.js`, `/apply/index.html`, dan `server.js` (`/api/public/candidate-upload`) karena `x-upsert: true` memicu `ON CONFLICT DO UPDATE` yang ditolak `HTTP 400 new row violates row-level security policy` pada bucket publik-upload tanpa `SELECT`/`UPDATE` `anon`.
+  - [x] Naikkan batas `file_size_limit` bucket `candidate-stage1-cv` & `candidate-files` ke `20 MB` (`20971520`) dan `candidate-identity` ke `15 MB` (`15728640`) tanpa membuka akses `SELECT`/`LIST` publik (`anon`).
+  - [x] Uji upload langsung ke Supabase Storage sebagai `anon` pada ke-3 bucket (termasuk hapus seluruh objek uji) dan terkonfirmasi `HTTP 200 OK` tanpa error RLS.
+
+#### Segmen B — Audit & Perbaikan Menyeluruh `/apply` (`/reholz/apply`) dan `/form` (`/reholz/form`)
+- [x] **B.1 — Perbaikan Input Tanggal Manual & Popup Kalender iOS Safari (`common.js`, `app.css`, `workspace.css`)**:
+  - [x] Perbaiki `enhanceDmyDateInputs`: ketik manual tanggal lahir (`dd-mm-yyyy`, `ddmmyyyy`, `dd/mm/yyyy`) dengan menjaga posisi kursor relatif jumlah digit, `maxLength = 12` agar pengetikan di tengah teks tidak terpotong, validasi jelas (`wrap.dataset.dmyInvalid` + `setCustomValidity`) tanpa menghapus input mentah saat keluar fokus.
+  - [x] Perbaiki popup tanggal di iOS Safari: ubah `.dmy-date-native` menjadi lapisan interaktif transparan (`pointer-events: auto`, `opacity: 0.015`, `font-size: 16px` anti auto-zoom) tepat menutupi `.dmy-date-cal-btn` (`pointer-events: none`) agar ketukan jari di iOS langsung memicu picker kalender native, sementara desktop tetap mendukung ketik manual + `showPicker()`.
+- [x] **B.2 — Audit Bug & UX Portal `/form` (`applicant.js`, `/form/index.html`, `/reholz/form/index.html`)**:
+  - [x] Validasi tanggal lahir (`tanggal_lahir`, rentang umur `min`/`max` wajar), ganti kontrol `<input type="month">` pada pengalaman kerja dengan selector `.month-year-pair` lintas-browser (`Bulan` + `Tahun` tersinkron ke hidden `YYYY-MM` pada `showForm()` dan `bindAdminEditorForm()`), validasi telepon WhatsApp, NIK, dan cek region di `validateWholeForm()`.
+  - [x] Lindungi `localStorage` draft (`writeLocalDraft` & `writeLocalInitialDraft`) dari `QuotaExceededError` (pangkas `ktp_foto` bila kuota penuh agar data teks aman).
+  - [x] Tambah timeout 9 detik + retry ringan pada fetch wilayah `emsifa.com` + retry on focus, cegah null canvas context pada upload KTP, lindungi `isStage2Submitting` anti double-submit, dan perbaiki regex `popstate` untuk `/reholz/form`.
+- [x] **B.3 — Audit & Penyatuan Portal `/apply` (`apply-stage1.js`, `/apply/index.html`, `/reholz/apply/index.html`)**:
+  - [x] Ganti skrip inline duplikat di `/apply/index.html` dengan `<script type="module" src="../assets/js/apply-stage1.js">`, lengkapi validasi WhatsApp (`inputmode="tel"`, min 8 digit), buffer Blob sebelum retry upload (`3x` retry + idempotensi `409 duplicate` pada `uploadCandidateFileWithResilience`), kunci `isStage1Submitting`, serta branding ReHolz otomatis.
+
+#### Segmen C — Rebuild Tracking & Report XLSX Exporter Berbasis Master (`Ringkas.xlsx` & `Lengkap.xlsx`)
+- [x] **C.1 — Browser-Native OOXML Exporter (`assets/js/tracking-xlsx-client.js`) Serupa Performance Appraisal**:
+  - [x] Bangun modul `assets/js/tracking-xlsx-client.js` (pure ES module dengan ZIP parser/writer + `DecompressionStream`/`CompressionStream`) yang mengambil `./Ringkas.xlsx` atau `./Lengkap.xlsx` (`cache: 'no-store'`), mempertahankan 100% `xl/styles.xml`, theme, page setup, margin, freeze panes, conditional formatting, dan lebar kolom master.
+  - [x] Resolusi style (`xf`) disarikan secara dinamis dari baris contoh template di `sheet1.xml`, `sheet2.xml`, dan `xl/styles.xml` serta mendukung namespace `<x:*>` maupun unprefixed, update `<dimension>`, `<mergeCells>`, dan `<conditionalFormatting>`.
+- [x] **C.2 — Integrasi Penuh di `admin.js`, `server.js` & `scripts/tracking-xlsx-exporter.mjs`**:
+  - [x] Perbarui `#export-tracking` di `assets/js/admin.js` agar selalu mengekspor via `generateMasterTrackingXlsxBlob()` dari `tracking-xlsx-client.js` (hapus fallback `XLSX.utils.json_to_sheet` mentah).
+  - [x] Perbarui `server.js` (`no-store` untuk seluruh `.xlsx`) dan satukan logika shared builder pada `scripts/tracking-xlsx-exporter.mjs`.
+
+#### Segmen D — Material Management: Kolom `Harga per Satuan Pembelian` & Easy Data Import
+- [x] **D.1 — Skema Supabase & Logika Material (`stationery_items`, `stationery-logic.js`, `ops-core.js`)**:
+  - [x] Tambahkan kolom `purchase_unit_price numeric NOT NULL DEFAULT 0` pada tabel `public.stationery_items` di Supabase.
+  - [x] Perbarui `stationery-logic.js` (`parseStationeryPriceNumber`, `normalizeStationeryItems`, `STATIONERY_MASTER_IMPORT_HEADERS`, `STATIONERY_MASTER_SAMPLE_ROW`, `buildStationeryMasterExportRows`, `parseStationeryMasterImportRows`, `importStationeryMasterDataset`) & `ops-core.js` (`toSqlStationeryItemRow`, `extractMaterialMetaMap`, `mergeMaterialMeta`).
+- [x] **D.2 — UI Material Management & Easy Data Import (`ops-stationery-views.js`, `admin-system-import.js`)**:
+  - [x] Tambahkan field & kolom `Harga per Satuan Pembelian` pada form tambah material, tabel `1. Daftar Material`, dan modal edit material beserta format Rupiah bersih (`formatAtkRupiah`).
+  - [x] Integrasikan seluruh kolom Material Management (`Kode Material`, `Nama Item`, `Satuan`, `Satuan Pembelian`, `Konversi (1 Sat Beli =)`, `Harga per Satuan Pembelian`, `Kapasitas Gudang`, `Saldo Awal`) ke `Data Import` (Template XLSX, Export XLSX Material Aktif, Preview & Upload langsung di `Material Management` maupun `System Settings >> Data Import`) dengan UI Clean tanpa panduan berlebih.
+
+#### Segmen E — Pengujian End-to-End, Version Stamp, & Build Check
+- [x] **E.1 — Verifikasi Fungsional & Live Test**:
+  - [x] Jalankan uji unit/node untuk `formatDmyTyping`, `parseDmyToIso`, OOXML generator `Ringkas.xlsx` & `Lengkap.xlsx`, `parseStationeryMasterImportRows` + `importStationeryMasterDataset` + `buildStationeryMasterExportRows`, serta `node --check` seluruh modul terkait (`SYNTAX_ALL_OK`).
+  - [x] Jalankan double-stamp `node scripts/stamp-version.mjs`, ko-eksekusi `compile_applet` + `lint_applet`, `restart_dev_server`, serta verifikasi HTTP 200 di seluruh route utama (`/`, `/apply/`, `/reholz/apply/`, `/form/`, `/reholz/form/`, `/pa/`, `/Ringkas.xlsx`, `/Lengkap.xlsx`).
+
+

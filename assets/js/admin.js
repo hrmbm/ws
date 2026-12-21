@@ -5477,71 +5477,23 @@ function renderTrackingView() {
       const fileName = `Tracking_${isRingkas ? 'Ringkas' : 'Lengkap'}_${new Date().toISOString().slice(0, 10)}.xlsx`;
       const dateRangeLabel = formatDateRangeLabel(trackingDateRange);
 
-      let exportedStyled = false;
-      const isStaticHost = typeof location !== 'undefined' && /\.github\.io$/i.test(location.hostname || '');
-      if (!isStaticHost && !isDemoMode && supabase?.auth?.getSession) {
-        const { data: sessData } = await supabase.auth.getSession().catch(() => ({ data: null }));
-        const accessToken = sessData?.session?.access_token || '';
-        if (accessToken) {
-          const resp = await fetch('./api/tracking/export-xlsx', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${accessToken}`
-            },
-            body: JSON.stringify({
-              summary,
-              rows: outputRows,
-              filterQuery: filterLabel,
-              dateRangeLabel,
-              templateFormat,
-              fileName
-            })
-          }).catch(() => null);
-          if (resp?.ok) {
-            const blob = await resp.blob();
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = fileName;
-            document.body.appendChild(a);
-            a.click();
-            a.remove();
-            setTimeout(() => URL.revokeObjectURL(url), 1000);
-            exportedStyled = true;
-            say(`Exported ${outputRows.length} tracking row(s) (${isRingkas ? 'Ringkas' : 'Lengkap'}).`);
-          } else if (resp && resp.status !== 404 && resp.status !== 405 && resp.status !== 501) {
-            const errJson = await resp.json().catch(() => null);
-            throw new Error(errJson?.error || `HTTP ${resp.status}`);
-          }
-        }
-      }
-
-      if (!exportedStyled) {
-        const XLSX = await loadXlsxLib();
-        const trackingRowsData = buildTrackingExportRows(outputRows, { compact: isRingkas });
-        const summaryRowsData = buildConclusionExportRows(summary);
-        const workbook = XLSX.utils.book_new();
-        const summarySheet = XLSX.utils.json_to_sheet(
-          summaryRowsData.length ? summaryRowsData : [{ No: '', Position: 'No summary rows' }]
-        );
-        const trackingSheet = XLSX.utils.json_to_sheet(
-          trackingRowsData.length ? trackingRowsData : [{ NAME: 'No records matching filter' }]
-        );
-        summarySheet['!cols'] = [
-          { wch: 8 }, { wch: 30 }, { wch: 14 }, { wch: 10 }, { wch: 10 },
-          { wch: 14 }, { wch: 15 }, { wch: 15 }, { wch: 12 }
-        ];
-        trackingSheet['!cols'] = [
-          { wch: 22 }, { wch: 20 }, { wch: 13 }, { wch: 15 }, { wch: 15 }, { wch: 20 },
-          { wch: 15 }, { wch: 15 }, { wch: 15 }, { wch: 15 }, { wch: 15 }, { wch: 17 },
-          { wch: 13 }, { wch: 13 }
-        ];
-        XLSX.utils.book_append_sheet(workbook, summarySheet, isRingkas ? 'Summary' : 'Conclusion Overview');
-        XLSX.utils.book_append_sheet(workbook, trackingSheet, isRingkas ? 'Tracking' : 'Candidate Register');
-        XLSX.writeFile(workbook, fileName);
-        say(`Exported ${trackingRowsData.length} tracking row(s) (${isRingkas ? 'Ringkas' : 'Lengkap'}).`);
-      }
+      const { generateMasterTrackingXlsxBlob } = await import(`./tracking-xlsx-client.js?v=${BUILD_VERSION}`);
+      const blob = await generateMasterTrackingXlsxBlob({
+        summary,
+        rows: outputRows,
+        filterQuery: filterLabel,
+        dateRangeLabel,
+        templateFormat
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      say(`Exported ${outputRows.length} tracking row(s) (${isRingkas ? 'Ringkas' : 'Lengkap'}).`);
     } catch (err) {
       say(formatAppError(err, 'Failed to export Tracking & Report XLSX.'));
     } finally {

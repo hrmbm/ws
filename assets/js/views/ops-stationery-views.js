@@ -47,6 +47,8 @@ import {
   openPrintHtml,
   exportSheetXlsx,
   exportMultiSheetAoaXlsx,
+  exportMultiSheetObjectsXlsx,
+  readOpsSpreadsheetObjects,
   getOpsDataRevision
 } from './ops-core.js?v=20261124-hrga-workspace-22';
 
@@ -3105,6 +3107,12 @@ export async function renderStationeryReportsView(host, ctx) {
   });
 }
 
+function formatAtkRupiah(val = 0) {
+  const num = Math.max(0, Math.round(Number(val) || 0));
+  if (!num) return '<span class="ops-muted">-</span>';
+  return `Rp ${num.toLocaleString('id-ID')}`;
+}
+
 export async function renderStationeryMaterialsView(host, ctx) {
   const [state, stkMod] = await Promise.all([
     loadOpsState(ctx, false, { domain: 'stationery' }),
@@ -3115,7 +3123,12 @@ export async function renderStationeryMaterialsView(host, ctx) {
     generateNextMaterialCode,
     generateNextDepartmentCode,
     deriveDefaultPurchaseUnit,
-    removeStationeryMaterialFromDataset
+    removeStationeryMaterialFromDataset,
+    parseStationeryPriceNumber,
+    parseStationeryMasterImportRows,
+    buildStationeryMasterExportRows,
+    STATIONERY_MASTER_IMPORT_HEADERS,
+    STATIONERY_MASTER_SAMPLE_ROW
   } = stkMod;
   const activeTab = host.dataset.matTab || 'materials';
   const items = normalizeStationeryItems(state.stationeryItems);
@@ -3191,6 +3204,7 @@ export async function renderStationeryMaterialsView(host, ctx) {
         <td>${esc(it.unit)}</td>
         <td>${esc(it.purchase_unit)}</td>
         <td><b>${Math.max(1, Number(it.conversion_qty) || 1)}</b> ${esc(it.unit)}</td>
+        <td class="num">${formatAtkRupiah(it.purchase_unit_price)}</td>
         <td class="num">${capVal > 0 ? `<b>${capVal}</b> ${esc(it.unit)}` : '<span class="ops-muted">Tak Terbatas</span>'}</td>
         <td>
           <div class="ops-inline-actions">
@@ -3267,6 +3281,10 @@ export async function renderStationeryMaterialsView(host, ctx) {
               <input id="mat-add-conv" type="number" min="1" step="1" class="input" value="1" placeholder="Contoh: 36">
             </label>
             <label class="ops-field">
+              <span>Harga per Satuan Pembelian (Rp)</span>
+              <input id="mat-add-price" type="number" min="0" step="100" class="input" value="0" placeholder="Contoh: 54000">
+            </label>
+            <label class="ops-field">
               <span>Kapasitas Gudang (0 = Tak Terbatas)</span>
               <input id="mat-add-cap" type="number" min="0" step="1" class="input" value="0" placeholder="Contoh: 360">
             </label>
@@ -3280,20 +3298,26 @@ export async function renderStationeryMaterialsView(host, ctx) {
           <div class="ops-head">
             <h3>1. Daftar Material</h3>
             <div class="ops-actions">
+              <button type="button" class="btn btn-secondary btn-sm" id="mat-dl-tpl-xlsx">Template ↓</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="mat-export-xlsx">Export XLSX ↓</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="mat-import-btn">Import XLSX/CSV ↑</button>
+              <input id="mat-import-file" type="file" accept=".xlsx,.xls,.csv" hidden>
               <input id="mat-search" type="search" class="input" value="${esc(host.dataset.matSearch || '')}" placeholder="Cari kode atau nama material..." aria-label="Cari material">
             </div>
           </div>
+          <div id="mat-import-panel" class="upload-preview-box hidden" style="margin-top:10px"></div>
           <div class="table-wrap" style="margin-top:12px">
             <table>
               <thead>
                 <tr>
-                  <th style="width:120px">Kode Material</th>
+                  <th style="width:110px">Kode Material</th>
                   <th>Nama Item</th>
-                  <th style="width:96px">Satuan</th>
-                  <th style="width:140px">Satuan Pembelian</th>
-                  <th style="width:170px">Konversi (1 Sat Beli =)</th>
-                  <th class="num" style="width:150px">Kapasitas Gudang</th>
-                  <th style="width:210px">Aksi</th>
+                  <th style="width:88px">Satuan</th>
+                  <th style="width:130px">Satuan Pembelian</th>
+                  <th style="width:155px">Konversi (1 Sat Beli =)</th>
+                  <th class="num" style="width:165px">Harga per Satuan Pembelian</th>
+                  <th class="num" style="width:140px">Kapasitas Gudang</th>
+                  <th style="width:195px">Aksi</th>
                 </tr>
               </thead>
               <tbody id="mat-tbody"></tbody>
@@ -3343,7 +3367,7 @@ export async function renderStationeryMaterialsView(host, ctx) {
       host.querySelector('#mat-tbody'),
       pagedItems.items,
       buildMatRowHtml,
-      { initialCount: 25, chunkSize: 40, emptyHtml: '<tr><td colspan="7" class="empty">Tidak ada material yang cocok dengan pencarian.</td></tr>' }
+      { initialCount: 25, chunkSize: 40, emptyHtml: '<tr><td colspan="8" class="empty">Tidak ada material yang cocok dengan pencarian.</td></tr>' }
     );
   } else {
     renderChunkedRows(
@@ -3368,7 +3392,7 @@ export async function renderStationeryMaterialsView(host, ctx) {
       renderChunkedRows(tbody, nextPaged.items, buildMatRowHtml, {
         initialCount: 25,
         chunkSize: 40,
-        emptyHtml: '<tr><td colspan="7" class="empty">Tidak ada material yang cocok dengan pencarian.</td></tr>'
+        emptyHtml: '<tr><td colspan="8" class="empty">Tidak ada material yang cocok dengan pencarian.</td></tr>'
       });
     }
     const pagerEl = host.querySelector('#mat-pagination-slot');
@@ -3462,6 +3486,117 @@ export async function renderStationeryMaterialsView(host, ctx) {
     matSearchTimer = setTimeout(() => paintMaterialRowsOnly(), 120);
   });
 
+  host.querySelector('#mat-dl-tpl-xlsx')?.addEventListener('click', async () => {
+    await exportMultiSheetObjectsXlsx('Template_ATK_Master_Item.xlsx', [{
+      name: 'Master ATK',
+      headers: STATIONERY_MASTER_IMPORT_HEADERS,
+      rows: [STATIONERY_MASTER_SAMPLE_ROW]
+    }]);
+  });
+
+  host.querySelector('#mat-export-xlsx')?.addEventListener('click', async () => {
+    const rows = buildStationeryMasterExportRows(items);
+    await exportMultiSheetObjectsXlsx(`Master_Material_ATK_${getLocalTodayIso()}.xlsx`, [{
+      name: 'Master ATK',
+      headers: STATIONERY_MASTER_IMPORT_HEADERS,
+      rows
+    }]);
+    showInlineBanner(host, `Master Material ATK (${rows.length} item) berhasil diexport ke XLSX.`, 'ok');
+  });
+
+  const matImportBtn = host.querySelector('#mat-import-btn');
+  const matImportFile = host.querySelector('#mat-import-file');
+  const matImportPanel = host.querySelector('#mat-import-panel');
+  let pendingMatImportRaw = [];
+
+  matImportBtn?.addEventListener('click', () => {
+    if (matImportFile) {
+      matImportFile.value = '';
+      matImportFile.click();
+    }
+  });
+
+  matImportFile?.addEventListener('change', async () => {
+    pendingMatImportRaw = [];
+    if (!matImportPanel) return;
+    const file = matImportFile.files?.[0];
+    if (!file) {
+      matImportPanel.classList.add('hidden');
+      matImportPanel.innerHTML = '';
+      return;
+    }
+    try {
+      const raw = await readOpsSpreadsheetObjects(file);
+      const { rows, errors } = parseStationeryMasterImportRows(raw);
+      if (!rows.length) {
+        showInlineBanner(host, errors.slice(0, 2).join(' ') || 'Tidak ada baris Master Material yang valid.', 'error');
+        matImportPanel.classList.add('hidden');
+        return;
+      }
+      pendingMatImportRaw = raw;
+      matImportPanel.classList.remove('hidden');
+      matImportPanel.innerHTML = `
+        <div class="ops-head" style="gap:10px;flex-wrap:wrap">
+          <div>
+            <b>${rows.length} material siap diimport</b>
+            ${errors.length ? `<span class="ops-muted" style="margin-left:8px">(${errors.length} baris dilewati)</span>` : ''}
+          </div>
+          <div class="ops-actions" style="gap:8px;flex-wrap:wrap">
+            <label class="confirm-box" style="margin:0;padding:4px 8px">
+              <input type="checkbox" id="mat-import-replace">
+              <span>Ganti seluruh master</span>
+            </label>
+            <button type="button" class="btn btn-primary btn-sm" id="mat-import-confirm">Proses Import</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="mat-import-cancel">Batal</button>
+          </div>
+        </div>
+        <div style="margin-top:6px;max-height:110px;overflow:auto;font-size:12px">
+          ${rows.slice(0, 6).map(r => `<div>• <code>${esc(r.raw_code || 'AUTO')}</code> <b>${esc(r.item_name)}</b> — 1 ${esc(r.purchase_unit)} = ${r.conversion_qty} ${esc(r.unit)} · ${r.purchase_unit_price > 0 ? `Rp ${Number(r.purchase_unit_price).toLocaleString('id-ID')}` : '-'} · Kapasitas: ${r.warehouse_capacity > 0 ? `${r.warehouse_capacity} ${esc(r.unit)}` : 'Tak Terbatas'} · Saldo: ${r.opening_stock}</div>`).join('')}
+          ${rows.length > 6 ? `<div class="ops-muted">… dan ${rows.length - 6} item lainnya</div>` : ''}
+        </div>
+      `;
+      matImportPanel.querySelector('#mat-import-cancel')?.addEventListener('click', () => {
+        pendingMatImportRaw = [];
+        matImportFile.value = '';
+        matImportPanel.classList.add('hidden');
+        matImportPanel.innerHTML = '';
+      });
+      matImportPanel.querySelector('#mat-import-confirm')?.addEventListener('click', async ev => {
+        if (!pendingMatImportRaw.length) return;
+        const confirmBtn = ev.currentTarget;
+        const replaceExisting = Boolean(matImportPanel.querySelector('#mat-import-replace')?.checked);
+        confirmBtn.disabled = true;
+        confirmBtn.textContent = 'Mengimport...';
+        try {
+          const res = await importStationeryMasterAction(ctx, {
+            rawRows: pendingMatImportRaw,
+            replaceExisting
+          });
+          pendingMatImportRaw = [];
+          clearStationeryMemos();
+          invalidateOpsDomain('stationery');
+          void recordWorkspaceActivity(ctx, {
+            module: 'stationery',
+            action: 'import_atk_master',
+            status: 'success',
+            target_type: 'stationery_items',
+            summary: `Import ${res.parsedCount} Material ATK (${res.insertedCount} baru, ${res.updatedCount} diperbarui)`
+          });
+          await renderStationeryMaterialsView(host, ctx);
+          showInlineBanner(host, `Import selesai: ${res.insertedCount} material baru, ${res.updatedCount} diperbarui.`, 'ok');
+        } catch (err) {
+          showInlineBanner(host, formatAppError(err, 'Gagal mengimport Master Material.'), 'error');
+          if (confirmBtn.isConnected) {
+            confirmBtn.disabled = false;
+            confirmBtn.textContent = 'Proses Import';
+          }
+        }
+      });
+    } catch (err) {
+      showInlineBanner(host, formatAppError(err, 'Gagal membaca file spreadsheet.'), 'error');
+    }
+  });
+
   host.querySelector('#mat-add-save')?.addEventListener('click', async () => {
     const btn = host.querySelector('#mat-add-save');
     const rawCode = host.querySelector('#mat-add-code')?.value?.trim() || nextMatCode;
@@ -3469,6 +3604,7 @@ export async function renderStationeryMaterialsView(host, ctx) {
     const unit = host.querySelector('#mat-add-unit')?.value || 'PCS';
     const pUnit = host.querySelector('#mat-add-punit')?.value || deriveDefaultPurchaseUnit(rawName, unit);
     const convQty = Math.max(1, Number(host.querySelector('#mat-add-conv')?.value || 1) || 1);
+    const purchaseUnitPrice = parseStationeryPriceNumber(host.querySelector('#mat-add-price')?.value || 0);
     const warehouseCapacity = Math.max(0, Math.round(Number(host.querySelector('#mat-add-cap')?.value || 0) || 0));
     if (!/^\d{5}$/.test(rawCode)) {
       showInlineBanner(host, 'Kode Material harus tepat 5 angka.', 'error');
@@ -3489,6 +3625,7 @@ export async function renderStationeryMaterialsView(host, ctx) {
       unit,
       purchase_unit: pUnit,
       conversion_qty: convQty,
+      purchase_unit_price: purchaseUnitPrice,
       warehouse_capacity: warehouseCapacity,
       min_purchase_qty: 1,
       opening_stock: 0,
@@ -3520,7 +3657,7 @@ export async function renderStationeryMaterialsView(host, ctx) {
         target_type: 'stationery_item',
         target_id: rawCode,
         summary: `Tambah material ATK ${rawCode} — ${rawName}`,
-        details: { unit, purchase_unit: pUnit, conversion_qty: convQty, warehouse_capacity: warehouseCapacity }
+        details: { unit, purchase_unit: pUnit, conversion_qty: convQty, purchase_unit_price: purchaseUnitPrice, warehouse_capacity: warehouseCapacity }
       });
       await renderStationeryMaterialsView(host, ctx);
       showInlineBanner(host, `Material "${rawCode} — ${rawName}" berhasil ditambahkan.`, 'ok');
@@ -3576,6 +3713,10 @@ export async function renderStationeryMaterialsView(host, ctx) {
             <input id="mat-edit-conv" type="number" min="1" step="1" class="input" value="${Math.max(1, Number(item.conversion_qty) || 1)}">
           </label>
           <label class="ops-field">
+            <span>Harga per Satuan Pembelian (<span id="mat-edit-price-unit">${esc(item.purchase_unit)}</span>)</span>
+            <input id="mat-edit-price" type="number" min="0" step="100" class="input" value="${Math.max(0, Math.round(Number(item.purchase_unit_price) || 0))}">
+          </label>
+          <label class="ops-field">
             <span>Kapasitas Gudang (0 = Tak Terbatas)</span>
             <input id="mat-edit-cap" type="number" min="0" step="1" class="input" value="${Math.max(0, Number(item.warehouse_capacity) || 0)}">
           </label>
@@ -3604,6 +3745,10 @@ export async function renderStationeryMaterialsView(host, ctx) {
       const lbl = modal.querySelector('#mat-edit-conv-unit');
       if (lbl) lbl.textContent = e.target.value || 'PCS';
     });
+    modal.querySelector('#mat-edit-punit')?.addEventListener('change', e => {
+      const lbl = modal.querySelector('#mat-edit-price-unit');
+      if (lbl) lbl.textContent = e.target.value || 'PCS';
+    });
 
     const saveBtn = modal.querySelector('#ops-mat-edit-save');
     const errBox = modal.querySelector('#ops-mat-edit-err');
@@ -3614,6 +3759,7 @@ export async function renderStationeryMaterialsView(host, ctx) {
       const nextUnit = modal.querySelector('#mat-edit-unit')?.value || 'PCS';
       const nextPUnit = modal.querySelector('#mat-edit-punit')?.value || 'PCS';
       const nextConv = Math.max(1, Number(modal.querySelector('#mat-edit-conv')?.value || 1) || 1);
+      const nextPrice = parseStationeryPriceNumber(modal.querySelector('#mat-edit-price')?.value || 0);
       const nextCap = Math.max(0, Math.round(Number(modal.querySelector('#mat-edit-cap')?.value || 0) || 0));
 
       if (!/^\d{5}$/.test(nextCode)) {
@@ -3640,6 +3786,7 @@ export async function renderStationeryMaterialsView(host, ctx) {
           unit: nextUnit,
           purchase_unit: nextPUnit,
           conversion_qty: nextConv,
+          purchase_unit_price: nextPrice,
           warehouse_capacity: nextCap
         } : it);
         await persistMaterialUpdate(updatedList);
@@ -3650,11 +3797,11 @@ export async function renderStationeryMaterialsView(host, ctx) {
           target_type: 'stationery_item',
           target_id: nextCode,
           summary: `Perbarui material ATK ${nextCode} — ${nextName}`,
-          details: { unit: nextUnit, purchase_unit: nextPUnit, conversion_qty: nextConv, warehouse_capacity: nextCap }
+          details: { unit: nextUnit, purchase_unit: nextPUnit, conversion_qty: nextConv, purchase_unit_price: nextPrice, warehouse_capacity: nextCap }
         });
         closeModal();
         await renderStationeryMaterialsView(host, ctx);
-        showInlineBanner(host, `Material "${nextCode} — ${nextName}" berhasil diperbarui (Kapasitas Gudang: ${nextCap > 0 ? `${nextCap} ${nextUnit}` : 'Tak Terbatas'}).`, 'ok');
+        showInlineBanner(host, `Material "${nextCode} — ${nextName}" berhasil diperbarui.`, 'ok');
       } catch (err) {
         void recordWorkspaceActivity(ctx, {
           module: 'stationery',

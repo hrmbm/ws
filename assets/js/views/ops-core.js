@@ -1099,6 +1099,7 @@ export function extractMaterialMetaMap(items = [], stkMod = null) {
     out[code] = {
       purchase_unit: String(it?.purchase_unit || defPUnit(it?.item_name || '', it?.unit || 'PCS')).trim().toUpperCase(),
       conversion_qty: Math.max(1, Number(it?.conversion_qty ?? 1) || 1),
+      purchase_unit_price: Math.max(0, Math.round(Number(it?.purchase_unit_price ?? it?.purchaseUnitPrice ?? 0) || 0)),
       warehouse_capacity: Math.max(0, Math.round(Number(it?.warehouse_capacity ?? 0) || 0)),
       min_purchase_qty: Math.max(1, Number(it?.min_purchase_qty) || 1)
     };
@@ -1114,10 +1115,15 @@ export function mergeMaterialMeta(items = [], metaMap = {}, stkMod = null) {
       const code = normCode(it?.item_code, 0);
       const meta = (code && metaMap?.[code]) || (it?.item_code && metaMap?.[it.item_code]) || null;
       if (!meta) return it;
+      const sqlPrice = it?.purchase_unit_price;
+      const resolvedPrice = (sqlPrice !== undefined && sqlPrice !== null && Number(sqlPrice) > 0)
+        ? Number(sqlPrice)
+        : (meta.purchase_unit_price ?? sqlPrice ?? 0);
       return {
         ...it,
         purchase_unit: meta.purchase_unit || it.purchase_unit,
         conversion_qty: meta.conversion_qty ?? it.conversion_qty,
+        purchase_unit_price: Math.max(0, Math.round(Number(resolvedPrice) || 0)),
         warehouse_capacity: meta.warehouse_capacity ?? it.warehouse_capacity,
         min_purchase_qty: meta.min_purchase_qty ?? it.min_purchase_qty
       };
@@ -1134,6 +1140,7 @@ export function toSqlStationeryItemRow(it) {
     opening_stock: Number(it.opening_stock ?? 0),
     current_stock: Number(it.current_stock ?? 0),
     min_stock: Number(it.min_stock ?? 2),
+    purchase_unit_price: Math.max(0, Math.round(Number(it.purchase_unit_price ?? 0) || 0)),
     is_active: it.is_active !== false,
     updated_at: new Date().toISOString()
   };

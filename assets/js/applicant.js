@@ -2,6 +2,7 @@ import { supabase, isConfigured, createPublicSupabaseClient } from './supabase.j
 import { CV_BUCKET, CV_PATH_PREFIX } from './config.js?v=20261124-hrga-workspace-22';
 import {
   $, esc, ageFrom, cacheCandidateNik, setBusy, formatDmyDash,
+  parseDmyToIso,
   safeUuidV4,
   inspectPdfUploadHeader,
   formatCandidateUploadError,
@@ -154,6 +155,16 @@ function buildStage2FieldDef(f) {
   if (f.type === 'select') {
     return { ...f, options: choices(f.options || []), ...(f.defaultValue ? { value: f.defaultValue } : {}) };
   }
+  if (f.name === 'tanggal_lahir') {
+    const maxYear = new Date().getFullYear() - 14;
+    return {
+      ...f,
+      type: 'date',
+      min: f.min || '1940-01-01',
+      max: f.max || `${maxYear}-12-31`,
+      ...(f.defaultValue ? { value: f.defaultValue } : {})
+    };
+  }
   return { ...f, ...(f.defaultValue ? { value: f.defaultValue } : {}) };
 }
 
@@ -247,7 +258,18 @@ function fieldHtml(field, values={}){
   const label=`<label for="${esc(id)}">${esc(field.label)}${reqMark}${reviewTag}</label>`;
   const phAttr=field.placeholder?`placeholder="${esc(field.placeholder)}"`:'';
   let control='';
-  if(field.type==='select' || field.type==='year'){
+  if(field.type==='month'){
+    const monthNames=[['01','Januari'],['02','Februari'],['03','Maret'],['04','April'],['05','Mei'],['06','Juni'],['07','Juli'],['08','Agustus'],['09','September'],['10','Oktober'],['11','November'],['12','Desember']];
+    const mMatch=String(value||'').match(/^(\d{4})-(\d{2})$/);
+    const selYear=mMatch?mMatch[1]:'';
+    const selMonth=mMatch?mMatch[2]:'';
+    const curYr=new Date().getFullYear();
+    const yrOpts=Array.from({length:56},(_,i)=>String(curYr-i));
+    const hiddenVal=(selYear&&selMonth)?`${selYear}-${selMonth}`:'';
+    const mOptsHtml=monthNames.map(([mv,ml])=>`<option value="${mv}" ${selMonth===mv?'selected':''}>${ml}</option>`).join('');
+    const yOptsHtml=yrOpts.map(yv=>`<option value="${yv}" ${selYear===yv?'selected':''}>${yv}</option>`).join('');
+    control=`<div class="month-year-pair" data-month-year-for="${esc(field.name)}"><input type="hidden" id="${esc(id)}" name="${esc(field.name)}" value="${esc(hiddenVal)}" data-month-year-hidden="true"><select class="select" aria-label="${esc(field.label)} (Bulan)" data-month-year-part="month" data-month-year-target="${esc(field.name)}"><option value="">Bulan</option>${mOptsHtml}</select><select class="select" aria-label="${esc(field.label)} (Tahun)" data-month-year-part="year" data-month-year-target="${esc(field.name)}"><option value="">Tahun</option>${yOptsHtml}</select></div>`;
+  }else if(field.type==='select' || field.type==='year'){
     const options=field.type==='year' ? Array.from({length:57},(_,i)=>String(new Date().getFullYear()-i)) : field.options;
     control=`<select id="${esc(id)}" name="${esc(field.name)}" class="select" ${required}><option value="">${esc(field.placeholder||'Pilih')}</option>${selectOptions(options,value)}</select>`;
   }else if(field.type==='textarea'){
@@ -375,9 +397,25 @@ function regionCacheSet(key,data){
 
 async function getRegionList(path){
   const cached=regionCacheGet(path);if(cached)return cached;
-  const response=await fetch(`${REGION_API}/${path}`,{headers:{Accept:'application/json'},cache:'force-cache'});
-  if(!response.ok)throw new Error('Daftar wilayah belum dapat dimuat. Periksa koneksi lalu coba lagi.');
-  const json=await response.json();const data=Array.isArray(json.data)?json.data:[];regionCacheSet(path,data);return data;
+  let lastErr=null;
+  for(let attempt=0;attempt<2;attempt++){
+    try{
+      const opts={headers:{Accept:'application/json'},cache:'force-cache'};
+      if(typeof AbortSignal!=='undefined'&&typeof AbortSignal.timeout==='function'){
+        opts.signal=AbortSignal.timeout(9000);
+      }
+      const response=await fetch(`${REGION_API}/${path}`,opts);
+      if(!response.ok)throw new Error('Daftar wilayah belum dapat dimuat. Periksa koneksi lalu coba lagi.');
+      const json=await response.json();
+      const data=Array.isArray(json.data)?json.data:[];
+      regionCacheSet(path,data);
+      return data;
+    }catch(err){
+      lastErr=err;
+      if(attempt===0)await new Promise(r=>setTimeout(r,500));
+    }
+  }
+  throw lastErr||new Error('Daftar wilayah belum dapat dimuat. Periksa koneksi lalu coba lagi.');
 }
 function setRegionOptions(select,items,selected='',placeholder='Pilih'){
   if(!select)return null;
@@ -736,7 +774,19 @@ export async function bindAdminEditorForm(form, values={}){
     if(ADDRESS_FIELD_NAMES.includes(el.name))scheduleAddressPreview();
   });
   form.addEventListener('change',async event=>{
-    const key=event.target?.name;
+    const target=event.target;
+    if(target?.dataset?.monthYearPart){
+      const tName=target.dataset.monthYearTarget;
+      const pair=target.closest('[data-month-year-for]');
+      const hiddenEl=pair?.querySelector(`[name="${tName}"]`);
+      const mSel=pair?.querySelector('[data-month-year-part="month"]');
+      const ySel=pair?.querySelector('[data-month-year-part="year"]');
+      if(hiddenEl&&mSel&&ySel){
+        hiddenEl.value=(mSel.value&&ySel.value)?`${ySel.value}-${mSel.value}`:'';
+      }
+      return;
+    }
+    const key=target?.name;
     if(['alamat_provinsi','alamat_kota_nama','alamat_kecamatan','alamat_desa'].includes(key)){
       try{await handleAddressRegionChange(form,key);}catch(error){console.warn('Admin address update failed:',error);}
     }
@@ -928,11 +978,19 @@ function readLocalDraft(){
 function writeLocalDraft(form){
   if(!form)return;
   const data={...collect(form),ktp_foto:ktpPhotoDataUrl||'',__form_step:activeStep,__saved_at:Date.now(),__cv_filename:cvFilename||'',__cv_path:cvPath||''};
-  try{localStorage.setItem(LOCAL_DRAFT_KEY,JSON.stringify(data));}catch(error){console.warn('Draf lokal tidak dapat disimpan:',error);}
+  try{localStorage.setItem(LOCAL_DRAFT_KEY,JSON.stringify(data));}
+  catch(error){
+    try{
+      localStorage.setItem(LOCAL_DRAFT_KEY,JSON.stringify({...data,ktp_foto:''}));
+    }catch(err2){console.warn('Draf lokal tidak dapat disimpan:',err2||error);}
+  }
 }
 function writeLocalInitialDraft(data={}){
   const payload={...data,__form_step:Number(data.__form_step||0),__saved_at:Date.now(),__cv_filename:cvFilename||data.__cv_filename||'',__cv_path:cvPath||data.__cv_path||''};
-  try{localStorage.setItem(LOCAL_DRAFT_KEY,JSON.stringify(payload));}catch{}
+  try{localStorage.setItem(LOCAL_DRAFT_KEY,JSON.stringify(payload));}
+  catch{
+    try{localStorage.setItem(LOCAL_DRAFT_KEY,JSON.stringify({...payload,ktp_foto:''}));}catch{}
+  }
 }
 function queueDraftSave(form){
   writeLocalDraft(form);
@@ -1028,6 +1086,7 @@ async function uploadManualKtp(file,form){
     canvas.width=Math.max(1,Math.round((decoded.width||1)*scale));
     canvas.height=Math.max(1,Math.round((decoded.height||1)*scale));
     const ctx=canvas.getContext('2d');
+    if(!ctx)throw new Error('Perangkat tidak dapat memproses gambar KTP.');
     ctx.fillStyle='#ffffff';
     ctx.fillRect(0,0,canvas.width,canvas.height);
     ctx.drawImage(decoded.source,0,0,canvas.width,canvas.height);
@@ -1082,7 +1141,25 @@ function formatCurrencyInput(el){
 }
 function fieldValidationMessage(el){
   const value=el.type==='checkbox'?el.checked:String(el.value??'').trim();
+  const dmyWrap=el.closest('.dmy-date-wrap');
+  if(dmyWrap?.dataset?.dmyInvalid==='1'){
+    return 'Format tanggal belum valid. Gunakan dd-mm-yyyy (contoh: 15-08-1995).';
+  }
   if(el.name==='nik'&&!/^\d{16}$/.test(String(el.value||'')))return 'NIK harus tepat 16 digit angka.';
+  if(el.name==='telepon'&&value&&!/^\d{8,16}$/.test(String(el.value||'').replace(/\D/g,''))){
+    return 'Nomor HP / WhatsApp minimal 8 digit angka.';
+  }
+  if(el.name==='tanggal_lahir'){
+    if(el.required&&!value)return 'Tanggal lahir wajib diisi (dd-mm-yyyy).';
+    if(value){
+      const iso=parseDmyToIso(value);
+      const yr=iso?Number(iso.slice(0,4)):0;
+      const curYr=new Date().getFullYear();
+      if(!iso||yr<1940||yr>curYr-14){
+        return `Tanggal lahir tidak valid (tahun 1940–${curYr-14}).`;
+      }
+    }
+  }
   if(el.required&&!value)return el.type==='checkbox'?'Pernyataan ini wajib disetujui.':el.tagName==='SELECT'?'Pilih salah satu opsi.':'Kolom ini wajib diisi.';
   if(value&&!el.checkValidity()){
     if(el.type==='email')return 'Format email belum benar.';
@@ -1140,11 +1217,17 @@ function focusInvalidField(el){
   const wrapper=el.closest('.form-field')||el.closest('.consent-wrap')||el;
   requestAnimationFrame(()=>{
     wrapper?.scrollIntoView({behavior:'smooth',block:'center'});
-    const targetInput=wrapper.querySelector?.('input,select,textarea')||el;
+    const display=wrapper.querySelector?.('.dmy-date-display');
+    const targetInput=display||wrapper.querySelector?.('input,select,textarea')||el;
     targetInput.focus?.({preventScroll:true});
   });
 }
 function validateField(el){
+  if(el.classList?.contains('dmy-date-display')){
+    const native=el.closest('.dmy-date-wrap')?.querySelector('.dmy-date-native');
+    if(native) return validateField(native);
+    return true;
+  }
   if(el.type==='radio' || el.dataset.multiCheckbox==='true'){
     return validateFieldGroup(el.closest('[data-field-group]'));
   }
@@ -1164,7 +1247,7 @@ function validateCurrentStep(form){
   }
 
   for(const el of queryAll('input,select,textarea',step)){
-    if(el.disabled||['file','hidden','radio'].includes(el.type)||el.dataset.multiCheckbox==='true'||el.closest('[data-conditional="true"][hidden]'))continue;
+    if(el.disabled||['file','hidden','radio'].includes(el.type)||el.classList.contains('dmy-date-display')||el.dataset.multiCheckbox==='true'||el.closest('[data-conditional="true"][hidden]'))continue;
     if(!validateField(el)&&!firstInvalid)firstInvalid=el;
   }
   if(activeStep===0){
@@ -1201,12 +1284,24 @@ function validateWholeForm(form){
     }
   }
   for(const el of queryAll('input,select,textarea',form)){
-    if(el.disabled||['file','hidden','radio'].includes(el.type)||el.dataset.multiCheckbox==='true'||el.closest('[data-conditional="true"][hidden]'))continue;
+    if(el.disabled||['file','hidden','radio'].includes(el.type)||el.classList.contains('dmy-date-display')||el.dataset.multiCheckbox==='true'||el.closest('[data-conditional="true"][hidden]'))continue;
     if(!validateField(el)){
       const step=el.closest('[data-form-step]');
       if(step)setWizardStep(Number(step.dataset.formStep));
       $('#form-error',form).textContent='Periksa kembali kolom yang ditandai sebelum mengirim lamaran.';
       focusInvalidField(el);
+      return false;
+    }
+  }
+  const regionChecks=[['alamat_provinsi','alamat_provinsi_id','Provinsi'],['alamat_kota_nama','alamat_kota_id','Kabupaten/kota'],['alamat_kecamatan','alamat_kecamatan_id','Kecamatan'],['alamat_desa','alamat_desa_id','Desa/kelurahan']];
+  for(const [name,idName,label] of regionChecks){
+    const field=form.elements.namedItem(name),id=form.elements.namedItem(idName)?.value||selectedRegionId(form,name);
+    if(field?.value&&!id){
+      setWizardStep(0);
+      const message=`${label} belum cocok dengan daftar wilayah. Pilih dari daftar resmi.`;
+      setFieldValidationError(field,message);
+      $('#form-error',form).textContent='Periksa kembali alamat sesuai KTP.';
+      focusInvalidField(field);
       return false;
     }
   }
@@ -1642,8 +1737,28 @@ function showForm(){
     if(!form.querySelector('.is-invalid'))$('#form-error',form).textContent='';
     queueDraftSave(form);
   });
+  const provSelect=form.elements.namedItem('alamat_provinsi');
+  if(provSelect){
+    provSelect.addEventListener('focus',()=>{
+      if(provSelect.options.length<=1){
+        void initAddressDropdowns(form,collect(form));
+      }
+    });
+  }
   form.addEventListener('change',event=>{
     const el=event.target;
+    if(el?.dataset?.monthYearPart){
+      const tName=el.dataset.monthYearTarget;
+      const pair=el.closest('[data-month-year-for]');
+      const hiddenEl=pair?.querySelector(`[name="${tName}"]`);
+      const mSel=pair?.querySelector('[data-month-year-part="month"]');
+      const ySel=pair?.querySelector('[data-month-year-part="year"]');
+      if(hiddenEl&&mSel&&ySel){
+        hiddenEl.value=(mSel.value&&ySel.value)?`${ySel.value}-${mSel.value}`:'';
+      }
+      queueDraftSave(form);
+      return;
+    }
     const key=el.name;
     if(['alamat_rt','alamat_rw'].includes(key))padRtRw(el);
     if(['alamat_provinsi','alamat_kota_nama','alamat_kecamatan','alamat_desa'].includes(key)){
@@ -1669,6 +1784,7 @@ function showForm(){
     if(pos>0)setWizardStep(activeStepDefs[pos-1].stepIndex,{replace:true});
   });
   $('#wizard-next').addEventListener('click',async()=>{
+    if(isStage2Submitting)return;
     const error=$('#form-error');error.textContent='';
     if(!validateCurrentStep(form))return;
     const pos=activeStepDefs.findIndex(d=>d.stepIndex===activeStep);
@@ -1698,7 +1814,10 @@ function renderSubmissionComplete(){
   root.innerHTML=`<section class="candidate-card completion-card"><div class="completion-mark">✓</div><h1>Lamaran terkirim</h1><a class="btn btn-primary full" href="${esc(resolveDiscTargetHref())}">Lanjut ke Tes DISC</a></section>`;
 }
 
+let isStage2Submitting = false;
+
 async function submitApplication(form){
+  if(isStage2Submitting)return;
   const error=$('#form-error'),button=$('#wizard-next');
   error.textContent='';
   if(!ktpPhotoDataUrl){
@@ -1723,16 +1842,18 @@ async function submitApplication(form){
   });
   if(!/^\d{16}$/.test(String(data.nik||''))){setWizardStep(0);const field=form.elements.namedItem('nik');if(field){setFieldValidationError(field,'NIK harus tepat 16 digit angka.');focusInvalidField(field);}error.textContent='Periksa kembali NIK yang ditandai.';return;}
   if(!data.nama){setWizardStep(0);error.textContent='Nama lengkap wajib diisi.';return;}
+  isStage2Submitting=true;
   setBusy(button,true,'Mengirim…');
   if(isDemoQuery){
     cacheCandidateNik(data.nik);
     try{localStorage.removeItem(LOCAL_DRAFT_KEY);}catch{}
     cvPath='';cvFilename='';ktpUploadBlob=null;ktpPhotoDataUrl='';
+    isStage2Submitting=false;
     renderSubmissionComplete(data.nama);
     return;
   }
   const publicClient=getPublicClient();
-  if(!isConfigured||!publicClient){error.textContent='Server belum terhubung.';setBusy(button,false);return;}
+  if(!isConfigured||!publicClient){error.textContent='Server belum terhubung.';isStage2Submitting=false;setBusy(button,false);return;}
   let failStage='upload_ktp_failed';
   try{
     const ktpRes=await uploadKtpForSubmission();
@@ -1763,6 +1884,8 @@ async function submitApplication(form){
       code:err?.code||null
     },form,cvPath);
     setBusy(button,false);
+  }finally{
+    isStage2Submitting=false;
   }
 }
 
@@ -1870,7 +1993,7 @@ if(root){
     const form=$('#application-form');if(!form)return;
     if(event.state?.portalForm){
       setWizardStep(Number(event.state.step||0));
-    }else if(/\/form(?:\/reholz)?$/.test(location.pathname.replace(/\/+$/,''))){
+    }else if(/\/(?:reholz\/)?form(?:\/reholz)?$/.test(location.pathname.replace(/\/+$/,''))){
       setWizardStep(activeStep);history.pushState({portalForm:true,step:activeStep,root:false},'',location.href);
     }
   });

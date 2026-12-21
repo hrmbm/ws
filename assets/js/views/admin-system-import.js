@@ -21,6 +21,7 @@ import {
   parseRecruitmentImportRows
 } from '../vacancy-logic.js?v=20261124-hrga-workspace-22';
 import { recordWorkspaceActivity } from '../activity-log.js?v=20261124-hrga-workspace-22';
+import { loadOpsState } from './ops-core.js?v=20261124-hrga-workspace-22';
 
 let fallbackXlsxPromise = null;
 function defaultLoadXlsxLib() {
@@ -164,6 +165,7 @@ export async function renderSystemImportView(content, ctx, opsCtx = null) {
     STATIONERY_MASTER_SAMPLE_ROW,
     STATIONERY_MOVEMENT_IMPORT_HEADERS,
     STATIONERY_MOVEMENT_SAMPLE_ROWS,
+    buildStationeryMasterExportRows,
     parseStationeryMasterImportRows,
     parseStationeryMovementImportRows
   } = stationeryMod;
@@ -317,6 +319,7 @@ export async function renderSystemImportView(content, ctx, opsCtx = null) {
         <div class="row-actions">
           <button type="button" class="btn btn-secondary btn-xs" id="dl-atk-master-xlsx">Download XLSX Template ↓</button>
           <button type="button" class="btn btn-secondary btn-xs" id="dl-atk-master-csv">Download CSV Template ↓</button>
+          <button type="button" class="btn btn-secondary btn-xs" id="dl-atk-master-current-xlsx">Export Material Aktif XLSX ↓</button>
         </div>
         <label class="confirm-box" style="margin:0">
           <input type="checkbox" id="import-atk-master-replace">
@@ -707,6 +710,15 @@ export async function renderSystemImportView(content, ctx, opsCtx = null) {
   $('#dl-atk-master-csv', content).addEventListener('click', () =>
     downloadCsvFile(STATIONERY_MASTER_IMPORT_HEADERS, STATIONERY_MASTER_SAMPLE_ROW, 'Template_ATK_Master_Item.csv')
   );
+  $('#dl-atk-master-current-xlsx', content)?.addEventListener('click', async () => {
+    const state = await loadOpsState(resolvedOpsCtx, false, { domain: 'stationery' });
+    const rows = buildStationeryMasterExportRows(state?.stationeryItems || []);
+    await downloadMultiSheetXlsx(
+      [{ name: 'Master ATK', headers: STATIONERY_MASTER_IMPORT_HEADERS, rows }],
+      `Master_Material_ATK_${new Date().toISOString().slice(0, 10)}.xlsx`,
+      xlsxOpts
+    );
+  });
 
   let rawAtkMasterRows = [];
   const atkMasterFile = $('#import-atk-master-file', content);
@@ -739,7 +751,7 @@ export async function renderSystemImportView(content, ctx, opsCtx = null) {
       rawAtkMasterRows = raw;
       atkMasterSubmit.disabled = false;
       atkMasterPreview.classList.remove('hidden');
-      atkMasterPreview.innerHTML = `<b>${rows.length} master item ATK siap diimport</b><div style="margin-top:6px;max-height:140px;overflow:auto">${rows.slice(0, 8).map(r => `<div>• <code>${esc(r.raw_code || 'AUTO')}</code> <b>${esc(r.item_name)}</b> — Saldo Awal: ${r.opening_stock} ${esc(r.unit)} · 1 ${esc(r.purchase_unit)} = ${r.conversion_qty || 1} ${esc(r.unit)} · Kapasitas: ${r.warehouse_capacity > 0 ? `${r.warehouse_capacity} ${esc(r.unit)}` : 'Tak Terbatas'}</div>`).join('')}${rows.length > 8 ? `<div>… dan ${rows.length - 8} item lainnya</div>` : ''}</div>`;
+      atkMasterPreview.innerHTML = `<b>${rows.length} master item ATK siap diimport</b><div style="margin-top:6px;max-height:140px;overflow:auto">${rows.slice(0, 8).map(r => `<div>• <code>${esc(r.raw_code || 'AUTO')}</code> <b>${esc(r.item_name)}</b> — Saldo Awal: ${r.opening_stock} ${esc(r.unit)} · 1 ${esc(r.purchase_unit)} = ${r.conversion_qty || 1} ${esc(r.unit)} · Harga: ${r.purchase_unit_price > 0 ? `Rp ${Number(r.purchase_unit_price).toLocaleString('id-ID')}` : '-'}/${esc(r.purchase_unit)} · Kapasitas: ${r.warehouse_capacity > 0 ? `${r.warehouse_capacity} ${esc(r.unit)}` : 'Tak Terbatas'}</div>`).join('')}${rows.length > 8 ? `<div>… dan ${rows.length - 8} item lainnya</div>` : ''}</div>`;
     } catch (err) {
       atkMasterError.textContent = formatAppError(err, 'Gagal membaca file Master ATK.');
     }

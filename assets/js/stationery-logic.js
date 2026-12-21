@@ -53,12 +53,29 @@ export function generateNextDepartmentCode(departments = []) {
   return String(Math.min(999, maxNum + 1)).padStart(3, '0');
 }
 
+export function parseStationeryPriceNumber(raw) {
+  if (typeof raw === 'number') return Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 0;
+  const s = String(raw ?? '').trim();
+  if (!s) return 0;
+  let cleaned = s.replace(/rp/gi, '').replace(/\s+/g, '');
+  if (/^\d{1,3}(\.\d{3})+(,\d+)?$/.test(cleaned)) {
+    cleaned = cleaned.replace(/\./g, '').replace(',', '.');
+  } else if (/^\d{1,3}(,\d{3})+(\.\d+)?$/.test(cleaned)) {
+    cleaned = cleaned.replace(/,/g, '');
+  } else {
+    cleaned = cleaned.replace(/,/g, '.');
+  }
+  const num = Number(cleaned.replace(/[^0-9.-]/g, ''));
+  return Number.isFinite(num) && num > 0 ? Math.round(num) : 0;
+}
+
 export function normalizeStationeryItems(rawItems = []) {
   return (rawItems || []).map((it, idx) => {
     const unit = normText(it?.unit || 'PCS') || 'PCS';
     const itemName = String(it?.item_name || '').trim();
     const rawCap = Number(it?.warehouse_capacity ?? it?.warehouseCapacity ?? 0);
     const warehouseCapacity = Number.isFinite(rawCap) && rawCap > 0 ? Math.round(rawCap) : 0;
+    const purchaseUnitPrice = parseStationeryPriceNumber(it?.purchase_unit_price ?? it?.purchaseUnitPrice ?? it?.unit_price ?? 0);
     return {
       ...it,
       id: it?.id || `atk-${String(idx + 1).padStart(3, '0')}`,
@@ -67,6 +84,7 @@ export function normalizeStationeryItems(rawItems = []) {
       unit,
       purchase_unit: normText(it?.purchase_unit || '') || deriveDefaultPurchaseUnit(itemName, unit),
       conversion_qty: Math.max(1, Number(it?.conversion_qty ?? it?.unit_conversion ?? 1) || 1),
+      purchase_unit_price: purchaseUnitPrice,
       warehouse_capacity: warehouseCapacity,
       min_purchase_qty: Math.max(1, Number(it?.min_purchase_qty) || 1),
       opening_stock: Number(it?.opening_stock ?? it?.current_stock ?? 0),
@@ -1259,6 +1277,7 @@ export const STATIONERY_MASTER_IMPORT_HEADERS = [
   'Satuan',
   'Satuan Pembelian',
   'Konversi (1 Sat Beli =)',
+  'Harga per Satuan Pembelian',
   'Kapasitas Gudang',
   'Saldo Awal'
 ];
@@ -1269,9 +1288,23 @@ export const STATIONERY_MASTER_SAMPLE_ROW = {
   'Satuan': 'PCS',
   'Satuan Pembelian': 'PACK',
   'Konversi (1 Sat Beli =)': 36,
+  'Harga per Satuan Pembelian': 54000,
   'Kapasitas Gudang': 360,
   'Saldo Awal': 0
 };
+
+export function buildStationeryMasterExportRows(items = []) {
+  return normalizeStationeryItems(items).map(it => ({
+    'Kode Material': it.item_code || '',
+    'Nama Item': it.item_name || '',
+    'Satuan': it.unit || 'PCS',
+    'Satuan Pembelian': it.purchase_unit || it.unit || 'PCS',
+    'Konversi (1 Sat Beli =)': Math.max(1, Number(it.conversion_qty) || 1),
+    'Harga per Satuan Pembelian': Math.max(0, Math.round(Number(it.purchase_unit_price) || 0)),
+    'Kapasitas Gudang': Math.max(0, Number(it.warehouse_capacity) || 0),
+    'Saldo Awal': Number(it.opening_stock ?? it.current_stock ?? 0)
+  }));
+}
 
 export const STATIONERY_MOVEMENT_IMPORT_HEADERS = [
   'Tanggal',
@@ -1337,6 +1370,20 @@ export function parseStationeryMasterImportRows(rawRows = []) {
     const purchaseUnit = normText(getCellCI(raw, ['Satuan Pembelian', 'Satuan Minimal Pembelian', 'Purchase Unit', 'Satuan Beli']) || '') || deriveDefaultPurchaseUnit(itemName, unit);
     const convRaw = getCellCI(raw, ['Konversi (1 Sat Beli =)', 'Konversi (1 Sat. Beli =)', 'Konversi Satuan', 'Conversion Qty', 'Isi per Satuan', 'Isi Satuan', 'Konversi']);
     const conversionQty = Math.max(1, Number(String(convRaw !== '' ? convRaw : 1).replace(/,/g, '.')) || 1);
+    const priceRaw = getCellCI(raw, [
+      'Harga per Satuan Pembelian',
+      'Harga Satuan Pembelian',
+      'Harga / Satuan Pembelian',
+      'Harga / Sat Beli',
+      'Harga Beli',
+      'Harga Satuan',
+      'Purchase Unit Price',
+      'Unit Price',
+      'Harga',
+      'Price'
+    ]);
+    const hasPrice = priceRaw !== '';
+    const purchaseUnitPrice = parseStationeryPriceNumber(priceRaw);
     const capRaw = getCellCI(raw, ['Kapasitas Gudang', 'Warehouse Capacity', 'Kapasitas', 'Max Stock', 'Max Capacity']);
     const warehouseCapacity = Math.max(0, Math.round(Number(String(capRaw !== '' ? capRaw : 0).replace(/,/g, '.')) || 0));
     const openingRaw = getCellCI(raw, ['Saldo Awal', 'Stock Awal', 'Opening Stock', 'Current Stock', 'Stok Awal', 'Stok']);
@@ -1352,6 +1399,8 @@ export function parseStationeryMasterImportRows(rawRows = []) {
       unit,
       purchase_unit: purchaseUnit,
       conversion_qty: conversionQty,
+      purchase_unit_price: purchaseUnitPrice,
+      has_price: hasPrice,
       warehouse_capacity: warehouseCapacity,
       opening_stock: openingStock,
       min_stock: minStock,
@@ -1370,9 +1419,11 @@ export function importStationeryMasterDataset({
   if (!parsedRows.length) {
     throw new Error('Tidak ada baris Master Item ATK yang valid untuk diimport.');
   }
-  const baseItems = replaceExisting ? [] : normalizeStationeryItems(existingItems);
-  const byName = new Map(baseItems.map(it => [normText(it.item_name), { ...it }]));
-  const byCode = new Map(baseItems.map(it => [it.item_code, { ...it }]));
+  const baseItems = replaceExisting
+    ? []
+    : normalizeStationeryItems(existingItems).map(it => ({ ...it }));
+  const byName = new Map(baseItems.map(it => [normText(it.item_name), it]));
+  const byCode = new Map(baseItems.map(it => [it.item_code, it]));
   const resultList = [...baseItems];
 
   let insertedCount = 0;
@@ -1391,6 +1442,9 @@ export function importStationeryMasterDataset({
       existing.unit = r.unit || existing.unit;
       existing.purchase_unit = r.purchase_unit || existing.purchase_unit;
       existing.conversion_qty = Math.max(1, Number(r.conversion_qty ?? existing.conversion_qty ?? 1));
+      if (r.has_price) {
+        existing.purchase_unit_price = parseStationeryPriceNumber(r.purchase_unit_price);
+      }
       if (r.warehouse_capacity !== undefined) {
         existing.warehouse_capacity = Math.max(0, Math.round(Number(r.warehouse_capacity) || 0));
       }
@@ -1412,6 +1466,7 @@ export function importStationeryMasterDataset({
         unit: r.unit || 'PCS',
         purchase_unit: r.purchase_unit || deriveDefaultPurchaseUnit(cleanName, r.unit || 'PCS'),
         conversion_qty: Math.max(1, Number(r.conversion_qty) || 1),
+        purchase_unit_price: parseStationeryPriceNumber(r.purchase_unit_price),
         warehouse_capacity: Math.max(0, Math.round(Number(r.warehouse_capacity) || 0)),
         min_purchase_qty: Math.max(1, Number(r.min_purchase_qty) || 1),
         opening_stock: Number(r.opening_stock || 0),
@@ -1542,6 +1597,7 @@ export function importStationeryMovementsDataset({
         unit,
         purchase_unit: deriveDefaultPurchaseUnit(r.item_name || '', unit),
         conversion_qty: 1,
+        purchase_unit_price: 0,
         warehouse_capacity: 0,
         min_purchase_qty: 1,
         opening_stock: 0,

@@ -7887,18 +7887,46 @@ thead th.th-has-filter {
 
 .dmy-date-native {
   position: absolute !important;
-  inset: 0 !important;
-  width: 100% !important;
+  top: 0 !important;
+  right: 0 !important;
+  bottom: 0 !important;
+  left: auto !important;
+  width: 40px !important;
+  min-width: 40px !important;
   height: 100% !important;
-  opacity: 0 !important;
+  min-height: 0 !important;
+  opacity: 0.015 !important;
+  pointer-events: auto !important;
+  z-index: 3 !important;
+  cursor: pointer;
+  border: 0 !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  font-size: 16px !important;
+  background: transparent !important;
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.dmy-date-native::-webkit-calendar-picker-indicator {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.dmy-date-native:disabled {
   pointer-events: none !important;
-  z-index: 0 !important;
 }
 
 .dmy-date-display {
   width: 100%;
   min-width: 120px;
-  padding-right: 34px !important;
+  padding-right: 38px !important;
   font-variant-numeric: tabular-nums;
 }
 
@@ -7910,7 +7938,7 @@ thead th.th-has-filter {
   border: 0;
   background: transparent;
   color: var(--muted, #64748b);
-  cursor: pointer;
+  pointer-events: none;
   padding: 4px;
   border-radius: 6px;
   display: inline-flex;
@@ -7919,7 +7947,7 @@ thead th.th-has-filter {
   z-index: 1;
 }
 
-.dmy-date-cal-btn:hover {
+.dmy-date-wrap:not(.is-disabled):hover .dmy-date-cal-btn {
   color: var(--teal, #0D5C6B);
   background: rgba(13, 92, 107, 0.08);
 }

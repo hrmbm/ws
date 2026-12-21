@@ -37,12 +37,37 @@ const isDemoMode = (() => {
 const activeBrand = (() => {
   const fromBody = String(document.body?.dataset?.brand || '').trim().toLowerCase();
   if (fromBody === 'reholz') return 'reholz';
+  if (document.body?.classList?.contains('brand-reholz')) return 'reholz';
   try {
     const fromQuery = new URLSearchParams(location.search).get('brand');
     if (String(fromQuery || '').trim().toLowerCase() === 'reholz') return 'reholz';
   } catch {}
   return location.pathname.toLowerCase().includes('/reholz/') ? 'reholz' : 'mitra';
 })();
+
+function applyReholzStage1BrandingIfNeeded() {
+  if (activeBrand !== 'reholz') return;
+  document.body.classList.add('brand-reholz');
+  document.body.dataset.brand = 'reholz';
+  const themeMeta = document.querySelector('meta[name="theme-color"]');
+  if (themeMeta) themeMeta.setAttribute('content', '#007850');
+  if (!document.querySelector('link[href*="reholz-theme.css"]')) {
+    const l = document.createElement('link');
+    l.rel = 'stylesheet';
+    l.href = new URL('../css/reholz-theme.css?v=' + BUILD, import.meta.url).href;
+    document.head.appendChild(l);
+  }
+  const logoImg = document.querySelector('.candidate-topbar-brand img');
+  if (logoImg) {
+    logoImg.classList.remove('brand-logo-dark');
+    logoImg.src = new URL('../img/logo-reholz-green.png', import.meta.url).href;
+    logoImg.alt = 'ReHolz · PT Radin Mitra Lestari';
+  }
+  const brandSpan = document.querySelector('.candidate-topbar-brand span');
+  if (brandSpan) brandSpan.textContent = 'PT Radin Mitra Lestari';
+  document.title = 'Application Portal | ReHolz · PT Radin Mitra Lestari';
+}
+applyReholzStage1BrandingIfNeeded();
 
 const $ = id => document.getElementById(id);
 const form = $('applicationForm');
@@ -238,7 +263,7 @@ function renderStep1Fields() {
       if (f.id === 'whatsapp') {
         return `<div class="field" data-step1-field="whatsapp">
           <label for="whatsapp">${escHtml(f.label)}${reqStar}</label>
-          <input id="whatsapp" type="tel" maxlength="20" placeholder="${escHtml(f.placeholder || 'Contoh: 081234567890')}" ${reqAttr}>
+          <input id="whatsapp" type="tel" inputmode="tel" maxlength="20" minlength="8" placeholder="${escHtml(f.placeholder || 'Contoh: 081234567890')}" ${reqAttr}>
         </div>`;
       }
 
@@ -587,6 +612,21 @@ function currentStepValid() {
   const fields = [...stepEl.querySelectorAll('input,select,textarea')].filter(el => !el.disabled && el.offsetParent !== null);
   for (const el of fields) {
     if (el.type === 'radio' || el.type === 'checkbox') continue;
+    if (el.id === 'whatsapp') {
+      const cleanedWa = String(el.value || '').replace(/[^0-9+]/g, '');
+      if (cleanedWa !== el.value) el.value = cleanedWa;
+      const digits = cleanedWa.replace(/\D/g, '');
+      if (el.required && digits.length < 8) {
+        showError('Masukkan nomor WhatsApp aktif minimal 8 digit angka.');
+        el.focus();
+        return false;
+      }
+      if (digits.length > 0 && digits.length < 8) {
+        showError('Nomor WhatsApp minimal 8 digit angka.');
+        el.focus();
+        return false;
+      }
+    }
     if (!el.checkValidity()) { el.reportValidity(); return false; }
   }
 
@@ -740,8 +780,11 @@ $('confirm')?.addEventListener('change', () => {
   }
 });
 
+let isStage1Submitting = false;
+
 form?.addEventListener('submit', async e => {
   e.preventDefault();
+  if (isStage1Submitting) return;
   if (current < steps.length - 1) { $('nextBtn').click(); return; }
   if (!currentStepValid()) { $('confirm').checked = false; return; }
 
@@ -755,6 +798,7 @@ form?.addEventListener('submit', async e => {
   }
   if (!$('confirm').checked) { showError('Centang konfirmasi kebenaran data.'); return; }
 
+  isStage1Submitting = true;
   $('submitBtn').disabled = true;
   $('submitBtn').textContent = 'Mengirim...';
   $('confirm').disabled = true;
@@ -819,7 +863,7 @@ form?.addEventListener('submit', async e => {
       if (uploadError && isRlsPolicyError(uploadError) && supabase) {
         const sess = await Promise.resolve(supabase.auth?.getSession?.()).catch(() => null);
         if (sess?.data?.session) {
-          ({ error: uploadError } = await supabase.storage.from('candidate-stage1-cv').upload(path, file, { contentType, upsert: true }));
+          ({ error: uploadError } = await supabase.storage.from('candidate-stage1-cv').upload(path, file, { contentType, upsert: false }));
         }
       }
       if (uploadError) throw uploadError;
@@ -904,6 +948,8 @@ form?.addEventListener('submit', async e => {
     $('submitBtn').textContent = 'Kirim lamaran';
     $('confirm').disabled = false;
     $('confirm').checked = false;
+  } finally {
+    isStage1Submitting = false;
   }
 });
 

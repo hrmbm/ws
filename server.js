@@ -128,7 +128,8 @@ function resolveCacheControl(req) {
     reqPath.startsWith('/pa/') ||
     reqPath.startsWith('/PA/') ||
     reqPath === '/reholz' ||
-    reqPath.startsWith('/reholz/')
+    reqPath.startsWith('/reholz/') ||
+    reqPath.toLowerCase().endsWith('.xlsx')
   ) {
     return 'no-store, no-cache, must-revalidate, max-age=0';
   }
@@ -1757,7 +1758,7 @@ export function createApp({ warmOnStart = true } = {}) {
           apikey: supabaseKey,
           Authorization: `Bearer ${supabaseKey}`,
           'Content-Type': resolvedMime,
-          'x-upsert': 'true',
+          'x-upsert': 'false',
           'cache-control': 'max-age=3600'
         },
         body: bodyBuf,

@@ -1542,18 +1542,15 @@ export function enhanceDmyDateInputs(root = document) {
       .filter(cls => cls === 'input' || cls === 'input-sm' || cls === 'input-xs' || cls === 'ops-input');
     display.className = `${visualClasses.length ? visualClasses.join(' ') : 'input'} dmy-date-display`;
     display.placeholder = 'dd-mm-yyyy';
-    display.maxLength = 10;
+    display.maxLength = 12;
     display.autocomplete = 'off';
     display.setAttribute('inputmode', 'numeric');
     if (native.getAttribute('aria-label')) display.setAttribute('aria-label', native.getAttribute('aria-label'));
     if (native.getAttribute('title')) display.setAttribute('title', native.getAttribute('title'));
 
-    const calBtn = document.createElement('button');
-    calBtn.type = 'button';
+    const calBtn = document.createElement('span');
     calBtn.className = 'dmy-date-cal-btn';
-    calBtn.tabIndex = -1;
-    calBtn.setAttribute('aria-label', 'Pilih tanggal');
-    calBtn.title = 'Pilih tanggal';
+    calBtn.setAttribute('aria-hidden', 'true');
     calBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect><line x1="16" y1="2" x2="16" y2="6"></line><line x1="8" y1="2" x2="8" y2="6"></line><line x1="3" y1="10" x2="21" y2="10"></line></svg>';
 
     parent.replaceChild(wrap, native);
@@ -1561,7 +1558,7 @@ export function enhanceDmyDateInputs(root = document) {
 
     native.classList.add('dmy-date-native');
     native.tabIndex = -1;
-    native.setAttribute('aria-hidden', 'true');
+    native.setAttribute('aria-label', native.getAttribute('aria-label') || 'Pilih tanggal dari kalender');
 
     const getNativeVal = () => (nativeProtoDesc?.get ? nativeProtoDesc.get.call(native) : native.value) || '';
     const setNativeVal = nextIso => {
@@ -1570,17 +1567,38 @@ export function enhanceDmyDateInputs(root = document) {
     };
 
     let lastCommittedIso = getNativeVal();
+    let syncingFromDisplay = false;
+    const isAppleTouch = typeof navigator !== 'undefined' && (
+      /iPad|iPhone|iPod/i.test(navigator.userAgent || '') ||
+      (navigator.platform === 'MacIntel' && Number(navigator.maxTouchPoints || 0) > 1)
+    );
+
+    const setValidityFlag = msg => {
+      if (msg) {
+        wrap.dataset.dmyInvalid = '1';
+        try { native.setCustomValidity(msg); } catch {}
+      } else {
+        delete wrap.dataset.dmyInvalid;
+        try { native.setCustomValidity(''); } catch {}
+      }
+    };
+
     const syncState = () => {
       const disabled = Boolean(native.disabled);
       const readOnly = Boolean(native.readOnly);
       display.disabled = disabled;
       display.readOnly = readOnly;
-      calBtn.disabled = disabled || readOnly;
+      native.disabled = disabled;
+      calBtn.classList.toggle('is-disabled', disabled || readOnly);
+      wrap.classList.toggle('is-disabled', disabled || readOnly);
     };
+
     const syncDisplayFromNative = () => {
+      if (syncingFromDisplay) return;
       const curIso = getNativeVal();
       lastCommittedIso = curIso;
       display.value = curIso ? formatDmyDash(curIso, '') : '';
+      setValidityFlag('');
       syncState();
     };
 
@@ -1606,14 +1624,61 @@ export function enhanceDmyDateInputs(root = document) {
       attrObs.observe(native, { attributes: true, attributeFilter: ['disabled', 'readonly'] });
     }
 
+    const dispatchNativeUpdate = nextIso => {
+      syncingFromDisplay = true;
+      try {
+        setNativeVal(nextIso);
+        lastCommittedIso = nextIso;
+        native.dispatchEvent(new Event('input', { bubbles: true }));
+        native.dispatchEvent(new Event('change', { bubbles: true }));
+      } finally {
+        syncingFromDisplay = false;
+      }
+    };
+
     display.addEventListener('input', () => {
-      const formatted = formatDmyTyping(display.value);
-      if (formatted !== display.value) display.value = formatted;
-      if (!formatted) {
-        setNativeVal('');
+      const rawVal = display.value;
+      const caretBefore = display.selectionStart ?? rawVal.length;
+      const digitsBeforeCaret = rawVal.slice(0, caretBefore).replace(/\D/g, '').length;
+      const formatted = formatDmyTyping(rawVal);
+
+      if (formatted !== rawVal) {
+        display.value = formatted;
+        let nextPos = 0;
+        let seenDigits = 0;
+        while (nextPos < formatted.length && seenDigits < digitsBeforeCaret) {
+          if (/\d/.test(formatted[nextPos])) seenDigits += 1;
+          nextPos += 1;
+        }
+        while (nextPos < formatted.length && formatted[nextPos] === '-' && digitsBeforeCaret > 0 && rawVal.length >= formatted.length - 1 && seenDigits === digitsBeforeCaret && (digitsBeforeCaret === 2 || digitsBeforeCaret === 4)) {
+          nextPos += 1;
+        }
+        try { display.setSelectionRange(nextPos, nextPos); } catch {}
+      }
+
+      const trimmed = formatted.trim();
+      if (!trimmed) {
+        setValidityFlag('');
+        if (lastCommittedIso !== '') {
+          dispatchNativeUpdate('');
+        } else {
+          setNativeVal('');
+        }
+        return;
+      }
+
+      const iso = parseDmyToIso(trimmed);
+      if (iso) {
+        setValidityFlag('');
+        if (iso !== lastCommittedIso) {
+          dispatchNativeUpdate(iso);
+        } else {
+          setNativeVal(iso);
+        }
+      } else if (trimmed.replace(/\D/g, '').length >= 8) {
+        setValidityFlag('Tanggal belum valid. Periksa kembali hari, bulan, dan tahun (dd-mm-yyyy).');
       } else {
-        const iso = parseDmyToIso(formatted);
-        if (iso) setNativeVal(iso);
+        setValidityFlag('');
       }
     });
 
@@ -1621,28 +1686,33 @@ export function enhanceDmyDateInputs(root = document) {
       const trimmed = display.value.trim();
       const prevIso = lastCommittedIso;
       if (!trimmed) {
+        setValidityFlag('');
         setNativeVal('');
         lastCommittedIso = '';
         if (prevIso !== '') {
-          native.dispatchEvent(new Event('input', { bubbles: true }));
-          native.dispatchEvent(new Event('change', { bubbles: true }));
+          dispatchNativeUpdate('');
         }
         return;
       }
       const iso = parseDmyToIso(trimmed);
       if (iso) {
-        setNativeVal(iso);
+        setValidityFlag('');
         display.value = formatDmyDash(iso, '');
-        lastCommittedIso = iso;
         if (iso !== prevIso) {
-          native.dispatchEvent(new Event('input', { bubbles: true }));
-          native.dispatchEvent(new Event('change', { bubbles: true }));
+          dispatchNativeUpdate(iso);
+        } else {
+          setNativeVal(iso);
+          lastCommittedIso = iso;
         }
       } else {
-        display.value = prevIso ? formatDmyDash(prevIso, '') : '';
+        setNativeVal('');
+        lastCommittedIso = '';
+        setValidityFlag('Format tanggal tidak valid. Gunakan dd-mm-yyyy (contoh: 15-08-1995).');
+        native.dispatchEvent(new Event('change', { bubbles: true }));
       }
     };
 
+    display.addEventListener('blur', commitDisplay);
     display.addEventListener('change', commitDisplay);
     display.addEventListener('keydown', evt => {
       if (evt.key === 'Enter') {
@@ -1652,18 +1722,10 @@ export function enhanceDmyDateInputs(root = document) {
 
     native.addEventListener('input', syncDisplayFromNative);
     native.addEventListener('change', syncDisplayFromNative);
-
-    calBtn.addEventListener('click', evt => {
-      evt.preventDefault();
+    native.addEventListener('click', () => {
       if (display.disabled || display.readOnly) return;
-      try {
-        if (typeof native.showPicker === 'function') native.showPicker();
-        else {
-          native.focus();
-          native.click();
-        }
-      } catch {
-        display.focus();
+      if (!isAppleTouch && typeof native.showPicker === 'function') {
+        try { native.showPicker(); } catch {}
       }
     });
   };
@@ -1879,13 +1941,24 @@ export async function uploadCandidateFileWithResilience({
   let lastError = null;
   let attempts = 0;
 
+  let uploadPayload = file;
+  try {
+    if (file && typeof file.arrayBuffer === 'function' && Number(file.size || 0) > 0 && Number(file.size || 0) <= 25 * 1024 * 1024) {
+      const buf = await file.arrayBuffer();
+      if (buf && buf.byteLength > 0) {
+        uploadPayload = new Blob([buf], { type: contentType || file.type || 'application/octet-stream' });
+      }
+    }
+  } catch {}
+
   if (client?.storage && typeof client.storage.from === 'function') {
-    for (let i = 0; i < 2; i += 1) {
+    const retryDelays = [500, 1400];
+    for (let i = 0; i < 3; i += 1) {
       attempts += 1;
       try {
         const res = await client.storage
           .from(bucket)
-          .upload(path, file, { contentType, upsert: true, cacheControl });
+          .upload(path, uploadPayload, { contentType, upsert: false, cacheControl });
         if (!res?.error) {
           return { ok: true, via: i === 0 ? 'direct' : 'direct_retry', attempts };
         }
@@ -1900,7 +1973,7 @@ export async function uploadCandidateFileWithResilience({
         lastError = err;
         if (!isTransientUploadError(err)) break;
       }
-      if (i === 0) await wait(450);
+      if (i < retryDelays.length) await wait(retryDelays[i]);
     }
   }
 
@@ -1914,7 +1987,7 @@ export async function uploadCandidateFileWithResilience({
           'X-Upload-Bucket': bucket,
           'X-Upload-Path': path
         },
-        body: file
+        body: uploadPayload
       });
       const json = await relayRes.json().catch(() => null);
       if (relayRes.ok && json?.ok) {

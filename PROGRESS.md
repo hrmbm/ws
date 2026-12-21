@@ -2041,3 +2041,19 @@ Semua batas rentang nilai dan ambang rumus di bawah ini bersifat **fleksibel** d
   - [x] Tambahkan `checkCandidatePortalUpdate` + registrasi `sw.js` dengan guard `isDirtyFn` (`cache.js`) pada `/apply/index.html`, `/reholz/apply/index.html`, `/form/index.html`, dan `/reholz/form/index.html` agar halaman yang sudah terbuka tidak di-reload paksa di tengah pengisian form.
 - [x] **53.4 — Verifikasi End-to-End, Version Stamp, & Build/Lint Check**:
   - [x] Uji fungsi `uploadCandidateFileWithResilience` fallback `direct_rest_non_upsert` ke live Supabase Storage (`HTTP 200 OK` + bersihkan objek uji), `node --check`, double-stamp `stamp-version.mjs`, ko-eksekusi `compile_applet` + `lint_applet`, dan `restart_dev_server`.
+
+---
+
+## Phase 54: Perbaikan Cloud Relay HRMS `post_leave` — Chunking Batch, Pre-Index Row Number & Optimasi Edge Function `hrms-proxy`
+
+### Plan & Granular Checkpoints
+
+- [x] **54.1 — Audit Error `post_leave` 163 Baris (`Function failed due to not having enough compute resources`)**:
+  - [x] Teridentifikasi bahwa `executeHrmsLeavePost` sebelumnya mengirim seluruh 163 data Annual Leave dalam 1 pemanggilan `hrms-proxy`, yang memicu 1 `login` + 1 `getCutiKaryawan` + 163 `saveCutiKaryawan` + 1 `logout` (~166 outbound fetch dalam 1 isolate Supabase Edge Function) sehingga melebihi batas compute/memory/wall-clock Edge Function.
+  - [x] Teridentifikasi juga `ops-att-views.js` membaca `res?.insertedCount` padahal `hrms-proxy` & `server.js` mengembalikan `addedCount`.
+- [x] **54.2 — Optimasi `supabase/functions/hrms-proxy/index.ts` & `server.js` (`skipExistingLookup` & Concurrency `4`)**:
+  - [x] Dukung flag `skipExistingLookup` pada `postLeavesViaGasRpc` di `supabase/functions/hrms-proxy/index.ts` dan `server.js` agar batch tidak mengulang `getCutiKaryawan`, serta atur `chunkSize = 4` agar beban RPC lebih stabil.
+- [x] **54.3 — Chunking Resilien + Pre-Index `_rowNumber` & Live Progress (`assets/js/views/ops-att-views.js`)**:
+  - [x] Pada `executeHrmsLeavePost`, tarik indeks `_rowNumber` sekali di awal via `callHrmsLeavePullEndpoint`, lalu kirim dalam batch kecil (`10` baris/request dengan `skipExistingLookup: true`), auto-split `5 -> 3` bila terjadi error resource/timeout, agregasi akurat `updatedCount` + `insertedCount ?? addedCount`, dan pembaruan progress bar per batch.
+- [x] **54.4 — Deploy Edge Function `hrms-proxy`, Version Stamp, & Build/Lint Verification**:
+  - [x] Deploy versi terbaru `hrms-proxy` (`version: 4`, `--no-verify-jwt`) ke project `osjikdsebniwnzancsjl`, uji endpoint live & unit test `postLeavesViaGasRpc` (`skipExistingLookup`), jalankan `stamp-version.mjs`, `compile_applet` + `lint_applet`, dan `restart_dev_server`.

@@ -1416,7 +1416,7 @@ async function callHrmsLeavePullEndpoint(ctx, cfg) {
   });
 }
 
-async function callHrmsLeavePostEndpoint(ctx, cfg, entries = []) {
+async function callHrmsLeavePostEndpoint(ctx, cfg, entries = [], { skipExistingLookup = false } = {}) {
   const norm = normalizeHrmsConnectorConfig(cfg || {});
   const webAppUrl = String(norm.webAppUrl || '').trim();
   const email = String(norm.email || '').trim();
@@ -1434,6 +1434,7 @@ async function callHrmsLeavePostEndpoint(ctx, cfg, entries = []) {
       email,
       password,
       submittedBy: ctx?.profile?.employeeNik || ctx?.profile?.username || 'ADMIN',
+      skipExistingLookup: Boolean(skipExistingLookup),
       entries
     },
     supabaseClient: ctx?.supabase || null,
@@ -2382,28 +2383,90 @@ export async function renderStaffLeaveView(host, ctx) {
       showInlineBanner(host, 'Belum ada data Annual Leave matang untuk dikirim ke HRMS.', 'warn');
       return;
     }
-    setLeaveProgress(12, `Menghubungi Cloud Relay & login HRMS (${entries.length} karyawan)…`);
-    startLeaveProgressTicker(82, 3, 450, pct => (
-      pct >= 30 ? `Mengirim ${entries.length} data Annual Leave ke HRMS…` : 'Menghubungi Cloud Relay & login HRMS…'
-    ));
+
+    const CHUNK_SIZE = 10;
+    const isNonRetryableAuthOrPerm = err => {
+      const m = String(err?.message || '');
+      return /email atau password hrms salah|izin|forbidden|tidak valid|wajib diisi|konfigurasi|sesi workspace/i.test(m);
+    };
+    const isBatchResourceError = err => {
+      const m = String(err?.message || '');
+      return /compute resources|worker|timeout|timed out|502|503|504|546|http 5\d\d|gagal menghubungi/i.test(m);
+    };
+
     try {
-      const res = await callHrmsLeavePostEndpoint(ctx, cfgToUse, entries);
+      setLeaveProgress(8, `Menyiapkan indeks HRMS (${entries.length} karyawan)…`);
+      let hasRowIndex = false;
+      let indexedEntries = entries;
+      try {
+        const pullRes = await callHrmsLeavePullEndpoint(ctx, cfgToUse);
+        const rawRows = Array.isArray(pullRes?.leaves) ? pullRes.leaves : [];
+        const rowNumByNik = new Map();
+        for (const r of rawRows) {
+          const nk = compactNik(r?.NIK ?? r?.nik ?? r?.employee_no ?? '');
+          const rn = Number(r?._rowNumber);
+          if (nk && Number.isFinite(rn) && rn > 0 && !rowNumByNik.has(nk)) {
+            rowNumByNik.set(nk, rn);
+          }
+        }
+        hasRowIndex = true;
+        indexedEntries = entries.map(ent => ({
+          ...ent,
+          rowNumber: Number(ent.rowNumber) || rowNumByNik.get(compactNik(ent.nik || '')) || 0
+        }));
+      } catch (pullErr) {
+        if (isNonRetryableAuthOrPerm(pullErr)) throw pullErr;
+      }
+
+      let updatedCount = 0;
+      let insertedCount = 0;
+      let skippedCount = 0;
+      let processedCount = 0;
+      const allErrors = [];
+
+      const sendChunkResilient = async chunk => {
+        try {
+          const res = await callHrmsLeavePostEndpoint(ctx, cfgToUse, chunk, { skipExistingLookup: hasRowIndex });
+          updatedCount += Number(res?.updatedCount || 0);
+          insertedCount += Number(res?.insertedCount ?? res?.addedCount ?? 0);
+          skippedCount += Number(res?.skippedCount || 0);
+          if (Array.isArray(res?.errors) && res.errors.length) {
+            allErrors.push(...res.errors);
+          }
+          processedCount += chunk.length;
+          const pct = Math.min(96, 16 + Math.round((processedCount / indexedEntries.length) * 80));
+          setLeaveProgress(pct, `Mengirim ${processedCount} / ${indexedEntries.length} data Annual Leave ke HRMS…`);
+        } catch (err) {
+          if (!isNonRetryableAuthOrPerm(err) && isBatchResourceError(err) && chunk.length > 3) {
+            const mid = Math.ceil(chunk.length / 2);
+            await sendChunkResilient(chunk.slice(0, mid));
+            await sendChunkResilient(chunk.slice(mid));
+            return;
+          }
+          throw err;
+        }
+      };
+
+      const totalBatches = Math.ceil(indexedEntries.length / CHUNK_SIZE);
+      setLeaveProgress(16, `Mengirim batch 1/${totalBatches} (${indexedEntries.length} karyawan)…`);
+      for (let i = 0; i < indexedEntries.length; i += CHUNK_SIZE) {
+        await sendChunkResilient(indexedEntries.slice(i, i + CHUNK_SIZE));
+      }
+
       stopLeaveProgressTicker();
       setLeaveProgress(100, `Post Annual Leave ke HRMS selesai!`);
       hideLeaveProgress(2200);
-      const updatedCount = Number(res?.updatedCount || 0);
-      const insertedCount = Number(res?.insertedCount || 0);
-      const skippedCount = Number(res?.skippedCount || 0);
-      const summary = `Post Cuti HRMS selesai: ${updatedCount} diperbarui, ${insertedCount} ditambahkan${skippedCount ? `, ${skippedCount} dilewati` : ''}.`;
+      const errCount = allErrors.length;
+      const summary = `Post Cuti HRMS selesai: ${updatedCount} diperbarui, ${insertedCount} ditambahkan${skippedCount ? `, ${skippedCount} dilewati` : ''}${errCount ? `, ${errCount} gagal baris` : ''}.`;
       void recordWorkspaceActivity(ctx, {
         module: 'hrms',
         action: 'post_leave',
         status: 'success',
         target_type: 'employee_leave_balances',
         summary,
-        details: { sentCount: entries.length, updatedCount, insertedCount, skippedCount }
+        details: { sentCount: entries.length, updatedCount, insertedCount, skippedCount, rowErrorsCount: errCount, hasRowIndex }
       });
-      showInlineBanner(host, summary, 'ok');
+      showInlineBanner(host, summary, errCount ? 'warn' : 'ok');
     } catch (err) {
       void recordWorkspaceActivity(ctx, {
         module: 'hrms',

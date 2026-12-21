@@ -687,7 +687,7 @@ export async function postLeavesViaGasRpc(
   email,
   password,
   entries = [],
-  { rpcFn = invokeHrmsGasRpc } = {}
+  { rpcFn = invokeHrmsGasRpc, skipExistingLookup = false } = {}
 ) {
   const loginRes = await rpcFn(webAppUrl, 'login', [email, password, { source: 'HRGA_WORKSPACE_SYNC' }]);
   if (!loginRes.ok) {
@@ -711,26 +711,28 @@ export async function postLeavesViaGasRpc(
   const normNik = v => String(v ?? '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
 
   try {
-    const existingRes = await rpcFn(webAppUrl, 'getCutiKaryawan', [token, {}]).catch(() => null);
-    const existingPayload = existingRes?.result;
-    const existingRows = Array.isArray(existingPayload)
-      ? existingPayload
-      : (Array.isArray(existingPayload?.data)
-        ? existingPayload.data
-        : (Array.isArray(existingPayload?.leaves) ? existingPayload.leaves : []));
     const rowNumByNik = new Map();
-    for (const r of existingRows) {
-      const k = normNik(r?.NIK ?? r?.nik ?? r?.employee_no ?? '');
-      const rn = Number(r?._rowNumber);
-      if (k && Number.isFinite(rn) && rn > 0 && !rowNumByNik.has(k)) {
-        rowNumByNik.set(k, rn);
+    if (!skipExistingLookup) {
+      const existingRes = await rpcFn(webAppUrl, 'getCutiKaryawan', [token, {}]).catch(() => null);
+      const existingPayload = existingRes?.result;
+      const existingRows = Array.isArray(existingPayload)
+        ? existingPayload
+        : (Array.isArray(existingPayload?.data)
+          ? existingPayload.data
+          : (Array.isArray(existingPayload?.leaves) ? existingPayload.leaves : []));
+      for (const r of existingRows) {
+        const k = normNik(r?.NIK ?? r?.nik ?? r?.employee_no ?? '');
+        const rn = Number(r?._rowNumber);
+        if (k && Number.isFinite(rn) && rn > 0 && !rowNumByNik.has(k)) {
+          rowNumByNik.set(k, rn);
+        }
       }
     }
 
     let updatedCount = 0;
     let addedCount = 0;
     const errors = [];
-    const chunkSize = 5;
+    const chunkSize = 4;
 
     for (let i = 0; i < entries.length; i += chunkSize) {
       const slice = entries.slice(i, i + chunkSize);
@@ -1376,8 +1378,10 @@ export function createApp({ warmOnStart = true } = {}) {
       return res.status(400).json({ ok: false, error: 'Data Annual Leave kosong.' });
     }
 
+    const skipExistingLookup = body.skipExistingLookup === true;
+
     try {
-      const rpcRes = await postLeavesViaGasRpc(webAppUrl, email, password, entries);
+      const rpcRes = await postLeavesViaGasRpc(webAppUrl, email, password, entries, { skipExistingLookup });
       if (rpcRes.ok) {
         return res.json(rpcRes.data);
       }

@@ -507,34 +507,37 @@ async function postLeavesViaGasRpc(
   webAppUrl: string,
   email: string,
   password: string,
-  entries: Array<Record<string, unknown>> = []
+  entries: Array<Record<string, unknown>> = [],
+  { skipExistingLookup = false }: { skipExistingLookup?: boolean } = {}
 ) {
   const auth = await loginHrmsGas(webAppUrl, email, password);
   if (!auth.ok) return auth;
   const { token } = auth;
 
   try {
-    const existingRes = await invokeHrmsGasRpc(webAppUrl, 'getCutiKaryawan', [token, {}]).catch(() => null);
-    const existingPayload = existingRes?.result as Record<string, unknown> | unknown[] | null;
-    const existingRows = Array.isArray(existingPayload)
-      ? existingPayload
-      : (Array.isArray(existingPayload?.data)
-        ? existingPayload.data
-        : (Array.isArray(existingPayload?.leaves) ? existingPayload.leaves : []));
-
     const rowNumByNik = new Map<string, number>();
-    for (const r of existingRows as Array<Record<string, unknown>>) {
-      const k = normNik(r?.NIK ?? r?.nik ?? r?.employee_no ?? '');
-      const rn = Number(r?._rowNumber);
-      if (k && Number.isFinite(rn) && rn > 0 && !rowNumByNik.has(k)) {
-        rowNumByNik.set(k, rn);
+    if (!skipExistingLookup) {
+      const existingRes = await invokeHrmsGasRpc(webAppUrl, 'getCutiKaryawan', [token, {}]).catch(() => null);
+      const existingPayload = existingRes?.result as Record<string, unknown> | unknown[] | null;
+      const existingRows = Array.isArray(existingPayload)
+        ? existingPayload
+        : (Array.isArray(existingPayload?.data)
+          ? existingPayload.data
+          : (Array.isArray(existingPayload?.leaves) ? existingPayload.leaves : []));
+
+      for (const r of existingRows as Array<Record<string, unknown>>) {
+        const k = normNik(r?.NIK ?? r?.nik ?? r?.employee_no ?? '');
+        const rn = Number(r?._rowNumber);
+        if (k && Number.isFinite(rn) && rn > 0 && !rowNumByNik.has(k)) {
+          rowNumByNik.set(k, rn);
+        }
       }
     }
 
     let updatedCount = 0;
     let addedCount = 0;
     const errors: Array<Record<string, unknown>> = [];
-    const chunkSize = 5;
+    const chunkSize = 4;
 
     for (let i = 0; i < entries.length; i += chunkSize) {
       const slice = entries.slice(i, i + chunkSize);
@@ -812,7 +815,8 @@ Deno.serve(async (req: Request) => {
       if (!entries.length) {
         return jsonResponse({ ok: false, code: 'EMPTY_LEAVES', error: 'Tidak ada data Annual Leave untuk dikirim ke HRMS.' }, 400);
       }
-      const leavePostRes = await postLeavesViaGasRpc(webAppUrl, email, password, entries);
+      const skipExistingLookup = body.skipExistingLookup === true;
+      const leavePostRes = await postLeavesViaGasRpc(webAppUrl, email, password, entries, { skipExistingLookup });
       if (!leavePostRes.ok) {
         return jsonResponse({
           ok: false,

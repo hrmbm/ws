@@ -147,7 +147,7 @@ export const DEFAULT_WORK_SCHEDULES = {
   }
 };
 
-export const STAFF_ATTENDANCE_CODE_ORDER = ['H', 'S', 'I', 'A', 'T', 'PA', 'CT', 'CI', 'PC', 'L', 'DS', 'PG'];
+export const STAFF_ATTENDANCE_CODE_ORDER = ['H', 'S', 'I', 'A', 'T', 'PA', 'P', 'CT', 'CI', 'PC', 'L', 'DS', 'PG'];
 
 export const DEFAULT_STAFF_REPORT_TOTAL_COLUMNS = ['S', 'I', 'A', 'T', 'PA', 'CT', 'CI', 'PC', 'L', 'DS'];
 
@@ -158,6 +158,7 @@ export const DEFAULT_STAFF_CODEBOOK = {
   A: 'Mangkir',
   T: 'Terlambat',
   PA: 'Pulang Awal',
+  P: 'Piket',
   CT: 'Cuti Tahunan',
   CI: 'Cuti Istimewa',
   PC: 'Potong Cuti',
@@ -398,6 +399,13 @@ export const DEFAULT_OPS_SETTINGS = {
     mealExceptions: [], // pengecualian permanen per karyawan: tidak dapat (none) atau tarif nominal khusus (custom_amount)
     mealExceptionsManaged: false, // true setelah daftar pengecualian dikelola/disimpan eksplisit dari tabel Settings
     excludedEmployees: [], // pengecualian staff dari antrian & rekap absensi (mis. Direktur)
+    reportExclusions: {
+      attendance: [],
+      mealAllowance: [],
+      driverSalary: [],
+      driverChecksheet: [],
+      holidayDuty: []
+    },
     exemptReholzSurabayaFromMeal: true, // kecualikan seluruh karyawan PT Radin Mitra Lestari (ReHolz) Surabaya dari uang makan
     exemptDriverLateFlag: true,
     workingDaysBasis: 26,
@@ -417,9 +425,16 @@ export const DEFAULT_OPS_SETTINGS = {
     reportPotMultiplier: 0.5,
     reportPotPgMultiplier: 1,
     mealTitikGroups: structuredClone(DEFAULT_MEAL_TITIK_GROUPS),
-    sourcePriority: ['mitra_transaksi', 'laporan_absensi_sync', 'mitra_presensi', 'radin_xlsx'],
+    sourcePriority: ['mitra_transaksi', 'laporan_absensi_sync', 'mitra_presensi', 'radin_xlsx', 'reholz_live'],
     workSchedules: structuredClone(DEFAULT_WORK_SCHEDULES),
     codebook: { ...DEFAULT_STAFF_CODEBOOK }
+  },
+  reholz: {
+    enabled: true,
+    readerEmployeeId: '',
+    readerPin: '',
+    readerEmail: '',
+    readerPassword: ''
   },
   cuti: {
     defaultAnnualQuota: 12,
@@ -642,6 +657,23 @@ export function normalizeExcludedAttendanceEmployees(raw = []) {
   return out;
 }
 
+export const REPORT_EXCLUSION_KEYS = [
+  { key: 'attendance', label: 'Attendance' },
+  { key: 'mealAllowance', label: 'Meal Allowance' },
+  { key: 'driverSalary', label: "Drivers's salary" },
+  { key: 'driverChecksheet', label: "Driver's Time Checksheets" },
+  { key: 'holidayDuty', label: 'Holiday Duty' }
+];
+
+export function normalizeReportExclusions(raw = {}) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const out = {};
+  for (const meta of REPORT_EXCLUSION_KEYS) {
+    out[meta.key] = normalizeExcludedAttendanceEmployees(src[meta.key]);
+  }
+  return out;
+}
+
 function normalizeSignatories(raw = {}) {
   const src = raw && typeof raw === 'object' ? raw : {};
   const def = DEFAULT_SIGNATORIES;
@@ -840,6 +872,7 @@ export function normalizeOpsSettings(raw = {}) {
       mealExceptions: normalizeMealExceptions(att.mealExceptions),
       mealExceptionsManaged: Boolean(att.mealExceptionsManaged),
       excludedEmployees: normalizeExcludedAttendanceEmployees(att.excludedEmployees),
+      reportExclusions: normalizeReportExclusions(att.reportExclusions),
       exemptReholzSurabayaFromMeal: att.exemptReholzSurabayaFromMeal !== false,
       exemptDriverLateFlag: att.exemptDriverLateFlag !== false,
       workingDaysBasis: sanitizeNum(att.workingDaysBasis, defAtt.workingDaysBasis, 1, 31),
@@ -980,7 +1013,19 @@ export function normalizeOpsSettings(raw = {}) {
         };
       })()
     },
-    pa: paCfg
+    pa: paCfg,
+    reholz: (() => {
+      const rhz = src.reholz && typeof src.reholz === 'object' ? src.reholz : {};
+      const readerEmployeeId = String(rhz.readerEmployeeId || rhz.readerEmail || '').trim();
+      const readerPin = String(rhz.readerPin ?? rhz.readerPassword ?? '');
+      return {
+        enabled: rhz.enabled !== false,
+        readerEmployeeId,
+        readerPin,
+        readerEmail: String(rhz.readerEmail || readerEmployeeId || '').trim(),
+        readerPassword: String(rhz.readerPassword ?? readerPin ?? '')
+      };
+    })()
   };
 }
 

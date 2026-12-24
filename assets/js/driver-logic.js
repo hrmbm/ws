@@ -1,6 +1,8 @@
 // Pure Driver Eligibility, Period Window, Schedule & Reconciliation, Checksheet Grid, Tariff Lookup, Payroll & Audit Engine
 import { DEFAULT_OPS_SETTINGS, normalizeOpsSettings, calculateEkstraMeal } from './ops-settings-logic.js';
-import { compactNik, normKey, pad2, parseExcelOrTextDate } from './attendance-logic.js';
+import { compactNik, normKey, pad2, parseExcelOrTextDate, isEmployeeExcludedFromReport } from './attendance-logic.js';
+
+export const DRIVER_CHECKSHEET_OVERRIDES_KEY = 'hrga_driver_checksheet_overrides_v1';
 
 export const DRIVER_SECTION_CODES = {
   Support: 'S',
@@ -8,6 +10,11 @@ export const DRIVER_SECTION_CODES = {
   Outdoor: 'O',
   Radin: 'R'
 };
+
+export function normalizeDriverChecksheetCode(value = '') {
+  const code = String(value || '').trim().toUpperCase();
+  return ['S', 'I', 'O', 'R'].includes(code) ? code : '';
+}
 
 export const CHECKSHEET_TIME_SLOTS = [
   { id: 'slot_00_05', label: '_____ - 05:59', startMin: 0, endMin: 359 },
@@ -60,9 +67,10 @@ export function isEligibleDriver(emp = {}, settings = DEFAULT_OPS_SETTINGS) {
   return true;
 }
 
-export function getEligibleDrivers(employees = [], settings = DEFAULT_OPS_SETTINGS) {
+export function getEligibleDrivers(employees = [], settings = DEFAULT_OPS_SETTINGS, options = {}) {
+  const reportKey = String(options?.reportKey || '').trim();
   return (employees || [])
-    .filter(e => isEligibleDriver(e, settings))
+    .filter(e => isEligibleDriver(e, settings) && (!reportKey || !isEmployeeExcludedFromReport(e, settings, reportKey)))
     .sort((a, b) => String(a.full_name || '').localeCompare(String(b.full_name || '')));
 }
 
@@ -814,6 +822,112 @@ export function buildDriverTimeChecksheetData({
     timeRows,
     normalRows,
     overtimeRows
+  };
+}
+
+const CODE_TO_DRIVER_SECTION = {
+  S: 'Support',
+  I: 'Indoor',
+  O: 'Outdoor',
+  R: 'Radin'
+};
+
+export function applyDriverChecksheetOverrides(cs, overridesByEmp = {}, settings = DEFAULT_OPS_SETTINGS) {
+  if (!cs || !Array.isArray(cs.timeRows) || !Array.isArray(cs.dayMeta)) return cs;
+  const cfg = normalizeOpsSettings(settings).driver;
+  const nik = String(cs.driver?.employee_no || '').trim();
+  const nk = compactNik(nik);
+  const empOv = (nk && overridesByEmp?.[nk]) || (nik && overridesByEmp?.[nik]) || null;
+
+  const timeRows = cs.timeRows.map(tr => ({
+    ...tr,
+    cells: [...(tr.cells || [])]
+  }));
+  const normalRows = (cs.normalRows || []).map(nr => ({
+    ...nr,
+    dailyValues: [...(nr.dailyValues || [])]
+  }));
+  const overtimeRows = (cs.overtimeRows || []).map(or => ({
+    ...or,
+    dailyValues: [...(or.dailyValues || [])]
+  }));
+
+  let hasManualOverrides = false;
+  if (empOv && typeof empOv === 'object') {
+    for (let dayIdx = 0; dayIdx < cs.dayMeta.length; dayIdx++) {
+      const meta = cs.dayMeta[dayIdx];
+      const dateStr = meta?.dateStr || '';
+      const dayOv = dateStr && empOv[dateStr] && typeof empOv[dateStr] === 'object' ? empOv[dateStr] : null;
+      if (!dayOv) continue;
+
+      let touchedDay = false;
+      for (let rIdx = 0; rIdx < timeRows.length; rIdx++) {
+        const slotId = timeRows[rIdx]?.id;
+        if (slotId && Object.prototype.hasOwnProperty.call(dayOv, slotId)) {
+          timeRows[rIdx].cells[dayIdx] = normalizeDriverChecksheetCode(dayOv[slotId]);
+          touchedDay = true;
+        }
+      }
+      if (!touchedDay) continue;
+      hasManualOverrides = true;
+
+      const isSunday = meta.dayKind === 'SUNDAY' || meta.dayKind === 'SUNDAY_HOLIDAY';
+      const isSaturday = new Date(`${dateStr}T00:00:00Z`).getUTCDay() === 6;
+      const normalQuota = isSunday
+        ? 0
+        : (isSaturday ? Number(cfg.saturdayNormalHours || 5) : Number(cfg.weekdayNormalHours || 8));
+
+      const normalHoursBySec = {};
+      const otHoursBySec = {};
+      (cfg.sections || []).forEach(sec => {
+        normalHoursBySec[sec] = 0;
+        otHoursBySec[sec] = 0;
+      });
+
+      let usedNormal = 0;
+      for (let rIdx = 0; rIdx < timeRows.length; rIdx++) {
+        const code = normalizeDriverChecksheetCode(timeRows[rIdx]?.cells?.[dayIdx]);
+        if (!code) continue;
+        const sec = CODE_TO_DRIVER_SECTION[code] || 'Support';
+        if (usedNormal < normalQuota) {
+          const normSlice = Math.min(1, normalQuota - usedNormal);
+          normalHoursBySec[sec] = (normalHoursBySec[sec] || 0) + normSlice;
+          usedNormal += normSlice;
+          if (normSlice < 1) {
+            otHoursBySec[sec] = (otHoursBySec[sec] || 0) + (1 - normSlice);
+          }
+        } else {
+          otHoursBySec[sec] = (otHoursBySec[sec] || 0) + 1;
+        }
+      }
+
+      normalRows.forEach(nr => {
+        const hrs = normalHoursBySec[nr.section] || 0;
+        const presentDays = normalQuota > 0 && hrs > 0
+          ? Math.round((hrs / normalQuota) * 100) / 100
+          : 0;
+        nr.dailyValues[dayIdx] = presentDays;
+      });
+      overtimeRows.forEach(or => {
+        const ot = otHoursBySec[or.section] || 0;
+        or.dailyValues[dayIdx] = ot > 0 ? Math.round(ot * 10) / 10 : 0;
+      });
+    }
+  }
+
+  normalRows.forEach(nr => {
+    nr.total = Math.round((nr.dailyValues || []).reduce((a, b) => a + Number(b || 0), 0) * 100) / 100;
+  });
+  overtimeRows.forEach(or => {
+    or.total = Math.round((or.dailyValues || []).reduce((a, b) => a + Number(b || 0), 0) * 10) / 10;
+  });
+
+  return {
+    ...cs,
+    timeRows,
+    normalRows,
+    overtimeRows,
+    hasManualOverrides
   };
 }
 

@@ -1093,8 +1093,8 @@ export async function renderSystemImportView(content, ctx, opsCtx = null) {
       dsResult.innerHTML = `
         <b>Berhasil import ${res.importedCount} jadwal driver</b> (${res.activityCount || 0} kegiatan).
         <div class="row-actions" style="margin-top:8px">
-          <button type="button" class="btn btn-secondary btn-xs" data-jump-view="attendanceDriverSchedule">Buka Manual Driver Schedules →</button>
-          <button type="button" class="btn btn-secondary btn-xs" data-jump-view="attendanceDriverReports">Buka Driver Reports →</button>
+          <button type="button" class="btn btn-secondary btn-xs" data-jump-view="driverSalaryReport">Buka Drivers's salary →</button>
+          <button type="button" class="btn btn-secondary btn-xs" data-jump-view="driverChecksheetReport">Buka Time Checksheets →</button>
         </div>`;
       dsResult.querySelectorAll('[data-jump-view]').forEach(b => b.addEventListener('click', () => ctx.loadView(b.dataset.jumpView)));
       if (res.errors?.length || res.warnings?.length) {

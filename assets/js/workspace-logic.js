@@ -1198,15 +1198,34 @@ export function buildAutoDailyCvScreenings({
   stage1Leads = [],
   applicants = [],
   invitedCandidates = [],
+  dismissedInviteKeys = null,
   indexes = null
 } = {}) {
   const hasLeads = Array.isArray(stage1Leads) && stage1Leads.length > 0;
   const hasApps = Array.isArray(applicants) && applicants.length > 0;
-  if (!hasLeads && !hasApps) return [];
+  const hasInvites = Array.isArray(invitedCandidates) && invitedCandidates.length > 0;
+  if (!hasLeads && !hasApps && !hasInvites) return [];
 
   const idx = indexes || buildWorkspaceIndexes({ applicants, invitedCandidates, stage1Leads });
+  const dismissedSet = dismissedInviteKeys instanceof Set
+    ? dismissedInviteKeys
+    : new Set(Array.isArray(dismissedInviteKeys) ? dismissedInviteKeys : []);
   const matchedApplicantIds = new Set();
+  const matchedStage1Ids = new Set();
+  const linkedApplicantInviteDates = new Map();
+  const linkedStage1InviteDates = new Map();
   const dailyMap = new Map();
+
+  for (const inv of (invitedCandidates || [])) {
+    if (!inv || typeof inv !== 'object') continue;
+    const invDate = normalizeIsoDateOnly(inv.invite_date || inv.created_at || '');
+    if (inv.linked_applicant_id && invDate && !linkedApplicantInviteDates.has(inv.linked_applicant_id)) {
+      linkedApplicantInviteDates.set(inv.linked_applicant_id, { date: invDate, source: inv.source || '', position: inv.applied_position || '' });
+    }
+    if (inv.linked_stage1_id && invDate && !linkedStage1InviteDates.has(inv.linked_stage1_id)) {
+      linkedStage1InviteDates.set(inv.linked_stage1_id, { date: invDate, source: inv.source || '', position: inv.applied_position || '' });
+    }
+  }
 
   const addCandidateToBucket = ({ screeningDate = '', position = '', source = '' } = {}) => {
     const cleanDate = normalizeIsoDateOnly(screeningDate);
@@ -1237,6 +1256,7 @@ export function buildAutoDailyCvScreenings({
 
   for (const lead of (stage1Leads || [])) {
     if (!lead || typeof lead !== 'object') continue;
+    if (lead.id) matchedStage1Ids.add(lead.id);
     const matchedApp = findMatchingApplicantForLead(lead, {
       applicants,
       invitedCandidates,
@@ -1245,9 +1265,10 @@ export function buildAutoDailyCvScreenings({
     if (matchedApp?.id) {
       matchedApplicantIds.add(matchedApp.id);
     }
-    const leadDate = normalizeIsoDateOnly(lead.created_at || matchedApp?.created_at || '');
-    const leadPos = String(lead.position || matchedApp?.position || matchedApp?.application_data?.posisi || '').trim();
-    const leadSrc = String(lead.source || matchedApp?.application_data?.sumber_informasi || '').trim();
+    const leadInvMeta = lead.id ? linkedStage1InviteDates.get(lead.id) : null;
+    const leadDate = normalizeIsoDateOnly(lead.created_at || leadInvMeta?.date || matchedApp?.created_at || '');
+    const leadPos = String(lead.position || leadInvMeta?.position || matchedApp?.position || matchedApp?.application_data?.posisi || '').trim();
+    const leadSrc = String(lead.source || leadInvMeta?.source || matchedApp?.application_data?.sumber_informasi || '').trim();
     addCandidateToBucket({
       screeningDate: leadDate,
       position: leadPos,
@@ -1260,13 +1281,32 @@ export function buildAutoDailyCvScreenings({
     if (app.stage === 'stage1_pending') continue;
     if (app.id && matchedApplicantIds.has(app.id)) continue;
     if (app.duplicated_from) continue;
-    const appDate = normalizeIsoDateOnly(app.created_at || '');
-    const appPos = String(app.position || app.application_data?.posisi || '').trim();
-    const appSrc = String(app.application_data?.sumber_informasi || app.source || '').trim();
+    const appInvMeta = app.id ? linkedApplicantInviteDates.get(app.id) : null;
+    const isInInvited = Boolean(appInvMeta) || !dismissedSet.has(`app:${app.id}`);
+    const hasDisc = app.stage === 'disc_completed' || Boolean(resolveSharedDiscForApplicant(app, applicants, idx));
+    if (!isInInvited && !hasDisc) continue;
+    if (app.id) matchedApplicantIds.add(app.id);
+    const appDate = normalizeIsoDateOnly(app.created_at || appInvMeta?.date || '');
+    const appPos = String(app.position || app.application_data?.posisi || appInvMeta?.position || '').trim();
+    const appSrc = String(app.application_data?.sumber_informasi || appInvMeta?.source || app.source || '').trim();
     addCandidateToBucket({
       screeningDate: appDate,
       position: appPos,
       source: appSrc
+    });
+  }
+
+  for (const inv of (invitedCandidates || [])) {
+    if (!inv || typeof inv !== 'object') continue;
+    if (inv.linked_applicant_id && matchedApplicantIds.has(inv.linked_applicant_id)) continue;
+    if (inv.linked_stage1_id && matchedStage1Ids.has(inv.linked_stage1_id)) continue;
+    const invDate = normalizeIsoDateOnly(inv.invite_date || inv.created_at || '');
+    const invPos = String(inv.applied_position || '').trim();
+    const invSrc = String(inv.source || '').trim();
+    addCandidateToBucket({
+      screeningDate: invDate,
+      position: invPos,
+      source: invSrc
     });
   }
 
@@ -1733,6 +1773,7 @@ export function buildRecruitmentConclusionSummary({
         cvScreeningCount: 0,
         invitedCount: 0,
         pipelineCandidates: new Set(),
+        invitedHrTestCandidates: new Set(),
         hrTestCandidates: new Set(),
         hrCandidates: new Set(),
         userCandidates: new Set(),
@@ -1789,6 +1830,7 @@ export function buildRecruitmentConclusionSummary({
         ? `stage1:${row.stage1Id}`
         : `name:${normalizePersonName(row.name || '')}`;
     b.pipelineCandidates.add(pKey);
+    b.invitedHrTestCandidates.add(pKey);
   }
 
   // 3. HR Test (DISC Completed + HR Pretest) & Interview / Transferred to OS / Accepted from applicants
@@ -1808,6 +1850,7 @@ export function buildRecruitmentConclusionSummary({
       if (!hasDateFilter || isIsoDateInRange(discDate, range)) {
         bucket.hrTestCandidates.add(candKey);
         bucket.pipelineCandidates.add(candKey);
+        bucket.invitedHrTestCandidates.add(candKey);
       }
     } else if (matchedLead) {
       resolveLeadEffectiveRecommendation(matchedLead, { vacancies, scoringConfig });
@@ -1815,6 +1858,7 @@ export function buildRecruitmentConclusionSummary({
       if (!hasDateFilter || isIsoDateInRange(leadDate, range)) {
         bucket.hrTestCandidates.add(candKey);
         bucket.pipelineCandidates.add(candKey);
+        bucket.invitedHrTestCandidates.add(candKey);
       }
     }
 
@@ -1871,6 +1915,7 @@ export function buildRecruitmentConclusionSummary({
     const s1Key = `stage1:${lead.id}`;
     b.hrTestCandidates.add(s1Key);
     b.pipelineCandidates.add(s1Key);
+    b.invitedHrTestCandidates.add(s1Key);
   }
 
   // 4. Remaining standalone/stage1 interviews not covered by applicant buckets
@@ -1927,14 +1972,9 @@ export function buildRecruitmentConclusionSummary({
     const transferredToOsCount = b.transferredToOsCandidates.size;
     const acceptedCount = b.acceptedCandidates.size;
     const downstreamFloor = Math.max(
-      b.pipelineCandidates.size,
+      b.invitedHrTestCandidates.size,
       invitedCount,
-      hrTestCount,
-      hrInterviewCount,
-      userInterviewCount,
-      finalInterviewCount,
-      transferredToOsCount,
-      acceptedCount
+      hrTestCount
     );
     return {
       no: idx + 1,
@@ -2000,6 +2040,7 @@ export function buildConclusionSummaryFromTrackingRows({
         finalInterviewCount: 0,
         transferredToOsCount: 0,
         acceptedCount: 0,
+        invitedHrTestRowCount: 0,
         pipelineRowCount: 0
       });
     }
@@ -2011,8 +2052,9 @@ export function buildConclusionSummaryFromTrackingRows({
     const b = ensureBucket(r?.position || subFirst);
     const inRange = d => !hasDateFilter || isIsoDateInRange(normalizeIsoDateOnly(d), range);
     let touched = false;
-    if (inRange(r?.inviteDate)) { b.invitedCount += 1; touched = true; }
-    if ((r?.hrTestLabel || r?.hrTestDone) && inRange(r?.hrTestDate)) { b.hrTestCount += 1; touched = true; }
+    let touchedInvitedOrHrTest = false;
+    if (inRange(r?.inviteDate)) { b.invitedCount += 1; touched = true; touchedInvitedOrHrTest = true; }
+    if ((r?.hrTestLabel || r?.hrTestDone) && inRange(r?.hrTestDate)) { b.hrTestCount += 1; touched = true; touchedInvitedOrHrTest = true; }
     if ((r?.hr1 || r?.hr2) && (!hasDateFilter || [r?.hr1?.date, r?.hr2?.date].some(d => d && isIsoDateInRange(normalizeIsoDateOnly(d), range)))) {
       b.hrInterviewCount += 1;
       touched = true;
@@ -2033,6 +2075,7 @@ export function buildConclusionSummaryFromTrackingRows({
       b.acceptedCount += 1;
       touched = true;
     }
+    if (touchedInvitedOrHrTest) b.invitedHrTestRowCount += 1;
     if (touched) b.pipelineRowCount += 1;
   }
 
@@ -2048,14 +2091,9 @@ export function buildConclusionSummaryFromTrackingRows({
 
   const rows = [...buckets.values()].map((b, idx) => {
     const downstreamFloor = Math.max(
-      b.pipelineRowCount,
+      b.invitedHrTestRowCount,
       b.invitedCount,
-      b.hrTestCount,
-      b.hrInterviewCount,
-      b.userInterviewCount,
-      b.finalInterviewCount,
-      b.transferredToOsCount,
-      b.acceptedCount
+      b.hrTestCount
     );
     return {
       no: idx + 1,
@@ -3641,19 +3679,20 @@ export const PORTAL_MENU_GROUPS = [
   },
   {
     id: 'attendance',
-    label: 'Attendance & HR',
+    label: 'Attendance Suite',
     items: [
-      { view: 'employees', label: 'Staff · Employee Directory' },
-      { view: 'contracts', label: 'Staff · Contracts' },
-      { view: 'attendanceStaffLeave', label: 'Staff · Annual Leave' },
-      { view: 'attendanceUpload', label: 'Staff · Attendance Upload' },
-      { view: 'attendanceStaffManagement', label: 'Staff · Attendance Management' },
-      { view: 'attendanceStaffReports', label: 'Staff · Reports' },
-      { view: 'performanceAppraisal', label: 'Staff · Performance Appraisal' },
-      { view: 'employeeAssistance', label: 'Staff · Employee Asistance' },
-      { view: 'attendanceDriverSchedule', label: 'Drivers · Manual Schedule' },
-      { view: 'attendanceDriverManagement', label: 'Drivers · Attendance Management' },
-      { view: 'attendanceDriverReports', label: 'Drivers · Reports' }
+      { view: 'employees', label: 'Operations · Employee Directory' },
+      { view: 'contracts', label: 'Operations · Contracts' },
+      { view: 'attendanceStaffLeave', label: 'Operations · Annual Leave' },
+      { view: 'attendanceUpload', label: 'Operations · Attendance Upload' },
+      { view: 'attendanceStaffManagement', label: 'Operations · Attendance Management' },
+      { view: 'performanceAppraisal', label: 'Operations · Performance Appraisal' },
+      { view: 'employeeAssistance', label: 'Operations · Employee Asistance' },
+      { view: 'attendanceReport', label: 'Reports · Attendance' },
+      { view: 'mealAllowanceReport', label: 'Reports · Meal Allowance' },
+      { view: 'driverSalaryReport', label: "Reports · Drivers's salary" },
+      { view: 'driverChecksheetReport', label: "Reports · Driver's Time Checksheets" },
+      { view: 'holidayDutyReport', label: 'Reports · Holiday Duty' }
     ]
   },
   {
@@ -3693,6 +3732,22 @@ export const ALL_CONFIGURABLE_MENU_VIEWS = PORTAL_MENU_GROUPS.flatMap(g => g.ite
 
 const ALL_CONFIGURABLE_MENU_SET = new Set(ALL_CONFIGURABLE_MENU_VIEWS);
 
+const LEGACY_MENU_VIEW_ALIASES = {
+  attendanceStaffReports: ['attendanceReport', 'mealAllowanceReport', 'holidayDutyReport'],
+  attendanceDriverReports: ['driverSalaryReport', 'driverChecksheetReport'],
+  attendanceDriverSchedule: ['attendanceStaffManagement'],
+  attendanceDriverManagement: ['attendanceStaffManagement']
+};
+
+export function expandLegacyMenuView(view = '') {
+  const clean = String(view || '').trim();
+  if (!clean) return [];
+  if (Object.prototype.hasOwnProperty.call(LEGACY_MENU_VIEW_ALIASES, clean)) {
+    return LEGACY_MENU_VIEW_ALIASES[clean];
+  }
+  return [clean];
+}
+
 export const STANDARD_DEFAULT_MENU_VIEWS = PORTAL_MENU_GROUPS
   .filter(g => g.id !== 'access')
   .flatMap(g => g.items.map(it => it.view));
@@ -3721,10 +3776,11 @@ export function normalizeUserMenuPermissions(raw = {}) {
     const seen = new Set();
     const cleaned = [];
     for (const v of rawList) {
-      const view = String(v || '').trim();
-      if (ALL_CONFIGURABLE_MENU_SET.has(view) && !seen.has(view)) {
-        seen.add(view);
-        cleaned.push(view);
+      for (const expanded of expandLegacyMenuView(v)) {
+        if (ALL_CONFIGURABLE_MENU_SET.has(expanded) && !seen.has(expanded)) {
+          seen.add(expanded);
+          cleaned.push(expanded);
+        }
       }
     }
     out[key] = cleaned;
@@ -3761,7 +3817,10 @@ export function resolveAllowedViewsForProfile(profile = {}, permMap = {}) {
 }
 
 export function isViewAllowedForProfile(view = '', profile = {}, permMap = {}) {
-  const canonical = view === 'settings' ? 'recruitmentSettings' : String(view || '').trim();
+  const raw = String(view || '').trim();
+  const canonical = raw === 'settings'
+    ? 'recruitmentSettings'
+    : (expandLegacyMenuView(raw)[0] || raw);
   if (!canonical) return false;
   if (canonical === 'userManagement') return isRootAdminAccount(profile);
   const allowed = resolveAllowedViewsForProfile(profile, permMap);

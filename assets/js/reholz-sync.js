@@ -1,0 +1,554 @@
+// Strictly Read-Only Reholz Supabase Reader & Completeness-Based Attendance Merger
+// Reholz uses custom NIK + PIN session RPC (login_pin) and SECURITY DEFINER hr_get_* read RPCs
+// (direct table SELECTs return 0 rows under RLS). Only whitelisted read-only RPCs are called.
+import { callReholzReadRpc, isReholzConfigured } from './supabase.js?v=20261124-hrga-workspace-22';
+import { compactNik, normKey, normalizeTimeString, parseExcelOrTextDate, scoreAttendanceRecordCompleteness } from './attendance-logic.js?v=20261124-hrga-workspace-22';
+
+const REHOLZ_CACHE_TTL_MS = 2 * 60 * 1000;
+const REHOLZ_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const reholzWindowCache = new Map();
+let reholzSessionToken = '';
+let reholzSessionCredKey = '';
+let reholzSessionExpiresAt = 0;
+let reholzFailedAuthKey = '';
+let reholzFailedAuthError = '';
+
+function cleanIsoDate(raw = '') {
+  const s = String(raw || '').trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+  return parseExcelOrTextDate(s) || '';
+}
+
+function cleanTimeVal(raw = '') {
+  if (!raw) return '';
+  const s = String(raw).trim();
+  if (!s || s === '-' || s === '—' || /^null$/i.test(s)) return '';
+  const isoTime = s.match(/T(\d{2}:\d{2}(?::\d{2})?)/);
+  if (isoTime) return normalizeTimeString(isoTime[1]);
+  const dtTime = s.match(/^\d{4}-\d{2}-\d{2}\s+(\d{2}:\d{2}(?::\d{2})?)/);
+  if (dtTime) return normalizeTimeString(dtTime[1]);
+  return normalizeTimeString(s);
+}
+
+function isRejectedStatus(val = '') {
+  const up = normKey(val);
+  return Boolean(up && /TOLAK|REJECT|BATAL|CANCEL/.test(up));
+}
+
+export function getReholzReaderCredentials(reholzSettings = {}) {
+  const employeeId = String(reholzSettings?.readerEmployeeId || reholzSettings?.readerEmail || '').trim();
+  const pin = String(reholzSettings?.readerPin ?? reholzSettings?.readerPassword ?? '').trim();
+  return { employeeId, pin };
+}
+
+export function hasReholzReaderCredentials(reholzSettings = {}) {
+  const { employeeId, pin } = getReholzReaderCredentials(reholzSettings);
+  return Boolean(employeeId && pin);
+}
+
+export function isReholzPendingApprovalRecord(row = {}) {
+  if (!row || typeof row !== 'object') return false;
+  const stAtasan = normKey(row.status_atasan || '');
+  const stHr = normKey(row.status_hr || '');
+  if (stAtasan === 'PENDING' || (stAtasan === 'DISETUJUI' && (!stHr || stHr === 'PENDING'))) {
+    return true;
+  }
+  const fields = [
+    row.status_approval,
+    row.approval_status,
+    row.status_persetujuan,
+    row.status_atasan,
+    row.status_hr,
+    row.status_clockin,
+    row.status_clock_in,
+    row.status_clockout,
+    row.status_clock_out,
+    row.clock_in_status,
+    row.clock_out_status,
+    row.status,
+    row.approval,
+    row.state
+  ];
+  for (const val of fields) {
+    const up = normKey(val);
+    if (!up) continue;
+    if (/MENUNGGU|PENDING|WAITING|DIAJUKAN|BELUM\s*DISETUJUI|BUTUH\s*PERSETUJUAN/.test(up)) {
+      return true;
+    }
+  }
+  if (row.pending_approval === true || row.needs_approval === true || row.menunggu_persetujuan === true) {
+    return true;
+  }
+  return false;
+}
+
+export function mapReholzLiveStatusCode(row = {}, leaveRow = null) {
+  if (isReholzPendingApprovalRecord(row) || (leaveRow && isReholzPendingApprovalRecord(leaveRow))) {
+    return 'MENUNGGU_PERSETUJUAN';
+  }
+  if (normKey(row.attendance_mode || '') === 'PIKET') {
+    return 'P';
+  }
+  const rawCandidates = [
+    row.attendance_code,
+    row.time_off,
+    row.timeOff,
+    row.kode_cuti,
+    row.kode_absen,
+    row.kode,
+    row.att_code,
+    row.status_kehadiran,
+    row.status_absen,
+    row.jenis_ijin,
+    row.jenis_cuti,
+    leaveRow?.kode_cuti,
+    leaveRow?.jenis_cuti,
+    leaveRow?.tipe_cuti,
+    leaveRow?.kode,
+    row.ket,
+    row.keterangan
+  ];
+  for (const cand of rawCandidates) {
+    const up = normKey(cand);
+    if (!up || up === '-' || up === '—') continue;
+    if (/^SDL\s*[-_]?\s*P\d*$/.test(up) || /^P\d*$/.test(up) || up === 'PL' || up === 'PIKET' || up === 'HOLIDAY DUTY') {
+      return 'P';
+    }
+    if (/^MENUNGGU/.test(up) || /PENDING\s*APPROVAL|WAITING\s*APPROVAL/.test(up)) {
+      return 'MENUNGGU_PERSETUJUAN';
+    }
+    if (up !== 'ON TIME' && up !== 'ONTIME' && up !== 'ON_TIME') {
+      return up;
+    }
+  }
+  if (cleanTimeVal(row.jam_masuk || row.clock_in || row.check_in || row.waktu_masuk || '') ||
+      cleanTimeVal(row.jam_pulang || row.clock_out || row.check_out || row.waktu_pulang || '')) {
+    return 'H';
+  }
+  return '';
+}
+
+function fingerprintCredentials(employeeId = '', pin = '') {
+  const src = `${employeeId.toUpperCase()}|${pin}`;
+  let h = 2166136261;
+  for (let i = 0; i < src.length; i++) {
+    h ^= src.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return `${employeeId.toUpperCase()}|${(h >>> 0).toString(16)}`;
+}
+
+async function ensureReholzPinSession(reholzSettings = {}, { force = false } = {}) {
+  const { employeeId, pin } = getReholzReaderCredentials(reholzSettings);
+  if (!employeeId || !pin) {
+    return { ok: false, authenticated: false, token: '', error: 'NIK dan PIN reader Reholz belum lengkap.' };
+  }
+  const credKey = fingerprintCredentials(employeeId, pin);
+  const now = Date.now();
+  if (!force && reholzSessionToken && reholzSessionCredKey === credKey && now < reholzSessionExpiresAt) {
+    return { ok: true, authenticated: true, token: reholzSessionToken, error: '' };
+  }
+  // Avoid auto-locking Reholz account (5 failed attempts = 5 min lockout)
+  if (!force && reholzFailedAuthKey === credKey) {
+    return { ok: false, authenticated: false, token: '', error: reholzFailedAuthError || 'Login NIK/PIN Reholz gagal.' };
+  }
+  try {
+    const ua = typeof navigator !== 'undefined' ? String(navigator.userAgent || '').slice(0, 180) : 'hrga-ws-reader';
+    const res = await callReholzReadRpc('login_pin', {
+      p_employee_id: employeeId,
+      p_pin: pin,
+      p_device_id: 'hrga-ws-reader',
+      p_user_agent: ua
+    });
+    const payload = res?.data;
+    if (res?.error || !payload?.success || !payload?.token) {
+      reholzSessionToken = '';
+      reholzSessionCredKey = '';
+      reholzSessionExpiresAt = 0;
+      const msg = payload?.message || res?.error?.message || 'Login NIK/PIN Reholz gagal.';
+      reholzFailedAuthKey = credKey;
+      reholzFailedAuthError = msg;
+      return { ok: false, authenticated: false, token: '', error: msg };
+    }
+    reholzSessionToken = String(payload.token);
+    reholzSessionCredKey = credKey;
+    reholzSessionExpiresAt = now + REHOLZ_SESSION_TTL_MS;
+    reholzFailedAuthKey = '';
+    reholzFailedAuthError = '';
+    return {
+      ok: true,
+      authenticated: true,
+      token: reholzSessionToken,
+      role: String(payload.role || ''),
+      error: ''
+    };
+  } catch (err) {
+    reholzSessionToken = '';
+    reholzSessionCredKey = '';
+    reholzSessionExpiresAt = 0;
+    const msg = err?.message || 'Gagal autentikasi Reholz.';
+    reholzFailedAuthKey = credKey;
+    reholzFailedAuthError = msg;
+    return { ok: false, authenticated: false, token: '', error: msg };
+  }
+}
+
+function buildEmployeeLookup(employees = []) {
+  const byNik = new Map();
+  const byName = new Map();
+  for (const emp of employees || []) {
+    const nk = compactNik(emp?.employee_no || '');
+    const nm = normKey(emp?.full_name || emp?.employee_name || '');
+    if (nk && !byNik.has(nk)) byNik.set(nk, emp);
+    if (nm && !byName.has(nm)) byName.set(nm, emp);
+  }
+  return { byNik, byName };
+}
+
+export function aggregateReholzMonitoringRecords(records = [], empMap = new Map(), wsLookup = { byNik: new Map(), byName: new Map() }, leaveByEmpDate = new Map()) {
+  const byEmpDate = new Map();
+  for (const rec of records || []) {
+    if (!rec || typeof rec !== 'object') continue;
+    if (isRejectedStatus(rec.status_approval || '')) continue;
+    const workDate = cleanIsoDate(rec.date || rec.tanggal || rec.work_date || '');
+    if (!workDate) continue;
+
+    const rhzEmp = empMap.get(String(rec.employee_id || rec.nik || rec.karyawan_id || '')) || null;
+    const rawNik = rec.employee_id || rec.nik || rhzEmp?.employee_id || rhzEmp?.nik || '';
+    const rawName = rec.employee_name || rec.nama || rhzEmp?.nama || '';
+    const nk = compactNik(rawNik);
+    const nm = normKey(rawName);
+    const wsEmp = (nk && wsLookup.byNik.get(nk)) || (nm && wsLookup.byName.get(nm)) || null;
+    const employeeNo = wsEmp?.employee_no || String(rawNik || '').trim();
+    const employeeName = wsEmp?.full_name || String(rawName || '').trim();
+    if (!employeeNo && !employeeName) continue;
+
+    const empKey = compactNik(employeeNo) || normKey(employeeName);
+    const key = `${empKey}|${workDate}`;
+    const punchTime = cleanTimeVal(rec.time || rec.jam || '');
+    const typeUp = normKey(rec.type || rec.tipe || '');
+    const isIn = /CLOCK\s*IN|MASUK|^IN$/.test(typeUp);
+    const isOut = /CLOCK\s*OUT|PULANG|^OUT$/.test(typeUp);
+    const isPending = isReholzPendingApprovalRecord(rec);
+    const mappedCode = mapReholzLiveStatusCode(rec, null);
+
+    let bucket = byEmpDate.get(key);
+    if (!bucket) {
+      bucket = {
+        wsEmp,
+        rhzEmp,
+        employeeNo,
+        employeeName,
+        empKey,
+        workDate,
+        checkIn: '',
+        checkOut: '',
+        isPending: false,
+        hasPiket: false,
+        codes: [],
+        notes: [],
+        branch: rec.employee_branch_snapshot || rec.location_setting_name || rhzEmp?.branch || wsEmp?.home_base || '',
+        shift: rec.shift_label || rec.shift_name || '',
+        statusApproval: ''
+      };
+      byEmpDate.set(key, bucket);
+    }
+    if (isIn && punchTime && (!bucket.checkIn || punchTime < bucket.checkIn)) bucket.checkIn = punchTime;
+    if (isOut && punchTime && (!bucket.checkOut || punchTime > bucket.checkOut)) bucket.checkOut = punchTime;
+    if (isPending) bucket.isPending = true;
+    if (mappedCode === 'P') bucket.hasPiket = true;
+    if (mappedCode && mappedCode !== 'MENUNGGU_PERSETUJUAN' && mappedCode !== 'H') bucket.codes.push(mappedCode);
+    if (rec.note) bucket.notes.push(String(rec.note).trim());
+    if (rec.status_approval && !bucket.statusApproval) bucket.statusApproval = String(rec.status_approval);
+    if (!bucket.branch && (rec.employee_branch_snapshot || rec.location_setting_name)) {
+      bucket.branch = rec.employee_branch_snapshot || rec.location_setting_name;
+    }
+  }
+
+  const events = [];
+  for (const b of byEmpDate.values()) {
+    const leaveRow = leaveByEmpDate.get(`${b.empKey}|${b.workDate}`) || null;
+    const leavePending = leaveRow ? isReholzPendingApprovalRecord(leaveRow) : false;
+    const isPending = b.isPending || leavePending;
+    let rawCode = '';
+    if (isPending) rawCode = 'MENUNGGU_PERSETUJUAN';
+    else if (b.hasPiket) rawCode = 'P';
+    else if (b.codes.length) rawCode = b.codes[0];
+    else if (leaveRow) rawCode = mapReholzLiveStatusCode(leaveRow, leaveRow);
+    else if (b.checkIn || b.checkOut) rawCode = 'H';
+
+    events.push({
+      id: `reholz-live-${b.empKey}-${b.workDate}`,
+      employee_id: b.wsEmp?.id || null,
+      employee_no: b.employeeNo,
+      employee_name: b.employeeName,
+      work_date: b.workDate,
+      check_in: b.checkIn,
+      check_out: b.checkOut,
+      raw_code: rawCode,
+      source_status: rawCode,
+      source_type: 'reholz_live',
+      source_priority: 3,
+      created_at: new Date().toISOString(),
+      raw_payload: {
+        org: 'REHOLZ',
+        branch: b.branch,
+        shift: b.shift,
+        ket: b.notes.filter(Boolean).join(' | '),
+        timeOff: leaveRow?.kode_cuti || leaveRow?.keterangan_cuti || '',
+        rawCode,
+        approvalStatus: isPending ? 'MENUNGGU_PERSETUJUAN' : (b.statusApproval || ''),
+        isPendingApproval: isPending,
+        _reholzLive: true
+      }
+    });
+  }
+  return events;
+}
+
+function expandLeaveDateRangeRows(leaveRows = [], empMap = new Map(), wsLookup = { byNik: new Map(), byName: new Map() }) {
+  const byEmpDate = new Map();
+  const syntheticEvents = [];
+  for (const lr of leaveRows || []) {
+    if (!lr || typeof lr !== 'object') continue;
+    if (isRejectedStatus(lr.cancel_status || '') || isRejectedStatus(lr.status_atasan || '') || isRejectedStatus(lr.status_hr || '') || isRejectedStatus(lr.status || '')) {
+      continue;
+    }
+    const rhzEmp = empMap.get(String(lr.employee_id || lr.nik || lr.karyawan_id || '')) || null;
+    const rawNik = lr.employee_id || lr.nik || rhzEmp?.employee_id || rhzEmp?.nik || '';
+    const rawName = lr.nama || lr.full_name || rhzEmp?.nama || '';
+    const nk = compactNik(rawNik);
+    const nm = normKey(rawName);
+    const wsEmp = (nk && wsLookup.byNik.get(nk)) || (nm && wsLookup.byName.get(nm)) || null;
+    const empKey = compactNik(wsEmp?.employee_no || rawNik) || nm;
+    if (!empKey) continue;
+
+    const startD = cleanIsoDate(lr.tanggal_mulai || lr.start_date || lr.tanggal || '');
+    const endD = cleanIsoDate(lr.tanggal_selesai || lr.end_date || startD) || startD;
+    if (!startD) continue;
+
+    const isPending = isReholzPendingApprovalRecord(lr);
+    let cur = new Date(`${startD}T00:00:00Z`);
+    const end = new Date(`${endD}T00:00:00Z`);
+    for (let guard = 0; guard < 31 && cur <= end; guard++) {
+      const iso = cur.toISOString().slice(0, 10);
+      byEmpDate.set(`${empKey}|${iso}`, lr);
+      const rawLeaveCode = isPending ? 'MENUNGGU_PERSETUJUAN' : mapReholzLiveStatusCode(lr, lr);
+      if (rawLeaveCode) {
+        syntheticEvents.push({
+          id: `reholz-cuti-${empKey}-${iso}`,
+          employee_id: wsEmp?.id || null,
+          employee_no: wsEmp?.employee_no || String(rawNik || '').trim(),
+          employee_name: wsEmp?.full_name || String(rawName || '').trim(),
+          work_date: iso,
+          check_in: '',
+          check_out: '',
+          raw_code: rawLeaveCode,
+          source_status: rawLeaveCode,
+          source_type: 'reholz_live',
+          source_priority: 4,
+          created_at: lr.submitted_at || lr.timestamp || new Date().toISOString(),
+          raw_payload: {
+            org: 'REHOLZ',
+            timeOff: lr.kode_cuti || lr.keterangan_cuti || rawLeaveCode,
+            rawCode: rawLeaveCode,
+            approvalStatus: isPending ? 'MENUNGGU_PERSETUJUAN' : (lr.status_hr || lr.status_atasan || ''),
+            isPendingApproval: isPending,
+            _reholzLive: true
+          }
+        });
+      }
+      cur.setUTCDate(cur.getUTCDate() + 1);
+    }
+  }
+  return { byEmpDate, syntheticEvents };
+}
+
+function resolveDefaultDateWindow(startDate = '', endDate = '') {
+  const today = new Date();
+  const todayIso = today.toISOString().slice(0, 10);
+  const effEnd = cleanIsoDate(endDate) || todayIso;
+  let effStart = cleanIsoDate(startDate);
+  if (!effStart) {
+    const d = new Date(`${effEnd}T00:00:00Z`);
+    d.setUTCDate(d.getUTCDate() - 45);
+    effStart = d.toISOString().slice(0, 10);
+  }
+  if (effStart > effEnd) effStart = effEnd;
+  const diffDays = Math.round((new Date(`${effEnd}T00:00:00Z`) - new Date(`${effStart}T00:00:00Z`)) / 86400000);
+  if (diffDays > 400) {
+    const clamped = new Date(`${effEnd}T00:00:00Z`);
+    clamped.setUTCDate(clamped.getUTCDate() - 400);
+    effStart = clamped.toISOString().slice(0, 10);
+  }
+  return { effStart, effEnd };
+}
+
+export async function fetchReholzLiveAttendanceBundle({
+  startDate = '',
+  endDate = '',
+  employees = [],
+  reholzSettings = {},
+  force = false
+} = {}) {
+  if (!isReholzConfigured || reholzSettings?.enabled === false) {
+    return { ok: false, events: [], karyawan: [], pengajuanCuti: [], pendingTracking: [], settingsRows: [], fromCache: false };
+  }
+  if (!hasReholzReaderCredentials(reholzSettings)) {
+    return { ok: false, events: [], karyawan: [], pengajuanCuti: [], pendingTracking: [], settingsRows: [], fromCache: false };
+  }
+
+  const { effStart, effEnd } = resolveDefaultDateWindow(startDate, endDate);
+  const { employeeId, pin } = getReholzReaderCredentials(reholzSettings);
+  const credKey = fingerprintCredentials(employeeId, pin);
+  const cacheKey = `${effStart}|${effEnd}|${credKey}`;
+  const cached = reholzWindowCache.get(cacheKey);
+  if (!force && cached && (Date.now() - cached.savedAt) < REHOLZ_CACHE_TTL_MS) {
+    return { ...cached.value, fromCache: true };
+  }
+
+  const authState = await ensureReholzPinSession(reholzSettings, { force });
+  if (!authState.authenticated || !authState.token) {
+    return {
+      ok: false,
+      events: [],
+      karyawan: [],
+      pengajuanCuti: [],
+      pendingTracking: [],
+      settingsRows: [],
+      fromCache: false,
+      authError: authState.error || 'Login NIK/PIN Reholz gagal.',
+      error: authState.error || 'Login NIK/PIN Reholz gagal.'
+    };
+  }
+
+  const token = authState.token;
+  const startYear = Number(effStart.slice(0, 4)) || new Date().getUTCFullYear();
+  const endYear = Number(effEnd.slice(0, 4)) || startYear;
+  const years = startYear === endYear ? [startYear] : [startYear, endYear];
+
+  // Strictly whitelisted read-only SECURITY DEFINER RPCs
+  const [dirRes, monRes, pendingRes, ...leaveResList] = await Promise.allSettled([
+    callReholzReadRpc('hr_get_employee_directory', { p_token: token }),
+    callReholzReadRpc('hr_get_attendance_monitoring', {
+      p_token: token,
+      p_start_date: effStart,
+      p_end_date: effEnd
+    }),
+    callReholzReadRpc('hr_get_pending_approval_tracking', { p_token: token }),
+    ...years.map(yr => callReholzReadRpc('hr_get_leave_list_v2', { p_token: token, p_year: yr }))
+  ]);
+
+  const parseRpcArray = (res, fieldName) => {
+    if (res.status !== 'fulfilled') return { rows: [], error: res.reason?.message || 'RPC gagal', unauthorized: false };
+    const err = res.value?.error;
+    if (err) {
+      const msg = err.message || 'RPC ditolak';
+      const unauth = err.code === '42501' || /unauthorized|sesi|expired/i.test(msg);
+      return { rows: [], error: msg, unauthorized: unauth };
+    }
+    const payload = res.value?.data;
+    const rows = Array.isArray(payload?.[fieldName]) ? payload[fieldName] : [];
+    return { rows, error: '', unauthorized: false };
+  };
+
+  const dirParsed = parseRpcArray(dirRes, 'list');
+  const monParsed = parseRpcArray(monRes, 'records');
+  const pendParsed = parseRpcArray(pendingRes, 'records');
+  const leaveParsedList = leaveResList.map(r => parseRpcArray(r, 'list'));
+
+  const anyUnauthorized = dirParsed.unauthorized || monParsed.unauthorized || leaveParsedList.some(x => x.unauthorized);
+  if (anyUnauthorized) {
+    reholzSessionToken = '';
+    reholzSessionCredKey = '';
+    reholzSessionExpiresAt = 0;
+  }
+
+  const karyawan = dirParsed.rows;
+  const monitoringRecords = monParsed.rows;
+  const pendingTracking = pendParsed.rows;
+  const pengajuanCuti = leaveParsedList.flatMap(x => x.rows);
+
+  const queryErrors = [
+    dirParsed.error && `employee_directory: ${dirParsed.error}`,
+    monParsed.error && `attendance_monitoring: ${monParsed.error}`,
+    ...leaveParsedList.map((lp, idx) => lp.error && `leave_list_${years[idx]}: ${lp.error}`)
+  ].filter(Boolean);
+
+  const empMap = new Map();
+  for (const k of karyawan) {
+    const kId = String(k.employee_id || k.nik || k.id || '');
+    if (kId) empMap.set(kId, k);
+  }
+  const wsLookup = buildEmployeeLookup(employees);
+  const { byEmpDate: leaveByEmpDate, syntheticEvents: leaveEvents } = expandLeaveDateRangeRows(pengajuanCuti, empMap, wsLookup);
+  const absEvents = aggregateReholzMonitoringRecords(monitoringRecords, empMap, wsLookup, leaveByEmpDate);
+
+  const filteredLeaveEvents = leaveEvents.filter(ev => {
+    if (startDate && ev.work_date < startDate) return false;
+    if (endDate && ev.work_date > endDate) return false;
+    return true;
+  });
+  const filteredAbsEvents = absEvents.filter(ev => {
+    if (startDate && ev.work_date < startDate) return false;
+    if (endDate && ev.work_date > endDate) return false;
+    return true;
+  });
+
+  const mergedReholzEvents = mergeAttendanceEventLists(filteredAbsEvents, filteredLeaveEvents);
+  const criticalFailed = Boolean(dirParsed.error && monParsed.error);
+  const value = {
+    ok: !criticalFailed,
+    events: mergedReholzEvents,
+    karyawan,
+    pengajuanCuti,
+    pendingTracking,
+    settingsRows: [],
+    fromCache: false,
+    ...(queryErrors.length ? { queryErrors, error: queryErrors.join('; ') } : {})
+  };
+  if (!queryErrors.length) {
+    reholzWindowCache.set(cacheKey, { savedAt: Date.now(), value });
+  }
+  return value;
+}
+
+export function mergeAttendanceEventLists(primaryEvents = [], secondaryEvents = []) {
+  const byKey = new Map();
+  const consider = ev => {
+    if (!ev || !ev.work_date) return;
+    const nk = compactNik(ev.employee_no || '') || normKey(ev.employee_name || '');
+    if (!nk) return;
+    const key = `${nk}|${String(ev.work_date).slice(0, 10)}`;
+    const prev = byKey.get(key);
+    if (!prev) {
+      byKey.set(key, ev);
+      return;
+    }
+    const prevScore = scoreAttendanceRecordCompleteness(prev);
+    const nextScore = scoreAttendanceRecordCompleteness(ev);
+    if (nextScore > prevScore) {
+      byKey.set(key, {
+        ...ev,
+        check_in: ev.check_in || prev.check_in || '',
+        check_out: ev.check_out || prev.check_out || ''
+      });
+    } else if (!prev.check_in && ev.check_in) {
+      byKey.set(key, { ...prev, check_in: ev.check_in });
+    } else if (!prev.check_out && ev.check_out) {
+      byKey.set(key, { ...prev, check_out: ev.check_out });
+    }
+  };
+  for (const ev of primaryEvents || []) consider(ev);
+  for (const ev of secondaryEvents || []) consider(ev);
+  return [...byKey.values()];
+}
+
+export function invalidateReholzSyncCache() {
+  reholzWindowCache.clear();
+  reholzSessionToken = '';
+  reholzSessionCredKey = '';
+  reholzSessionExpiresAt = 0;
+  reholzFailedAuthKey = '';
+  reholzFailedAuthError = '';
+}

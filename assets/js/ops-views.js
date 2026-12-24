@@ -59,8 +59,12 @@ export async function renderStaffManagementView(host, ctx) {
   return (await loadStaffMod()).renderStaffManagementView(host, ctx);
 }
 
-export async function renderStaffReportsView(host, ctx) {
-  return (await loadStaffMod()).renderStaffReportsView(host, ctx);
+export async function renderStaffReportsView(host, ctx, options = {}) {
+  return (await loadStaffMod()).renderStaffReportsView(host, ctx, options);
+}
+
+export async function renderHolidayDutyReportView(host, ctx) {
+  return (await loadStaffMod()).renderHolidayDutyReportView(host, ctx);
 }
 
 export async function renderStaffPerformanceAppraisalView(host, ctx) {
@@ -75,8 +79,8 @@ export async function renderDriverManagementView(host, ctx) {
   return (await loadDrvMod()).renderDriverManagementView(host, ctx);
 }
 
-export async function renderDriverReportsView(host, ctx) {
-  return (await loadDrvMod()).renderDriverReportsView(host, ctx);
+export async function renderDriverReportsView(host, ctx, options = {}) {
+  return (await loadDrvMod()).renderDriverReportsView(host, ctx, options);
 }
 
 export async function renderVehicleReportsView(host, ctx) {

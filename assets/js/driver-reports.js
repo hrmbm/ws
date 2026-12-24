@@ -8,9 +8,13 @@ import {
 } from './common.js?v=20261124-hrga-workspace-22';
 import {
   CHECKSHEET_TIME_SLOTS,
+  DRIVER_CHECKSHEET_OVERRIDES_KEY as DEFAULT_CS_OVERRIDES_KEY,
+  normalizeDriverChecksheetCode,
+  applyDriverChecksheetOverrides,
   getEligibleDrivers,
   calculateDriverPayrollPeriod
 } from './driver-logic.js?v=20261124-hrga-workspace-22';
+import { compactNik } from './attendance-logic.js?v=20261124-hrga-workspace-22';
 import {
   getLocalCurrentMonthKey,
   getCurrentDriverHalfPeriod,
@@ -1087,8 +1091,8 @@ function buildSingleChecksheetCardHtml(cs, settings, { forPrint = true } = {}) {
   ` : '';
 
   return `
-    <div class="cs-sheet-box">
-      <div class="cs-sheet-title">TIME CHECKSHEET SOPIR</div>
+    <div class="cs-sheet-box${forPrint ? '' : ' is-interactive'}"${forPrint ? '' : ` data-cs-nik="${esc(cs.driver.employee_no)}" tabindex="0" role="button" title="Klik untuk menyesuaikan S / I / O / R manual"`}>
+      <div class="cs-sheet-title">TIME CHECKSHEET SOPIR${!forPrint && cs.hasManualOverrides ? ' <span class="cs-edited-dot">· Manual</span>' : ''}</div>
       <div class="cs-sheet-meta">
         <div><span>NAMA SOPIR</span>: ${esc(cs.driver.full_name)}</div>
         <div><span>PERIODE</span>: ${esc(cs.periodWindow.checksheetLabel)}</div>
@@ -1115,6 +1119,195 @@ function buildSingleChecksheetCardHtml(cs, settings, { forPrint = true } = {}) {
   `;
 }
 
+function openDriverChecksheetEditModal({
+  cs,
+  settings,
+  existingEmpOverrides = {},
+  onSave
+}) {
+  document.getElementById('drv-cs-edit-modal')?.remove();
+  const baseCs = cs;
+  const draftEmpOv = JSON.parse(JSON.stringify(existingEmpOverrides && typeof existingEmpOverrides === 'object' ? existingEmpOverrides : {}));
+  let activeBrush = 'CYCLE';
+
+  const modal = document.createElement('div');
+  modal.id = 'drv-cs-edit-modal';
+  modal.className = 'modal-backdrop';
+  modal.innerHTML = `
+    <section class="employee-modal-card cs-edit-modal-card" role="dialog" aria-modal="true" aria-labelledby="drv-cs-edit-title">
+      <div class="employee-modal-head">
+        <div>
+          <h2 id="drv-cs-edit-title">Edit Time Checksheet — ${esc(baseCs.driver.full_name)}</h2>
+        </div>
+        <button type="button" class="modal-close" id="drv-cs-edit-close" aria-label="Tutup">&times;</button>
+      </div>
+      <div class="cs-edit-brush-bar" id="drv-cs-brush-bar">
+        <span class="cs-edit-brush-lbl">Mode Klik:</span>
+        <button type="button" class="btn btn-sm btn-primary" data-brush="CYCLE">Putar (S/I/O/R/-)</button>
+        <button type="button" class="btn btn-sm btn-secondary" data-brush="S">S = Support</button>
+        <button type="button" class="btn btn-sm btn-secondary" data-brush="I">I = Indoor</button>
+        <button type="button" class="btn btn-sm btn-secondary" data-brush="O">O = Outdoor</button>
+        <button type="button" class="btn btn-sm btn-secondary" data-brush="R">R = Radin</button>
+        <button type="button" class="btn btn-sm btn-secondary" data-brush="">Kosong (-)</button>
+      </div>
+      <div id="drv-cs-edit-body" class="cs-edit-body ops-modal-scroll"></div>
+      <div id="drv-cs-edit-err" class="form-error" role="alert" style="margin-top:8px"></div>
+      <div class="employee-modal-actions" style="justify-content:space-between;margin-top:12px">
+        <button type="button" class="btn btn-secondary" id="drv-cs-edit-reset">Reset Periode Ini</button>
+        <div style="display:flex;gap:8px">
+          <button type="button" class="btn btn-secondary" id="drv-cs-edit-cancel">Batal</button>
+          <button type="button" class="btn btn-primary" id="drv-cs-edit-save">Simpan</button>
+        </div>
+      </div>
+    </section>
+  `;
+  document.body.appendChild(modal);
+
+  const colClass = mark => (mark === 'yellow' ? 'cs-col-sun' : (mark === 'red' ? 'cs-col-hol' : ''));
+  const cycleNext = cur => {
+    const order = ['', 'S', 'I', 'O', 'R'];
+    const idx = order.indexOf(normalizeDriverChecksheetCode(cur));
+    return order[(idx + 1) % order.length];
+  };
+
+  const renderGrid = () => {
+    const previewCs = applyDriverChecksheetOverrides(baseCs._raw || baseCs, {
+      [compactNik(baseCs.driver.employee_no)]: draftEmpOv
+    }, settings);
+    const dayCount = previewCs.dayMeta.length;
+    const slotRowsHtml = previewCs.timeRows.map(tr => `
+      <tr>
+        <td colspan="2" class="cs-waktu">${esc(tr.label)}</td>
+        ${tr.cells.map((code, i) => {
+          const dateStr = previewCs.dayMeta[i]?.dateStr || '';
+          const mark = colClass(previewCs.dayMeta[i]?.colorMark);
+          const normCode = normalizeDriverChecksheetCode(code);
+          const isOv = Boolean(dateStr && draftEmpOv?.[dateStr] && Object.prototype.hasOwnProperty.call(draftEmpOv[dateStr], tr.id));
+          return `<td class="cs-cell ${mark}${isOv ? ' cs-cell-overridden' : ''}"><button type="button" class="cs-edit-cell-btn" data-slot-id="${esc(tr.id)}" data-date-str="${esc(dateStr)}" data-cur="${esc(normCode)}" title="${esc(tr.label)} · ${esc(formatDmyDash(dateStr))}">${esc(normCode || '')}</button></td>`;
+        }).join('')}
+        <td class="cs-total-blank"></td>
+      </tr>
+    `).join('');
+
+    const normalRowsHtml = previewCs.normalRows.map((nr, idx) => `
+      <tr>
+        ${idx === 0 ? `<td rowspan="${previewCs.normalRows.length}" class="cs-vlabel"><span>TOTAL JAM<br>NORMAL</span></td>` : ''}
+        <td class="cs-sec-label">${esc(nr.label)}</td>
+        ${nr.dailyValues.map((v, i) => `<td class="cs-cell ${colClass(previewCs.dayMeta[i]?.colorMark)}">${v > 0 ? esc(fmtNum(v, 2)) : ''}</td>`).join('')}
+        <td class="cs-cell cs-tot-col">${esc(fmtNum(nr.total, 2) || '0')}</td>
+      </tr>
+    `).join('');
+
+    const otRowsHtml = previewCs.overtimeRows.map((or, idx) => `
+      <tr>
+        ${idx === 0 ? `<td rowspan="${previewCs.overtimeRows.length}" class="cs-vlabel"><span>TOTAL<br>LEMBUR</span></td>` : ''}
+        <td class="cs-sec-label">${esc(or.label)}</td>
+        ${or.dailyValues.map((v, i) => `<td class="cs-cell ${colClass(previewCs.dayMeta[i]?.colorMark)}">${v > 0 ? esc(fmtNum(v, 1)) : ''}</td>`).join('')}
+        <td class="cs-cell cs-tot-col">${esc(fmtNum(or.total, 1) || '0')}</td>
+      </tr>
+    `).join('');
+
+    const bodyEl = modal.querySelector('#drv-cs-edit-body');
+    if (bodyEl) {
+      bodyEl.innerHTML = `
+        <div class="cs-sheet-box is-modal-editor">
+          <div class="cs-sheet-title">TIME CHECKSHEET SOPIR</div>
+          <div class="cs-sheet-meta">
+            <div><span>NAMA SOPIR</span>: ${esc(previewCs.driver.full_name)}</div>
+            <div><span>PERIODE</span>: ${esc(previewCs.periodWindow.checksheetLabel)}</div>
+          </div>
+          <table class="cs-grid-table" data-no-filter="true">
+            <thead>
+              <tr>
+                <th rowspan="2" colspan="2" class="cs-th-waktu">WAKTU</th>
+                <th colspan="${dayCount}">TANGGAL</th>
+                <th rowspan="2" class="cs-th-total">TOTAL</th>
+              </tr>
+              <tr>
+                ${previewCs.dayMeta.map(d => `<th class="cs-th-day">${d.dayNum}</th>`).join('')}
+              </tr>
+            </thead>
+            <tbody>
+              ${slotRowsHtml}
+              ${normalRowsHtml}
+              ${otRowsHtml}
+            </tbody>
+          </table>
+          <div class="cs-note-row">
+            <b>NOTE :</b>
+            <div class="cs-note-grid">
+              <span>I = INDOOR</span><span>S = SUPPORT</span>
+              <span>O = OUTDOOR</span><span>R = RADIN</span>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+  };
+
+  renderGrid();
+
+  const closeModal = () => {
+    document.removeEventListener('keydown', onEsc);
+    modal.remove();
+  };
+  const onEsc = e => { if (e.key === 'Escape') closeModal(); };
+  document.addEventListener('keydown', onEsc);
+  modal.addEventListener('click', e => { if (e.target === modal) closeModal(); });
+  modal.querySelector('#drv-cs-edit-close')?.addEventListener('click', closeModal);
+  modal.querySelector('#drv-cs-edit-cancel')?.addEventListener('click', closeModal);
+
+  modal.querySelector('#drv-cs-brush-bar')?.addEventListener('click', e => {
+    const btn = e.target.closest('[data-brush]');
+    if (!btn) return;
+    activeBrush = btn.dataset.brush ?? 'CYCLE';
+    modal.querySelectorAll('#drv-cs-brush-bar [data-brush]').forEach(b => {
+      const isAct = (b.dataset.brush ?? 'CYCLE') === activeBrush;
+      b.className = `btn btn-sm ${isAct ? 'btn-primary' : 'btn-secondary'}`;
+    });
+  });
+
+  modal.querySelector('#drv-cs-edit-body')?.addEventListener('click', e => {
+    const cellBtn = e.target.closest('.cs-edit-cell-btn');
+    if (!cellBtn) return;
+    const slotId = cellBtn.dataset.slotId;
+    const dateStr = cellBtn.dataset.dateStr;
+    if (!slotId || !dateStr) return;
+    const cur = cellBtn.dataset.cur || '';
+    const nextVal = activeBrush === 'CYCLE' ? cycleNext(cur) : normalizeDriverChecksheetCode(activeBrush);
+    draftEmpOv[dateStr] ||= {};
+    draftEmpOv[dateStr][slotId] = nextVal;
+    renderGrid();
+  });
+
+  modal.querySelector('#drv-cs-edit-reset')?.addEventListener('click', () => {
+    for (const m of baseCs.dayMeta || []) {
+      if (m?.dateStr) delete draftEmpOv[m.dateStr];
+    }
+    renderGrid();
+  });
+
+  modal.querySelector('#drv-cs-edit-save')?.addEventListener('click', async () => {
+    const saveBtn = modal.querySelector('#drv-cs-edit-save');
+    const errEl = modal.querySelector('#drv-cs-edit-err');
+    if (errEl) errEl.textContent = '';
+    if (saveBtn) {
+      saveBtn.disabled = true;
+      saveBtn.textContent = 'Menyimpan…';
+    }
+    try {
+      await onSave(draftEmpOv);
+      closeModal();
+    } catch (err) {
+      if (errEl) errEl.textContent = formatAppError(err, 'Gagal menyimpan Time Checksheet.');
+      if (saveBtn) {
+        saveBtn.disabled = false;
+        saveBtn.textContent = 'Simpan';
+      }
+    }
+  });
+}
+
 function buildChecksheetsPrintHtml(checksheets, settings) {
   const pairs = [];
   for (let i = 0; i < checksheets.length; i += 2) {
@@ -1135,17 +1328,40 @@ export async function renderDriverReportsView(host, ctx, helpers) {
     getAllKnownEmployees,
     showInlineBanner,
     exportSheetXlsx,
-    DRIVER_ADJUSTMENTS_KEY
+    DRIVER_ADJUSTMENTS_KEY,
+    DRIVER_CHECKSHEET_OVERRIDES_KEY = DEFAULT_CS_OVERRIDES_KEY,
+    mode = ''
   } = helpers;
 
+  const forcedMode = mode === 'upah' || mode === 'checksheet' ? mode : '';
+  const isSingleReportMode = Boolean(forcedMode);
   const forceRefresh = host.dataset.drvForceRefresh === '1';
   delete host.dataset.drvForceRefresh;
   const state = await loadOpsState(ctx, forceRefresh);
+
+  if (!ctx.isDemoMode && ctx.supabase && (!state.driverChecksheetOverrides || forceRefresh)) {
+    try {
+      const { data: csRow } = await ctx.supabase
+        .from('portal_settings')
+        .select('value')
+        .eq('key', DRIVER_CHECKSHEET_OVERRIDES_KEY)
+        .maybeSingle();
+      state.driverChecksheetOverrides = csRow?.value && typeof csRow.value === 'object' ? csRow.value : (state.driverChecksheetOverrides || {});
+    } catch {
+      state.driverChecksheetOverrides = state.driverChecksheetOverrides || {};
+    }
+  } else {
+    state.driverChecksheetOverrides = state.driverChecksheetOverrides || {};
+  }
+
   const allEmployees = getAllKnownEmployees(ctx);
-  const eligibleDrivers = getEligibleDrivers(allEmployees, state.settings);
   const monthKey = host.dataset.drvRepMonth || getLocalCurrentMonthKey();
   const halfPeriod = host.dataset.drvRepHalf || getCurrentDriverHalfPeriod();
-  const activeCard = host.dataset.drvRepCard || 'upah';
+  const activeCard = forcedMode || host.dataset.drvRepCard || 'upah';
+  if (forcedMode) host.dataset.drvRepCard = forcedMode;
+  const eligibleDrivers = getEligibleDrivers(allEmployees, state.settings, {
+    reportKey: activeCard === 'checksheet' ? 'driverChecksheet' : 'driverSalary'
+  });
   const activeUpahTab = host.dataset.drvUpahTab || 'summary';
   const csFilterNik = host.dataset.drvCsFilter || 'ALL';
 
@@ -1159,6 +1375,11 @@ export async function renderDriverReportsView(host, ctx, helpers) {
     adjustmentsByPeriod: state.driverAdjustments,
     calendarDays: state.calendarDays,
     settings: state.settings
+  });
+  payroll.checksheets = (payroll.checksheets || []).map(cs => {
+    const merged = applyDriverChecksheetOverrides(cs, state.driverChecksheetOverrides || {}, state.settings);
+    merged._raw = cs;
+    return merged;
   });
 
   const win = payroll.window;
@@ -1282,12 +1503,16 @@ export async function renderDriverReportsView(host, ctx, helpers) {
     ? payroll.checksheets
     : payroll.checksheets.filter(c => c.driver.employee_no === csFilterNik);
 
+  const drvReportHeading = forcedMode === 'checksheet'
+    ? "Driver's Time Checksheets"
+    : (forcedMode === 'upah' ? "Drivers's Salary" : 'Laporan Driver');
+
   host.innerHTML = `
     <div class="ops-stack">
       <div class="card ops-card">
         <div class="ops-head">
           <div>
-            <h2>Laporan Driver</h2>
+            <h2>${esc(drvReportHeading)}</h2>
           </div>
           <div class="ops-actions">
             <button type="button" class="btn btn-secondary" id="drv-rep-refresh">&#8635; Refresh</button>
@@ -1297,8 +1522,8 @@ export async function renderDriverReportsView(host, ctx, helpers) {
               <option value="P2" ${halfPeriod === 'P2' ? 'selected' : ''}>16 – Akhir Bulan (Pot. BPJS)</option>
               <option value="FULL" ${halfPeriod === 'FULL' ? 'selected' : ''}>1 – Akhir Bulan (Pot. BPJS)</option>
             </select>
-            <button type="button" class="btn btn-primary" id="drv-rep-xlsx">Download Excel</button>
-            <button type="button" class="btn btn-primary" id="drv-rep-print-all">Print Semua</button>
+            ${forcedMode === 'checksheet' ? '' : '<button type="button" class="btn btn-primary" id="drv-rep-xlsx">Download Excel</button>'}
+            ${isSingleReportMode ? '' : '<button type="button" class="btn btn-primary" id="drv-rep-print-all">Print Semua</button>'}
           </div>
         </div>
 
@@ -1308,14 +1533,16 @@ export async function renderDriverReportsView(host, ctx, helpers) {
           </div>
         ` : ''}
 
-        <div class="drv-report-cards">
-          <button type="button" class="drv-report-card ${activeCard === 'upah' ? 'is-active' : ''}" data-card="upah">
-            <div class="drv-report-card-title">1. Laporan Upah Driver</div>
-          </button>
-          <button type="button" class="drv-report-card ${activeCard === 'checksheet' ? 'is-active' : ''}" data-card="checksheet">
-            <div class="drv-report-card-title">2. Time Check Sheet</div>
-          </button>
-        </div>
+        ${isSingleReportMode ? '' : `
+          <div class="drv-report-cards">
+            <button type="button" class="drv-report-card ${activeCard === 'upah' ? 'is-active' : ''}" data-card="upah">
+              <div class="drv-report-card-title">1. Laporan Upah Driver</div>
+            </button>
+            <button type="button" class="drv-report-card ${activeCard === 'checksheet' ? 'is-active' : ''}" data-card="checksheet">
+              <div class="drv-report-card-title">2. Time Check Sheet</div>
+            </button>
+          </div>
+        `}
       </div>
 
       ${activeCard === 'upah' ? `
@@ -1437,6 +1664,57 @@ export async function renderDriverReportsView(host, ctx, helpers) {
       pagesHtml: buildChecksheetsPrintHtml(shownChecksheets, state.settings),
       landscape: true
     });
+  });
+
+  const handleOpenChecksheetCard = csNik => {
+    const targetCs = shownChecksheets.find(c => String(c.driver.employee_no) === String(csNik));
+    if (!targetCs) return;
+    const nk = compactNik(targetCs.driver.employee_no);
+    openDriverChecksheetEditModal({
+      cs: targetCs,
+      settings: state.settings,
+      existingEmpOverrides: state.driverChecksheetOverrides?.[nk] || state.driverChecksheetOverrides?.[targetCs.driver.employee_no] || {},
+      onSave: async nextEmpOv => {
+        const nextAll = { ...(state.driverChecksheetOverrides || {}) };
+        const cleanedEmpOv = {};
+        for (const [dKey, slotObj] of Object.entries(nextEmpOv || {})) {
+          if (slotObj && typeof slotObj === 'object' && Object.keys(slotObj).length > 0) {
+            cleanedEmpOv[dKey] = slotObj;
+          }
+        }
+        if (Object.keys(cleanedEmpOv).length) {
+          nextAll[nk] = cleanedEmpOv;
+        } else {
+          delete nextAll[nk];
+        }
+        state.driverChecksheetOverrides = nextAll;
+        if (ctx.isDemoMode || !ctx.supabase) {
+          saveDemoOpsState(state);
+        } else {
+          const { error } = await savePortalSettingsBatch(ctx.supabase, [{ key: DRIVER_CHECKSHEET_OVERRIDES_KEY, value: nextAll }]);
+          if (error) throw error;
+          if (typeof syncOpsStateCache === 'function') syncOpsStateCache(state, ctx);
+          else invalidateOpsStateCache?.();
+        }
+        await renderDriverReportsView(host, ctx, helpers);
+        showInlineBanner(host, `Time Checksheet ${targetCs.driver.full_name} berhasil diperbarui.`, 'ok');
+      }
+    });
+  };
+
+  host.querySelector('.cs-screen-grid')?.addEventListener('click', e => {
+    const card = e.target.closest('.cs-sheet-box.is-interactive');
+    if (card?.dataset?.csNik) {
+      handleOpenChecksheetCard(card.dataset.csNik);
+    }
+  });
+  host.querySelector('.cs-screen-grid')?.addEventListener('keydown', e => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const card = e.target.closest('.cs-sheet-box.is-interactive');
+    if (card?.dataset?.csNik) {
+      e.preventDefault();
+      handleOpenChecksheetCard(card.dataset.csNik);
+    }
   });
 
   host.querySelector('#drv-rep-print-all')?.addEventListener('click', () => {

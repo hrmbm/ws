@@ -35,6 +35,7 @@ import {
   groupMealReportRowsByTitik,
   isReholzEmployeeRecord,
   isReholzKetOntime,
+  isEmployeeExcludedFromReport,
   getStaffAdjustmentPriorityRank
 } from '../attendance-logic.js?v=20261124-hrga-workspace-22';
 import {
@@ -88,6 +89,9 @@ import {
   isLewatHariReason,
   fetchNextDayMorningPunchMap,
   syncPcLeaveAdjustmentsBatch,
+  enrichOpsStateWithReholzLive,
+  overlayReholzLiveOntoComputed,
+  overlayReholzLiveOntoMeal,
   buildOpsPaginationHtml,
   bindOpsPagination,
   loadDriverReportsModule,
@@ -178,12 +182,7 @@ export async function renderStaffManagementView(host, ctx) {
 
   const isDateInRange = d => Boolean(d?.work_date && d.work_date >= dateFrom && d.work_date <= dateTo);
   const isStaffDayAttention = d => Boolean(
-    d && !d.is_confirmed && (
-      d.code === 'PERLU_PEMERIKSAAN_HR' ||
-      d.code === 'T' ||
-      d.code === 'PA' ||
-      (Array.isArray(d.ruleFlags) && d.ruleFlags.length > 0)
-    )
+    d && !d.is_confirmed && d.code === 'PERLU_PEMERIKSAAN_HR'
   );
 
   const recomputeStaffRangeData = async () => {
@@ -198,23 +197,40 @@ export async function renderStaffManagementView(host, ctx) {
     entityFilter = host.dataset.staffEntity || 'ALL';
     priorityDayMemo.clear();
 
-    employees = getStaffEmployeesList(ctx, state.settings, entityFilter, false);
+    employees = getStaffEmployeesList(ctx, state.settings, entityFilter, true);
     empByNik = new Map(employees.map(e => [compactNik(e.employee_no), e]));
 
     let nextComputed = null;
     if (useLiveRpc) {
-      nextComputed = await callStaffComputedRpc(ctx.supabase, {
-        startDate: dateFrom,
-        endDate: dateTo,
-        entity: entityFilter,
-        mode: 'manage'
-      });
+      const [rpcComputed, reholzRes] = await Promise.all([
+        callStaffComputedRpc(ctx.supabase, {
+          startDate: dateFrom,
+          endDate: dateTo,
+          entity: entityFilter,
+          mode: 'manage'
+        }),
+        state?.settings?.reholz?.enabled !== false && (!entityFilter || entityFilter === 'ALL' || entityFilter === 'REHOLZ')
+          ? enrichOpsStateWithReholzLive(state, ctx, { startDate: dateFrom, endDate: dateTo })
+          : Promise.resolve({ ok: false, events: [] })
+      ]);
+      if (seq !== staffComputeSeq) return;
+      if (rpcComputed && reholzRes?.events?.length) {
+        overlayReholzLiveOntoComputed(rpcComputed, reholzRes.events);
+      }
+      if ((state?.settings?.reholz?.readerEmployeeId || state?.settings?.reholz?.readerEmail) && (state?.settings?.reholz?.readerPin || state?.settings?.reholz?.readerPassword) && (reholzRes?.authError || reholzRes?.error)) {
+        showInlineBanner(host, `Reholz: ${reholzRes.authError || reholzRes.error}`, 'err');
+      }
+      nextComputed = rpcComputed;
     }
     if (seq !== staffComputeSeq) return;
 
     if (!nextComputed) {
       if (!ctx.isDemoMode && !isOpsDomainLoaded('attendance')) {
         state = await loadOpsState(ctx, false, { domain: 'attendance' });
+        if (seq !== staffComputeSeq) return;
+      }
+      if (state?.settings?.reholz?.enabled !== false && (!entityFilter || entityFilter === 'ALL' || entityFilter === 'REHOLZ')) {
+        await enrichOpsStateWithReholzLive(state, ctx, { startDate: dateFrom, endDate: dateTo });
         if (seq !== staffComputeSeq) return;
       }
       const startPk = getStaffPayrollPeriodKeyForDate(dateFrom, state.settings);
@@ -410,7 +426,9 @@ export async function renderStaffManagementView(host, ctx) {
           </div>
           <label class="ops-field"><span>Filter Status</span>
             <select id="ops-staff-status" class="input">
-              <option value="PENDING" ${statusFilter === 'PENDING' ? 'selected' : ''}>Perlu Penyesuaian HR &amp; T / PA</option>
+              <option value="PENDING" ${statusFilter === 'PENDING' ? 'selected' : ''}>Perlu Penyesuaian HR</option>
+              <option value="REHOLZ_PENDING" ${statusFilter === 'REHOLZ_PENDING' ? 'selected' : ''}>Menunggu Persetujuan (Reholz)</option>
+              <option value="PIKET" ${statusFilter === 'PIKET' ? 'selected' : ''}>Holiday Duty (P)</option>
               <option value="CONFIRMED" ${statusFilter === 'CONFIRMED' ? 'selected' : ''}>Sudah Disesuaikan Manual</option>
               <option value="ALL" ${statusFilter === 'ALL' ? 'selected' : ''}>Semua Karyawan (${computed.summaries.length})</option>
             </select>
@@ -462,19 +480,23 @@ export async function renderStaffManagementView(host, ctx) {
       ? formatDmyDash(dateFrom)
       : `${formatDmyDash(dateFrom)} s/d ${formatDmyDash(dateTo)}`;
     let totalUnifiedAttention = 0;
+    let totalReholzPending = 0;
     let totalLateEarly = 0;
     let totalConfirmed = 0;
     for (const r of computed.summaries) {
       let hasAtt = false;
+      let hasRhzPend = false;
       let hasLe = false;
       let hasConf = false;
       for (const d of r.days) {
         if (!isDateInRange(d)) continue;
         if (isStaffDayAttention(d)) hasAtt = true;
-        if (!d.is_confirmed && (d.code === 'T' || d.code === 'PA' || d.ruleFlags?.some(f => f === 'T' || f === 'PA'))) hasLe = true;
+        if (d.code === 'MENUNGGU_PERSETUJUAN') hasRhzPend = true;
+        if (!d.is_confirmed && !d.isOffDay && (d.code === 'T' || d.code === 'PA')) hasLe = true;
         if (d.is_confirmed) hasConf = true;
       }
       if (hasAtt) totalUnifiedAttention++;
+      if (hasRhzPend) totalReholzPending++;
       if (hasLe) totalLateEarly++;
       if (hasConf) totalConfirmed++;
     }
@@ -482,17 +504,17 @@ export async function renderStaffManagementView(host, ctx) {
     const kpiBox = host.querySelector('#ops-staff-kpis');
     if (kpiBox) {
       kpiBox.innerHTML = `
-        <div class="card kpi-card"><div class="kpi-label">Staff Non-Driver</div><div class="kpi-val">${computed.summaries.length}</div></div>
-        <div class="card kpi-card"><div class="kpi-label">Perlu Penyesuaian &amp; T / PA (${esc(rangeLabel)})</div><div class="kpi-val ${totalUnifiedAttention ? 'text-danger' : ''}">${totalUnifiedAttention}</div></div>
-        <div class="card kpi-card"><div class="kpi-label">Terlambat (T) / PA</div><div class="kpi-val">${totalLateEarly}</div></div>
-        <div class="card kpi-card"><div class="kpi-label">Disesuaikan Manual</div><div class="kpi-val">${totalConfirmed}</div></div>
+        <div class="card kpi-card"><div class="kpi-label">Karyawan &amp; Driver</div><div class="kpi-val">${computed.summaries.length}</div></div>
+        <div class="card kpi-card"><div class="kpi-label">Perlu Penyesuaian HR (${esc(rangeLabel)})</div><div class="kpi-val ${totalUnifiedAttention ? 'text-danger' : ''}">${totalUnifiedAttention}</div></div>
+        <div class="card kpi-card"><div class="kpi-label">Menunggu Persetujuan</div><div class="kpi-val">${totalReholzPending}</div></div>
+        <div class="card kpi-card"><div class="kpi-label">Disesuaikan Manual · T/PA (${totalLateEarly})</div><div class="kpi-val">${totalConfirmed}</div></div>
       `;
     }
     const allOpt = host.querySelector('#ops-staff-status option[value="ALL"]');
     if (allOpt) allOpt.textContent = `Semua Karyawan (${computed.summaries.length})`;
   };
 
-  const renderRowStatusHtml = (nik, isConfirmed, workDate = '') => {
+  const renderRowStatusHtml = (nik, isConfirmed, workDate = '', dayCode = '') => {
     const editKey = workDate ? `${compactNik(nik)}|${workDate}` : '';
     const isDirty = Boolean(editKey && pendingEditsByKey.has(editKey));
     if (isDirty) {
@@ -500,6 +522,9 @@ export async function renderStaffManagementView(host, ctx) {
         ? ` <button type="button" class="btn btn-sm btn-secondary ops-rev-unsave" data-nik="${esc(nik)}" title="Kembalikan ke Perlu Penyesuaian HR">Unsave</button>`
         : '';
       return `<div class="ops-rev-actions"><span class="pill gold ops-rev-dirty-badge">Siap Simpan</span>${unsavePart}</div>`;
+    }
+    if (dayCode === 'MENUNGGU_PERSETUJUAN' && !isConfirmed) {
+      return '<span class="pill gold" title="Menunggu persetujuan di Reholz">⏳ Menunggu Persetujuan</span>';
     }
     if (isConfirmed) {
       if (!isSuperAdmin) {
@@ -512,7 +537,10 @@ export async function renderStaffManagementView(host, ctx) {
         </div>
       `;
     }
-    return '<span class="pill muted">Belum</span>';
+    if (dayCode === 'PERLU_PEMERIKSAAN_HR') {
+      return '<span class="pill danger">Perlu Penyesuaian</span>';
+    }
+    return '<span class="pill muted">Otomatis</span>';
   };
 
   const renderPunchEditorHtml = (nik, empName, dInfo, readOnly, pendingOverride = null) => {
@@ -528,7 +556,7 @@ export async function renderStaffManagementView(host, ctx) {
     const inVal = normalizeTime24Hm(rawIn) || String(rawIn || '').slice(0, 5);
     const outVal = normalizeTime24Hm(rawOut) || String(rawOut || '').slice(0, 5);
     const effCode = String(pendingOverride?.code || dInfo?.code || '').toUpperCase();
-    const skipMissingHighlight = ['S', 'I', 'A', 'CT', 'CI', 'PC', 'L', 'OFF', 'PG'].includes(effCode);
+    const skipMissingHighlight = ['S', 'I', 'A', 'P', 'CT', 'CI', 'PC', 'L', 'OFF', 'PG', 'MENUNGGU_PERSETUJUAN'].includes(effCode);
     const inMissing = !skipMissingHighlight && !inVal;
     const outMissing = !skipMissingHighlight && !outVal;
     const inLocked = Boolean(readOnly || uploadedIn);
@@ -556,7 +584,11 @@ export async function renderStaffManagementView(host, ctx) {
     }
     const candidates = mode === 'CONFIRMED'
       ? (validDays.some(d => d.is_confirmed) ? validDays.filter(d => d.is_confirmed) : validDays)
-      : (mode === 'PENDING' && validDays.some(d => isStaffDayAttention(d)) ? validDays.filter(d => isStaffDayAttention(d)) : validDays);
+      : mode === 'REHOLZ_PENDING'
+        ? (validDays.some(d => d.code === 'MENUNGGU_PERSETUJUAN') ? validDays.filter(d => d.code === 'MENUNGGU_PERSETUJUAN') : validDays)
+        : mode === 'PIKET'
+          ? (validDays.some(d => d.code === 'P') ? validDays.filter(d => d.code === 'P') : validDays)
+          : (mode === 'PENDING' && validDays.some(d => isStaffDayAttention(d)) ? validDays.filter(d => isStaffDayAttention(d)) : validDays);
     let best = candidates[0];
     let bestRank = getStaffAdjustmentPriorityRank(best);
     for (let i = 1; i < candidates.length; i++) {
@@ -719,7 +751,9 @@ export async function renderStaffManagementView(host, ctx) {
         <td>
           <select class="input ops-rev-date" style="min-width:170px" data-nik="${esc(row.employee_no)}" aria-label="Pilih tanggal untuk ${esc(row.employee_name)}">
             ${validDays.map(d => {
-              const tag = d.code === 'PERLU_PEMERIKSAAN_HR' ? 'Belum' : d.code;
+              const tag = d.code === 'PERLU_PEMERIKSAAN_HR'
+                ? 'Belum'
+                : (d.code === 'MENUNGGU_PERSETUJUAN' ? 'Menunggu Persetujuan' : d.code);
               return `<option value="${d.work_date}" ${selDate === d.work_date ? 'selected' : ''}>${formatDmyFast(d.work_date)} (${d.dayShort}) · ${tag}${d.is_confirmed ? ' ✓' : ''}</option>`;
             }).join('')}
           </select>
@@ -744,7 +778,7 @@ export async function renderStaffManagementView(host, ctx) {
           <input type="text" class="input ops-rev-note" style="min-width:150px" data-nik="${esc(row.employee_no)}" value="${esc(effectiveNote)}" ${rowReadOnly ? 'disabled' : ''} placeholder="Catatan / alasan">
         </td>
         <td class="ops-rev-action-cell">
-          ${renderRowStatusHtml(row.employee_no, Boolean(selDay.is_confirmed), selDate)}
+          ${renderRowStatusHtml(row.employee_no, Boolean(selDay.is_confirmed), selDate, selDay.code)}
         </td>
       </tr>
     `;
@@ -768,6 +802,14 @@ export async function renderStaffManagementView(host, ctx) {
       filteredSummaries = filteredSummaries.filter(r =>
         r.days.some(d => isDateInRange(d) && isStaffDayAttention(d))
       );
+    } else if (statusFilter === 'REHOLZ_PENDING') {
+      filteredSummaries = filteredSummaries.filter(r =>
+        r.days.some(d => isDateInRange(d) && d.code === 'MENUNGGU_PERSETUJUAN')
+      );
+    } else if (statusFilter === 'PIKET') {
+      filteredSummaries = filteredSummaries.filter(r =>
+        r.days.some(d => isDateInRange(d) && d.code === 'P')
+      );
     } else if (statusFilter === 'CONFIRMED') {
       filteredSummaries = filteredSummaries.filter(r =>
         r.days.some(d => isDateInRange(d) && d.is_confirmed)
@@ -782,6 +824,10 @@ export async function renderStaffManagementView(host, ctx) {
       let matchingDays = [];
       if (statusFilter === 'PENDING') {
         matchingDays = rangeValidDays.filter(d => isStaffDayAttention(d));
+      } else if (statusFilter === 'REHOLZ_PENDING') {
+        matchingDays = rangeValidDays.filter(d => d.code === 'MENUNGGU_PERSETUJUAN');
+      } else if (statusFilter === 'PIKET') {
+        matchingDays = rangeValidDays.filter(d => d.code === 'P');
       } else if (statusFilter === 'CONFIRMED') {
         matchingDays = rangeValidDays.filter(d => d.is_confirmed);
       } else {
@@ -898,9 +944,14 @@ export async function renderStaffManagementView(host, ctx) {
   const inferCodeFromTimes = (nik, workDate, rawIn, rawOut, { isOvernight = false } = {}) => {
     const nk = compactNik(nik);
     const emp = empByNik.get(nk) || summaryByNik.get(nk);
-    if (!emp || !workDate || !rawIn || !rawOut) return '';
+    if (!emp || !workDate || (!rawIn && !rawOut)) return '';
+    const dInfo = dayLookup[nk]?.[workDate] || null;
+    if (dInfo?.isOffDay) return 'P';
+    if (!rawIn || !rawOut) return '';
     const ev = (state.rawEvents || []).length ? (getRawEventByKey().get(`${nk}|${workDate}`) || null) : null;
     if (isReholzEmployeeRecord(emp, ev) && isReholzKetOntime(ev)) return 'H';
+    const isDrv = /SOPIR|DRIVER/i.test(String(emp?.position || '')) || /SOPIR|DRIVER/i.test(String(emp?.department || ''));
+    if (isDrv && attCfg.exemptDriverLateFlag) return 'H';
     const schedule = resolveStaffWorkSchedule(emp, workDate, state.settings);
     const arr = evaluateStaffArrivalStatus({ checkInTime: rawIn, scheduleStart: schedule.startTime, settings: state.settings });
     const dep = evaluateStaffDepartureStatus({ checkOutTime: rawOut, scheduleEnd: schedule.endTime, workDate, isOvernight, settings: state.settings });
@@ -950,7 +1001,7 @@ export async function renderStaffManagementView(host, ctx) {
     }
 
     const code = codeSel?.value || '';
-    const skipMissingHighlight = ['S', 'I', 'A', 'CT', 'CI', 'PC', 'L', 'OFF', 'PG'].includes(String(code).toUpperCase());
+    const skipMissingHighlight = ['S', 'I', 'A', 'P', 'CT', 'CI', 'PC', 'L', 'OFF', 'PG', 'MENUNGGU_PERSETUJUAN'].includes(String(code).toUpperCase());
     if (inInp) inInp.classList.toggle('is-missing', !skipMissingHighlight && !rawIn);
     if (outInp) outInp.classList.toggle('is-missing', !skipMissingHighlight && !rawOut);
 
@@ -992,7 +1043,7 @@ export async function renderStaffManagementView(host, ctx) {
     if (wasDirty !== hasDiff) {
       const actionCell = tr.querySelector('.ops-rev-action-cell');
       if (actionCell) {
-        actionCell.innerHTML = renderRowStatusHtml(nik, Boolean(dInfo.is_confirmed), workDate);
+        actionCell.innerHTML = renderRowStatusHtml(nik, Boolean(dInfo.is_confirmed), workDate, dInfo.code);
       }
     }
     syncBulkSaveButton();
@@ -1034,7 +1085,7 @@ export async function renderStaffManagementView(host, ctx) {
       punchCell.innerHTML = renderPunchEditorHtml(nik, dispName, dInfo, readOnly, pendingOv);
     }
     if (actionCell) {
-      actionCell.innerHTML = renderRowStatusHtml(nik, Boolean(dInfo.is_confirmed), workDate);
+      actionCell.innerHTML = renderRowStatusHtml(nik, Boolean(dInfo.is_confirmed), workDate, dInfo.code);
     }
   };
 
@@ -1587,10 +1638,20 @@ export async function renderStaffManagementView(host, ctx) {
   });
 }
 
-export async function renderStaffReportsView(host, ctx) {
-  const activeCardBoot = host.dataset.staffRepCard || 'absensi';
+export async function renderStaffReportsView(host, ctx, options = {}) {
+  const forcedMode = options?.mode === 'absensi' || options?.mode === 'uang_makan' || options?.mode === 'holiday_duty'
+    ? options.mode
+    : '';
+  if (forcedMode === 'holiday_duty') {
+    return renderHolidayDutyReportView(host, ctx);
+  }
+  if (forcedMode) {
+    host.dataset.staffRepCard = forcedMode;
+  }
+  const isSingleReportMode = Boolean(forcedMode);
+  const activeCardBoot = forcedMode || host.dataset.staffRepCard || 'absensi';
   const todayIsoBoot = getLocalTodayIso();
-  const entityFilterBoot = host.dataset.staffRepEntity || 'ALL';
+  const entityFilterBoot = (activeCardBoot === 'uang_makan' ? host.dataset.staffMealEntity : host.dataset.staffRepEntity) || 'ALL';
   const useLiveRpc = !ctx.isDemoMode && typeof ctx.supabase?.rpc === 'function';
 
   let state;
@@ -1657,25 +1718,30 @@ export async function renderStaffReportsView(host, ctx) {
 
   const attCfg = state.settings.attendance;
   const codebook = attCfg.codebook || DEFAULT_STAFF_CODEBOOK;
-  const legendCodes = ['H', 'S', 'I', 'A', 'T', 'PA', 'CT', 'CI', 'PC', 'L', 'OFF', 'DS', 'PG'];
+  const legendCodes = ['H', 'S', 'I', 'A', 'T', 'PA', 'P', 'CT', 'CI', 'PC', 'L', 'OFF', 'DS', 'PG'];
   const summaryColsBoot = resolveStaffReportSummaryColumns(state.settings);
   const legendHtml = legendCodes
     .map(c => `<span><b>${c}</b> = ${esc(codebook[c] || DEFAULT_STAFF_CODEBOOK[c] || c)}</span>`)
     .join('')
+    + `<span><b>⏳</b> = Menunggu Persetujuan</span>`
     + `<span><b>Tot Pot</b> = Tot PG (${esc(formatReportMetricNumber(summaryColsBoot.pgMultiplier))}×I) + Tot L (${esc(formatReportMetricNumber(summaryColsBoot.multiplier))}×L)</span>`;
+
+  const reportHeading = forcedMode === 'absensi'
+    ? 'Attendance Report'
+    : (forcedMode === 'uang_makan' ? 'Meal Allowance Report' : 'Staff Reports');
 
   host.innerHTML = `
     <div class="ops-stack">
       <div class="card ops-card">
         <div class="ops-head">
           <div>
-            <h2>Staff Reports</h2>
+            <h2>${esc(reportHeading)}</h2>
           </div>
           <div class="ops-actions">
             <select id="ops-srep-entity" class="input" aria-label="Filter perusahaan laporan staff">
-              <option value="ALL" ${(host.dataset.staffRepEntity || 'ALL') === 'ALL' ? 'selected' : ''}>Semua Perusahaan</option>
-              <option value="MITRA" ${host.dataset.staffRepEntity === 'MITRA' ? 'selected' : ''}>PT. Mitra Binamandiri Makmur</option>
-              <option value="REHOLZ" ${host.dataset.staffRepEntity === 'REHOLZ' ? 'selected' : ''}>PT. Radin Mitra Lestari</option>
+              <option value="ALL" ${entityFilterBoot === 'ALL' ? 'selected' : ''}>Semua Perusahaan</option>
+              <option value="MITRA" ${entityFilterBoot === 'MITRA' ? 'selected' : ''}>PT. Mitra Binamandiri Makmur</option>
+              <option value="REHOLZ" ${entityFilterBoot === 'REHOLZ' ? 'selected' : ''}>PT. Radin Mitra Lestari</option>
             </select>
             <input id="ops-srep-search" type="search" class="input" value="${esc(host.dataset.staffRepQuery || '')}" placeholder="Cari Nama / NIK...">
             <button type="button" class="btn btn-secondary" id="ops-srep-refresh">↻ Refresh</button>
@@ -1684,18 +1750,20 @@ export async function renderStaffReportsView(host, ctx) {
           </div>
         </div>
 
-        <div class="drv-report-cards">
-          <button type="button" class="drv-report-card ${(host.dataset.staffRepCard || 'absensi') === 'absensi' ? 'is-active' : ''}" data-staff-card="absensi">
-            <div class="drv-report-card-eyebrow">LAPORAN 1</div>
-            <div class="drv-report-card-title">Report Absensi Staff</div>
-            <div class="drv-report-card-meta" id="ops-srep-meta-abs"></div>
-          </button>
-          <button type="button" class="drv-report-card ${host.dataset.staffRepCard === 'uang_makan' ? 'is-active' : ''}" data-staff-card="uang_makan">
-            <div class="drv-report-card-eyebrow">LAPORAN 2</div>
-            <div class="drv-report-card-title">Report Uang Makan &amp; Ekstra Meal</div>
-            <div class="drv-report-card-meta" id="ops-srep-meta-meal"></div>
-          </button>
-        </div>
+        ${isSingleReportMode ? '' : `
+          <div class="drv-report-cards">
+            <button type="button" class="drv-report-card ${(host.dataset.staffRepCard || 'absensi') === 'absensi' ? 'is-active' : ''}" data-staff-card="absensi">
+              <div class="drv-report-card-eyebrow">LAPORAN 1</div>
+              <div class="drv-report-card-title">Report Absensi Staff</div>
+              <div class="drv-report-card-meta" id="ops-srep-meta-abs"></div>
+            </button>
+            <button type="button" class="drv-report-card ${host.dataset.staffRepCard === 'uang_makan' ? 'is-active' : ''}" data-staff-card="uang_makan">
+              <div class="drv-report-card-eyebrow">LAPORAN 2</div>
+              <div class="drv-report-card-title">Report Uang Makan &amp; Ekstra Meal</div>
+              <div class="drv-report-card-meta" id="ops-srep-meta-meal"></div>
+            </button>
+          </div>
+        `}
       </div>
 
       <div id="ops-srep-results" class="ops-stack"></div>
@@ -1715,11 +1783,14 @@ export async function renderStaffReportsView(host, ctx) {
     host.dataset.staffRepPeriod = periodKey;
     const mealAnchor = host.dataset.staffMealAnchor || todayIso;
     const mealEndDate = host.dataset.staffMealEndDate || '';
-    const entityFilter = host.dataset.staffRepEntity || 'ALL';
+    const entityFilter = (activeCard === 'uang_makan' ? host.dataset.staffMealEntity : host.dataset.staffRepEntity) || 'ALL';
+    const entitySelEl = host.querySelector('#ops-srep-entity');
+    if (entitySelEl && entitySelEl.value !== entityFilter) entitySelEl.value = entityFilter;
     const query = (host.dataset.staffRepQuery || '').trim().toLowerCase();
 
-    const getFilteredEmployees = ({ forMeal = false } = {}) => {
-      const employeesAll = getStaffEmployeesList(ctx, state.settings, entityFilter, false, { forMeal });
+    const getFilteredEmployees = ({ forMeal = false, reportKey = '' } = {}) => {
+      const resolvedKey = reportKey || (forMeal ? 'mealAllowance' : 'attendance');
+      const employeesAll = getStaffEmployeesList(ctx, state.settings, entityFilter, false, { forMeal, reportKey: resolvedKey });
       return query
         ? employeesAll.filter(e =>
             String(e.full_name || '').toLowerCase().includes(query) ||
@@ -1767,6 +1838,11 @@ export async function renderStaffReportsView(host, ctx) {
         })
         .filter(r => {
           if (entityFilter && entityFilter !== 'ALL' && r.company_entity !== entityFilter) return false;
+          const empMatch = empByNik.get(compactNik(r.norm_nik || r.employee_no || '')) || {
+            employee_no: r.employee_no,
+            full_name: r.employee_name
+          };
+          if (isEmployeeExcludedFromReport(empMatch, state.settings, 'attendance')) return false;
           if (query) {
             return (
               String(r.employee_name || '').toLowerCase().includes(query) ||
@@ -1837,28 +1913,40 @@ export async function renderStaffReportsView(host, ctx) {
 
       let fullComputed = null;
       if (useLiveRpc) {
-        const rpcData = await callStaffComputedRpc(ctx.supabase, {
-          startDate: absWin.startDate,
-          endDate: absWin.endDate,
-          entity: entityFilter,
-          mode: 'report'
-        });
+        const [rpcData, reholzRes] = await Promise.all([
+          callStaffComputedRpc(ctx.supabase, {
+            startDate: absWin.startDate,
+            endDate: absWin.endDate,
+            entity: entityFilter,
+            mode: 'report'
+          }),
+          state?.settings?.reholz?.enabled !== false && (!entityFilter || entityFilter === 'ALL' || entityFilter === 'REHOLZ')
+            ? enrichOpsStateWithReholzLive(state, ctx, { startDate: absWin.startDate, endDate: absWin.endDate })
+            : Promise.resolve({ ok: false, events: [] })
+        ]);
         if (rpcData && Array.isArray(rpcData.summaries)) {
           fullComputed = {
             window: { ...absWin, ...(rpcData.window || {}) },
             summaries: rpcData.summaries
           };
+          if (reholzRes?.events?.length) {
+            overlayReholzLiveOntoComputed(fullComputed, reholzRes.events);
+          }
+          if ((state?.settings?.reholz?.readerEmployeeId || state?.settings?.reholz?.readerEmail) && (state?.settings?.reholz?.readerPin || state?.settings?.reholz?.readerPassword) && (reholzRes?.authError || reholzRes?.error)) {
+            showInlineBanner(host, `Reholz: ${reholzRes.authError || reholzRes.error}`, 'err');
+          }
         }
       }
 
       if (fullComputed) {
         const hasKnownDirectory = getAllKnownEmployees(ctx).length > 0;
         const activeStaffNiks = hasKnownDirectory
-          ? new Set(getStaffEmployeesList(ctx, state.settings, entityFilter, false).map(e => compactNik(e.employee_no)))
+          ? new Set(getStaffEmployeesList(ctx, state.settings, entityFilter, false, { reportKey: 'attendance' }).map(e => compactNik(e.employee_no)))
           : null;
-        const activeSummaries = activeStaffNiks
-          ? fullComputed.summaries.filter(r => activeStaffNiks.has(compactNik(r.employee_no)))
-          : fullComputed.summaries;
+        const activeSummaries = fullComputed.summaries.filter(r => {
+          if (activeStaffNiks && !activeStaffNiks.has(compactNik(r.employee_no))) return false;
+          return !isEmployeeExcludedFromReport({ employee_no: r.employee_no, full_name: r.employee_name }, state.settings, 'attendance');
+        });
         const filteredSummaries = query
           ? activeSummaries.filter(r =>
               String(r.employee_name || '').toLowerCase().includes(query) ||
@@ -1896,6 +1984,9 @@ export async function renderStaffReportsView(host, ctx) {
 
       if (!ctx.isDemoMode && !isOpsDomainLoaded('attendance')) {
         state = await loadOpsState(ctx, false, { domain: 'attendance' });
+      }
+      if (state?.settings?.reholz?.enabled !== false && (!entityFilter || entityFilter === 'ALL' || entityFilter === 'REHOLZ')) {
+        await enrichOpsStateWithReholzLive(state, ctx, { startDate: absWin.startDate, endDate: absWin.endDate });
       }
       const computedFallback = processStaffAttendancePeriod({
         periodKey,
@@ -1941,11 +2032,16 @@ export async function renderStaffReportsView(host, ctx) {
 
       let fullMeal = null;
       if (useLiveRpc) {
-        const mealData = await callStaffMealRpc(ctx.supabase, {
-          anchorDate: mealAnchor,
-          endDate: mealEndDate,
-          entity: entityFilter
-        });
+        const [mealData, reholzMealRes] = await Promise.all([
+          callStaffMealRpc(ctx.supabase, {
+            anchorDate: mealAnchor,
+            endDate: mealEndDate,
+            entity: entityFilter
+          }),
+          state?.settings?.reholz?.enabled !== false && (!entityFilter || entityFilter === 'ALL' || entityFilter === 'REHOLZ')
+            ? enrichOpsStateWithReholzLive(state, ctx, { startDate: mealWin.startDate, endDate: mealWin.endDate })
+            : Promise.resolve({ ok: false, events: [] })
+        ]);
         if (mealData && Array.isArray(mealData.rows)) {
           const calHolidayDates = (state.calendarDays || [])
             .filter(c => c?.cal_date && (c.day_type === 'HOLIDAY' || c.day_type === 'CUTI_BERSAMA'))
@@ -1961,6 +2057,12 @@ export async function renderStaffReportsView(host, ctx) {
               ])]
             }
           }, state.settings);
+          if (reholzMealRes?.events?.length) {
+            overlayReholzLiveOntoMeal(fullMeal, reholzMealRes.events);
+          }
+        }
+        if ((state?.settings?.reholz?.readerEmployeeId || state?.settings?.reholz?.readerEmail) && (state?.settings?.reholz?.readerPin || state?.settings?.reholz?.readerPassword) && (reholzMealRes?.authError || reholzMealRes?.error)) {
+          showInlineBanner(host, `Reholz: ${reholzMealRes.authError || reholzMealRes.error}`, 'err');
         }
       }
 
@@ -1968,11 +2070,12 @@ export async function renderStaffReportsView(host, ctx) {
         let effMeal = fullMeal;
         const hasKnownDirectory = getAllKnownEmployees(ctx).length > 0;
         const activeMealNiks = hasKnownDirectory
-          ? new Set(getStaffEmployeesList(ctx, state.settings, entityFilter, false, { forMeal: true }).map(e => compactNik(e.employee_no)))
+          ? new Set(getStaffEmployeesList(ctx, state.settings, entityFilter, false, { forMeal: true, reportKey: 'mealAllowance' }).map(e => compactNik(e.employee_no)))
           : null;
-        if (hasKnownDirectory || query) {
+        if (hasKnownDirectory || query || (state.settings?.attendance?.reportExclusions?.mealAllowance?.length || 0) > 0) {
           const rows = fullMeal.rows.filter(r => {
             if (activeMealNiks && !activeMealNiks.has(compactNik(r.employee_no))) return false;
+            if (isEmployeeExcludedFromReport({ employee_no: r.employee_no, full_name: r.employee_name }, state.settings, 'mealAllowance')) return false;
             if (query) {
               return (
                 String(r.employee_name || '').toLowerCase().includes(query) ||
@@ -2029,6 +2132,9 @@ export async function renderStaffReportsView(host, ctx) {
       if (!ctx.isDemoMode && !isOpsDomainLoaded('attendance')) {
         state = await loadOpsState(ctx, false, { domain: 'attendance' });
       }
+      if (state?.settings?.reholz?.enabled !== false && (!entityFilter || entityFilter === 'ALL' || entityFilter === 'REHOLZ')) {
+        await enrichOpsStateWithReholzLive(state, ctx, { startDate: mealWin.startDate, endDate: mealWin.endDate });
+      }
       const mealRepFallback = processStaffMealAllowanceReport({
         anchorDateIso: mealAnchor,
         endDateIso: mealEndDate,
@@ -2062,7 +2168,17 @@ export async function renderStaffReportsView(host, ctx) {
     const computed = absCtx?.computed || null;
     const absTotals = absCtx?.absTotals || {};
     const mealRep = mealCtx?.mealRep || null;
-    const selectedMealDept = host.dataset.staffMealDept || 'ALL';
+    const rawSelectedMealDept = host.dataset.staffMealDept || 'ALL';
+    const mealDeptNames = new Set((mealCtx?.groupedMeal?.departments || []).map(d => d.department));
+    const selectedMealDept = (
+      rawSelectedMealDept === 'ALL' ||
+      rawSelectedMealDept === '__TITIK__' ||
+      !mealCtx?.groupedMeal ||
+      mealDeptNames.has(rawSelectedMealDept)
+    ) ? rawSelectedMealDept : 'ALL';
+    if (selectedMealDept !== rawSelectedMealDept) {
+      host.dataset.staffMealDept = selectedMealDept;
+    }
     const groupedMeal = mealCtx?.groupedMeal
       ? (selectedMealDept === '__TITIK__'
           ? groupMealReportRowsByTitik(mealRep, state.settings)
@@ -2107,16 +2223,23 @@ export async function renderStaffReportsView(host, ctx) {
     };
 
     const absColMeta = computed ? resolveAbsHolidayAndOffCols(computed) : { holSet: calHolidayDates, offColDates: new Set() };
+    const yesterdayIso = shiftIsoDate(todayIso, -1);
+    const empJoinByNik = new Map(
+      getAllKnownEmployees(ctx).map(e => [compactNik(e?.employee_no || ''), String(e?.join_date || '').slice(0, 10)])
+    );
 
     const buildAbsRowHtml = (r, forPrint = false, colMeta = absColMeta) => {
       const nameTd = forPrint ? 'l' : 'stf-sticky-name l';
       const nikTd = forPrint ? '' : 'stf-sticky-nik nowrap';
       const sunCls = forPrint ? 'stf-print-sun' : 'stf-col-sun';
+      const empJoinDate = empJoinByNik.get(compactNik(r.employee_no)) || '';
       const days = r.days || [];
       let dayCells = '';
       for (let i = 0; i < days.length; i++) {
         const d = days[i];
-        const disp = d.code === 'PERLU_PEMERIKSAAN_HR' ? '' : (d.code || '');
+        const rawCode = String(d.code || '').trim().toUpperCase();
+        const isMissingMarker = !rawCode || rawCode === '-' || rawCode === '—' || rawCode === 'PERLU_PEMERIKSAAN_HR';
+        const disp = isMissingMarker ? '' : rawCode;
         const isYellowDay = Boolean(
           d.isSunday ||
           d.isHoliday ||
@@ -2126,8 +2249,18 @@ export async function renderStaffReportsView(host, ctx) {
           disp === 'OFF'
         );
         const bgCls = isYellowDay ? sunCls : '';
+        if (disp === 'MENUNGGU_PERSETUJUAN') {
+          dayCells += `<td class="${bgCls} ${STAFF_CODE_CLASS_MAP.MENUNGGU_PERSETUJUAN || 'stf-code-reholz-pending'} att-cell-pending-reholz" title="${esc(formatDmyFast(d.work_date))} · Menunggu Persetujuan">⏳</td>`;
+          continue;
+        }
+        const isPreJoin = Boolean(
+          d.note === 'Belum bergabung' ||
+          d.source_type === 'pre_join' ||
+          (empJoinDate && d.work_date && d.work_date < empJoinDate)
+        );
+        const isMissingRed = Boolean(!isPreJoin && isMissingMarker && d.work_date && d.work_date <= yesterdayIso);
         const codeCls = STAFF_CODE_CLASS_MAP[disp] || 'stf-code-muted';
-        dayCells += `<td class="${bgCls} ${codeCls}" title="${esc(formatDmyFast(d.work_date))} · ${esc(disp || 'Belum diisi')}">${esc(disp || '-')}</td>`;
+        dayCells += `<td class="${bgCls} ${codeCls}${isMissingRed ? ' att-cell-missing-red' : ''}" title="${esc(formatDmyFast(d.work_date))} · ${esc(disp || 'Belum diisi')}">${esc(disp || '-')}</td>`;
       }
       let totCells = '';
       for (let j = 0; j < totalCols.length; j++) {
@@ -2745,7 +2878,7 @@ export async function renderStaffReportsView(host, ctx) {
       invalidateStaffReportAndMealCaches();
       invalidatePaWorkspaceCaches();
       await loadOpsState(ctx, true, { domain: useLiveRpc ? 'settings' : 'attendance' });
-      await renderStaffReportsView(host, ctx);
+      await renderStaffReportsView(host, ctx, options);
     } finally {
       const nb = host.querySelector('#ops-srep-refresh');
       if (nb) nb.disabled = false;
@@ -2753,7 +2886,10 @@ export async function renderStaffReportsView(host, ctx) {
   });
 
   host.querySelector('#ops-srep-entity')?.addEventListener('change', e => {
-    host.dataset.staffRepEntity = e.target.value || 'ALL';
+    const activeCard = host.dataset.staffRepCard || 'absensi';
+    const val = e.target.value || 'ALL';
+    if (activeCard === 'uang_makan') host.dataset.staffMealEntity = val;
+    else host.dataset.staffRepEntity = val;
     paintStaffReportResults();
   });
 
@@ -2804,7 +2940,11 @@ export async function renderStaffReportsView(host, ctx) {
           return [
             r.employee_name,
             r.employee_no,
-            ...r.days.map(d => (d.code === 'PERLU_PEMERIKSAAN_HR' ? '' : (d.code || ''))),
+            ...r.days.map(d => (
+              d.code === 'MENUNGGU_PERSETUJUAN'
+                ? 'Menunggu Persetujuan'
+                : (d.code === 'PERLU_PEMERIKSAAN_HR' ? '' : (d.code || ''))
+            )),
             ...totalCols.map(c => r.counts[c] || 0),
             ...endCols.map(c => (c.isDisc ? (dc[c.key] || 0) : (sm[c.key] ?? 0)))
           ];
@@ -3044,5 +3184,54 @@ export async function renderStaffReportsView(host, ctx) {
       pagesHtml: await buildMealPrintSheetHtml({ deptObj }),
       landscape: true
     });
+  });
+}
+
+export async function renderHolidayDutyReportView(host, ctx) {
+  const todayIso = getLocalTodayIso();
+  const state = await loadOpsState(ctx, false, { domain: 'settings' });
+  const periodKey = host.dataset.hdPeriod || getStaffPayrollPeriodKeyForDate(todayIso, state.settings);
+  host.dataset.hdPeriod = periodKey;
+  const win = getStaffPayrollPeriodWindow(periodKey, state.settings);
+
+  host.innerHTML = `
+    <div class="ops-stack">
+      <div class="card ops-card">
+        <div class="ops-head">
+          <div>
+            <h2>Holiday Duty</h2>
+          </div>
+          <div class="ops-actions">
+            <div class="ops-period-stepper">
+              <button type="button" class="btn btn-sm btn-secondary" id="ops-hd-prev">&lt; Prev</button>
+              <input id="ops-hd-period" type="month" class="input" value="${esc(periodKey)}" aria-label="Pilih periode Holiday Duty">
+              <button type="button" class="btn btn-sm btn-secondary" id="ops-hd-next">Next &gt;</button>
+            </div>
+            <button type="button" class="btn btn-secondary" id="ops-hd-refresh">↻ Refresh</button>
+          </div>
+        </div>
+        <div class="empty-state" style="padding:28px 18px;border:1px dashed var(--line);border-radius:12px;margin-top:12px;text-align:center">
+          <div style="font-size:15px;font-weight:700;color:var(--ink);margin-bottom:6px">Holiday Duty Report — Placeholder</div>
+          <div class="subtle">Periode aktif: ${esc(formatDmyDash(win.startDate))} s/d ${esc(formatDmyDash(win.endDate))}</div>
+        </div>
+      </div>
+    </div>
+  `;
+
+  host.querySelector('#ops-hd-period')?.addEventListener('change', e => {
+    host.dataset.hdPeriod = e.target.value || getStaffPayrollPeriodKeyForDate(todayIso, state.settings);
+    renderHolidayDutyReportView(host, ctx);
+  });
+  host.querySelector('#ops-hd-prev')?.addEventListener('click', () => {
+    host.dataset.hdPeriod = shiftMonthKey(periodKey, -1);
+    renderHolidayDutyReportView(host, ctx);
+  });
+  host.querySelector('#ops-hd-next')?.addEventListener('click', () => {
+    host.dataset.hdPeriod = shiftMonthKey(periodKey, 1);
+    renderHolidayDutyReportView(host, ctx);
+  });
+  host.querySelector('#ops-hd-refresh')?.addEventListener('click', async () => {
+    invalidateOpsDomain(['settings', 'attendance']);
+    await renderHolidayDutyReportView(host, ctx);
   });
 }

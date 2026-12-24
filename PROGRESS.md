@@ -2115,3 +2115,33 @@ Semua batas rentang nilai dan ambang rumus di bawah ini bersifat **fleksibel** d
 - [x] **58.6 — Reholz Ontime Dinas Luar**: Pada status `On Time` selama dinas luar, kolom `Aturan : ...` menampilkan kode dinas luar (`DL1`/`SDL`/dll.), tidak menandai `T`/`PA`, dan absen 1× dihitung `H` tanpa peringatan incomplete-punch (`isReholzDlPunch` ditambahkan di `processStaffAttendancePeriod` dan `processStaffMealAllowanceReport` agar kode seperti `SDL` tidak jatuh ke `CI`).
 - [x] **58.7 — Report Uang Makan (`Custom Rentang` & `Per Titik Pembagian`)**: Tambah tombol/popup `Custom Rentang` dan opsi `Per Titik Pembagian` (Titik #1–11 ter-seed sesuai daftar user; RPC `get_staff_meal_report_rpc` mendukung `p_end_date`).
 
+---
+
+## Phase 59: Instant Tab Loading + Progress Bar, CV Screening Auto Rule, Attendance Suite (`Operations` & `Reports`), Reholz Read-Only (`P` Piket & `Menunggu Persetujuan`), Driver Time Checksheet Editor, & Settings Categorization
+
+### Plan & Micro-Checkpoints
+- [x] **CP-1 — Single Supabase Config & Read-Only Reholz Client (`assets/js/config.js`, `assets/js/supabase.js`)**:
+  - [x] Satukan semua URL & public/anon key WS + Reholz di `assets/js/config.js` (zero secret key di client).
+  - [x] Tambahkan `getReholzClient()` & helper read-only di `assets/js/supabase.js` tanpa merusak session WS maupun mutasi ke Reholz.
+- [x] **CP-2 — Instant Tab Switching, Percentage Progress Bar & Cache Efficiency (`index.html`, `assets/css/workspace.css`, `assets/js/admin.js`, `assets/js/views/ops-core.js`)**:
+  - [x] Tambahkan progress bar persentase (`0% -> 100%`) saat pindah tab/view dan langsung tampilkan struktur menu/view meskipun backend fetch masih berjalan.
+  - [x] Kelola navigasi race-safe (`navSeq`) dan efisiensi cache per-view tanpa stall layar kosong `"Loading data…"`.
+- [x] **CP-3 — Tracking & Report: Auto CV Screening Hanya `Invited` & `HR Test` (`assets/js/workspace-logic.js`)**:
+  - [x] Filter `buildAutoDailyCvScreenings`, `buildRecruitmentConclusionSummary`, & `buildConclusionSummaryFromTrackingRows` agar auto CV Screening & floor hanya mengikuti `Invited` dan `HR Test` (biarkan `Final Interview` dll. terpisah).
+- [x] **CP-4 — Restrukturisasi Attendance Suite (`Operations` & `Reports`) & Hapus Menu `Drivers` (`index.html`, `assets/js/workspace-logic.js`, `assets/js/admin.js`, `assets/js/admin-modals.js`)**:
+  - [x] Ubah `Attendance Suite` menjadi sub-grup `Operations` (7 menu) & `Reports` (`Attendance`, `Meal Allowance`, `Drivers's salary`, `Driver's Time Checksheets`, `Holiday Duty`), hapus sub-grup `Drivers` (`Manual Driver Schedule`, Driver `Attendance Management`), dan dukung kompatibilitas izin user lama.
+- [x] **CP-5 — Pengecualian Karyawan Fleksibel Per Laporan (`assets/js/ops-settings-logic.js`, `assets/js/attendance-logic.js`, `assets/js/driver-logic.js`)**:
+  - [x] Tambahkan `attendance.reportExclusions` per laporan (`attendance`, `mealAllowance`, `driverSalary`, `driverChecksheet`, `holidayDuty`) dan terapkan di seluruh renderer & exporter laporan.
+- [x] **CP-6 — Read-Only Reholz Reader & Conflict-Free Completeness Merge (`assets/js/reholz-sync.js`, `assets/js/attendance-logic.js`, `assets/js/views/ops-core.js`)**:
+  - [x] Buat `assets/js/reholz-sync.js` (GET/SELECT read-only `karyawan`, `absensi`, `pengajuan_cuti`, `settings`), petakan `P` / `SDL P` / `P1..P4` / `PL` / `PIKET` -> `'P'`, petakan approval pending -> `'MENUNGGU_PERSETUJUAN'`, dan gabungkan dengan Attendance Upload berdasarkan kelengkapan data tanpa menghapus HR adjustment terkonfirmasi (`is_confirmed`).
+- [x] **CP-7 — Operations > Attendance Management Rules & WS Backend Alignment (`assets/js/attendance-logic.js`, `assets/js/views/ops-staff-views.js`, `assets/js/views/ops-core.js`, WS SQL RPC)**:
+  - [x] Sertakan Driver di `Attendance Management`, `Lewat Hari` otomatis/manual, masuk hari libur -> `'P'` (tanpa `T`/`PA`), kecualikan `T`/`PA`/`P`/`MENUNGGU_PERSETUJUAN` dari antrian manual HR, serta selaraskan `att_normalize_staff_code` & `get_staff_attendance_computed_rpc` di backend WS dengan hati-hati.
+- [x] **CP-8 — Reports > Attendance, Meal Allowance & Holiday Duty (`assets/js/views/ops-staff-views.js`, `assets/css/workspace.css`, `assets/js/ops-settings-logic.js`)**:
+  - [x] Pisahkan view `Attendance` & `Meal Allowance` + placeholder bersih `Holiday Duty`; sorot box merah untuk `-` pada tanggal `<= H-1`; tampilkan ikon jam pasir (`⏳`) untuk status `MENUNGGU_PERSETUJUAN`.
+- [x] **CP-9 — Reports > Driver's Time Checksheets Clickable Popup Editor (`assets/js/driver-logic.js`, `assets/js/driver-reports.js`, `assets/js/views/ops-driver-views.js`, `assets/css/workspace.css`)**:
+  - [x] Pisahkan `Drivers's salary` & `Driver's Time Checksheets`; klik pada sheet driver membuka popup Time Checksheet interaktif untuk edit manual `S`/`I`/`O`/`R` dan simpan persisten.
+- [x] **CP-10 — Rapikan & Kategorikan Settings Fleksibel (`assets/js/views/ops-settings-views.js`, `assets/js/ops-settings-logic.js`, `assets/css/workspace.css`)**:
+  - [x] Kelompokkan Settings ke kategori yang bersih, jelas, fleksibel (termasuk Pengecualian Per Laporan & Kredensial Baca-Saja Reholz opsional) tanpa teks panduan berlebih.
+- [x] **CP-11 — Pengujian End-to-End, Compile/Lint & Verifikasi Server**:
+  - [x] Jalankan unit test (`tests/phase59.test.mjs` 9/9 passed), `node --check`, `compile_applet`, `lint_applet`, `restart_dev_server`, dan verifikasi live HTTP 200.
+

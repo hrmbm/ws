@@ -30,10 +30,13 @@ import {
   DEFAULT_CANONICAL_SLOCS,
   DEFAULT_PA_RUBRIC_CONFIG,
   DEFAULT_MEAL_TITIK_GROUPS,
+  REPORT_EXCLUSION_KEYS,
+  normalizeReportExclusions,
   normalizeMealTitikGroups,
   normalizeOpsSettings,
   normalizePaSettings
 } from '../ops-settings-logic.js?v=20261124-hrga-workspace-22';
+import { invalidateReholzSyncCache } from '../reholz-sync.js?v=20261124-hrga-workspace-22';
 import {
   runHrmsLeavePullForSettings,
   runImportCutiXlsxForSettings
@@ -91,7 +94,15 @@ export async function renderOpsSettingsView(host, ctx) {
   const employees = getAllKnownEmployees(ctx)
     .filter(e => isEmployeeActive(e))
     .sort((a, b) => String(a.full_name || '').localeCompare(String(b.full_name || '')));
-  const activeTab = host.dataset.opsSetTab || 'schedules';
+  const rawTab = String(host.dataset.opsSetTab || 'schedules').trim();
+  const tabAlias = { hrms: 'integrations', cuti: 'codebook' };
+  const activeTab = tabAlias[rawTab] || rawTab || 'schedules';
+  const activeRepExclTab = host.dataset.opsRepExclTab || REPORT_EXCLUSION_KEYS[0].key;
+  const repExclState = normalizeReportExclusions(s.attendance.reportExclusions || {});
+  const totalRepExclCount = REPORT_EXCLUSION_KEYS.reduce((sum, meta) => sum + (repExclState[meta.key]?.length || 0), 0);
+  const reholzCfg = s.reholz || { enabled: true, readerEmployeeId: '', readerPin: '', readerEmail: '', readerPassword: '' };
+  const reholzEmpVal = reholzCfg.readerEmployeeId || reholzCfg.readerEmail || '';
+  const reholzPinVal = reholzCfg.readerPin ?? reholzCfg.readerPassword ?? '';
   const effectiveMealExceptions = (!s.attendance.mealExceptionsManaged &&
     s.attendance.exemptReholzSurabayaFromMeal !== false &&
     !(s.attendance.mealExceptions || []).length)
@@ -156,12 +167,21 @@ export async function renderOpsSettingsView(host, ctx) {
     </div>
   `;
 
+  const buildRepExclRowHtml = (repKey, item = {}) => `
+    <tr class="rep-excl-row" data-rep-key="${esc(repKey)}" data-emp-nik="${esc(item.employee_no || '')}" data-emp-name="${esc(item.full_name || '')}">
+      <td class="nowrap"><code>${esc(item.employee_no || '-')}</code></td>
+      <td class="nowrap"><b>${esc(item.full_name || '-')}</b></td>
+      <td><input type="text" class="input rep-excl-reason" value="${esc(item.reason || '')}" placeholder="Alasan pengecualian"></td>
+      <td><button type="button" class="btn btn-sm btn-secondary rep-excl-del">Hapus</button></td>
+    </tr>
+  `;
+
   host.innerHTML = `
     <div class="ops-stack">
       <div class="card ops-card">
         <div class="ops-head">
           <div>
-            <h2>System &amp; Settings — Operations, Formulas &amp; Workflows</h2>
+            <h2>Settings</h2>
           </div>
           <div class="ops-actions">
             <button type="button" class="btn btn-secondary" id="ops-set-refresh">↻ Refresh</button>
@@ -169,289 +189,322 @@ export async function renderOpsSettingsView(host, ctx) {
             <button type="button" class="btn btn-primary" id="ops-set-save">Simpan Konfigurasi</button>
           </div>
         </div>
-        <div class="tab-bar" role="tablist" style="margin-top:12px">
-          <button type="button" class="tab-btn ${activeTab === 'schedules' ? 'active' : ''}" data-tab="schedules">Jadwal Kerja &amp; Staff</button>
-          <button type="button" class="tab-btn ${activeTab === 'driver' ? 'active' : ''}" data-tab="driver">Driver &amp; Tarif Lembur</button>
-          <button type="button" class="tab-btn ${activeTab === 'signatories' ? 'active' : ''}" data-tab="signatories">Penandatangan Laporan</button>
-          <button type="button" class="tab-btn ${activeTab === 'cuti' ? 'active' : ''}" data-tab="cuti">Cuti Policy</button>
-          <button type="button" class="tab-btn ${activeTab === 'stationery' ? 'active' : ''}" data-tab="stationery">Stationery &amp; Departemen</button>
-          <button type="button" class="tab-btn ${activeTab === 'hrms' ? 'active' : ''}" data-tab="hrms">Integrasi HRMS</button>
-          <button type="button" class="tab-btn ${activeTab === 'pa' ? 'active' : ''}" data-tab="pa">Portal /PA &amp; Penilai</button>
-          <button type="button" class="tab-btn ${activeTab === 'logs' ? 'active' : ''}" data-tab="logs">Log Aktivitas</button>
-        </div>
       </div>
 
-      <!-- TAB 1: JADWAL KERJA & STAFF -->
-      <div class="ops-stack ${activeTab === 'schedules' ? '' : 'hidden'}" data-panel="schedules">
-        <div class="card ops-card">
-          <h3>Jadwal Kerja Standar Staff — PT. Mitra Binamandiri Makmur</h3>
-          <div class="ops-schedule-blocks" style="margin-top:12px">
-            <div class="ops-subbox">
-              <h4>1. Home Base Pasuruan</h4>
-              <div class="ops-form-grid">
-                <label class="ops-field"><span>Senin – Jumat Masuk</span><input id="ws-pas-wd-s" type="time" class="input" value="${esc(ws.pasuruan.weekdayStart)}"></label>
-                <label class="ops-field"><span>Senin – Jumat Pulang</span><input id="ws-pas-wd-e" type="time" class="input" value="${esc(ws.pasuruan.weekdayEnd)}"></label>
-                <label class="ops-field"><span>Sabtu Masuk</span><input id="ws-pas-sat-s" type="time" class="input" value="${esc(ws.pasuruan.saturdayStart)}"></label>
-                <label class="ops-field"><span>Sabtu Pulang</span><input id="ws-pas-sat-e" type="time" class="input" value="${esc(ws.pasuruan.saturdayEnd)}"></label>
-              </div>
-            </div>
-            <div class="ops-subbox">
-              <h4>2. Home Base Surabaya &amp; Jakarta</h4>
-              <div class="ops-form-grid">
-                <label class="ops-field"><span>Senin – Jumat Masuk</span><input id="ws-sby-wd-s" type="time" class="input" value="${esc(ws.surabayaJakarta.weekdayStart)}"></label>
-                <label class="ops-field"><span>Senin – Jumat Pulang</span><input id="ws-sby-wd-e" type="time" class="input" value="${esc(ws.surabayaJakarta.weekdayEnd)}"></label>
-                <label class="ops-field"><span>Sabtu Masuk</span><input id="ws-sby-sat-s" type="time" class="input" value="${esc(ws.surabayaJakarta.saturdayStart)}"></label>
-                <label class="ops-field"><span>Sabtu Pulang</span><input id="ws-sby-sat-e" type="time" class="input" value="${esc(ws.surabayaJakarta.saturdayEnd)}"></label>
-              </div>
-            </div>
+      <div class="ops-settings-layout">
+        <aside class="card ops-card ops-settings-rail" role="tablist" aria-label="Kategori Pengaturan">
+          <div class="ops-settings-cat-group">
+            <div class="ops-settings-cat-title">Kehadiran &amp; Payroll</div>
+            <button type="button" class="ops-settings-nav-btn tab-btn ${activeTab === 'schedules' ? 'active' : ''}" data-tab="schedules">Jadwal &amp; Kehadiran</button>
+            <button type="button" class="ops-settings-nav-btn tab-btn ${activeTab === 'meal' ? 'active' : ''}" data-tab="meal">Uang Makan &amp; Ekstra</button>
+            <button type="button" class="ops-settings-nav-btn tab-btn ${activeTab === 'driver' ? 'active' : ''}" data-tab="driver">Driver &amp; Tarif Lembur</button>
+            <button type="button" class="ops-settings-nav-btn tab-btn ${activeTab === 'reportExclusions' ? 'active' : ''}" data-tab="reportExclusions">
+              <span>Pengecualian Laporan</span>
+              <span class="ops-settings-nav-badge" id="nav-rep-excl-total">${totalRepExclCount}</span>
+            </button>
           </div>
-        </div>
+          <div class="ops-settings-cat-group">
+            <div class="ops-settings-cat-title">Kepegawaian &amp; ATK</div>
+            <button type="button" class="ops-settings-nav-btn tab-btn ${activeTab === 'codebook' ? 'active' : ''}" data-tab="codebook">Cuti &amp; Kode Absensi</button>
+            <button type="button" class="ops-settings-nav-btn tab-btn ${activeTab === 'signatories' ? 'active' : ''}" data-tab="signatories">Penandatangan Laporan</button>
+            <button type="button" class="ops-settings-nav-btn tab-btn ${activeTab === 'stationery' ? 'active' : ''}" data-tab="stationery">Stationery &amp; ATK</button>
+          </div>
+          <div class="ops-settings-cat-group">
+            <div class="ops-settings-cat-title">Integrasi &amp; Sistem</div>
+            <button type="button" class="ops-settings-nav-btn tab-btn ${activeTab === 'integrations' ? 'active' : ''}" data-tab="integrations">HRMS &amp; Reholz</button>
+            <button type="button" class="ops-settings-nav-btn tab-btn ${activeTab === 'pa' ? 'active' : ''}" data-tab="pa">Portal /PA &amp; Penilai</button>
+            <button type="button" class="ops-settings-nav-btn tab-btn ${activeTab === 'logs' ? 'active' : ''}" data-tab="logs">Log &amp; Sistem</button>
+          </div>
+        </aside>
 
-        <div class="card ops-card">
-          <div class="ops-head">
-            <div>
-              <h3>3. Jadwal Khusus Per Personil</h3>
-            </div>
-            <button type="button" class="btn btn-sm btn-secondary" id="ws-kiln-add">+ Tambah Jadwal Khusus</button>
-          </div>
-          <div class="table-wrap">
-            <table>
-              <thead><tr><th>Karyawan</th><th>Sen–Jum Masuk</th><th>Sen–Jum Pulang</th><th>Sabtu Masuk</th><th>Sabtu Pulang</th><th>Catatan</th><th>Aksi</th></tr></thead>
-              <tbody id="ws-kiln-tbody">
-                ${ws.kilnDryPersonnel.length ? ws.kilnDryPersonnel.map((k, idx) => `
-                  <tr class="ws-kiln-row" data-idx="${idx}">
-                    <td>
-                      <select class="input ws-kiln-emp">${empOptions(k.employee_no)}</select>
-                    </td>
-                    <td><input type="time" class="input ws-kiln-wds" value="${esc(k.weekdayStart)}"></td>
-                    <td><input type="time" class="input ws-kiln-wde" value="${esc(k.weekdayEnd)}"></td>
-                    <td><input type="time" class="input ws-kiln-ss" value="${esc(k.saturdayStart)}"></td>
-                    <td><input type="time" class="input ws-kiln-se" value="${esc(k.saturdayEnd)}"></td>
-                    <td><input type="text" class="input ws-kiln-note" value="${esc(k.notes || '')}" placeholder="Catatan jadwal khusus"></td>
-                    <td><button type="button" class="btn btn-sm btn-secondary ws-kiln-del">Hapus</button></td>
-                  </tr>
-                `).join('') : '<tr class="ws-kiln-empty"><td colspan="7" class="empty">Belum ada jadwal khusus per personil.</td></tr>'}
-              </tbody>
-            </table>
-          </div>
-        </div>
-
-        <div class="card ops-card">
-          <div class="ops-head">
-            <div>
-              <h3>4. Pengecualian Jadwal Manual Per Karyawan</h3>
-            </div>
-            <button type="button" class="btn btn-sm btn-secondary" id="ws-exc-add">+ Tambah Pengecualian Manual</button>
-          </div>
-          <div class="table-wrap">
-            <table>
-              <thead><tr><th>Karyawan</th><th>Label Home Base</th><th>Sen–Jum Masuk</th><th>Sen–Jum Pulang</th><th>Sabtu Masuk</th><th>Sabtu Pulang</th><th>Alasan Pengecualian</th><th>Aksi</th></tr></thead>
-              <tbody id="ws-exc-tbody">
-                ${ws.manualExceptions.length ? ws.manualExceptions.map(ex => `
-                  <tr class="ws-exc-row">
-                    <td><select class="input ws-exc-emp">${empOptions(ex.employee_no)}</select></td>
-                    <td><input type="text" class="input ws-exc-hb" value="${esc(ex.homeBase || 'Pengecualian Manual')}"></td>
-                    <td><input type="time" class="input ws-exc-wds" value="${esc(ex.weekdayStart)}"></td>
-                    <td><input type="time" class="input ws-exc-wde" value="${esc(ex.weekdayEnd)}"></td>
-                    <td><input type="time" class="input ws-exc-ss" value="${esc(ex.saturdayStart)}"></td>
-                    <td><input type="time" class="input ws-exc-se" value="${esc(ex.saturdayEnd)}"></td>
-                    <td><input type="text" class="input ws-exc-reason" value="${esc(ex.reason || '')}" placeholder="Alasan khusus"></td>
-                    <td><button type="button" class="btn btn-sm btn-secondary ws-exc-del">Hapus</button></td>
-                  </tr>
-                `).join('') : '<tr class="ws-exc-empty"><td colspan="8" class="empty">Belum ada pengecualian manual jadwal staff. Klik "+ Tambah Pengecualian Manual".</td></tr>'}
-              </tbody>
-            </table>
-          </div>
-        </div>
-
-        <div class="card ops-card">
-          <h3>5. Ambang Terlambat, Pulang Awal, Uang Makan &amp; Parameter Staff</h3>
-          <div class="ops-form-grid">
-            <label class="ops-field"><span>Batas Terlambat (&ge; N mnt dr masuk)</span><input id="set-att-late-min" type="number" class="input" value="${s.attendance.lateThresholdMinutes}"></label>
-            <label class="ops-field"><span>Batas Pulang Awal PA (&ge; N mnt sblm pulang)</span><input id="set-att-early-min" type="number" class="input" value="${s.attendance.earlyLeaveThresholdMinutes}"></label>
-            <label class="ops-field"><span>Prioritas Jika T &amp; PA Bersamaan</span>
-              <select id="set-att-late-pa-prio" class="input">
-                <option value="T" ${s.attendance.lateAndEarlyPriority === 'T' ? 'selected' : ''}>Terlambat (T) Didahulukan</option>
-                <option value="PA" ${s.attendance.lateAndEarlyPriority === 'PA' ? 'selected' : ''}>Pulang Awal (PA) Didahulukan</option>
-              </select>
-            </label>
-            <label class="ops-field"><span>Batas Hangus Uang Makan (&ge; N mnt)</span><input id="set-att-meal-min" type="number" class="input" value="${s.attendance.mealThresholdMinutes}"></label>
-            <label class="ops-field"><span>Tarif Uang Makan Sen–Jum (Rp)</span><input id="set-att-meal-amt" type="number" class="input" value="${s.attendance.mealAllowanceAmount}"></label>
-            <label class="ops-field"><span>Jam Min Pulang Sen–Jum Dapat Makan</span><input id="set-att-early-meal-cut" type="time" class="input" value="${esc(s.attendance.earlyLeaveMealCutoffTime || '15:00')}"></label>
-            <label class="ops-field"><span>Jam Min Pulang Sabtu Dapat Makan</span><input id="set-att-sat-meal-cut" type="time" class="input" value="${esc(s.attendance.saturdayMealCutoffTime || '15:00')}"></label>
-            <label class="ops-field"><span>Tarif Uang Makan Sabtu (Rp)</span><input id="set-att-sat-meal-amt" type="number" class="input" value="${s.attendance.saturdayMealAllowanceAmount ?? 7500}"></label>
-            <label class="ops-field"><span>Tarif Uang Makan Hari Libur (Rp)</span><input id="set-att-hol-meal-amt" type="number" class="input" value="${s.attendance.holidayMealAmount ?? 10000}"></label>
-            <label class="ops-field"><span>Min Jam OT Ekstra Meal (jam)</span><input id="set-att-em-min-hrs" type="number" step="0.5" min="0.5" max="12" class="input" value="${s.attendance.ekstraMealMinHours ?? 2}"></label>
-            <label class="ops-field"><span>Mulai Hitung Ekstra Meal Sen–Jum</span><input id="set-att-em-wd-start" type="time" class="input" value="${esc(s.attendance.ekstraMealWeekdayStartTime || '17:00')}"></label>
-            <label class="ops-field"><span>Mulai Hitung Ekstra Meal Sabtu</span><input id="set-att-em-sat-start" type="time" class="input" value="${esc(s.attendance.ekstraMealSaturdayStartTime || '15:00')}"></label>
-            <label class="ops-field"><span>Ekstra Meal OT 2 Jam Ke-1 (Rp)</span><input id="set-att-em-1" type="number" class="input" value="${s.attendance.ekstraMealFirst2hAmount ?? 6000}"></label>
-            <label class="ops-field"><span>Ekstra Meal OT 2 Jam Ke-2 (Rp)</span><input id="set-att-em-2" type="number" class="input" value="${s.attendance.ekstraMealSecond2hAmount ?? 6000}"></label>
-            <label class="ops-field"><span>Ekstra Meal OT 2 Jam Ke-3 (Rp)</span><input id="set-att-em-3" type="number" class="input" value="${s.attendance.ekstraMealThird2hAmount ?? 8000}"></label>
-            <label class="ops-field"><span>Ekstra Meal OT 2 Jam Ke-4+ (Rp)</span><input id="set-att-em-4" type="number" class="input" value="${s.attendance.ekstraMealNext2hAmount ?? 10000}"></label>
-            <label class="ops-field"><span>Hari Mulai Periode Uang Makan</span>
-              <select id="set-att-meal-start" class="input">
-                <option value="5" ${Number(s.attendance.mealPeriodStartDay) === 5 ? 'selected' : ''}>Jumat (Jumat s/d Kamis)</option>
-                <option value="1" ${Number(s.attendance.mealPeriodStartDay) === 1 ? 'selected' : ''}>Senin (Senin s/d Minggu)</option>
-                <option value="6" ${Number(s.attendance.mealPeriodStartDay) === 6 ? 'selected' : ''}>Sabtu</option>
-                <option value="0" ${Number(s.attendance.mealPeriodStartDay) === 0 ? 'selected' : ''}>Minggu</option>
-              </select>
-            </label>
-            <label class="ops-field"><span>Panjang Siklus Uang Makan (hari)</span><input id="set-att-meal-len" type="number" min="1" max="14" class="input" value="${s.attendance.mealPeriodLengthDays}"></label>
-            <label class="ops-field"><span>Batas Tepat Waktu Mitra</span><input id="set-att-mitra-late" type="text" class="input" value="${esc(addMinutesToScheduleCutoff(ws.pasuruan.weekdayStart, s.attendance.lateThresholdMinutes))}"></label>
-            <label class="ops-field"><span>Batas Tepat Waktu Radin (HH:MM:SS)</span><input id="set-att-radin-late" type="text" class="input" value="${esc(s.attendance.radinLateCutoffTime)}"></label>
-            <label class="ops-field"><span>Hari Mulai Cutoff Payroll Staff</span><input id="set-att-start" type="number" class="input" value="${s.attendance.cutoffStartDay}"></label>
-            <label class="ops-field"><span>Hari Akhir Cutoff Payroll Staff</span><input id="set-att-end" type="number" class="input" value="${s.attendance.cutoffEndDay}"></label>
-            <label class="ops-field"><span>Basis Hari Kerja</span><input id="set-att-basis" type="number" class="input" value="${s.attendance.workingDaysBasis}"></label>
-            <label class="ops-field"><span>Batas Maks Hari Dibayar</span><input id="set-att-cap" type="number" class="input" value="${s.attendance.maxPaidDaysCap}"></label>
-            <label class="ops-field"><span>Bobot Potongan Terlambat (T)</span><input id="set-att-tweight" type="number" step="0.05" class="input" value="${s.attendance.latePenaltyWeight}"></label>
-            <label class="ops-field"><span>Kredit Masuk Hari Libur</span><input id="set-att-hweight" type="number" step="0.05" class="input" value="${s.attendance.holidayCreditWeight}"></label>
-            <label class="ops-field"><span>Ambang SP (Rasio Ketidakhadiran)</span><input id="set-att-warn" type="number" step="0.01" class="input" value="${s.attendance.warningAbsenceThreshold}"></label>
-            <label class="ops-field"><span>Pengali Total POT — L (Diliburkan)</span><input id="set-att-pot-mult" type="number" step="0.05" min="0" max="5" class="input" value="${s.attendance.reportPotMultiplier ?? 0.5}"></label>
-            <label class="ops-field"><span>Pengali Total POT — PG (Potong Gaji)</span><input id="set-att-pot-pg-mult" type="number" step="0.05" min="0" max="5" class="input" value="${s.attendance.reportPotPgMultiplier ?? 1}"></label>
-            <label class="ops-field"><span>Default Hari Tanpa Tap</span>
-              <select id="set-att-nopunch" class="input">
-                <option value="PERLU_PEMERIKSAAN_HR" ${s.attendance.autoMarkNoPunchAs === 'PERLU_PEMERIKSAAN_HR' ? 'selected' : ''}>Perlu Penyesuaian HR</option>
-                <option value="A" ${s.attendance.autoMarkNoPunchAs === 'A' ? 'selected' : ''}>Mangkir (A) Otomatis</option>
-                <option value="L" ${s.attendance.autoMarkNoPunchAs === 'L' ? 'selected' : ''}>Diliburkan (L) Otomatis</option>
-              </select>
-            </label>
-            <label class="ops-check"><input id="set-att-meal-enabled" type="checkbox" ${s.attendance.mealAllowanceEnabled !== false ? 'checked' : ''}> <span>Aktifkan Uang Makan Reguler</span></label>
-            <label class="ops-check"><input id="set-att-early-meal-enabled" type="checkbox" ${s.attendance.earlyLeaveMealForfeitEnabled !== false ? 'checked' : ''}> <span>Sen–Jum pulang &lt; batas jam hanguskan uang makan</span></label>
-            <label class="ops-check"><input id="set-att-sat-meal-enabled" type="checkbox" ${s.attendance.saturdayMealEnabled !== false ? 'checked' : ''}> <span>Aktifkan Uang Makan Hari Sabtu</span></label>
-            <label class="ops-check"><input id="set-att-sat-meal-req-cut" type="checkbox" ${s.attendance.saturdayMealRequireCutoff !== false ? 'checked' : ''}> <span>Sabtu wajib pulang &ge; jam batas</span></label>
-            <label class="ops-check"><input id="set-att-hol-meal-enabled" type="checkbox" ${s.attendance.holidayMealEnabled ? 'checked' : ''}> <span>Dapat Uang Makan saat masuk Hari Libur</span></label>
-            <label class="ops-check"><input id="set-att-meal-req-out" type="checkbox" ${s.attendance.mealRequireCheckout ? 'checked' : ''}> <span>Wajib memiliki tap pulang untuk Uang Makan</span></label>
-            <label class="ops-check"><input id="set-att-em-enabled" type="checkbox" ${s.attendance.ekstraMealEnabled !== false ? 'checked' : ''}> <span>Aktifkan Ekstra Meal Lembur (OT)</span></label>
-            <label class="ops-check"><input id="set-att-exempt-reholz-sby" type="checkbox" ${s.attendance.exemptReholzSurabayaFromMeal !== false ? 'checked' : ''}> <span>Kecualikan Semua Reholz Surabaya dari Uang Makan</span></label>
-            <label class="ops-check"><input id="set-att-exempt-drv" type="checkbox" ${s.attendance.exemptDriverLateFlag ? 'checked' : ''}> <span>Kecualikan Driver dari flag Terlambat (T)</span></label>
-            <label class="ops-check"><input id="set-att-lock-rev" type="checkbox" ${s.attendance.preserveConfirmedReviews ? 'checked' : ''}> <span>Kunci penyesuaian HR terkonfirmasi</span></label>
-            <label class="ops-check"><input id="set-att-meal-manual-h" type="checkbox" ${s.attendance.mealAutoOnManualHadir ? 'checked' : ''}> <span>Otomatis Uang Makan saat manual H tanpa tap</span></label>
-            <label class="ops-check"><input id="set-att-rep-inc-h" type="checkbox" ${s.attendance.includeHInReportTotals ? 'checked' : ''}> <span>Tampilkan kolom H pada grup kode Report Absensi</span></label>
-            <label class="ops-check"><input id="set-att-rep-sum-pg" type="checkbox" ${s.attendance.reportSummaryShowPg !== false ? 'checked' : ''}> <span>Tampilkan kolom akhir Tot PG (= I) pada Report Absensi</span></label>
-            <label class="ops-check"><input id="set-att-rep-sum-totl" type="checkbox" ${s.attendance.reportSummaryShowTotL !== false ? 'checked' : ''}> <span>Tampilkan kolom akhir Tot L (= 0.5 &times; L) pada Report Absensi</span></label>
-            <label class="ops-check"><input id="set-att-rep-sum-pot" type="checkbox" ${s.attendance.reportSummaryShowPot !== false ? 'checked' : ''}> <span>Tampilkan kolom akhir Tot Pot (= Tot PG + Tot L) pada Report Absensi</span></label>
-          </div>
-          <div class="ops-subbox" style="margin-top:12px">
-            <div class="ops-head" style="margin-bottom:8px">
-              <div>
-                <h4>Pengecualian Uang Makan Per Karyawan (Nominal Khusus / Tidak Dapat)</h4>
+        <div class="ops-settings-content ops-stack">
+          <!-- TAB 1: JADWAL & KEHADIRAN -->
+          <div class="ops-stack ${activeTab === 'schedules' ? '' : 'hidden'}" data-panel="schedules">
+            <div class="card ops-card">
+              <h3>Jadwal Kerja Standar</h3>
+              <div class="ops-schedule-blocks" style="margin-top:12px">
+                <div class="ops-subbox">
+                  <h4>1. Home Base Pasuruan</h4>
+                  <div class="ops-form-grid">
+                    <label class="ops-field"><span>Senin – Jumat Masuk</span><input id="ws-pas-wd-s" type="time" class="input" value="${esc(ws.pasuruan.weekdayStart)}"></label>
+                    <label class="ops-field"><span>Senin – Jumat Pulang</span><input id="ws-pas-wd-e" type="time" class="input" value="${esc(ws.pasuruan.weekdayEnd)}"></label>
+                    <label class="ops-field"><span>Sabtu Masuk</span><input id="ws-pas-sat-s" type="time" class="input" value="${esc(ws.pasuruan.saturdayStart)}"></label>
+                    <label class="ops-field"><span>Sabtu Pulang</span><input id="ws-pas-sat-e" type="time" class="input" value="${esc(ws.pasuruan.saturdayEnd)}"></label>
+                  </div>
+                </div>
+                <div class="ops-subbox">
+                  <h4>2. Home Base Surabaya &amp; Jakarta</h4>
+                  <div class="ops-form-grid">
+                    <label class="ops-field"><span>Senin – Jumat Masuk</span><input id="ws-sby-wd-s" type="time" class="input" value="${esc(ws.surabayaJakarta.weekdayStart)}"></label>
+                    <label class="ops-field"><span>Senin – Jumat Pulang</span><input id="ws-sby-wd-e" type="time" class="input" value="${esc(ws.surabayaJakarta.weekdayEnd)}"></label>
+                    <label class="ops-field"><span>Sabtu Masuk</span><input id="ws-sby-sat-s" type="time" class="input" value="${esc(ws.surabayaJakarta.saturdayStart)}"></label>
+                    <label class="ops-field"><span>Sabtu Pulang</span><input id="ws-sby-sat-e" type="time" class="input" value="${esc(ws.surabayaJakarta.saturdayEnd)}"></label>
+                  </div>
+                </div>
               </div>
-              <button type="button" class="btn btn-sm btn-secondary" id="meal-exc-add">+ Tambah Pengecualian</button>
             </div>
-            <div class="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Karyawan</th>
-                    <th>Aturan Khusus</th>
-                    <th>Nominal Sen–Jum (Rp)</th>
-                    <th>Nominal Sabtu (Rp)</th>
-                    <th>Ekstra Meal OT</th>
-                    <th>Absen</th>
-                    <th>Alasan / Catatan</th>
-                    <th>Aksi</th>
-                  </tr>
-                </thead>
-                <tbody id="meal-exc-tbody">
-                  ${effectiveMealExceptions.length ? effectiveMealExceptions.map(mex => buildMealExcRowHtml(mex)).join('') : '<tr class="meal-exc-empty"><td colspan="8" class="empty">Belum ada pengecualian uang makan per karyawan. Klik "+ Tambah Pengecualian".</td></tr>'}
-                </tbody>
-              </table>
-            </div>
-          </div>
-          <div class="ops-subbox" style="margin-top:12px">
-            <div class="ops-head" style="margin-bottom:8px">
-              <div>
-                <h4>Pengecualian Absensi Staff (Tidak Masuk Antrian Penyesuaian &amp; Rekap Absensi)</h4>
+
+            <div class="card ops-card">
+              <div class="ops-head">
+                <div><h3>Jadwal Khusus Per Personil</h3></div>
+                <button type="button" class="btn btn-sm btn-secondary" id="ws-kiln-add">+ Tambah Jadwal Khusus</button>
               </div>
-              <button type="button" class="btn btn-sm btn-secondary" id="att-excl-add">+ Tambah Pengecualian Absensi</button>
-            </div>
-            <div class="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Karyawan</th>
-                    <th>Alasan / Jabatan</th>
-                    <th>Aksi</th>
-                  </tr>
-                </thead>
-                <tbody id="att-excl-tbody">
-                  ${(s.attendance.excludedEmployees || []).length ? (s.attendance.excludedEmployees || []).map(ex => `
-                    <tr class="att-excl-row">
-                      <td><select class="input att-excl-emp">${empOptions(ex.employee_no || '')}</select></td>
-                      <td><input type="text" class="input att-excl-reason" value="${esc(ex.reason || '')}" placeholder="Contoh: Direktur / Penugasan Khusus"></td>
-                      <td><button type="button" class="btn btn-sm btn-secondary att-excl-del">Hapus</button></td>
-                    </tr>
-                  `).join('') : '<tr class="att-excl-empty"><td colspan="3" class="empty">Belum ada pengecualian khusus. Klik "+ Tambah Pengecualian Absensi".</td></tr>'}
-                </tbody>
-              </table>
-            </div>
-          </div>
-          <div class="ops-subbox" style="margin-top:12px">
-            <h4>Kamus Kode Kehadiran Staff (${STAFF_ATTENDANCE_CODE_ORDER.length} Kode Standar)</h4>
-            <div class="ops-form-grid" style="margin-top:10px">
-              ${STAFF_ATTENDANCE_CODE_ORDER.map(c => `
-                <label class="ops-field"><span>Kode <code>${c}</code></span><input id="set-att-cb-${c}" type="text" class="input" value="${esc(s.attendance.codebook?.[c] || DEFAULT_STAFF_CODEBOOK[c])}"></label>
-              `).join('')}
-            </div>
-          </div>
-          <div class="ops-subbox" style="margin-top:12px">
-            <h4>Adjust Manual Uang Makan (Case Tertentu)</h4>
-            <div class="ops-form-grid" style="margin-top:8px">
-              <label class="ops-field"><span>Karyawan</span><select id="meal-ov-emp" class="input">${empOptions('')}</select></label>
-              <label class="ops-field"><span>Tanggal</span><input id="meal-ov-date" type="date" class="input" value="${esc(getLocalTodayIso())}"></label>
-              <label class="ops-field"><span>Status Uang Makan</span>
-                <select id="meal-ov-eligible" class="input">
-                  <option value="true">Berikan Uang Makan (Override Ya)</option>
-                  <option value="false">Cabut Uang Makan (Override Tidak)</option>
-                </select>
-              </label>
-              <label class="ops-field"><span>Alasan Manual</span><input id="meal-ov-reason" type="text" class="input" placeholder="Tugas luar pagi / Finger error"></label>
-              <div class="ops-field ops-field-end"><button type="button" class="btn btn-sm btn-secondary" id="meal-ov-add">Simpan Adjust Uang Makan</button></div>
-            </div>
-            ${state.staffMealOverrides?.length ? `
-              <div class="table-wrap" style="margin-top:8px">
+              <div class="table-wrap">
                 <table>
-                  <thead><tr><th>Tanggal</th><th>NIK</th><th>Nama</th><th>Status</th><th>Alasan</th><th>Aksi</th></tr></thead>
-                  <tbody>
-                    ${state.staffMealOverrides.map(m => `
-                      <tr>
-                        <td data-sort-value="${esc(m.work_date || '')}">${esc(formatDmyDash(m.work_date))}</td>
-                        <td><code>${esc(m.employee_no)}</code></td>
-                        <td>${esc(m.employee_name)}</td>
-                        <td>${m.eligible ? '<span class="pill green">Dapat Uang Makan</span>' : '<span class="pill danger">Tidak Dapat</span>'}</td>
-                        <td>${esc(m.reason || '-')}</td>
-                        <td><button type="button" class="btn btn-sm btn-secondary meal-ov-del" data-id="${esc(m.id)}">Hapus</button></td>
+                  <thead><tr><th>Karyawan</th><th>Sen–Jum Masuk</th><th>Sen–Jum Pulang</th><th>Sabtu Masuk</th><th>Sabtu Pulang</th><th>Catatan</th><th>Aksi</th></tr></thead>
+                  <tbody id="ws-kiln-tbody">
+                    ${ws.kilnDryPersonnel.length ? ws.kilnDryPersonnel.map((k, idx) => `
+                      <tr class="ws-kiln-row" data-idx="${idx}">
+                        <td><select class="input ws-kiln-emp">${empOptions(k.employee_no)}</select></td>
+                        <td><input type="time" class="input ws-kiln-wds" value="${esc(k.weekdayStart)}"></td>
+                        <td><input type="time" class="input ws-kiln-wde" value="${esc(k.weekdayEnd)}"></td>
+                        <td><input type="time" class="input ws-kiln-ss" value="${esc(k.saturdayStart)}"></td>
+                        <td><input type="time" class="input ws-kiln-se" value="${esc(k.saturdayEnd)}"></td>
+                        <td><input type="text" class="input ws-kiln-note" value="${esc(k.notes || '')}" placeholder="Catatan"></td>
+                        <td><button type="button" class="btn btn-sm btn-secondary ws-kiln-del">Hapus</button></td>
                       </tr>
-                    `).join('')}
+                    `).join('') : '<tr class="ws-kiln-empty"><td colspan="7" class="empty">Belum ada jadwal khusus.</td></tr>'}
                   </tbody>
                 </table>
               </div>
-            ` : ''}
-          </div>
-          <div class="ops-subbox" style="margin-top:12px">
-            <div class="ops-head" style="margin-bottom:8px">
-              <div>
-                <h4>Titik Pembagian Uang Makan (Filter &ldquo;Per Titik Pembagian&rdquo;)</h4>
+            </div>
+
+            <div class="card ops-card">
+              <div class="ops-head">
+                <div><h3>Pengecualian Jadwal Manual</h3></div>
+                <button type="button" class="btn btn-sm btn-secondary" id="ws-exc-add">+ Tambah Pengecualian</button>
               </div>
-              <button type="button" class="btn btn-sm btn-secondary" id="meal-titik-add">+ Tambah Titik</button>
+              <div class="table-wrap">
+                <table>
+                  <thead><tr><th>Karyawan</th><th>Label Home Base</th><th>Sen–Jum Masuk</th><th>Sen–Jum Pulang</th><th>Sabtu Masuk</th><th>Sabtu Pulang</th><th>Alasan</th><th>Aksi</th></tr></thead>
+                  <tbody id="ws-exc-tbody">
+                    ${ws.manualExceptions.length ? ws.manualExceptions.map(ex => `
+                      <tr class="ws-exc-row">
+                        <td><select class="input ws-exc-emp">${empOptions(ex.employee_no)}</select></td>
+                        <td><input type="text" class="input ws-exc-hb" value="${esc(ex.homeBase || 'Pengecualian Manual')}"></td>
+                        <td><input type="time" class="input ws-exc-wds" value="${esc(ex.weekdayStart)}"></td>
+                        <td><input type="time" class="input ws-exc-wde" value="${esc(ex.weekdayEnd)}"></td>
+                        <td><input type="time" class="input ws-exc-ss" value="${esc(ex.saturdayStart)}"></td>
+                        <td><input type="time" class="input ws-exc-se" value="${esc(ex.saturdayEnd)}"></td>
+                        <td><input type="text" class="input ws-exc-reason" value="${esc(ex.reason || '')}" placeholder="Alasan"></td>
+                        <td><button type="button" class="btn btn-sm btn-secondary ws-exc-del">Hapus</button></td>
+                      </tr>
+                    `).join('') : '<tr class="ws-exc-empty"><td colspan="8" class="empty">Belum ada pengecualian manual.</td></tr>'}
+                  </tbody>
+                </table>
+              </div>
             </div>
-            <div class="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Nama Titik Pembagian</th>
-                    <th>Daftar Nama Karyawan (Pisah koma atau baris baru)</th>
-                    <th>Aksi</th>
-                  </tr>
-                </thead>
-                <tbody id="meal-titik-tbody">
-                  ${effectiveMealTitikGroups.length ? effectiveMealTitikGroups.map(grp => buildMealTitikRowHtml(grp)).join('') : '<tr class="meal-titik-empty"><td colspan="3" class="empty">Belum ada kelompok Titik Pembagian. Klik "+ Tambah Titik".</td></tr>'}
-                </tbody>
-              </table>
+
+            <div class="card ops-card">
+              <h3>Parameter Kehadiran &amp; Cutoff Payroll</h3>
+              <div class="ops-form-grid" style="margin-top:10px">
+                <label class="ops-field"><span>Batas Terlambat (&ge; N mnt dr masuk)</span><input id="set-att-late-min" type="number" class="input" value="${s.attendance.lateThresholdMinutes}"></label>
+                <label class="ops-field"><span>Batas Pulang Awal PA (&ge; N mnt sblm pulang)</span><input id="set-att-early-min" type="number" class="input" value="${s.attendance.earlyLeaveThresholdMinutes}"></label>
+                <label class="ops-field"><span>Prioritas Jika T &amp; PA Bersamaan</span>
+                  <select id="set-att-late-pa-prio" class="input">
+                    <option value="T" ${s.attendance.lateAndEarlyPriority === 'T' ? 'selected' : ''}>Terlambat (T) Didahulukan</option>
+                    <option value="PA" ${s.attendance.lateAndEarlyPriority === 'PA' ? 'selected' : ''}>Pulang Awal (PA) Didahulukan</option>
+                  </select>
+                </label>
+                <label class="ops-field"><span>Batas Tepat Waktu Mitra</span><input id="set-att-mitra-late" type="text" class="input" value="${esc(addMinutesToScheduleCutoff(ws.pasuruan.weekdayStart, s.attendance.lateThresholdMinutes))}"></label>
+                <label class="ops-field"><span>Batas Tepat Waktu Radin (HH:MM:SS)</span><input id="set-att-radin-late" type="text" class="input" value="${esc(s.attendance.radinLateCutoffTime)}"></label>
+                <label class="ops-field"><span>Hari Mulai Cutoff Payroll Staff</span><input id="set-att-start" type="number" class="input" value="${s.attendance.cutoffStartDay}"></label>
+                <label class="ops-field"><span>Hari Akhir Cutoff Payroll Staff</span><input id="set-att-end" type="number" class="input" value="${s.attendance.cutoffEndDay}"></label>
+                <label class="ops-field"><span>Basis Hari Kerja</span><input id="set-att-basis" type="number" class="input" value="${s.attendance.workingDaysBasis}"></label>
+                <label class="ops-field"><span>Batas Maks Hari Dibayar</span><input id="set-att-cap" type="number" class="input" value="${s.attendance.maxPaidDaysCap}"></label>
+                <label class="ops-field"><span>Bobot Potongan Terlambat (T)</span><input id="set-att-tweight" type="number" step="0.05" class="input" value="${s.attendance.latePenaltyWeight}"></label>
+                <label class="ops-field"><span>Kredit Masuk Hari Libur</span><input id="set-att-hweight" type="number" step="0.05" class="input" value="${s.attendance.holidayCreditWeight}"></label>
+                <label class="ops-field"><span>Ambang SP (Rasio Ketidakhadiran)</span><input id="set-att-warn" type="number" step="0.01" class="input" value="${s.attendance.warningAbsenceThreshold}"></label>
+                <label class="ops-field"><span>Default Hari Tanpa Tap</span>
+                  <select id="set-att-nopunch" class="input">
+                    <option value="PERLU_PEMERIKSAAN_HR" ${s.attendance.autoMarkNoPunchAs === 'PERLU_PEMERIKSAAN_HR' ? 'selected' : ''}>Perlu Penyesuaian HR</option>
+                    <option value="A" ${s.attendance.autoMarkNoPunchAs === 'A' ? 'selected' : ''}>Mangkir (A) Otomatis</option>
+                    <option value="L" ${s.attendance.autoMarkNoPunchAs === 'L' ? 'selected' : ''}>Diliburkan (L) Otomatis</option>
+                  </select>
+                </label>
+                <label class="ops-check"><input id="set-att-exempt-drv" type="checkbox" ${s.attendance.exemptDriverLateFlag ? 'checked' : ''}> <span>Kecualikan Driver dari flag Terlambat (T)</span></label>
+                <label class="ops-check"><input id="set-att-lock-rev" type="checkbox" ${s.attendance.preserveConfirmedReviews ? 'checked' : ''}> <span>Kunci penyesuaian HR terkonfirmasi</span></label>
+              </div>
             </div>
           </div>
-        </div>
-      </div>
+
+          <!-- TAB 2: UANG MAKAN & EKSTRA -->
+          <div class="ops-stack ${activeTab === 'meal' ? '' : 'hidden'}" data-panel="meal">
+            <div class="card ops-card">
+              <h3>Parameter Uang Makan &amp; Ekstra Meal Lembur</h3>
+              <div class="ops-form-grid" style="margin-top:10px">
+                <label class="ops-field"><span>Batas Hangus Uang Makan (&ge; N mnt)</span><input id="set-att-meal-min" type="number" class="input" value="${s.attendance.mealThresholdMinutes}"></label>
+                <label class="ops-field"><span>Tarif Uang Makan Sen–Jum (Rp)</span><input id="set-att-meal-amt" type="number" class="input" value="${s.attendance.mealAllowanceAmount}"></label>
+                <label class="ops-field"><span>Jam Min Pulang Sen–Jum Dapat Makan</span><input id="set-att-early-meal-cut" type="time" class="input" value="${esc(s.attendance.earlyLeaveMealCutoffTime || '15:00')}"></label>
+                <label class="ops-field"><span>Jam Min Pulang Sabtu Dapat Makan</span><input id="set-att-sat-meal-cut" type="time" class="input" value="${esc(s.attendance.saturdayMealCutoffTime || '15:00')}"></label>
+                <label class="ops-field"><span>Tarif Uang Makan Sabtu (Rp)</span><input id="set-att-sat-meal-amt" type="number" class="input" value="${s.attendance.saturdayMealAllowanceAmount ?? 7500}"></label>
+                <label class="ops-field"><span>Tarif Uang Makan Hari Libur (Rp)</span><input id="set-att-hol-meal-amt" type="number" class="input" value="${s.attendance.holidayMealAmount ?? 10000}"></label>
+                <label class="ops-field"><span>Min Jam OT Ekstra Meal (jam)</span><input id="set-att-em-min-hrs" type="number" step="0.5" min="0.5" max="12" class="input" value="${s.attendance.ekstraMealMinHours ?? 2}"></label>
+                <label class="ops-field"><span>Mulai Hitung Ekstra Meal Sen–Jum</span><input id="set-att-em-wd-start" type="time" class="input" value="${esc(s.attendance.ekstraMealWeekdayStartTime || '17:00')}"></label>
+                <label class="ops-field"><span>Mulai Hitung Ekstra Meal Sabtu</span><input id="set-att-em-sat-start" type="time" class="input" value="${esc(s.attendance.ekstraMealSaturdayStartTime || '15:00')}"></label>
+                <label class="ops-field"><span>Ekstra Meal OT 2 Jam Ke-1 (Rp)</span><input id="set-att-em-1" type="number" class="input" value="${s.attendance.ekstraMealFirst2hAmount ?? 6000}"></label>
+                <label class="ops-field"><span>Ekstra Meal OT 2 Jam Ke-2 (Rp)</span><input id="set-att-em-2" type="number" class="input" value="${s.attendance.ekstraMealSecond2hAmount ?? 6000}"></label>
+                <label class="ops-field"><span>Ekstra Meal OT 2 Jam Ke-3 (Rp)</span><input id="set-att-em-3" type="number" class="input" value="${s.attendance.ekstraMealThird2hAmount ?? 8000}"></label>
+                <label class="ops-field"><span>Ekstra Meal OT 2 Jam Ke-4+ (Rp)</span><input id="set-att-em-4" type="number" class="input" value="${s.attendance.ekstraMealNext2hAmount ?? 10000}"></label>
+                <label class="ops-field"><span>Hari Mulai Periode Uang Makan</span>
+                  <select id="set-att-meal-start" class="input">
+                    <option value="5" ${Number(s.attendance.mealPeriodStartDay) === 5 ? 'selected' : ''}>Jumat (Jumat s/d Kamis)</option>
+                    <option value="1" ${Number(s.attendance.mealPeriodStartDay) === 1 ? 'selected' : ''}>Senin (Senin s/d Minggu)</option>
+                    <option value="6" ${Number(s.attendance.mealPeriodStartDay) === 6 ? 'selected' : ''}>Sabtu</option>
+                    <option value="0" ${Number(s.attendance.mealPeriodStartDay) === 0 ? 'selected' : ''}>Minggu</option>
+                  </select>
+                </label>
+                <label class="ops-field"><span>Panjang Siklus Uang Makan (hari)</span><input id="set-att-meal-len" type="number" min="1" max="14" class="input" value="${s.attendance.mealPeriodLengthDays}"></label>
+                <label class="ops-check"><input id="set-att-meal-enabled" type="checkbox" ${s.attendance.mealAllowanceEnabled !== false ? 'checked' : ''}> <span>Aktifkan Uang Makan Reguler</span></label>
+                <label class="ops-check"><input id="set-att-early-meal-enabled" type="checkbox" ${s.attendance.earlyLeaveMealForfeitEnabled !== false ? 'checked' : ''}> <span>Sen–Jum pulang &lt; batas jam hanguskan uang makan</span></label>
+                <label class="ops-check"><input id="set-att-sat-meal-enabled" type="checkbox" ${s.attendance.saturdayMealEnabled !== false ? 'checked' : ''}> <span>Aktifkan Uang Makan Hari Sabtu</span></label>
+                <label class="ops-check"><input id="set-att-sat-meal-req-cut" type="checkbox" ${s.attendance.saturdayMealRequireCutoff !== false ? 'checked' : ''}> <span>Sabtu wajib pulang &ge; jam batas</span></label>
+                <label class="ops-check"><input id="set-att-hol-meal-enabled" type="checkbox" ${s.attendance.holidayMealEnabled ? 'checked' : ''}> <span>Dapat Uang Makan saat masuk Hari Libur</span></label>
+                <label class="ops-check"><input id="set-att-meal-req-out" type="checkbox" ${s.attendance.mealRequireCheckout ? 'checked' : ''}> <span>Wajib memiliki tap pulang untuk Uang Makan</span></label>
+                <label class="ops-check"><input id="set-att-em-enabled" type="checkbox" ${s.attendance.ekstraMealEnabled !== false ? 'checked' : ''}> <span>Aktifkan Ekstra Meal Lembur (OT)</span></label>
+                <label class="ops-check"><input id="set-att-exempt-reholz-sby" type="checkbox" ${s.attendance.exemptReholzSurabayaFromMeal !== false ? 'checked' : ''}> <span>Kecualikan Semua Reholz Surabaya dari Uang Makan</span></label>
+                <label class="ops-check"><input id="set-att-meal-manual-h" type="checkbox" ${s.attendance.mealAutoOnManualHadir ? 'checked' : ''}> <span>Otomatis Uang Makan saat manual H tanpa tap</span></label>
+              </div>
+            </div>
+
+            <div class="card ops-card">
+              <div class="ops-head" style="margin-bottom:8px">
+                <div><h3>Pengecualian Uang Makan Per Karyawan</h3></div>
+                <button type="button" class="btn btn-sm btn-secondary" id="meal-exc-add">+ Tambah Pengecualian</button>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Karyawan</th><th>Aturan Khusus</th><th>Nominal Sen–Jum (Rp)</th><th>Nominal Sabtu (Rp)</th><th>Ekstra Meal OT</th><th>Absen</th><th>Alasan / Catatan</th><th>Aksi</th>
+                    </tr>
+                  </thead>
+                  <tbody id="meal-exc-tbody">
+                    ${effectiveMealExceptions.length ? effectiveMealExceptions.map(mex => buildMealExcRowHtml(mex)).join('') : '<tr class="meal-exc-empty"><td colspan="8" class="empty">Belum ada pengecualian uang makan.</td></tr>'}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="card ops-card">
+              <h3>Adjust Manual Uang Makan</h3>
+              <div class="ops-form-grid" style="margin-top:8px">
+                <label class="ops-field"><span>Karyawan</span><select id="meal-ov-emp" class="input">${empOptions('')}</select></label>
+                <label class="ops-field"><span>Tanggal</span><input id="meal-ov-date" type="date" class="input" value="${esc(getLocalTodayIso())}"></label>
+                <label class="ops-field"><span>Status Uang Makan</span>
+                  <select id="meal-ov-eligible" class="input">
+                    <option value="true">Berikan Uang Makan (Override Ya)</option>
+                    <option value="false">Cabut Uang Makan (Override Tidak)</option>
+                  </select>
+                </label>
+                <label class="ops-field"><span>Alasan Manual</span><input id="meal-ov-reason" type="text" class="input" placeholder="Tugas luar pagi / Finger error"></label>
+                <div class="ops-field ops-field-end"><button type="button" class="btn btn-sm btn-secondary" id="meal-ov-add">Simpan Adjust Uang Makan</button></div>
+              </div>
+              ${state.staffMealOverrides?.length ? `
+                <div class="table-wrap" style="margin-top:8px">
+                  <table>
+                    <thead><tr><th>Tanggal</th><th>NIK</th><th>Nama</th><th>Status</th><th>Alasan</th><th>Aksi</th></tr></thead>
+                    <tbody>
+                      ${state.staffMealOverrides.map(m => `
+                        <tr>
+                          <td data-sort-value="${esc(m.work_date || '')}">${esc(formatDmyDash(m.work_date))}</td>
+                          <td><code>${esc(m.employee_no)}</code></td>
+                          <td>${esc(m.employee_name)}</td>
+                          <td>${m.eligible ? '<span class="pill green">Dapat Uang Makan</span>' : '<span class="pill danger">Tidak Dapat</span>'}</td>
+                          <td>${esc(m.reason || '-')}</td>
+                          <td><button type="button" class="btn btn-sm btn-secondary meal-ov-del" data-id="${esc(m.id)}">Hapus</button></td>
+                        </tr>
+                      `).join('')}
+                    </tbody>
+                  </table>
+                </div>
+              ` : ''}
+            </div>
+
+            <div class="card ops-card">
+              <div class="ops-head" style="margin-bottom:8px">
+                <div><h3>Titik Pembagian Uang Makan</h3></div>
+                <button type="button" class="btn btn-sm btn-secondary" id="meal-titik-add">+ Tambah Titik</button>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead><tr><th>Nama Titik Pembagian</th><th>Daftar Nama Karyawan</th><th>Aksi</th></tr></thead>
+                  <tbody id="meal-titik-tbody">
+                    ${effectiveMealTitikGroups.length ? effectiveMealTitikGroups.map(grp => buildMealTitikRowHtml(grp)).join('') : '<tr class="meal-titik-empty"><td colspan="3" class="empty">Belum ada Titik Pembagian.</td></tr>'}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <!-- TAB 4: PENGECUALIAN LAPORAN -->
+          <div class="ops-stack ${activeTab === 'reportExclusions' ? '' : 'hidden'}" data-panel="reportExclusions">
+            <div class="card ops-card">
+              <div class="ops-head">
+                <div><h3>Pengecualian Karyawan Per Report</h3></div>
+              </div>
+              <div class="rep-excl-subtabs" role="tablist">
+                ${REPORT_EXCLUSION_KEYS.map(meta => `
+                  <button type="button" class="rep-excl-tab ${activeRepExclTab === meta.key ? 'active' : ''}" data-rep-excl-tab="${esc(meta.key)}">
+                    <span>${esc(meta.label)}</span>
+                    <span class="rep-excl-count" data-rep-excl-count="${esc(meta.key)}">${repExclState[meta.key]?.length || 0}</span>
+                  </button>
+                `).join('')}
+              </div>
+
+              ${REPORT_EXCLUSION_KEYS.map(meta => {
+                const list = repExclState[meta.key] || [];
+                return `
+                  <div class="${activeRepExclTab === meta.key ? '' : 'hidden'}" data-rep-excl-panel="${esc(meta.key)}">
+                    <div class="rep-excl-quickbar">
+                      <label class="ops-field">
+                        <span>Karyawan (Semua Staff &amp; Driver)</span>
+                        <select id="rep-excl-pick-${esc(meta.key)}" class="input rep-excl-emp-pick">${empOptions('')}</select>
+                      </label>
+                      <label class="ops-field">
+                        <span>Alasan / Catatan</span>
+                        <input id="rep-excl-reason-inp-${esc(meta.key)}" type="text" class="input" placeholder="Opsional">
+                      </label>
+                      <div class="ops-field ops-field-end">
+                        <button type="button" class="btn btn-primary rep-excl-add" data-rep-key="${esc(meta.key)}">+ Kecualikan</button>
+                      </div>
+                    </div>
+                    <div class="table-wrap">
+                      <table>
+                        <thead><tr><th>NIK</th><th>Nama Karyawan</th><th>Alasan / Catatan</th><th>Aksi</th></tr></thead>
+                        <tbody id="rep-excl-tbody-${esc(meta.key)}">
+                          ${list.length
+                            ? list.map(item => buildRepExclRowHtml(meta.key, item)).join('')
+                            : `<tr class="rep-excl-empty"><td colspan="4" class="empty">Belum ada karyawan dikecualikan pada ${esc(meta.label)}.</td></tr>`}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+
+            <div class="card ops-card">
+              <div class="ops-head" style="margin-bottom:8px">
+                <div><h3>Pengecualian Global (Semua Absensi &amp; Antrian HR)</h3></div>
+                <button type="button" class="btn btn-sm btn-secondary" id="att-excl-add">+ Tambah Pengecualian</button>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead><tr><th>Karyawan</th><th>Alasan / Jabatan</th><th>Aksi</th></tr></thead>
+                  <tbody id="att-excl-tbody">
+                    ${(s.attendance.excludedEmployees || []).length ? (s.attendance.excludedEmployees || []).map(ex => `
+                      <tr class="att-excl-row">
+                        <td><select class="input att-excl-emp">${empOptions(ex.employee_no || '')}</select></td>
+                        <td><input type="text" class="input att-excl-reason" value="${esc(ex.reason || '')}" placeholder="Contoh: Direktur"></td>
+                        <td><button type="button" class="btn btn-sm btn-secondary att-excl-del">Hapus</button></td>
+                      </tr>
+                    `).join('') : '<tr class="att-excl-empty"><td colspan="3" class="empty">Belum ada pengecualian global.</td></tr>'}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
 
       <!-- TAB 2: DRIVER & TARIF LEMBUR -->
       <div class="ops-stack ${activeTab === 'driver' ? '' : 'hidden'}" data-panel="driver">
@@ -605,8 +658,8 @@ export async function renderOpsSettingsView(host, ctx) {
         </div>
       </div>
 
-      <!-- TAB 4: CUTI POLICY -->
-      <div class="ops-stack ${activeTab === 'cuti' ? '' : 'hidden'}" data-panel="cuti">
+      <!-- TAB 4: CUTI & KODE ABSENSI -->
+      <div class="ops-stack ${activeTab === 'codebook' ? '' : 'hidden'}" data-panel="codebook">
         <div class="card ops-card">
           <h3>Aturan Kuota &amp; Gerbang Konfirmasi Cuti</h3>
           <div class="ops-form-grid">
@@ -635,6 +688,25 @@ export async function renderOpsSettingsView(host, ctx) {
             <div class="hrms-progress-track">
               <div id="set-cuti-progress-fill" class="hrms-progress-fill"></div>
             </div>
+          </div>
+        </div>
+        <div class="card ops-card">
+          <h3>Kamus Kode Kehadiran (${STAFF_ATTENDANCE_CODE_ORDER.length} Kode)</h3>
+          <div class="ops-form-grid" style="margin-top:10px">
+            ${STAFF_ATTENDANCE_CODE_ORDER.map(c => `
+              <label class="ops-field"><span>Kode <code>${c}</code></span><input id="set-att-cb-${c}" type="text" class="input" value="${esc(s.attendance.codebook?.[c] || DEFAULT_STAFF_CODEBOOK[c])}"></label>
+            `).join('')}
+          </div>
+        </div>
+        <div class="card ops-card">
+          <h3>Kolom &amp; Pengali Rekap Report Attendance</h3>
+          <div class="ops-form-grid" style="margin-top:10px">
+            <label class="ops-field"><span>Pengali Total POT — L (Diliburkan)</span><input id="set-att-pot-mult" type="number" step="0.05" min="0" max="5" class="input" value="${s.attendance.reportPotMultiplier ?? 0.5}"></label>
+            <label class="ops-field"><span>Pengali Total POT — PG (Potong Gaji)</span><input id="set-att-pot-pg-mult" type="number" step="0.05" min="0" max="5" class="input" value="${s.attendance.reportPotPgMultiplier ?? 1}"></label>
+            <label class="ops-check"><input id="set-att-rep-inc-h" type="checkbox" ${s.attendance.includeHInReportTotals ? 'checked' : ''}> <span>Tampilkan kolom H pada grup kode Report Absensi</span></label>
+            <label class="ops-check"><input id="set-att-rep-sum-pg" type="checkbox" ${s.attendance.reportSummaryShowPg !== false ? 'checked' : ''}> <span>Tampilkan kolom akhir Tot PG (= I)</span></label>
+            <label class="ops-check"><input id="set-att-rep-sum-totl" type="checkbox" ${s.attendance.reportSummaryShowTotL !== false ? 'checked' : ''}> <span>Tampilkan kolom akhir Tot L (= 0.5 &times; L)</span></label>
+            <label class="ops-check"><input id="set-att-rep-sum-pot" type="checkbox" ${s.attendance.reportSummaryShowPot !== false ? 'checked' : ''}> <span>Tampilkan kolom akhir Tot Pot (= Tot PG + Tot L)</span></label>
           </div>
         </div>
       </div>
@@ -699,62 +771,87 @@ export async function renderOpsSettingsView(host, ctx) {
         </div>
       </div>
 
-      <!-- TAB 6: INTEGRASI HRMS -->
-      <div class="card ops-card ${activeTab === 'hrms' ? '' : 'hidden'}" data-panel="hrms">
-        <div class="ops-head">
-          <div>
-            <h3>Penghubung HRMS (Auto-Sync Employee Directory)</h3>
+      <!-- TAB 6: INTEGRASI (HRMS & REHOLZ READ-ONLY) -->
+      <div class="ops-stack ${activeTab === 'integrations' ? '' : 'hidden'}" data-panel="integrations">
+        <div class="card ops-card">
+          <div class="ops-head">
+            <div>
+              <h3>Penghubung HRMS</h3>
+            </div>
+            <div class="ops-actions">
+              <button type="button" class="btn btn-primary" id="ops-hrms-save-only">Simpan Kredensial HRMS</button>
+            </div>
           </div>
-          <div class="ops-actions">
-            <button type="button" class="btn btn-primary" id="ops-hrms-save-only">Simpan Kredensial HRMS</button>
+          <div class="ops-form-grid" style="margin-top:12px">
+            <label class="ops-field" style="grid-column:1 / -1">
+              <span>Alamat Web App URL HRMS (/exec)</span>
+              <input id="set-hrms-url" type="url" class="input" value="${esc(hrmsCfg.webAppUrl)}" placeholder="https://script.google.com/macros/s/.../exec" autocomplete="off">
+            </label>
+            <label class="ops-field">
+              <span>User / Email HRMS</span>
+              <input id="set-hrms-email" type="email" class="input" value="${esc(hrmsCfg.email)}" placeholder="Email akun admin/HR HRMS" autocomplete="off">
+            </label>
+            <div class="ops-field">
+              <span>Password HRMS</span>
+              <div class="pin-input-wrap">
+                <input id="set-hrms-password" type="password" class="input" placeholder="Password akun HRMS" autocomplete="new-password">
+                <button type="button" id="set-hrms-password-eye" class="pin-toggle-btn" aria-label="Tampilkan password HRMS" aria-pressed="false" title="Reveal Password">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                </button>
+              </div>
+            </div>
           </div>
-        </div>
-        <div class="ops-form-grid" style="margin-top:12px">
-          <label class="ops-field" style="grid-column:1 / -1">
-            <span>Alamat Web App URL HRMS (/exec)</span>
-            <input id="set-hrms-url" type="url" class="input" value="${esc(hrmsCfg.webAppUrl)}" placeholder="https://script.google.com/macros/s/.../exec" autocomplete="off">
-          </label>
-          <label class="ops-field">
-            <span>User / Email HRMS</span>
-            <input id="set-hrms-email" type="email" class="input" value="${esc(hrmsCfg.email)}" placeholder="Email akun admin/HR HRMS" autocomplete="off">
-          </label>
-          <div class="ops-field">
-            <span>Password HRMS</span>
-            <div class="pin-input-wrap">
-              <input id="set-hrms-password" type="password" class="input" placeholder="Password akun HRMS" autocomplete="new-password">
-              <button type="button" id="set-hrms-password-eye" class="pin-toggle-btn" aria-label="Tampilkan password HRMS" aria-pressed="false" title="Reveal Password">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
-              </button>
+
+          <div class="ops-subbox" style="margin-top:16px">
+            <div class="ops-head" style="margin-bottom:8px">
+              <div><h4>Hak Akses Mode Post ke HRMS</h4></div>
+              ${!isRootAdminAccount(ctx.profile || {}) ? '<span class="pill">Dikelola Root Admin</span>' : ''}
+            </div>
+            <div class="ops-form-grid">
+              <label class="ops-field">
+                <span>Kebijakan Akses Post</span>
+                <select id="set-hrms-post-mode" class="input" ${!isRootAdminAccount(ctx.profile || {}) ? 'disabled' : ''}>
+                  <option value="root_admin_only" ${hrmsCfg.postAccessMode !== 'selected_users' ? 'selected' : ''}>Hanya Root Admin (Default)</option>
+                  <option value="selected_users" ${hrmsCfg.postAccessMode === 'selected_users' ? 'selected' : ''}>Root Admin + Admin Terpilih</option>
+                </select>
+              </label>
+              <div class="ops-field">
+                <span>Status Akses Akun Anda</span>
+                <div style="padding:8px 0">
+                  ${canUserPostToHrms(ctx.profile, hrmsCfg)
+                    ? '<span class="pill green">Diizinkan Post ke HRMS</span>'
+                    : '<span class="pill muted">Pull Saja</span>'}
+                </div>
+              </div>
+            </div>
+            <div id="set-hrms-post-users-wrap" class="${hrmsCfg.postAccessMode === 'selected_users' ? '' : 'hidden'}" style="margin-top:10px">
+              <div id="set-hrms-post-users-list" class="ops-form-grid"></div>
             </div>
           </div>
         </div>
 
-        <div class="ops-subbox" style="margin-top:16px">
-          <div class="ops-head" style="margin-bottom:8px">
-            <div>
-              <h4>Hak Akses Mode Post ke HRMS (Cloud Relay)</h4>
-            </div>
-            ${!isRootAdminAccount(ctx.profile || {}) ? '<span class="pill">Dikelola Root Admin</span>' : ''}
+        <div class="card ops-card">
+          <div class="ops-head">
+            <div><h3>Reholz Attendance Reader (Read-Only)</h3></div>
+            <label class="ops-check" style="margin:0">
+              <input id="set-reholz-enabled" type="checkbox" ${reholzCfg.enabled !== false ? 'checked' : ''}>
+              <span>Aktifkan Pembacaan Otomatis</span>
+            </label>
           </div>
-          <div class="ops-form-grid">
+          <div class="ops-form-grid" style="margin-top:12px">
             <label class="ops-field">
-              <span>Kebijakan Akses Post Data Matang (Directory, Rekap Absensi, Annual Leave)</span>
-              <select id="set-hrms-post-mode" class="input" ${!isRootAdminAccount(ctx.profile || {}) ? 'disabled' : ''}>
-                <option value="root_admin_only" ${hrmsCfg.postAccessMode !== 'selected_users' ? 'selected' : ''}>Hanya Root Admin (Default)</option>
-                <option value="selected_users" ${hrmsCfg.postAccessMode === 'selected_users' ? 'selected' : ''}>Root Admin + Admin Terpilih</option>
-              </select>
+              <span>NIK / Employee ID Reader Reholz</span>
+              <input id="set-reholz-email" type="text" class="input" value="${esc(reholzEmpVal)}" placeholder="NIK akun baca Reholz (mis. RML-001)" autocomplete="off">
             </label>
             <div class="ops-field">
-              <span>Status Akses Akun Anda</span>
-              <div style="padding:8px 0">
-                ${canUserPostToHrms(ctx.profile, hrmsCfg)
-                  ? '<span class="pill green">Diizinkan Post ke HRMS</span>'
-                  : '<span class="pill muted">Pull Saja (Belum Diizinkan Post)</span>'}
+              <span>PIN Reader Reholz</span>
+              <div class="pin-input-wrap">
+                <input id="set-reholz-password" type="password" class="input" placeholder="PIN akun baca Reholz" autocomplete="new-password">
+                <button type="button" id="set-reholz-password-eye" class="pin-toggle-btn" aria-label="Tampilkan PIN Reholz" aria-pressed="false" title="Reveal PIN">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                </button>
               </div>
             </div>
-          </div>
-          <div id="set-hrms-post-users-wrap" class="${hrmsCfg.postAccessMode === 'selected_users' ? '' : 'hidden'}" style="margin-top:10px">
-            <div id="set-hrms-post-users-list" class="ops-form-grid"></div>
           </div>
         </div>
       </div>
@@ -1011,81 +1108,74 @@ export async function renderOpsSettingsView(host, ctx) {
         })()}
       </div>
 
-      <!-- TAB 8: LOG AKTIVITAS -->
-      <div class="card ops-card ${activeTab === 'logs' ? '' : 'hidden'}" data-panel="logs">
-        <div class="ops-head">
-          <div>
-            <h3>Log Aktivitas Workspace</h3>
+      <!-- TAB 8: LOG AKTIVITAS & ZONA BERBAHAYA -->
+      <div class="ops-stack ${activeTab === 'logs' ? '' : 'hidden'}" data-panel="logs">
+        <div class="card ops-card">
+          <div class="ops-head">
+            <div><h3>Log Aktivitas Workspace</h3></div>
+            <div class="ops-actions">
+              <button type="button" class="btn btn-secondary btn-sm" id="ops-logs-refresh">Muat Ulang</button>
+            </div>
           </div>
-          <div class="ops-actions">
-            <button type="button" class="btn btn-secondary btn-sm" id="ops-logs-refresh">Muat Ulang</button>
+          <div class="ops-form-grid" style="margin-top:12px">
+            <label class="ops-field">
+              <span>Status</span>
+              <select id="ops-logs-status" class="input">
+                <option value="all">Semua Status</option>
+                <option value="success">Berhasil</option>
+                <option value="failed">Gagal</option>
+              </select>
+            </label>
+            <label class="ops-field">
+              <span>Modul</span>
+              <select id="ops-logs-module" class="input">
+                <option value="all">Semua Modul</option>
+                ${Object.entries(ACTIVITY_MODULE_LABELS).map(([k, lbl]) => `<option value="${esc(k)}">${esc(lbl)}</option>`).join('')}
+              </select>
+            </label>
+            <label class="ops-field">
+              <span>Cari Pengguna / Ringkasan / Error</span>
+              <input id="ops-logs-search" type="search" class="input" placeholder="Ketik NIK, nama, aksi, atau pesan error…">
+            </label>
+            <label class="ops-field">
+              <span>Baris per Halaman</span>
+              <select id="ops-logs-limit" class="input">
+                <option value="25">25 baris</option>
+                <option value="50" selected>50 baris</option>
+                <option value="100">100 baris</option>
+              </select>
+            </label>
+          </div>
+          <div class="table-wrap" style="margin-top:12px">
+            <table data-no-filter="true">
+              <thead>
+                <tr>
+                  <th>Waktu</th><th>Pengguna</th><th>Modul</th><th>Aktivitas</th><th>Status</th><th>Ringkasan &amp; Detail</th>
+                </tr>
+              </thead>
+              <tbody id="ops-logs-tbody">
+                <tr><td colspan="6" class="empty">Memuat log aktivitas…</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div id="ops-logs-pager" class="ops-head" style="margin-top:10px">
+            <span id="ops-logs-summary" class="muted"></span>
+            <div class="ops-actions">
+              <button type="button" class="btn btn-sm btn-secondary" id="ops-logs-prev" disabled>&lt; Prev</button>
+              <button type="button" class="btn btn-sm btn-secondary" id="ops-logs-next" disabled>Next &gt;</button>
+            </div>
           </div>
         </div>
-        <div class="ops-form-grid" style="margin-top:12px">
-          <label class="ops-field">
-            <span>Status</span>
-            <select id="ops-logs-status" class="input">
-              <option value="all">Semua Status</option>
-              <option value="success">Berhasil</option>
-              <option value="failed">Gagal</option>
-            </select>
-          </label>
-          <label class="ops-field">
-            <span>Modul</span>
-            <select id="ops-logs-module" class="input">
-              <option value="all">Semua Modul</option>
-              ${Object.entries(ACTIVITY_MODULE_LABELS).map(([k, lbl]) => `<option value="${esc(k)}">${esc(lbl)}</option>`).join('')}
-            </select>
-          </label>
-          <label class="ops-field">
-            <span>Cari Pengguna / Ringkasan / Error</span>
-            <input id="ops-logs-search" type="search" class="input" placeholder="Ketik NIK, nama, aksi, atau pesan error…">
-          </label>
-          <label class="ops-field">
-            <span>Baris per Halaman</span>
-            <select id="ops-logs-limit" class="input">
-              <option value="25">25 baris</option>
-              <option value="50" selected>50 baris</option>
-              <option value="100">100 baris</option>
-            </select>
-          </label>
-        </div>
-        <div class="table-wrap" style="margin-top:12px">
-          <table data-no-filter="true">
-            <thead>
-              <tr>
-                <th>Waktu</th>
-                <th>Pengguna</th>
-                <th>Modul</th>
-                <th>Aktivitas</th>
-                <th>Status</th>
-                <th>Ringkasan &amp; Detail</th>
-              </tr>
-            </thead>
-            <tbody id="ops-logs-tbody">
-              <tr><td colspan="6" class="empty">Memuat log aktivitas…</td></tr>
-            </tbody>
-          </table>
-        </div>
-        <div id="ops-logs-pager" class="ops-head" style="margin-top:10px">
-          <span id="ops-logs-summary" class="muted"></span>
-          <div class="ops-actions">
-            <button type="button" class="btn btn-sm btn-secondary" id="ops-logs-prev" disabled>&lt; Prev</button>
-            <button type="button" class="btn btn-sm btn-secondary" id="ops-logs-next" disabled>Next &gt;</button>
+
+        <div class="card ops-card ops-danger-card">
+          <div class="ops-head">
+            <div><h3 class="text-danger">Hapus Semua Data Upload Attendance</h3></div>
+            <div class="ops-actions">
+              <button type="button" class="btn btn-danger" id="ops-purge-uploaded-att-btn">Hapus Semua Upload Attendance</button>
+            </div>
           </div>
         </div>
       </div>
-
-      <!-- DANGER ZONE: PURGE UPLOADED ATTENDANCE -->
-      <div class="card ops-card ops-danger-card">
-        <div class="ops-head">
-          <div>
-            <h3 class="text-danger">Zona Berbahaya &mdash; Hapus Semua Data Upload Attendance</h3>
-            <p class="ops-danger-note">Menghapus permanen seluruh riwayat batch upload dan log absensi mentah (penyesuaian manual HR terkonfirmasi tetap dipertahankan).</p>
-          </div>
-          <div class="ops-actions">
-            <button type="button" class="btn btn-danger" id="ops-purge-uploaded-att-btn">Hapus Semua Upload Attendance</button>
-          </div>
         </div>
       </div>
     </div>
@@ -1113,6 +1203,29 @@ export async function renderOpsSettingsView(host, ctx) {
       onUnlocked: () => {
         hrmsPassInput.type = 'text';
         hrmsEyeBtn.setAttribute('aria-pressed', 'true');
+      }
+    });
+  });
+
+  const reholzPassInput = host.querySelector('#set-reholz-password');
+  const reholzEyeBtn = host.querySelector('#set-reholz-password-eye');
+  if (reholzPassInput) {
+    reholzPassInput.type = 'password';
+    reholzPassInput.value = reholzPinVal || '';
+  }
+  reholzEyeBtn?.addEventListener('click', async () => {
+    if (!reholzPassInput) return;
+    if (reholzPassInput.type === 'text') {
+      reholzPassInput.type = 'password';
+      reholzEyeBtn.setAttribute('aria-pressed', 'false');
+      return;
+    }
+    const { openPinRevealPrompt } = await import('../admin-modals.js?v=20261124-hrga-workspace-22');
+    openPinRevealPrompt({
+      label: 'Password Reholz Reader',
+      onUnlocked: () => {
+        reholzPassInput.type = 'text';
+        reholzEyeBtn.setAttribute('aria-pressed', 'true');
       }
     });
   });
@@ -1974,17 +2087,95 @@ export async function renderOpsSettingsView(host, ctx) {
     });
     enhanceSearchableSelect(sel, { placeholder: 'Cari NIK / nama karyawan…' });
   });
-  host.querySelectorAll('.ws-kiln-emp, .ws-exc-emp, .meal-exc-emp, .att-excl-emp').forEach(sel => {
+  host.querySelectorAll('.ws-kiln-emp, .ws-exc-emp, .meal-exc-emp, .att-excl-emp, .rep-excl-emp-pick').forEach(sel => {
     enhanceSearchableSelect(sel, { placeholder: 'Ketik NIK / nama karyawan…' });
   });
   enhanceSearchableSelect(host.querySelector('#meal-ov-emp'), { placeholder: 'Ketik NIK / nama karyawan…' });
+
+  const refreshRepExclCounts = () => {
+    let grand = 0;
+    for (const meta of REPORT_EXCLUSION_KEYS) {
+      const n = host.querySelectorAll(`#rep-excl-tbody-${meta.key} .rep-excl-row`).length;
+      grand += n;
+      const badge = host.querySelector(`[data-rep-excl-count="${meta.key}"]`);
+      if (badge) badge.textContent = String(n);
+    }
+    const navBadge = host.querySelector('#nav-rep-excl-total');
+    if (navBadge) navBadge.textContent = String(grand);
+  };
+
+  host.querySelectorAll('[data-rep-excl-tab]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const nextRepKey = btn.dataset.repExclTab;
+      if (!nextRepKey) return;
+      host.dataset.opsRepExclTab = nextRepKey;
+      host.querySelectorAll('[data-rep-excl-tab]').forEach(b => b.classList.toggle('active', b.dataset.repExclTab === nextRepKey));
+      host.querySelectorAll('[data-rep-excl-panel]').forEach(p => p.classList.toggle('hidden', p.dataset.repExclPanel !== nextRepKey));
+    });
+  });
+
+  const bindRepExclDel = btn => {
+    btn?.addEventListener('click', () => {
+      const tr = btn.closest('.rep-excl-row');
+      const repKey = tr?.dataset?.repKey;
+      const tbodyEl = tr?.parentElement;
+      tr?.remove();
+      if (tbodyEl && repKey && !tbodyEl.querySelector('.rep-excl-row')) {
+        const lbl = REPORT_EXCLUSION_KEYS.find(m => m.key === repKey)?.label || repKey;
+        tbodyEl.innerHTML = `<tr class="rep-excl-empty"><td colspan="4" class="empty">Belum ada karyawan dikecualikan pada ${esc(lbl)}.</td></tr>`;
+      }
+      refreshRepExclCounts();
+    });
+  };
+  host.querySelectorAll('.rep-excl-del').forEach(bindRepExclDel);
+
+  host.querySelectorAll('.rep-excl-add').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const repKey = btn.dataset.repKey;
+      const sel = host.querySelector(`#rep-excl-pick-${repKey}`);
+      const reasonInp = host.querySelector(`#rep-excl-reason-inp-${repKey}`);
+      const tbody = host.querySelector(`#rep-excl-tbody-${repKey}`);
+      const empNo = String(sel?.value || '').trim();
+      const empName = String(sel?.selectedOptions?.[0]?.dataset?.name || '').trim();
+      if (!empNo && !empName) {
+        showInlineBanner(host, 'Pilih karyawan yang ingin dikecualikan terlebih dahulu.', 'error');
+        return;
+      }
+      const normPick = compactNik(empNo);
+      const exists = [...(tbody?.querySelectorAll('.rep-excl-row') || [])].some(r => {
+        const rNik = compactNik(r.dataset.empNik || '');
+        return (normPick && rNik === normPick) || (empName && (r.dataset.empName || '').toUpperCase() === empName.toUpperCase());
+      });
+      if (exists) {
+        showInlineBanner(host, `${empName || empNo} sudah ada di daftar pengecualian report ini.`, 'error');
+        return;
+      }
+      tbody?.querySelector('.rep-excl-empty')?.remove();
+      const wrap = document.createElement('tbody');
+      wrap.innerHTML = buildRepExclRowHtml(repKey, {
+        employee_no: empNo,
+        full_name: empName,
+        reason: String(reasonInp?.value || '').trim()
+      });
+      const tr = wrap.firstElementChild;
+      if (!tr || !tbody) return;
+      bindRepExclDel(tr.querySelector('.rep-excl-del'));
+      tbody.appendChild(tr);
+      if (sel) {
+        sel.value = '';
+        sel._searchable?.sync?.();
+      }
+      if (reasonInp) reasonInp.value = '';
+      refreshRepExclCounts();
+    });
+  });
 
   const bindAttExclDel = btn => {
     btn?.addEventListener('click', () => {
       const tbodyEl = btn.closest('#att-excl-tbody');
       btn.closest('.att-excl-row')?.remove();
       if (tbodyEl && !tbodyEl.querySelector('.att-excl-row')) {
-        tbodyEl.innerHTML = '<tr class="att-excl-empty"><td colspan="3" class="empty">Belum ada pengecualian khusus. Klik "+ Tambah Pengecualian Absensi".</td></tr>';
+        tbodyEl.innerHTML = '<tr class="att-excl-empty"><td colspan="3" class="empty">Belum ada pengecualian global.</td></tr>';
       }
     });
   };
@@ -1996,7 +2187,7 @@ export async function renderOpsSettingsView(host, ctx) {
     tr.className = 'att-excl-row';
     tr.innerHTML = `
       <td><select class="input att-excl-emp">${empOptions('')}</select></td>
-      <td><input type="text" class="input att-excl-reason" placeholder="Contoh: Direktur / Penugasan Khusus"></td>
+      <td><input type="text" class="input att-excl-reason" placeholder="Contoh: Direktur"></td>
       <td><button type="button" class="btn btn-sm btn-secondary att-excl-del">Hapus</button></td>
     `;
     bindAttExclDel(tr.querySelector('.att-excl-del'));
@@ -2440,6 +2631,16 @@ export async function renderOpsSettingsView(host, ctx) {
           .filter(Boolean)
       })).filter(g => g.name);
 
+      const reportExclusionsRaw = {};
+      for (const meta of REPORT_EXCLUSION_KEYS) {
+        reportExclusionsRaw[meta.key] = [...host.querySelectorAll(`#rep-excl-tbody-${meta.key} .rep-excl-row`)].map((tr, i) => ({
+          id: `repex-${meta.key}-${i + 1}`,
+          employee_no: tr.dataset.empNik || '',
+          full_name: tr.dataset.empName || '',
+          reason: tr.querySelector('.rep-excl-reason')?.value?.trim() || ''
+        })).filter(x => x.employee_no || x.full_name);
+      }
+
       const next = normalizeOpsSettings({
         attendance: {
           ...s.attendance,
@@ -2472,6 +2673,7 @@ export async function renderOpsSettingsView(host, ctx) {
           mealPeriodLengthDays: host.querySelector('#set-att-meal-len').value,
           mealAutoOnManualHadir: Boolean(host.querySelector('#set-att-meal-manual-h')?.checked),
           excludedEmployees,
+          reportExclusions: reportExclusionsRaw,
           mealExceptions,
           mealExceptionsManaged: true,
           exemptReholzSurabayaFromMeal: Boolean(host.querySelector('#set-att-exempt-reholz-sby')?.checked),
@@ -2516,6 +2718,23 @@ export async function renderOpsSettingsView(host, ctx) {
             radinPolicy: s.attendance.workSchedules.radinPolicy
           }
         },
+        reholz: (() => {
+          const nextId = host.querySelector('#set-reholz-email')
+            ? (host.querySelector('#set-reholz-email').value?.trim() || '')
+            : (s.reholz?.readerEmployeeId || s.reholz?.readerEmail || '');
+          const nextPin = host.querySelector('#set-reholz-password')
+            ? (host.querySelector('#set-reholz-password').value ?? '')
+            : (s.reholz?.readerPin ?? s.reholz?.readerPassword ?? '');
+          return {
+            enabled: host.querySelector('#set-reholz-enabled')
+              ? Boolean(host.querySelector('#set-reholz-enabled').checked)
+              : (s.reholz?.enabled !== false),
+            readerEmployeeId: nextId,
+            readerPin: nextPin,
+            readerEmail: nextId,
+            readerPassword: nextPin
+          };
+        })(),
         cuti: {
           ...s.cuti,
           defaultAnnualQuota: host.querySelector('#set-cuti-quota').value,
@@ -2621,6 +2840,8 @@ export async function renderOpsSettingsView(host, ctx) {
       );
       saveStoredDepartments(state.stationeryDepartments);
       writeStoredDemoHrmsConfig(nextHrms);
+      invalidateReholzSyncCache();
+      invalidateStaffRpcCaches();
       if (ctx.isDemoMode) {
         saveDemoOpsState(state);
       } else {
@@ -2630,7 +2851,7 @@ export async function renderOpsSettingsView(host, ctx) {
           { key: HRMS_CONNECTOR_SETTINGS_KEY, value: nextHrms }
         ]);
         if (error) throw error;
-        invalidateOpsDomain(['settings']);
+        invalidateOpsDomain(['settings', 'attendance', 'driver']);
         invalidatePaWorkspaceCaches();
         syncOpsStateCache(state, ctx);
       }

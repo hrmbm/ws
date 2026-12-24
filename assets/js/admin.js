@@ -488,14 +488,15 @@ const TITLES = {
   attendanceCalendar: 'Calendar Settings',
   attendanceStaffLeave: 'Annual Leave',
   attendanceStaffHoliday: 'Conditional Holiday Schedule',
-  attendanceStaffManagement: 'Staff Attendance Management',
-  attendanceStaffReports: 'Staff Reports',
+  attendanceStaffManagement: 'Attendance Management',
+  attendanceReport: 'Attendance Report',
+  mealAllowanceReport: 'Meal Allowance Report',
+  driverSalaryReport: "Drivers's Salary",
+  driverChecksheetReport: "Driver's Time Checksheets",
+  holidayDutyReport: 'Holiday Duty',
   performanceAppraisal: 'Performance Appraisal',
   employeeAssistance: 'Employee Asistance',
   paPortal: 'Portal /PA',
-  attendanceDriverSchedule: 'Manual Driver Schedule',
-  attendanceDriverManagement: 'Driver Attendance Management',
-  attendanceDriverReports: 'Driver Reports',
   stationeryInput: 'Stock Movement Input',
   stationeryStock: 'Report ATK',
   stationeryReports: 'Purchase Plan Suggestion',
@@ -927,8 +928,11 @@ function getRequiredSlicesForView(view = 'dashboard') {
   if (v === 'contracts' || v === 'contractSettings') return ['employees', 'interviews', 'applicants'];
   if (v === 'print') return ['applicants', 'employees', 'interviews', 'stage1', 'invited'];
   if (v === 'systemImport') return [...ALL_RECRUIT_SLICES];
-  if (v === 'attendanceStaffManagement' || v === 'attendanceStaffReports') {
+  if (v === 'attendanceStaffManagement' || v === 'attendanceReport' || v === 'mealAllowanceReport' || v === 'holidayDutyReport') {
     return [];
+  }
+  if (v === 'driverSalaryReport' || v === 'driverChecksheetReport') {
+    return ['employees'];
   }
   if (v === 'employeeAssistance') {
     return [];
@@ -1871,7 +1875,13 @@ async function refreshWorkspaceSlices(sliceNames = [], options = {}) {
       loadedSlices.add('dismissed');
     }));
   }
-  await Promise.all(tasks);
+  const totalTasks = Math.max(1, tasks.length);
+  let completedTasks = 0;
+  const trackedTasks = tasks.map(t => Promise.resolve(t).finally(() => {
+    completedTasks += 1;
+    options?.onProgress?.(completedTasks, totalTasks);
+  }));
+  await Promise.all(trackedTasks);
   bumpDataRevision();
   lastDataFetchedAt = Date.now();
   const changed = computeSnapshotSignature() !== prevSig;
@@ -2021,11 +2031,13 @@ function triggerBackgroundRevalidate() {
 
 async function refreshData(force = false, options = {}) {
   const targetView = options?.view || activeView || 'dashboard';
+  const reportPct = pct => options?.onProgress?.(pct);
   if (isDemoMode) {
     if (!lastDataFetchedAt || force) await seedDemoWorkspaceData();
     loadedSlices = new Set(ALL_RECRUIT_SLICES);
     applicantsHydrationLevel = 'all';
-    return;
+    reportPct(95);
+    return { changed: true };
   }
 
   const required = getRequiredSlicesForView(targetView);
@@ -2034,24 +2046,24 @@ async function refreshData(force = false, options = {}) {
   if (!force && !lastDataFetchedAt) {
     const cached = await loadCachedWorkspaceSnapshot(targetView);
     if (cached.hit) {
+      reportPct(85);
       if (cached.stale || (Date.now() - cached.savedAt) >= DATA_CACHE_TTL_MS) {
         triggerBackgroundRevalidate();
       }
-      return;
+      return { changed: false, fromCache: true };
     }
   }
 
   // Dashboard fast path: try single-roundtrip summary RPC when full recruitment slices aren't loaded yet.
   if (targetView === 'dashboard' && (!loadedSlices.has('applicants') || force)) {
     if (!force && dashboardBundleSnapshot && dashboardBundleFetchedAt && (Date.now() - dashboardBundleFetchedAt) < DATA_CACHE_TTL_MS) {
-      return;
+      reportPct(95);
+      return { changed: false };
     }
     const bundle = await fetchDashboardBundleRpc();
     if (bundle) {
-      if (force) {
-        void renderDashboard().catch(() => {});
-      }
-      return;
+      reportPct(95);
+      return { changed: true };
     }
   }
 
@@ -2064,13 +2076,21 @@ async function refreshData(force = false, options = {}) {
       });
 
   if (missingSlices.length) {
-    await refreshWorkspaceSlices(missingSlices, hydration);
-    return;
+    await refreshWorkspaceSlices(missingSlices, {
+      ...hydration,
+      onProgress: (done, total) => {
+        const pct = Math.min(92, Math.round(32 + (done / Math.max(1, total)) * 58));
+        reportPct(pct);
+      }
+    });
+    return { changed: true };
   }
 
   if ((Date.now() - lastDataFetchedAt) >= DATA_CACHE_TTL_MS) {
     triggerBackgroundRevalidate();
   }
+  reportPct(92);
+  return { changed: false };
 }
 
 const DASHBOARD_SUMMARY_CACHE_KEY = 'hrga_ops_dash_summary_v2';
@@ -2259,9 +2279,9 @@ async function renderDashboard(opsCtx = null) {
     },
     {
       key: 'staff-attendance',
-      title: 'Attendance Suite Staff',
-      reportLabel: 'Staff Reports',
-      targetView: 'attendanceStaffReports',
+      title: 'Attendance Report',
+      reportLabel: 'Attendance',
+      targetView: 'attendanceReport',
       imgSrc: 'assets/img/dash_staff_bright_1795673204438.jpg',
       imgAlt: 'Sunlit modern bright corporate workspace desk',
       lazyImg: true,
@@ -2274,9 +2294,9 @@ async function renderDashboard(opsCtx = null) {
     },
     {
       key: 'drivers-command',
-      title: 'Drivers Command Center',
-      reportLabel: 'Driver Reports',
-      targetView: 'attendanceDriverReports',
+      title: 'Driver Reports & Checksheets',
+      reportLabel: "Drivers's salary",
+      targetView: 'driverSalaryReport',
       imgSrc: 'assets/img/dash_drivers_bus_park_1795673204702.jpg',
       imgAlt: 'Luxury white executive charter buses parked neatly in sunlit depot',
       lazyImg: true,
@@ -6997,7 +7017,7 @@ async function renderContractSettings(force = false) {
 /* ============================================================================
  * SYSTEM SETTINGS -> DATA IMPORT (Candidate List & Lead Register XLSX/CSV)
  * ============================================================================ */
-function buildOpsCtx() {
+function buildOpsCtx(navSeq = activeNavSeq) {
   return {
     isDemoMode,
     supabase,
@@ -7011,6 +7031,7 @@ function buildOpsCtx() {
     onHrmsConfigUpdated: cfg => { hrmsConnectorConfig = cfg; },
     getUserMenuPermissions: () => loadUserMenuPermissions(),
     getUserPaScopes: () => loadUserPaScopes(),
+    reportLoadProgress: pct => advanceWorkspaceProgress(pct, navSeq),
     saveUserPaScopesAndMenuPerms: async (nextPaScopes, nextMenuPerms = null) => {
       if (nextMenuPerms) await persistUserMenuPermissions(nextMenuPerms);
       await persistUserPaScopes(nextPaScopes);
@@ -7789,6 +7810,72 @@ function prewarmModuleForView(view) {
   }
 }
 
+let activeNavSeq = 0;
+let wsProgressPct = 0;
+let wsProgressHideTimer = null;
+
+function setWorkspaceLoadProgress(pct = 0) {
+  const bar = document.getElementById('workspace-load-progress');
+  const fill = document.getElementById('workspace-load-progress-fill');
+  const label = document.getElementById('workspace-load-progress-pct');
+  if (!bar || !fill || !label) return;
+  clearTimeout(wsProgressHideTimer);
+  const clamped = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
+  wsProgressPct = clamped;
+  bar.classList.remove('hidden', 'is-done');
+  bar.setAttribute('aria-valuenow', String(clamped));
+  fill.style.width = `${clamped}%`;
+  label.textContent = `${clamped}%`;
+}
+
+function advanceWorkspaceProgress(pct, navSeq = activeNavSeq) {
+  if (navSeq !== activeNavSeq) return;
+  const next = Math.max(wsProgressPct, Math.min(99, Math.round(Number(pct) || 0)));
+  if (next > wsProgressPct) setWorkspaceLoadProgress(next);
+}
+
+function finishWorkspaceProgress(navSeq = activeNavSeq) {
+  if (navSeq !== activeNavSeq) return;
+  setWorkspaceLoadProgress(100);
+  const bar = document.getElementById('workspace-load-progress');
+  if (!bar) return;
+  clearTimeout(wsProgressHideTimer);
+  wsProgressHideTimer = setTimeout(() => {
+    if (navSeq !== activeNavSeq) return;
+    bar.classList.add('is-done');
+    wsProgressHideTimer = setTimeout(() => {
+      if (navSeq !== activeNavSeq) return;
+      bar.classList.add('hidden');
+      bar.classList.remove('is-done');
+      wsProgressPct = 0;
+    }, 240);
+  }, 260);
+}
+
+function renderInstantOpsSkeleton(viewTitle) {
+  content.innerHTML = `<div class="ws-instant-shell">
+    <div class="card ops-card">
+      <div class="ops-head"><div><h2>${esc(viewTitle)}</h2></div></div>
+      <div style="display:grid;gap:10px;margin-top:14px">
+        <div class="ws-instant-skel-row" style="width:42%"></div>
+        <div class="ws-instant-skel-row" style="width:100%"></div>
+        <div class="ws-instant-skel-row" style="width:88%"></div>
+      </div>
+    </div>
+  </div>`;
+}
+
+function isUserBusyInContent() {
+  const activeEl = document.activeElement;
+  if (activeEl && content.contains(activeEl) && ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName)) {
+    return true;
+  }
+  if ($('.modal-backdrop:not(.hidden)')) return true;
+  return $$('#table-search, #contract-search, #stage1-map-search, #vacancy-search, #district-search, input[type="search"]').some(
+    inp => content.contains(inp) && Boolean(inp?.value?.trim())
+  );
+}
+
 async function loadView(view, forceRefresh = false) {
   if (view === 'paPortal') {
     window.location.assign('./pa/');
@@ -7798,6 +7885,10 @@ async function loadView(view, forceRefresh = false) {
     recruitActiveTab = 'form-fields';
     return loadView('recruitmentSettings', forceRefresh);
   }
+  if (view === 'attendanceStaffReports') view = 'attendanceReport';
+  else if (view === 'attendanceDriverReports') view = 'driverSalaryReport';
+  else if (view === 'attendanceDriverSchedule' || view === 'attendanceDriverManagement') view = 'attendanceStaffManagement';
+  const navSeq = ++activeNavSeq;
   destroyStage1Map();
   document.getElementById('ops-atk-modal')?.remove();
   document.getElementById('ops-atk-edit-modal')?.remove();
@@ -7812,7 +7903,8 @@ async function loadView(view, forceRefresh = false) {
   }
   setMobileSidebarOpen(false);
   $$('.nav-item').forEach(button => button.classList.toggle('active', button.dataset.view === view));
-  $('#page-title').textContent = TITLES[view] || 'Dashboard';
+  const resolvedTitle = TITLES[view] || 'Dashboard';
+  $('#page-title').textContent = resolvedTitle;
 
   if (!isViewAllowedForProfile(view, currentAdminProfile, userMenuPermissions)) {
     const allowedSet = resolveAllowedViewsForProfile(currentAdminProfile, userMenuPermissions);
@@ -7827,16 +7919,18 @@ async function loadView(view, forceRefresh = false) {
       ${firstAllowed ? `<button type="button" class="btn btn-secondary" id="access-go-first">Buka Menu Tersedia</button>` : ''}
     </div></section>`;
     $('#access-go-first')?.addEventListener('click', () => loadView(firstAllowed, false));
+    finishWorkspaceProgress(navSeq);
     return;
   }
 
+  setWorkspaceLoadProgress(12);
   const dataViews = new Set([
     'dashboard', 'invited', 'stage1', 'stage2', 'stage3', 'interview', 'tracking',
     'employees', 'contracts', 'contractSettings', 'systemImport', 'print',
     'opsSettings', 'attendanceUpload', 'attendanceCalendar', 'attendanceStaffLeave', 'attendanceStaffHoliday',
-    'attendanceStaffManagement', 'attendanceStaffReports', 'performanceAppraisal', 'employeeAssistance', 'attendanceDriverSchedule',
-    'attendanceDriverManagement', 'attendanceDriverReports', 'stationeryInput',
-    'stationeryStock', 'stationeryReports', 'stationeryMaterials', 'vehicleReports'
+    'attendanceStaffManagement', 'attendanceReport', 'mealAllowanceReport', 'driverSalaryReport',
+    'driverChecksheetReport', 'holidayDutyReport', 'performanceAppraisal', 'employeeAssistance',
+    'stationeryInput', 'stationeryStock', 'stationeryReports', 'stationeryMaterials', 'vehicleReports'
   ]);
   const viewRequired = getRequiredSlicesForView(view);
   const viewHasData = !forceRefresh && (
@@ -7844,47 +7938,26 @@ async function loadView(view, forceRefresh = false) {
     (viewRequired.every(s => s === 'dismissed' || loadedSlices.has(s)) &&
       (!viewRequired.includes('applicants') || hasSufficientApplicantHydration(view)))
   );
-  if (dataViews.has(view) && (!viewHasData || forceRefresh)) {
-    let hasCached = false;
-    if (!forceRefresh && !isDemoMode) {
-      const cached = await loadCachedWorkspaceSnapshot(view);
-      hasCached = cached.hit;
-    }
-    if (!hasCached && !isDemoMode) {
-      content.innerHTML = '<section class="panel placeholder-panel"><div><div class="placeholder-symbol" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg></div><h2>Loading data…</h2></div></section>';
-    }
+
+  if (dataViews.has(view) && (!viewHasData || forceRefresh) && !forceRefresh && !isDemoMode) {
+    await loadCachedWorkspaceSnapshot(view).catch(() => {});
+    if (navSeq !== activeNavSeq) return;
+    advanceWorkspaceProgress(24, navSeq);
   }
 
-  const opsCtx = buildOpsCtx();
-
+  const opsCtx = buildOpsCtx(navSeq);
   const resolveOpsDomainForView = v => {
     if (v.startsWith('stationery')) return 'stationery';
-    if (v.startsWith('attendanceDriver')) return 'driver';
-    if (v === 'attendanceStaffManagement' || v === 'attendanceStaffReports') return 'settings';
+    if (v.startsWith('attendanceDriver') || v === 'driverSalaryReport' || v === 'driverChecksheetReport') return 'driver';
+    if (v === 'attendanceStaffManagement' || v === 'attendanceStaffReports' || v === 'attendanceReport' || v === 'mealAllowanceReport' || v === 'holidayDutyReport') return 'settings';
     if (v.startsWith('attendance')) return 'attendance';
     if (v === 'vehicleReports') return 'vehicle';
     if (v === 'opsSettings') return 'settings';
     return 'all';
   };
-  const needsOpsModule = view.startsWith('attendance') || view.startsWith('stationery') || view === 'opsSettings' || view === 'vehicleReports' || view === 'performanceAppraisal';
-  const prewarmOpsPromise = needsOpsModule
-    ? loadOpsViewsModule().then(mod => {
-        if (forceRefresh) mod?.invalidateOpsDomain?.(resolveOpsDomainForView(view));
-        else void mod?.preloadOpsState?.(opsCtx, { domain: resolveOpsDomainForView(view), view });
-        return mod;
-      }).catch(() => null)
-    : null;
+  const needsOpsModule = view.startsWith('attendance') || view.startsWith('stationery') || view === 'opsSettings' || view === 'vehicleReports' || view === 'performanceAppraisal' || view === 'attendanceReport' || view === 'mealAllowanceReport' || view === 'driverSalaryReport' || view === 'driverChecksheetReport' || view === 'holidayDutyReport';
 
-  try {
-    if (dataViews.has(view)) {
-      const configTask = (view === 'stage1' && (!recruitConfigLoaded || forceRefresh))
-        ? loadRecruitmentConfig(forceRefresh).catch(() => {})
-        : null;
-      const tasks = [refreshData(forceRefresh, { view })];
-      if (prewarmOpsPromise) tasks.push(prewarmOpsPromise);
-      if (configTask) tasks.push(configTask);
-      await Promise.all(tasks);
-    }
+  const renderClientViewImmediate = async () => {
     if (view === 'dashboard') await renderDashboard(opsCtx);
     else if (view === 'invited') renderInvitedView();
     else if (view === 'stage1') renderStage1();
@@ -7896,29 +7969,92 @@ async function loadView(view, forceRefresh = false) {
     else if (view === 'contracts') await renderContractsView(forceRefresh);
     else if (view === 'contractSettings') await renderContractSettings(forceRefresh);
     else if (view === 'recruitmentSettings') await renderRecruitmentSettings(forceRefresh);
-    else if (view === 'opsSettings') await (await loadOpsViewsModule()).renderOpsSettingsView(content, opsCtx);
+    else if (view === 'systemImport') await renderSystemImport(opsCtx);
+    else if (view === 'print') await renderPrint();
+    else if (view === 'userManagement') await renderUserManagement();
+  };
+
+  const isClientInstantView = new Set([
+    'dashboard', 'invited', 'stage1', 'stage2', 'stage3', 'interview', 'tracking',
+    'employees', 'contracts', 'contractSettings', 'recruitmentSettings', 'systemImport', 'print', 'userManagement'
+  ]).has(view);
+
+  if (isClientInstantView) {
+    try {
+      await renderClientViewImmediate();
+    } catch {}
+    if (navSeq !== activeNavSeq) return;
+    advanceWorkspaceProgress(34, navSeq);
+  } else {
+    renderInstantOpsSkeleton(resolvedTitle);
+    advanceWorkspaceProgress(28, navSeq);
+  }
+
+  const prewarmOpsPromise = needsOpsModule
+    ? loadOpsViewsModule().then(mod => {
+        if (navSeq !== activeNavSeq) return mod;
+        advanceWorkspaceProgress(52, navSeq);
+        if (forceRefresh) mod?.invalidateOpsDomain?.(resolveOpsDomainForView(view));
+        else void mod?.preloadOpsState?.(opsCtx, { domain: resolveOpsDomainForView(view), view });
+        return mod;
+      }).catch(() => null)
+    : null;
+
+  try {
+    if (dataViews.has(view)) {
+      const configTask = (view === 'stage1' && (!recruitConfigLoaded || forceRefresh))
+        ? loadRecruitmentConfig(forceRefresh).catch(() => {})
+        : null;
+      const tasks = [refreshData(forceRefresh, {
+        view,
+        onProgress: pct => advanceWorkspaceProgress(pct, navSeq)
+      })];
+      if (prewarmOpsPromise) tasks.push(prewarmOpsPromise);
+      if (configTask) tasks.push(configTask);
+      const [refreshRes] = await Promise.all(tasks);
+      if (navSeq !== activeNavSeq) return;
+      advanceWorkspaceProgress(90, navSeq);
+
+      if (isClientInstantView) {
+        const shouldRepaint = forceRefresh || !viewHasData || Boolean(refreshRes?.changed);
+        if (shouldRepaint && !isUserBusyInContent()) {
+          await renderClientViewImmediate();
+        }
+        finishWorkspaceProgress(navSeq);
+        return;
+      }
+    }
+
+    if (navSeq !== activeNavSeq) return;
+    if (view === 'opsSettings') await (await loadOpsViewsModule()).renderOpsSettingsView(content, opsCtx);
     else if (view === 'attendanceUpload') await (await loadOpsViewsModule()).renderAttendanceUploadView(content, opsCtx);
     else if (view === 'attendanceCalendar') await (await loadOpsViewsModule()).renderAttendanceCalendarView(content, opsCtx);
     else if (view === 'attendanceStaffLeave') await (await loadOpsViewsModule()).renderStaffLeaveView(content, opsCtx);
     else if (view === 'attendanceStaffHoliday') await (await loadOpsViewsModule()).renderStaffHolidayView(content, opsCtx);
     else if (view === 'attendanceStaffManagement') await (await loadOpsViewsModule()).renderStaffManagementView(content, opsCtx);
-    else if (view === 'attendanceStaffReports') await (await loadOpsViewsModule()).renderStaffReportsView(content, opsCtx);
+    else if (view === 'attendanceReport') await (await loadOpsViewsModule()).renderStaffReportsView(content, opsCtx, { mode: 'absensi' });
+    else if (view === 'mealAllowanceReport') await (await loadOpsViewsModule()).renderStaffReportsView(content, opsCtx, { mode: 'uang_makan' });
+    else if (view === 'holidayDutyReport') {
+      const mod = await loadOpsViewsModule();
+      if (typeof mod.renderHolidayDutyReportView === 'function') await mod.renderHolidayDutyReportView(content, opsCtx);
+      else await mod.renderStaffReportsView(content, opsCtx, { mode: 'holiday_duty' });
+    }
     else if (view === 'performanceAppraisal') await (await loadOpsViewsModule()).renderStaffPerformanceAppraisalView(content, opsCtx);
     else if (view === 'employeeAssistance') await (await loadOpsAssistanceModule()).renderEmployeeAssistanceView(content, opsCtx);
-    else if (view === 'attendanceDriverSchedule') await (await loadOpsViewsModule()).renderDriverScheduleView(content, opsCtx);
-    else if (view === 'attendanceDriverManagement') await (await loadOpsViewsModule()).renderDriverManagementView(content, opsCtx);
-    else if (view === 'attendanceDriverReports') await (await loadOpsViewsModule()).renderDriverReportsView(content, opsCtx);
+    else if (view === 'driverSalaryReport') await (await loadOpsViewsModule()).renderDriverReportsView(content, opsCtx, { mode: 'upah' });
+    else if (view === 'driverChecksheetReport') await (await loadOpsViewsModule()).renderDriverReportsView(content, opsCtx, { mode: 'checksheet' });
     else if (view === 'stationeryInput') await (await loadOpsViewsModule()).renderStationeryInputView(content, opsCtx);
     else if (view === 'stationeryStock') await (await loadOpsViewsModule()).renderStationeryStockView(content, opsCtx);
     else if (view === 'stationeryReports') await (await loadOpsViewsModule()).renderStationeryReportsView(content, opsCtx);
     else if (view === 'stationeryMaterials') await (await loadOpsViewsModule()).renderStationeryMaterialsView(content, opsCtx);
     else if (view === 'vehicleReports') await (await loadOpsViewsModule()).renderVehicleReportsView(content, opsCtx);
-    else if (view === 'systemImport') await renderSystemImport(opsCtx);
-    else if (view === 'print') await renderPrint();
-    else if (view === 'userManagement') await renderUserManagement();
+    else if (isClientInstantView) { /* already rendered */ }
     else if (TITLES[view]) renderPlaceholder(TITLES[view]);
     else renderPlaceholder('Page not found');
+    finishWorkspaceProgress(navSeq);
   } catch (error) {
+    if (navSeq !== activeNavSeq) return;
+    finishWorkspaceProgress(navSeq);
     content.innerHTML = `<section class="panel placeholder-panel"><div><div class="placeholder-symbol" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg></div><h2>Unable to load data</h2><p>${esc(formatAppError(error, 'Check your Supabase connection.'))}</p><button id="retry-load" class="btn btn-secondary" style="margin-top:18px">Retry</button></div></section>`;
     $('#retry-load')?.addEventListener('click', () => loadView(view, true));
   }

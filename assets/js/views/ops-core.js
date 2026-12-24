@@ -20,6 +20,7 @@ import {
   getStaffPayrollPeriodKeyForDate,
   isEmployeeExcludedFromAttendance,
   isEmployeeExcludedFromMeal,
+  isEmployeeExcludedFromReport,
   normalizeLeaveDbStatus,
   normalizeUuidOrNull,
   reconcileAnnualLeaveRecords,
@@ -29,8 +30,14 @@ import {
   evaluateStaffDepartureStatus,
   resolveStaffDayMealEligibility,
   resolveStaffWorkSchedule,
-  countPendingStaffForSelectedDate
+  countPendingStaffForSelectedDate,
+  scoreAttendanceRecordCompleteness
 } from '../attendance-logic.js?v=20261124-hrga-workspace-22';
+import {
+  fetchReholzLiveAttendanceBundle,
+  mergeAttendanceEventLists,
+  invalidateReholzSyncCache
+} from '../reholz-sync.js?v=20261124-hrga-workspace-22';
 import {
   normalizeCompanyEntity,
   getLocalTodayIso,
@@ -123,6 +130,7 @@ export function buildFallbackStationeryDepts(rawDepts = [], canonicalSlocs = DEF
 export const DEMO_OPS_STORAGE_KEY = 'hrga_demo_ops_v3';
 export const OPS_SETTINGS_KEY = 'hrga_ops_settings_v1';
 export const DRIVER_ADJUSTMENTS_KEY = 'hrga_driver_adjustments_v1';
+export const DRIVER_CHECKSHEET_OVERRIDES_KEY = 'hrga_driver_checksheet_overrides_v1';
 export const STATIONERY_PLAN_MANUAL_KEY = 'hrga_atk_purchase_plan_manual_v1';
 export const STATIONERY_PR_DRAFTS_KEY = 'hrga_atk_pr_drafts_v1';
 export const STATIONERY_STOCK_DRAFTS_KEY = 'hrga_atk_stock_drafts_v1';
@@ -701,7 +709,7 @@ export async function callStaffComputedRpc(sb, { startDate, endDate, entity = 'A
         });
       }
       if (!rpcRes?.error && rpcRes?.data && Array.isArray(rpcRes.data.summaries)) {
-        const lhMap = rpcRes.data.version === 'v32'
+        const lhMap = (rpcRes.data.version === 'v32' || rpcRes.data.version === 'v33')
           ? null
           : await loadLewatHariReviewsMap(sb, startDate, endDate, { force });
         const hydrated = hydrateStaffComputedRpcPayload(rpcRes.data, getCachedOpsSettings(), lhMap);
@@ -1170,6 +1178,7 @@ export function buildEmptyLiveOpsState() {
     driverSchedules: [],
     driverReconciliations: [],
     driverAdjustments: { kurangGajiByDriver: {} },
+    driverChecksheetOverrides: {},
     stationeryItems: [],
     stationeryDepartments,
     stationeryMovements: [],
@@ -1199,6 +1208,7 @@ async function buildInitialDemoOpsState() {
     driverSchedules: structuredClone(seedMod.SEED_DRIVER_SCHEDULES),
     driverReconciliations: structuredClone(seedMod.SEED_DRIVER_RECONCILIATIONS),
     driverAdjustments: structuredClone(seedMod.SEED_DRIVER_ADJUSTMENTS),
+    driverChecksheetOverrides: {},
     stationeryItems: stkMod.normalizeStationeryItems(structuredClone(seedMod.SEED_STATIONERY_ITEMS)),
     stationeryDepartments,
     stationeryMovements: structuredClone(seedMod.SEED_STATIONERY_MOVEMENTS),
@@ -1245,6 +1255,7 @@ export async function readDemoOpsState() {
         driverSchedules: Array.isArray(raw.driverSchedules) ? raw.driverSchedules : structuredClone(seedMod.SEED_DRIVER_SCHEDULES),
         driverReconciliations: Array.isArray(raw.driverReconciliations) ? raw.driverReconciliations : structuredClone(seedMod.SEED_DRIVER_RECONCILIATIONS),
         driverAdjustments: raw.driverAdjustments && typeof raw.driverAdjustments === 'object' ? raw.driverAdjustments : structuredClone(seedMod.SEED_DRIVER_ADJUSTMENTS),
+        driverChecksheetOverrides: raw.driverChecksheetOverrides && typeof raw.driverChecksheetOverrides === 'object' ? raw.driverChecksheetOverrides : {},
         stationeryItems: atkItems,
         stationeryDepartments,
         stationeryMovements: atkMovements,
@@ -1288,6 +1299,7 @@ export function applyOpsSettingsRows(state, settingsRows, materialMeta) {
   if (Array.isArray(settingsRows)) {
     const opsRow = settingsRows.find(r => r.key === OPS_SETTINGS_KEY);
     const adjRow = settingsRows.find(r => r.key === DRIVER_ADJUSTMENTS_KEY);
+    const csOvRow = settingsRows.find(r => r.key === DRIVER_CHECKSHEET_OVERRIDES_KEY);
     const deptRow = settingsRows.find(r => r.key === STATIONERY_DEPTS_KEY);
     const planRow = settingsRows.find(r => r.key === STATIONERY_PLAN_MANUAL_KEY);
     const draftsRow = settingsRows.find(r => r.key === STATIONERY_PR_DRAFTS_KEY);
@@ -1296,6 +1308,7 @@ export function applyOpsSettingsRows(state, settingsRows, materialMeta) {
     const hrmsRow = settingsRows.find(r => r.key === HRMS_CONNECTOR_SETTINGS_KEY);
     if (opsRow?.value) state.settings = normalizeOpsSettings(opsRow.value);
     if (adjRow?.value && typeof adjRow.value === 'object') state.driverAdjustments = adjRow.value;
+    if (csOvRow?.value && typeof csOvRow.value === 'object') state.driverChecksheetOverrides = csOvRow.value;
     if (Array.isArray(deptRow?.value)) deptRows = deptRow.value;
     if (planRow?.value && typeof planRow.value === 'object') state.stationeryPlanManual = planRow.value;
     if (Array.isArray(draftsRow?.value)) state.stationeryPrDrafts = draftsRow.value;
@@ -1344,7 +1357,7 @@ export async function fetchStationeryPeriodikBundleRpc(sb, monthKey = null, hori
   }
 }
 
-export async function fetchFreshLiveOpsState(sb, domain = 'all', baseState = null) {
+export async function fetchFreshLiveOpsState(sb, domain = 'all', baseState = null, { onProgress = null } = {}) {
   const targetDomain = normalizeOpsDomainKey(domain);
   const loadedTargets = expandOpsDomainTargets(targetDomain);
   const state = baseState && typeof baseState === 'object' ? { ...baseState } : buildEmptyLiveOpsState();
@@ -1352,10 +1365,12 @@ export async function fetchFreshLiveOpsState(sb, domain = 'all', baseState = nul
   const cutoffIso = resolveOpsCutoffIso(daysBack);
 
   try {
+    onProgress?.(52, 'Memuat data operasional...');
     if (typeof sb.rpc === 'function') {
       const rpcRes = await sb.rpc('list_ops_domain_bundle', { p_domain: targetDomain, p_days_back: daysBack });
       if (!rpcRes?.error && rpcRes?.data && typeof rpcRes.data === 'object') {
         const bundle = rpcRes.data;
+        onProgress?.(86, 'Menyusun data operasional...');
         const materialMeta = applyOpsSettingsRows(state, bundle.settingsRows, readStoredMaterialMeta());
         if (Array.isArray(bundle.calendarDays)) state.calendarDays = bundle.calendarDays;
         if (Array.isArray(bundle.uploadBatches)) state.uploadBatches = bundle.uploadBatches;
@@ -1383,6 +1398,7 @@ export async function fetchFreshLiveOpsState(sb, domain = 'all', baseState = nul
             : mergeMaterialMeta(state.stationeryItems, materialMeta, stkMod);
         }
         if (Array.isArray(bundle.stationeryMovements)) state.stationeryMovements = bundle.stationeryMovements;
+        onProgress?.(94, 'Menampilkan halaman...');
         return { state, loadedTargets };
       }
       if (rpcRes?.error && !isMissingOpsRpcError(rpcRes.error)) {
@@ -1403,6 +1419,7 @@ export async function fetchFreshLiveOpsState(sb, domain = 'all', baseState = nul
     runTask('settings', sb.from('portal_settings').select('key,value').in('key', [
       OPS_SETTINGS_KEY,
       DRIVER_ADJUSTMENTS_KEY,
+      DRIVER_CHECKSHEET_OVERRIDES_KEY,
       STATIONERY_DEPTS_KEY,
       STATIONERY_PLAN_MANUAL_KEY,
       STATIONERY_PR_DRAFTS_KEY,
@@ -1451,7 +1468,12 @@ export async function fetchFreshLiveOpsState(sb, domain = 'all', baseState = nul
       runTask('stationeryMovements', sb.from('stationery_movements').select('*').order('tx_date', { ascending: false }).order('created_at', { ascending: false }).limit(5000));
     }
 
-    const settled = await Promise.allSettled(queryPlan.map(([, p]) => p));
+    let settledCount = 0;
+    const totalTasks = Math.max(1, queryPlan.length);
+    const settled = await Promise.allSettled(queryPlan.map(([, p]) => Promise.resolve(p).finally(() => {
+      settledCount += 1;
+      onProgress?.(55 + Math.round((settledCount / totalTasks) * 35), 'Memuat data...');
+    })));
     const results = Object.create(null);
     queryPlan.forEach(([name], i) => {
       results[name] = settled[i]?.status === 'fulfilled' ? settled[i].value : null;
@@ -1480,6 +1502,7 @@ export async function fetchFreshLiveOpsState(sb, domain = 'all', baseState = nul
     }
     if (Array.isArray(results.driverReconciliations?.data)) state.driverReconciliations = results.driverReconciliations.data;
     if (Array.isArray(results.staffMealOverrides?.data)) state.staffMealOverrides = results.staffMealOverrides.data;
+    onProgress?.(94, 'Menampilkan halaman...');
   } catch (err) {
     console.warn('Operational schema check fallback:', err?.message || err);
   }
@@ -1511,27 +1534,35 @@ export async function loadOpsState(ctx, force = false, options = {}) {
   const requiredTargets = expandOpsDomainTargets(domain);
   const modeKey = ctx.isDemoMode ? 'demo' : (ctx.supabase ? 'live' : 'fallback');
   const hasAllDomainsLoaded = () => requiredTargets.every(d => opsStateLoadedDomains.has(d));
+  const onProgress = typeof options?.onProgress === 'function' ? options.onProgress : ctx?.reportLoadProgress;
 
   if (!force && opsStateCache && opsStateCacheMode === modeKey && hasAllDomainsLoaded()) {
     if ((Date.now() - opsStateCacheAt) >= OPS_STATE_TTL_MS && modeKey === 'live') {
       triggerOpsBackgroundRevalidate(ctx.supabase, modeKey, domain);
     }
+    onProgress?.(92, 'Menampilkan data...');
     return opsStateCache;
   }
   if (ctx.isDemoMode || !ctx.supabase) {
+    onProgress?.(55, 'Memuat data...');
     const demoState = await readDemoOpsState();
     opsStateCache = demoState;
     opsStateCacheAt = Date.now();
     opsStateCacheMode = modeKey;
     opsStateLoadedDomains = new Set(expandOpsDomainTargets('all'));
+    onProgress?.(92, 'Menampilkan data...');
     return demoState;
   }
   if (!force && opsStatePromise && hasAllDomainsLoaded()) {
-    return opsStatePromise;
+    onProgress?.(60, 'Menyinkronkan data...');
+    const res = await opsStatePromise;
+    onProgress?.(92, 'Menampilkan data...');
+    return res;
   }
   const sb = ctx.supabase;
   const fetchTask = (async () => {
     if (!force && !opsStateCache) {
+      onProgress?.(44, 'Memeriksa cache lokal...');
       const idb = await cacheGet(OPS_STATE_IDB_KEY, { maxAgeMs: OPS_STATE_IDB_MAX_AGE_MS }).catch(() => null);
       if (idb?.value && typeof idb.value === 'object' && idb.value.settings) {
         opsStateCache = idb.value;
@@ -1545,11 +1576,12 @@ export async function loadOpsState(ctx, force = false, options = {}) {
           if (idb.stale || (Date.now() - opsStateCacheAt) >= OPS_STATE_TTL_MS) {
             triggerOpsBackgroundRevalidate(sb, modeKey, domain);
           }
+          onProgress?.(92, 'Menampilkan dari cache...');
           return opsStateCache;
         }
       }
     }
-    const { state, loadedTargets } = await fetchFreshLiveOpsState(sb, domain, opsStateCache);
+    const { state, loadedTargets } = await fetchFreshLiveOpsState(sb, domain, opsStateCache, { onProgress });
     opsStateCache = state;
     opsStateCacheAt = Date.now();
     opsStateCacheMode = modeKey;
@@ -1581,9 +1613,13 @@ export function preloadOpsState(ctx, options = {}) {
       const dt = dtRaw < df ? df : dtRaw;
       const ent = hostEl?.dataset?.staffEntity || 'ALL';
       void callStaffComputedRpc(ctx.supabase, { startDate: df, endDate: dt, entity: ent, mode: 'manage' });
-    } else if (view === 'attendanceStaffReports') {
-      const activeCard = hostEl?.dataset?.staffRepCard || 'absensi';
-      const ent = hostEl?.dataset?.staffRepEntity || 'ALL';
+    } else if (view === 'attendanceStaffReports' || view === 'attendanceReport' || view === 'mealAllowanceReport') {
+      const activeCard = view === 'mealAllowanceReport'
+        ? 'uang_makan'
+        : (view === 'attendanceReport' ? 'absensi' : (hostEl?.dataset?.staffRepCard || 'absensi'));
+      const ent = activeCard === 'uang_makan'
+        ? (hostEl?.dataset?.staffMealEntity || 'ALL')
+        : (hostEl?.dataset?.staffRepEntity || 'ALL');
       if (activeCard === 'uang_makan') {
         const anchor = hostEl?.dataset?.staffMealAnchor || todayIso;
         void callStaffMealRpc(ctx.supabase, { anchorDate: anchor, entity: ent });
@@ -1685,12 +1721,13 @@ export function chunkPunchesByEmpDate(punches, maxChunkSize = 1200) {
   return chunks;
 }
 
-export function getStaffEmployeesList(ctx, settings, entityFilter = 'ALL', includeDrivers = false, { forMeal = false } = {}) {
+export function getStaffEmployeesList(ctx, settings, entityFilter = 'ALL', includeDrivers = false, { forMeal = false, reportKey = '' } = {}) {
   return getAllKnownEmployees(ctx).filter(e => {
     if (!isEmployeeActive(e)) return false;
     if (isEmployeeExcludedFromAttendance(e, settings)) return false;
     if (!includeDrivers && (/SOPIR|DRIVER/i.test(String(e.position || '')) || isEligibleDriverCheck(e, settings))) return false;
     if (forMeal && isEmployeeExcludedFromMeal(e, settings)) return false;
+    if (reportKey && isEmployeeExcludedFromReport(e, settings, reportKey)) return false;
     if (entityFilter && entityFilter !== 'ALL') {
       if (normalizeCompanyEntity(e.company_entity || 'MITRA') !== entityFilter) return false;
     }
@@ -1700,6 +1737,7 @@ export function getStaffEmployeesList(ctx, settings, entityFilter = 'ALL', inclu
 
 export const STAFF_CODE_CLASS_MAP = {
   H: 'stf-code-h',
+  P: 'stf-code-p',
   T: 'stf-code-warn',
   PA: 'stf-code-warn',
   DS: 'stf-code-warn',
@@ -1711,11 +1749,132 @@ export const STAFF_CODE_CLASS_MAP = {
   PC: 'stf-code-pc',
   PG: 'stf-code-pg',
   L: 'stf-code-off',
-  OFF: 'stf-code-off'
+  OFF: 'stf-code-off',
+  MENUNGGU_PERSETUJUAN: 'stf-code-reholz-pending'
 };
 
 export function getStaffCodeClass(code) {
   return STAFF_CODE_CLASS_MAP[code] || 'stf-code-muted';
+}
+
+export async function enrichOpsStateWithReholzLive(state, ctx, { startDate = '', endDate = '', force = false } = {}) {
+  if (!state || typeof state !== 'object') return { ok: false, addedCount: 0, events: [], error: '', authError: '' };
+  const reholzCfg = state.settings?.reholz || {};
+  if (reholzCfg.enabled === false) return { ok: false, addedCount: 0, events: [], error: '', authError: '' };
+  const res = await fetchReholzLiveAttendanceBundle({
+    startDate,
+    endDate,
+    employees: getAllKnownEmployees(ctx),
+    reholzSettings: reholzCfg,
+    force
+  }).catch(err => ({ ok: false, events: [], error: err?.message || 'Gagal membaca data Reholz.' }));
+  const errMsg = res?.authError || res?.error || '';
+  if (!res?.ok || !Array.isArray(res.events) || !res.events.length) {
+    return { ok: Boolean(res?.ok), addedCount: 0, events: [], error: errMsg, authError: res?.authError || '' };
+  }
+  const prevEvents = Array.isArray(state.rawEvents) ? state.rawEvents : [];
+  state.rawEvents = mergeAttendanceEventLists(prevEvents, res.events);
+  return { ok: true, addedCount: res.events.length, events: res.events, error: errMsg, authError: '' };
+}
+
+export function overlayReholzLiveOntoComputed(computed, reholzEvents = []) {
+  if (!computed || !Array.isArray(computed.summaries) || !Array.isArray(reholzEvents) || !reholzEvents.length) {
+    return computed;
+  }
+  const byEmpDate = new Map();
+  for (const ev of reholzEvents) {
+    if (!ev || !ev.work_date) continue;
+    const nk = compactNik(ev.employee_no || '');
+    if (!nk) continue;
+    const key = `${nk}|${String(ev.work_date).slice(0, 10)}`;
+    const prev = byEmpDate.get(key);
+    if (!prev || scoreAttendanceRecordCompleteness(ev) > scoreAttendanceRecordCompleteness(prev)) {
+      byEmpDate.set(key, ev);
+    }
+  }
+  if (!byEmpDate.size) return computed;
+
+  for (const sum of computed.summaries) {
+    if (!sum || !Array.isArray(sum.days)) continue;
+    const nk = compactNik(sum.employee_no || '');
+    if (!nk) continue;
+    let touched = false;
+    for (const d of sum.days) {
+      if (!d || d.is_confirmed) continue;
+      const ev = byEmpDate.get(`${nk}|${String(d.work_date || '').slice(0, 10)}`);
+      if (!ev) continue;
+      const evCode = String(ev.raw_code || ev.source_status || '').trim().toUpperCase();
+      const dayScore = (d.check_in ? 4 : 0) + (d.check_out ? 4 : 0) + (d.check_in && d.check_out ? 2 : 0)
+        + (d.code && !['-', 'PERLU_PEMERIKSAAN_HR'].includes(d.code) ? 3 : 0);
+      const evScore = scoreAttendanceRecordCompleteness(ev);
+      if (evCode === 'MENUNGGU_PERSETUJUAN' || evCode === 'P' || evScore > dayScore) {
+        if (!d.check_in && ev.check_in) d.check_in = ev.check_in;
+        if (!d.check_out && ev.check_out) d.check_out = ev.check_out;
+        if (evCode === 'MENUNGGU_PERSETUJUAN' || evCode === 'P' || d.code === '-' || d.code === 'PERLU_PEMERIKSAAN_HR') {
+          if (evCode) d.code = evCode;
+          d.needs_review = false;
+        }
+        d.source_type = ev.source_type || 'reholz_live';
+        touched = true;
+      }
+    }
+    if (touched && sum.counts) {
+      const nextCounts = {
+        H: 0, S: 0, I: 0, A: 0, T: 0, PA: 0, P: 0,
+        CT: 0, CI: 0, PC: 0, L: 0, DS: 0, PG: 0,
+        MENUNGGU_PERSETUJUAN: 0, PENDING: 0
+      };
+      for (const d of sum.days) {
+        const c = String(d.code || '').toUpperCase();
+        if (c === 'PERLU_PEMERIKSAAN_HR') nextCounts.PENDING += 1;
+        else if (Object.prototype.hasOwnProperty.call(nextCounts, c)) nextCounts[c] += 1;
+      }
+      sum.counts = { ...sum.counts, ...nextCounts };
+    }
+  }
+  return computed;
+}
+
+export function overlayReholzLiveOntoMeal(mealReport, reholzEvents = []) {
+  if (!mealReport || !Array.isArray(mealReport.rows) || !Array.isArray(reholzEvents) || !reholzEvents.length) {
+    return mealReport;
+  }
+  const byEmpDate = new Map();
+  for (const ev of reholzEvents) {
+    if (!ev || !ev.work_date) continue;
+    const nk = compactNik(ev.employee_no || '');
+    if (!nk) continue;
+    const key = `${nk}|${String(ev.work_date).slice(0, 10)}`;
+    const prev = byEmpDate.get(key);
+    if (!prev || scoreAttendanceRecordCompleteness(ev) > scoreAttendanceRecordCompleteness(prev)) {
+      byEmpDate.set(key, ev);
+    }
+  }
+  if (!byEmpDate.size) return mealReport;
+
+  for (const row of mealReport.rows) {
+    if (!row || !Array.isArray(row.days)) continue;
+    const nk = compactNik(row.employee_no || '');
+    if (!nk) continue;
+    for (const d of row.days) {
+      if (!d || d.manualOverride) continue;
+      const ev = byEmpDate.get(`${nk}|${String(d.work_date || '').slice(0, 10)}`);
+      if (!ev) continue;
+      const evCode = String(ev.raw_code || ev.source_status || '').trim().toUpperCase();
+      const dayScore = (d.check_in ? 4 : 0) + (d.check_out ? 4 : 0) + (d.check_in && d.check_out ? 2 : 0)
+        + (d.attCode && !['-', 'PERLU_PEMERIKSAAN_HR'].includes(d.attCode) ? 3 : 0);
+      const evScore = scoreAttendanceRecordCompleteness(ev);
+      if (evCode === 'MENUNGGU_PERSETUJUAN' || evCode === 'P' || evScore > dayScore) {
+        if (!d.check_in && ev.check_in) d.check_in = ev.check_in;
+        if (!d.check_out && ev.check_out) d.check_out = ev.check_out;
+        if (evCode === 'MENUNGGU_PERSETUJUAN' || evCode === 'P' || !d.attCode || d.attCode === '-' || d.attCode === 'PERLU_PEMERIKSAAN_HR') {
+          if (evCode) d.attCode = evCode;
+        }
+        d.source_type = ev.source_type || 'reholz_live';
+      }
+    }
+  }
+  return mealReport;
 }
 
 export async function syncPcLeaveAdjustmentsBatch(ctx, state, changes = []) {
@@ -1815,7 +1974,7 @@ export async function getDashboardModuleSummary(ctx) {
   const staffPeriodKey = getStaffPayrollPeriodKeyForDate(staffFocusDate, state.settings);
   const currentHalfPeriod = getCurrentDriverHalfPeriod();
   const allEmployees = getAllKnownEmployees(ctx);
-  const staffEmployees = getStaffEmployeesList(ctx, state.settings, 'ALL', false);
+  const staffEmployees = getStaffEmployeesList(ctx, state.settings, 'ALL', true);
   const computedStaff = processStaffAttendancePeriod({
     periodKey: staffPeriodKey,
     employees: staffEmployees,
@@ -2352,5 +2511,20 @@ export async function savePerformanceAppraisal(ctx, rawRecord = {}, { paSettings
   return buildPaRecordSummary(payload, {}, null, null, effPaSettings);
 }
 
-export { DEFAULT_OPS_SETTINGS, DEFAULT_PA_RUBRIC_CONFIG, normalizePaSettings, DEFAULT_WEEKDAY_OVERTIME_TARIFF, DEFAULT_HOLIDAY_OVERTIME_TARIFF, STAFF_ATTENDANCE_CODE_ORDER, DEFAULT_STAFF_CODEBOOK, consolidateCrossSourceEvents, isEmployeeExcludedFromAttendance };
+export {
+  DEFAULT_OPS_SETTINGS,
+  DEFAULT_PA_RUBRIC_CONFIG,
+  normalizePaSettings,
+  DEFAULT_WEEKDAY_OVERTIME_TARIFF,
+  DEFAULT_HOLIDAY_OVERTIME_TARIFF,
+  STAFF_ATTENDANCE_CODE_ORDER,
+  DEFAULT_STAFF_CODEBOOK,
+  consolidateCrossSourceEvents,
+  scoreAttendanceRecordCompleteness,
+  fetchReholzLiveAttendanceBundle,
+  mergeAttendanceEventLists,
+  invalidateReholzSyncCache,
+  isEmployeeExcludedFromAttendance,
+  isEmployeeExcludedFromReport
+};
 

@@ -16,6 +16,7 @@ import { recordWorkspaceActivity } from '../activity-log.js?v=20261124-hrga-work
 import {
   OPS_SETTINGS_KEY,
   DRIVER_ADJUSTMENTS_KEY,
+  DRIVER_CHECKSHEET_OVERRIDES_KEY,
   loadOpsState,
   invalidateOpsDomain,
   invalidateOpsStateCache,
@@ -819,7 +820,7 @@ export async function renderDriverManagementView(host, ctx) {
   }
 }
 
-export async function renderDriverReportsView(host, ctx) {
+export async function renderDriverReportsView(host, ctx, options = {}) {
   const { renderDriverReportsView: renderDriverReportsModule } = await loadDriverReportsModule();
   return renderDriverReportsModule(host, ctx, {
     loadOpsState: (reportCtx, forceFlag = false) => loadOpsState(reportCtx, forceFlag, { domain: 'driver' }),
@@ -831,7 +832,9 @@ export async function renderDriverReportsView(host, ctx) {
     showInlineBanner,
     exportSheetXlsx,
     OPS_SETTINGS_KEY,
-    DRIVER_ADJUSTMENTS_KEY
+    DRIVER_ADJUSTMENTS_KEY,
+    DRIVER_CHECKSHEET_OVERRIDES_KEY,
+    mode: options?.mode || ''
   });
 }
 

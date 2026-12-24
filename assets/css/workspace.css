@@ -3546,6 +3546,22 @@ table th[data-no-sort="true"]::after {
   line-height: 1.35;
 }
 
+.ops-meal-preview {
+  font-weight: 600;
+}
+
+.ops-meal-prev-yes {
+  color: #065f46;
+}
+
+.ops-meal-prev-ekstra {
+  color: #92400e;
+}
+
+.ops-meal-prev-no {
+  color: #64748b;
+}
+
 .stf-summary-cell {
   font-size: 12px;
   color: var(--ink-2);
@@ -3844,8 +3860,52 @@ table th[data-no-sort="true"]::after {
   background: #f0fdf4;
 }
 
+.stf-meal-ekstra {
+  color: #92400e;
+  font-weight: 700;
+  background: #fffbeb;
+}
+
 .stf-meal-no {
   color: #64748b;
+}
+
+.stf-meal-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+
+.stf-meal-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.stf-swatch {
+  display: inline-block;
+  width: 11px;
+  height: 11px;
+  border-radius: 3px;
+  border: 1px solid rgba(15, 23, 42, 0.16);
+}
+
+.stf-swatch-yes {
+  background: #f0fdf4;
+  border-color: #34d399;
+}
+
+.stf-swatch-ekstra {
+  background: #fffbeb;
+  border-color: #f59e0b;
+}
+
+.stf-swatch-off {
+  background: #fef9c3;
+  border-color: #eab308;
 }
 
 .stf-matrix-table thead th.stf-col-sun,
@@ -4144,6 +4204,16 @@ table th[data-no-sort="true"]::after {
   line-height: 1.05;
   font-weight: 700;
   white-space: nowrap;
+}
+
+.stf-print-table-ultra td.stf-print-meal-yes {
+  background: #f0fdf4 !important;
+  color: #065f46 !important;
+}
+
+.stf-print-table-ultra td.stf-print-meal-ekstra {
+  background: #fffbeb !important;
+  color: #92400e !important;
 }
 
 .stf-print-empty-row td {

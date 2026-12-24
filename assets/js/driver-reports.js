@@ -606,6 +606,14 @@ const STANDALONE_PRINT_CSS = `
     background: #fef9c3 !important;
     color: #854d0e !important;
   }
+  .stf-print-table-ultra td.stf-print-meal-yes {
+    background: #f0fdf4 !important;
+    color: #065f46 !important;
+  }
+  .stf-print-table-ultra td.stf-print-meal-ekstra {
+    background: #fffbeb !important;
+    color: #92400e !important;
+  }
   .stf-print-grand-table {
     margin-top: 6px;
     font-size: 7px;
@@ -1588,7 +1596,9 @@ export function buildStaffMealDeptPrintBlockHtml(dept, dayMeta = [], { showDeptH
           const tapHint = d.check_in || d.check_out
             ? `<div class="stf-p-tap">${esc((d.check_in || '--:--').slice(0, 5))}${d.check_out ? `–${esc(d.check_out.slice(0, 5))}` : ''}</div>`
             : '';
-          return `<td class="${bgCls}"><b>${esc(badgeText)}</b>${tapHint}</td>`;
+          const mealCls = d.eligible ? 'stf-print-meal-yes' : ((d.ekstraMealAmount || 0) > 0 ? 'stf-print-meal-ekstra' : '');
+          const cellCls = [bgCls, mealCls].filter(Boolean).join(' ');
+          return `<td class="${cellCls}"><b>${esc(badgeText)}</b>${tapHint}</td>`;
         }).join('')}
         <td class="num"><b>${r.totalEligibleDays || 0}</b></td>
         <td class="num">${fmtCompactNum(r.totalAmount)}</td>

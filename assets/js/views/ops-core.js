@@ -28,6 +28,7 @@ import {
   evaluateStaffArrivalStatus,
   evaluateStaffDepartureStatus,
   resolveStaffDayMealEligibility,
+  resolveStaffWorkSchedule,
   countPendingStaffForSelectedDate
 } from '../attendance-logic.js?v=20261124-hrga-workspace-22';
 import {
@@ -414,8 +415,11 @@ export function hydrateStaffComputedRpcPayload(data, settings = null, lewatHariM
       if (!('ruleFlags' in d)) d.ruleFlags = [];
       if (!('is_confirmed' in d)) d.is_confirmed = false;
       if (!('getsMealAllowance' in d)) d.getsMealAllowance = false;
+      if (!('mealAmount' in d)) d.mealAmount = 0;
       if (!('mealOverridden' in d)) d.mealOverridden = false;
       if (!('mealReason' in d)) d.mealReason = '';
+      if (!('overtimeHours' in d)) d.overtimeHours = 0;
+      if (!('ekstraMealAmount' in d)) d.ekstraMealAmount = 0;
 
       const lhRev = lewatHariMap instanceof Map ? lewatHariMap.get(`${nk}|${iso}`) : null;
       const isLh = Boolean(d.isLewatHari || d.isOvernight || isLewatHariReason(d.review_reason) || lhRev);
@@ -564,8 +568,9 @@ export function hydrateStaffMealRpcPayload(data, settings = null, lewatHariMap =
               home_base: r.home_base,
               company_entity: r.company_entity
             };
-            const arrEval = evaluateStaffArrivalStatus({ checkInTime: d.check_in, scheduleStart: d.scheduleStart || '07:30', settings: effSettings });
-            const depEval = evaluateStaffDepartureStatus({ checkOutTime: d.check_out, scheduleEnd: d.scheduleEnd || (dow === 6 ? '12:00' : '17:00'), workDate: iso, isOvernight: true, settings: effSettings });
+            const synthSched = resolveStaffWorkSchedule(synthEmp, iso, effSettings);
+            const arrEval = evaluateStaffArrivalStatus({ checkInTime: d.check_in, scheduleStart: d.scheduleStart || synthSched.startTime || '07:30', settings: effSettings });
+            const depEval = evaluateStaffDepartureStatus({ checkOutTime: d.check_out, scheduleEnd: d.scheduleEnd || synthSched.endTime || (dow === 6 ? '12:00' : '17:00'), workDate: iso, isOvernight: true, settings: effSettings });
             const resolved = resolveStaffDayMealEligibility({
               employee: synthEmp,
               workDate: iso,

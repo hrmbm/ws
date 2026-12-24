@@ -2185,9 +2185,7 @@ export function processStaffAttendancePeriod({
         ? {
             ...rawArrivalEval,
             isLate: false,
-            code: 'H',
-            getsMealAllowance: mealOverride && typeof mealOverride.eligible === 'boolean' ? mealOverride.eligible : true,
-            mealReason: mealOverride?.reason || 'Ket Reholz: Ontime'
+            code: 'H'
           }
         : rawArrivalEval;
       const rawDepartureEval = checkOut
@@ -2533,9 +2531,7 @@ export function processStaffMealAllowanceReport({
         ? {
             ...rawArrivalEval,
             isLate: false,
-            code: 'H',
-            getsMealAllowance: true,
-            mealReason: 'Ket Reholz: Ontime'
+            code: 'H'
           }
         : rawArrivalEval;
       const rawDepartureEval = checkOut
@@ -3030,8 +3026,7 @@ export function resolveStaffWorkSchedule(emp = {}, workDate = '2026-11-02', sett
 
   // 4. Surabaya & Jakarta vs Pasuruan Home Base (PT. Mitra Binamandiri Makmur)
   const canonHomeBase = normalizeHomeBase(emp?.home_base || '');
-  const isSbyJkt = canonHomeBase === 'SURABAYA' || canonHomeBase === 'JAKARTA' ||
-    /SURABAYA|\bSBY\b|JAKARTA|\bJKT\b/.test(`${emp?.position || ''} ${emp?.address || ''}`.toUpperCase());
+  const isSbyJkt = canonHomeBase === 'SURABAYA' || canonHomeBase === 'JAKARTA';
   const block = isSbyJkt ? ws.surabayaJakarta : ws.pasuruan;
   return {
     ruleSource: isSbyJkt ? 'surabaya_jakarta' : 'pasuruan',
@@ -3290,7 +3285,7 @@ export function resolveStaffDayMealEligibility({
     };
   }
 
-  // Hari Sabtu: fleksibel aktif/nonaktif & syarat jam pulang >= cutoff
+  // Hari Sabtu: cek jam masuk <= mealCutoff serta syarat jam pulang >= cutoff
   if (resolvedDow === 6) {
     if (attCfg.saturdayMealEnabled === false) {
       return {
@@ -3298,6 +3293,31 @@ export function resolveStaffDayMealEligibility({
         overridden: false,
         amount: 0,
         reason: 'Uang makan hari Sabtu dinonaktifkan'
+      };
+    }
+    if (checkIn) {
+      const satSchedStart = employee
+        ? resolveStaffWorkSchedule(employee, workDate || '2026-11-07', settings).startTime
+        : '07:30';
+      const evalSatArrival = arrivalEval || evaluateStaffArrivalStatus({
+        checkInTime: checkIn,
+        scheduleStart: satSchedStart,
+        settings: attCfg
+      });
+      if (!evalSatArrival?.getsMealAllowance) {
+        return {
+          eligible: false,
+          overridden: false,
+          amount: 0,
+          reason: evalSatArrival?.mealReason || 'Terlambat melewati batas uang makan'
+        };
+      }
+    } else if (!(attCode === 'H' && attCfg.mealAutoOnManualHadir)) {
+      return {
+        eligible: false,
+        overridden: false,
+        amount: 0,
+        reason: 'Tidak ada jam masuk'
       };
     }
     const satCutoff = normalizeTimeString(`${attCfg.saturdayMealCutoffTime || '15:00'}:00`);
@@ -3360,7 +3380,14 @@ export function resolveStaffDayMealEligibility({
   }
 
   if (checkIn) {
-    const evalArrival = arrivalEval || evaluateStaffArrivalStatus({ checkInTime: checkIn, settings: attCfg });
+    const wdSchedStart = employee
+      ? resolveStaffWorkSchedule(employee, workDate || '2026-11-02', settings).startTime
+      : '07:30';
+    const evalArrival = arrivalEval || evaluateStaffArrivalStatus({
+      checkInTime: checkIn,
+      scheduleStart: wdSchedStart,
+      settings: attCfg
+    });
     const eligible = Boolean(evalArrival?.getsMealAllowance) && weekdayAmount > 0;
     return {
       eligible,

@@ -4,6 +4,8 @@ import {
   STAFF_ATTENDANCE_CODE_ORDER,
   DEFAULT_STAFF_CODEBOOK,
   formatStaffMealCellBadge,
+  calculateEkstraMeal,
+  calculateEkstraMealUnits,
   resolveStaffReportSummaryColumns,
   computeStaffReportSummaryMetrics,
   formatReportMetricNumber
@@ -24,6 +26,9 @@ import {
   normalizeStaffAttendanceCode,
   consolidateCrossSourceEvents,
   resolveStaffWorkSchedule,
+  resolveStaffDayMealEligibility,
+  computeStaffDayOvertimeHours,
+  resolveEmployeeMealException,
   evaluateStaffArrivalStatus,
   evaluateStaffDepartureStatus,
   groupMealReportByDepartment,
@@ -286,6 +291,7 @@ export async function renderStaffManagementView(host, ctx) {
         const mealReasonVal = ov?.reason || (d.mealOverridden ? (d.mealReason || '') : '') || d.review_reason || '';
         dayLookup[nk][d.work_date] = {
           code: d.code,
+          isOffDay: Boolean(d.isOffDay || d.isSunday || d.isHoliday || String(d.code || '').toUpperCase() === 'OFF'),
           check_in: d.check_in || '',
           check_out: d.check_out || '',
           uploaded_check_in: upIn,
@@ -294,7 +300,13 @@ export async function renderStaffManagementView(host, ctx) {
           is_confirmed: Boolean(d.is_confirmed),
           isLewatHari: Boolean(d.isLewatHari || d.isOvernight || isLewatHariReason(d.review_reason)),
           mealMode: mealModeVal,
-          mealReason: mealReasonVal
+          mealReason: mealReasonVal,
+          hasServerMealInfo: 'mealAmount' in d || 'ekstraMealAmount' in d,
+          serverMealEligible: Boolean(d.getsMealAllowance),
+          serverMealAmount: Number(d.mealAmount || 0),
+          serverMealReason: String(d.mealReason || ''),
+          serverOtHours: Number(d.overtimeHours || 0),
+          serverEkstraAmount: Number(d.ekstraMealAmount || 0)
         };
       }
     }
@@ -562,6 +574,128 @@ export async function renderStaffManagementView(host, ctx) {
     return res;
   };
 
+  const renderMealPreviewHtml = (nik, workDate, dInfo = {}, pendingOverride = null) => {
+    const nk = compactNik(nik);
+    const empObj = empByNik.get(nk) || summaryByNik.get(nk) || { employee_no: nik, home_base: 'PASURUAN', company_entity: 'MITRA' };
+    const isLewatHari = pendingOverride
+      ? pendingOverride.code === 'LEWAT_HARI'
+      : Boolean(dInfo?.isLewatHari);
+    const uploadedIn = normalizeTime24Hm(dInfo?.uploaded_check_in || '') || String(dInfo?.uploaded_check_in || '').slice(0, 5);
+    const uploadedOut = normalizeTime24Hm(dInfo?.uploaded_check_out || '') || String(dInfo?.uploaded_check_out || '').slice(0, 5);
+    const rawIn = uploadedIn || (pendingOverride ? pendingOverride.rawIn : String(dInfo?.check_in || '').slice(0, 5));
+    const rawOut = pendingOverride
+      ? (isLewatHari ? pendingOverride.rawOut : (uploadedOut || pendingOverride.rawOut))
+      : (isLewatHari ? (String(dInfo?.check_out || '').slice(0, 5) || uploadedOut) : (uploadedOut || String(dInfo?.check_out || '').slice(0, 5)));
+    const hmIn = normalizeTime24Hm(rawIn);
+    const hmOut = normalizeTime24Hm(rawOut);
+    const effIn = hmIn ? `${hmIn}:00` : '';
+    const effOut = hmOut ? `${hmOut}:00` : '';
+
+    const rawSelCode = pendingOverride ? pendingOverride.code : (dInfo?.isLewatHari ? 'LEWAT_HARI' : (dInfo?.code || ''));
+    const effCode = rawSelCode === 'LEWAT_HARI'
+      ? (effIn && effOut ? (inferCodeFromTimes(nik, workDate, effIn, effOut, { isOvernight: true }) || 'H') : 'H')
+      : normalizeStaffAttendanceCode(rawSelCode || '');
+
+    const dow = workDate ? new Date(`${workDate}T00:00:00Z`).getUTCDay() : 1;
+    const isOffDay = Boolean(dInfo?.isOffDay || dow === 0 || effCode === 'OFF');
+    const effMealMode = pendingOverride ? pendingOverride.mealMode : (dInfo?.mealMode || 'auto');
+
+    let mealEligible = false;
+    let mealAmount = 0;
+    let mealReason = '';
+    let otHours = 0;
+    let ekstraAmt = 0;
+    let cutoffHm = '';
+
+    const canUseServerSnapshot = Boolean(!pendingOverride && dInfo?.hasServerMealInfo);
+    if (canUseServerSnapshot) {
+      mealEligible = Boolean(dInfo.serverMealEligible);
+      mealAmount = Number(dInfo.serverMealAmount || 0);
+      mealReason = String(dInfo.serverMealReason || '');
+      otHours = Number(dInfo.serverOtHours || 0);
+      ekstraAmt = Number(dInfo.serverEkstraAmount || 0);
+      const sched = resolveStaffWorkSchedule(empObj, workDate, state.settings);
+      cutoffHm = effIn ? (evaluateStaffArrivalStatus({ checkInTime: effIn, scheduleStart: sched.startTime, settings: state.settings })?.mealCutoff || '').slice(0, 5) : '';
+    } else {
+      const mealOverride = effMealMode === 'allow'
+        ? { eligible: true, reason: 'Override Manual: Dapat' }
+        : (effMealMode === 'deny' ? { eligible: false, reason: 'Override Manual: Tidak Dapat' } : null);
+      const sched = resolveStaffWorkSchedule(empObj, workDate, state.settings);
+      const ev = (state.rawEvents || []).length ? (getRawEventByKey().get(`${nk}|${workDate}`) || null) : null;
+      const reholzOntime = isReholzEmployeeRecord(empObj, ev) && isReholzKetOntime(ev);
+      const rawArrEval = effIn
+        ? evaluateStaffArrivalStatus({ checkInTime: effIn, scheduleStart: sched.startTime, settings: state.settings, manualMealOverride: mealOverride })
+        : null;
+      cutoffHm = (rawArrEval?.mealCutoff || '').slice(0, 5);
+      const arrivalEval = rawArrEval && reholzOntime ? { ...rawArrEval, isLate: false, code: 'H' } : rawArrEval;
+      const rawDepEval = effOut
+        ? evaluateStaffDepartureStatus({ checkOutTime: effOut, scheduleEnd: sched.endTime, workDate, isOvernight: isLewatHari, settings: state.settings })
+        : null;
+      const departureEval = rawDepEval && reholzOntime ? { ...rawDepEval, isEarlyLeave: false, isEarlyMealForfeit: false, code: 'H' } : rawDepEval;
+      const mealRes = isOffDay
+        ? { eligible: false, amount: 0, reason: 'Libur' }
+        : resolveStaffDayMealEligibility({
+            employee: empObj,
+            workDate,
+            dow,
+            isOffDay,
+            attCode: effCode,
+            checkIn: effIn,
+            checkOut: effOut,
+            arrivalEval,
+            departureEval,
+            mealOverride,
+            settings: state.settings
+          });
+      mealEligible = Boolean(mealRes.eligible);
+      mealAmount = Number(mealRes.amount || 0);
+      mealReason = String(mealRes.reason || '');
+
+      const mealEx = resolveEmployeeMealException(empObj, state.settings);
+      const exBlocksEkstra = mealEx?.mode === 'none' && !mealEx.includeEkstraMeal;
+      const hasCompletePunchForOt = attCfg.mealRequireCheckout === false || Boolean(effIn && effOut);
+      otHours = (!isOffDay && effCode !== 'OFF')
+        ? computeStaffDayOvertimeHours({
+            isOffDay,
+            isSaturday: sched.isSaturday,
+            checkIn: effIn,
+            checkOut: effOut,
+            scheduleEnd: sched.endTime,
+            isOvernight: isLewatHari,
+            settings: state.settings
+          })
+        : 0;
+      ekstraAmt = (!isOffDay && effCode !== 'OFF' && !exBlocksEkstra && hasCompletePunchForOt && ['H', 'T', 'PA'].includes(effCode))
+        ? calculateEkstraMeal(otHours, state.settings)
+        : 0;
+    }
+
+    const exUnits = ekstraAmt > 0 ? calculateEkstraMealUnits({ ekstraMealAmount: ekstraAmt, overtimeHours: otHours }, state.settings) : 0;
+    const prefix = effMealMode === 'auto' ? 'Auto' : 'Manual';
+    const cls = mealEligible
+      ? 'ops-meal-prev-yes'
+      : (ekstraAmt > 0 ? 'ops-meal-prev-ekstra' : 'ops-meal-prev-no');
+    let text = '';
+    if (mealEligible && ekstraAmt > 0) {
+      text = `${prefix}: Dapat UM (${fmtIdr(mealAmount)}) · Ex ${exUnits} (${fmtIdr(ekstraAmt)})`;
+    } else if (mealEligible) {
+      text = `${prefix}: Dapat UM (${fmtIdr(mealAmount)})`;
+    } else if (ekstraAmt > 0) {
+      text = `${prefix}: Tidak Dapat UM · Ex ${exUnits} (${fmtIdr(ekstraAmt)})`;
+    } else if (isOffDay) {
+      text = 'Libur (Tidak dapat UM)';
+    } else if (effMealMode === 'deny') {
+      text = 'Manual: Tidak Dapat UM';
+    } else if (mealReason && /Tap >|melewati batas/i.test(mealReason)) {
+      text = `${prefix}: Tidak Dapat UM (${cutoffHm ? `Masuk > ${cutoffHm}` : 'Terlambat'})`;
+    } else if (mealReason) {
+      text = `${prefix}: ${mealReason}`;
+    } else {
+      text = `${prefix}: Tidak Dapat UM`;
+    }
+    return `<div class="ops-meta-line ops-meal-preview ${cls}" title="${esc(mealReason || text)}">${esc(text)}</div>`;
+  };
+
   const buildStaffRowHtml = entry => {
     const { row, validDays, defaultDay } = entry;
     const selDate = defaultDay?.work_date || dateFrom;
@@ -601,6 +735,7 @@ export async function renderStaffManagementView(host, ctx) {
             <option value="allow" ${effectiveMealMode === 'allow' ? 'selected' : ''}>Dapat (Manual)</option>
             <option value="deny" ${effectiveMealMode === 'deny' ? 'selected' : ''}>Tidak Dapat (Manual)</option>
           </select>
+          ${renderMealPreviewHtml(row.employee_no, selDate, dayRec, pendingOv)}
         </td>
         <td>
           <input type="text" class="input ops-rev-note" style="min-width:150px" data-nik="${esc(row.employee_no)}" value="${esc(effectiveNote)}" ${rowReadOnly ? 'disabled' : ''} placeholder="Catatan / alasan">
@@ -846,6 +981,11 @@ export async function renderStaffManagementView(host, ctx) {
       if (wasDirty) tr.classList.remove('is-dirty-row');
     }
 
+    const mealPrevEl = mealSel?.closest('td')?.querySelector('.ops-meal-preview');
+    if (mealPrevEl) {
+      mealPrevEl.outerHTML = renderMealPreviewHtml(nik, workDate, dInfo, pendingEditsByKey.get(key) || null);
+    }
+
     if (wasDirty !== hasDiff) {
       const actionCell = tr.querySelector('.ops-rev-action-cell');
       if (actionCell) {
@@ -878,6 +1018,10 @@ export async function renderStaffManagementView(host, ctx) {
     if (mealSel) {
       mealSel.value = pendingOv ? pendingOv.mealMode : (dInfo.mealMode || 'auto');
       mealSel.disabled = readOnly;
+      const mealPrevEl = mealSel.closest('td')?.querySelector('.ops-meal-preview');
+      const nextPrevHtml = renderMealPreviewHtml(nik, workDate, dInfo, pendingOv);
+      if (mealPrevEl) mealPrevEl.outerHTML = nextPrevHtml;
+      else mealSel.insertAdjacentHTML('afterend', nextPrevHtml);
     }
     if (noteInp) {
       noteInp.value = pendingOv ? pendingOv.note : (dInfo.mealReason || '');
@@ -1000,6 +1144,7 @@ export async function renderStaffManagementView(host, ctx) {
       }
       dayLookup[nk][workDate].mealMode = mealRow ? (mealRow.eligible ? 'allow' : 'deny') : 'auto';
       dayLookup[nk][workDate].mealReason = mealRow?.reason || reasonText;
+      dayLookup[nk][workDate].hasServerMealInfo = false;
     }
     if (mealRow) {
       mealOvMap.set(`${nk}|${workDate}`, mealRow);
@@ -2079,7 +2224,8 @@ export async function renderStaffReportsView(host, ctx) {
             : '';
           const mainText = `<span>${esc(badgeText)}</span>${tapHint}`;
           const titleTip = `${d.reason || badgeText}${d.ekstraMealAmount > 0 ? ` | Ekstra Meal OT (${d.overtimeHours}j): ${fmtIdr(d.ekstraMealAmount)}` : ''}`;
-          return `<td class="${bgCls} ${d.eligible || d.ekstraMealAmount > 0 ? 'stf-meal-yes' : 'stf-meal-no'}" title="${esc(titleTip)}"><div class="stf-meal-day-cell">${mainText}</div></td>`;
+          const mealCls = d.eligible ? 'stf-meal-yes' : (d.ekstraMealAmount > 0 ? 'stf-meal-ekstra' : 'stf-meal-no');
+          return `<td class="${bgCls} ${mealCls}" title="${esc(titleTip)}"><div class="stf-meal-day-cell">${mainText}</div></td>`;
         }).join('')}
         <td class="num"><b>${r.totalEligibleDays}</b></td>
         <td class="num nowrap">${fmtIdr(r.totalAmount)}</td>
@@ -2382,6 +2528,11 @@ export async function renderStaffReportsView(host, ctx) {
           <div class="drv-upah-toolbar">
             <div>
               <h3>2. Report Uang Makan Staff (Per Departemen) — ${esc(mealRep.window.label)}</h3>
+              <div class="stf-meal-legend">
+                <span><i class="stf-swatch stf-swatch-yes"></i>Dapat UM Reguler (UM / UM + Ex)</span>
+                <span><i class="stf-swatch stf-swatch-ekstra"></i>Hanya Ekstra OT (UM Reguler Rp 0)</span>
+                <span><i class="stf-swatch stf-swatch-off"></i>Libur (OFF)</span>
+              </div>
             </div>
             <div class="ops-actions">
               <select id="ops-meal-dept-filter" class="input" aria-label="Filter departemen uang makan">

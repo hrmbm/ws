@@ -195,15 +195,15 @@ export async function renderOpsSettingsView(host, ctx) {
         <div class="card ops-card">
           <div class="ops-head">
             <div>
-              <h3>3. Home Base Kiln Dry — Jadwal Khusus Per Personil (Jabatan MMD)</h3>
+              <h3>3. Jadwal Khusus Per Personil</h3>
             </div>
-            <button type="button" class="btn btn-sm btn-secondary" id="ws-kiln-add">+ Tambah Personil Kiln Dry</button>
+            <button type="button" class="btn btn-sm btn-secondary" id="ws-kiln-add">+ Tambah Jadwal Khusus</button>
           </div>
           <div class="table-wrap">
             <table>
-              <thead><tr><th>Karyawan (MMD)</th><th>Sen–Jum Masuk</th><th>Sen–Jum Pulang</th><th>Sabtu Masuk</th><th>Sabtu Pulang</th><th>Catatan</th><th>Aksi</th></tr></thead>
+              <thead><tr><th>Karyawan</th><th>Sen–Jum Masuk</th><th>Sen–Jum Pulang</th><th>Sabtu Masuk</th><th>Sabtu Pulang</th><th>Catatan</th><th>Aksi</th></tr></thead>
               <tbody id="ws-kiln-tbody">
-                ${ws.kilnDryPersonnel.map((k, idx) => `
+                ${ws.kilnDryPersonnel.length ? ws.kilnDryPersonnel.map((k, idx) => `
                   <tr class="ws-kiln-row" data-idx="${idx}">
                     <td>
                       <select class="input ws-kiln-emp">${empOptions(k.employee_no)}</select>
@@ -212,10 +212,10 @@ export async function renderOpsSettingsView(host, ctx) {
                     <td><input type="time" class="input ws-kiln-wde" value="${esc(k.weekdayEnd)}"></td>
                     <td><input type="time" class="input ws-kiln-ss" value="${esc(k.saturdayStart)}"></td>
                     <td><input type="time" class="input ws-kiln-se" value="${esc(k.saturdayEnd)}"></td>
-                    <td><input type="text" class="input ws-kiln-note" value="${esc(k.notes || '')}"></td>
+                    <td><input type="text" class="input ws-kiln-note" value="${esc(k.notes || '')}" placeholder="Catatan jadwal khusus"></td>
                     <td><button type="button" class="btn btn-sm btn-secondary ws-kiln-del">Hapus</button></td>
                   </tr>
-                `).join('')}
+                `).join('') : '<tr class="ws-kiln-empty"><td colspan="7" class="empty">Belum ada jadwal khusus per personil.</td></tr>'}
               </tbody>
             </table>
           </div>
@@ -1938,12 +1938,24 @@ export async function renderOpsSettingsView(host, ctx) {
     enhanceSearchableSelect(tr.querySelector('.att-excl-emp'), { placeholder: 'Ketik NIK / nama karyawan…' });
   });
 
-  // Repeater bindings for Kiln Dry, Manual Exceptions, Tariff tables
-  host.querySelectorAll('.ws-kiln-del, .ws-exc-del, .drv-t-del').forEach(btn => {
+  // Repeater bindings for Custom Personnel Schedules, Manual Exceptions, Tariff tables
+  const bindKilnDel = btn => {
+    btn?.addEventListener('click', () => {
+      const tbodyEl = btn.closest('#ws-kiln-tbody');
+      btn.closest('tr')?.remove();
+      if (tbodyEl && !tbodyEl.querySelector('.ws-kiln-row')) {
+        tbodyEl.innerHTML = '<tr class="ws-kiln-empty"><td colspan="7" class="empty">Belum ada jadwal khusus per personil.</td></tr>';
+      }
+    });
+  };
+  host.querySelectorAll('.ws-kiln-del').forEach(bindKilnDel);
+  host.querySelectorAll('.ws-exc-del, .drv-t-del').forEach(btn => {
     btn.addEventListener('click', () => btn.closest('tr')?.remove());
   });
 
   host.querySelector('#ws-kiln-add')?.addEventListener('click', () => {
+    const tbody = host.querySelector('#ws-kiln-tbody');
+    tbody?.querySelector('.ws-kiln-empty')?.remove();
     const tr = document.createElement('tr');
     tr.className = 'ws-kiln-row';
     tr.innerHTML = `
@@ -1952,11 +1964,11 @@ export async function renderOpsSettingsView(host, ctx) {
       <td><input type="time" class="input ws-kiln-wde" value="17:00"></td>
       <td><input type="time" class="input ws-kiln-ss" value="07:30"></td>
       <td><input type="time" class="input ws-kiln-se" value="12:00"></td>
-      <td><input type="text" class="input ws-kiln-note" value="Jadwal Khusus Kiln Dry — MMD"></td>
+      <td><input type="text" class="input ws-kiln-note" value="" placeholder="Catatan jadwal khusus"></td>
       <td><button type="button" class="btn btn-sm btn-secondary ws-kiln-del">Hapus</button></td>
     `;
-    tr.querySelector('.ws-kiln-del').addEventListener('click', () => tr.remove());
-    host.querySelector('#ws-kiln-tbody')?.appendChild(tr);
+    bindKilnDel(tr.querySelector('.ws-kiln-del'));
+    tbody?.appendChild(tr);
     enhanceSearchableSelect(tr.querySelector('.ws-kiln-emp'), { placeholder: 'Ketik NIK / nama karyawan…' });
   });
 
@@ -2182,7 +2194,7 @@ export async function renderOpsSettingsView(host, ctx) {
         return {
           employee_no: sel?.value || '',
           full_name: opt?.dataset?.name || '',
-          position: opt?.dataset?.pos || 'MMD',
+          position: opt?.dataset?.pos || '',
           weekdayStart: tr.querySelector('.ws-kiln-wds')?.value || '07:30',
           weekdayEnd: tr.querySelector('.ws-kiln-wde')?.value || '17:00',
           saturdayStart: tr.querySelector('.ws-kiln-ss')?.value || '07:30',

@@ -2074,3 +2074,24 @@ Semua batas rentang nilai dan ambang rumus di bawah ini bersifat **fleksibel** d
 - [x] **55.4 — Deploy Edge Function `hrms-proxy`, Unit Test, Version Stamp, & Build/Lint Verification**:
   - [x] Deploy `hrms-proxy` versi terbaru (`version: 5`, `verify_jwt: false`) ke `osjikdsebniwnzancsjl`, uji unit `postLeavesViaGasRpc` (konkurensi `2`, retry inline, & mode `sequential`), jalankan `node --check`, double-stamp `stamp-version.mjs`, ko-eksekusi `compile_applet` + `lint_applet`, dan `restart_dev_server`.
 
+---
+
+## Phase 56: Proteksi Password Hapus Cuti Annual Leave & Jadwal Khusus Per Personil Fleksibel
+
+### Plan & Granular Checkpoints
+- [x] **56.1 — Setup Catatan Phase & RPC Backend Hapus Cuti (`delete_employee_leave_date_rpc`)**:
+  - [x] Buat fungsi `public.delete_employee_leave_date_rpc(p_employee_no, p_date_iso, p_password, p_remaining_leave)` (`SECURITY DEFINER`) dengan cek `is_portal_admin()`, verifikasi hash SHA-256 password otorisasi di sisi server, dan pembaruan atomik `diambil_dates` + `remaining_leave` tanpa memengaruhi alur impor XLSX maupun sinkronisasi HRMS.
+- [x] **56.2 — Modal Verifikasi Password Hapus Cuti di Annual Leave (`assets/js/views/ops-att-views.js`)**:
+  - [x] Pasang `openDangerPasswordModal` pada tombol hapus tanggal cuti `.ops-leave-chip-del` dan panggil `delete_employee_leave_date_rpc` (serta fallback aman mode demo) sebelum menghapus tanggal `CT`.
+- [x] **56.3 — Generalisasi Normalisasi Jadwal Khusus (`assets/js/ops-settings-logic.js`)**:
+  - [x] Perbarui `normalizeWorkSchedules` agar jadwal khusus bagian 3 bersifat umum untuk semua karyawan lintas jabatan/departemen/perusahaan sambil mempertahankan kompatibilitas data tersimpan (`kilnDryPersonnel` & `customPersonnel`).
+- [x] **56.4 — Pembersihan UI Bagian 3 Operations & Formula (`assets/js/views/ops-settings-views.js`)**:
+  - [x] Ubah Bagian 3 menjadi **3. Jadwal Khusus Per Personil** dengan tombol **+ Tambah Jadwal Khusus**, header **Karyawan**, catatan netral opsional, dan tampilan bersih tanpa panduan yang tidak perlu.
+- [x] **56.5 — Penyelarasan Prioritas Resolusi Jadwal Client (`assets/js/attendance-logic.js`)**:
+  - [x] Perbarui `resolveStaffWorkSchedule` agar pengecualian manual dan jadwal khusus per personil berlaku untuk seluruh karyawan lintas entitas dan home base sebelum aturan default entitas/home base.
+- [x] **56.6 — Pembaruan Hati-Hati RPC Backend Kehadiran & Uang Makan**:
+  - [x] Perbarui urutan `CASE` jadwal pada `get_staff_attendance_computed_rpc` dan `get_staff_meal_report_rpc` agar jadwal khusus per personil dan pengecualian manual berlaku lintas perusahaan/jabatan tanpa mengubah rumus keterlambatan, uang makan, dan lembur.
+- [x] **56.7 — Verifikasi End-to-End, Audit UI Clean, Version Stamp, & Build Check**:
+  - [x] Uji validasi password salah/benar pada hapus cuti (`deleteLeaveDateEntryAction` & `delete_employee_leave_date_rpc`), uji jadwal khusus karyawan lintas entitas/non-MMD di client & RPC live (termasuk override `reholz_ontime` saat ada jadwal khusus), jalankan `node --check`, double-stamp `stamp-version.mjs`, ko-eksekusi `compile_applet` + `lint_applet`, dan `restart_dev_server`.
+
+

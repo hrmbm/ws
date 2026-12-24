@@ -117,7 +117,7 @@ export const DEFAULT_WORK_SCHEDULES = {
       weekdayEnd: '16:30',
       saturdayStart: '07:00',
       saturdayEnd: '11:30',
-      notes: 'Jadwal Khusus Kiln Dry — MMD'
+      notes: 'Jadwal Khusus Per Personil'
     },
     {
       employee_no: 'ST 061105',
@@ -127,7 +127,7 @@ export const DEFAULT_WORK_SCHEDULES = {
       weekdayEnd: '17:00',
       saturdayStart: '07:30',
       saturdayEnd: '12:00',
-      notes: 'Jadwal Khusus Kiln Dry — MMD'
+      notes: 'Jadwal Khusus Per Personil'
     },
     {
       employee_no: 'ST 061107',
@@ -137,7 +137,7 @@ export const DEFAULT_WORK_SCHEDULES = {
       weekdayEnd: '17:30',
       saturdayStart: '08:00',
       saturdayEnd: '12:30',
-      notes: 'Jadwal Khusus Kiln Dry — MMD'
+      notes: 'Jadwal Khusus Per Personil'
     }
   ],
   manualExceptions: [],
@@ -489,13 +489,17 @@ function normalizeWorkSchedules(raw = {}) {
     saturdayStart: sanitizeTimeHm(blk?.saturdayStart, fb.saturdayStart),
     saturdayEnd: sanitizeTimeHm(blk?.saturdayEnd, fb.saturdayEnd)
   });
-  const kiln = Array.isArray(src.kilnDryPersonnel)
-    ? src.kilnDryPersonnel
+  const rawCustomPersonnel = Array.isArray(src.customPersonnel)
+    ? src.customPersonnel
+    : (Array.isArray(src.kilnDryPersonnel) ? src.kilnDryPersonnel : null);
+  const kiln = rawCustomPersonnel
+    ? rawCustomPersonnel
         .filter(x => x && (x.employee_no || x.full_name))
         .map(x => ({
           employee_no: String(x.employee_no || '').trim(),
           full_name: String(x.full_name || '').trim(),
-          position: String(x.position || 'MMD').trim(),
+          position: String(x.position || '').trim(),
+          ...(x.homeBase ? { homeBase: String(x.homeBase).trim() } : {}),
           weekdayStart: sanitizeTimeHm(x.weekdayStart, '07:30'),
           weekdayEnd: sanitizeTimeHm(x.weekdayEnd, '17:00'),
           saturdayStart: sanitizeTimeHm(x.saturdayStart, '07:30'),

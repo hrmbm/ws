@@ -622,7 +622,8 @@ export async function renderStaffManagementView(host, ctx) {
         : (effMealMode === 'deny' ? { eligible: false, reason: 'Override Manual: Tidak Dapat' } : null);
       const sched = resolveStaffWorkSchedule(empObj, workDate, state.settings);
       const ev = (state.rawEvents || []).length ? (getRawEventByKey().get(`${nk}|${workDate}`) || null) : null;
-      const reholzOntime = isReholzEmployeeRecord(empObj, ev) && isReholzKetOntime(ev);
+      const hasCustomSched = sched.ruleSource === 'manual_exception' || sched.ruleSource === 'custom_personnel';
+      const reholzOntime = !hasCustomSched && isReholzEmployeeRecord(empObj, ev) && isReholzKetOntime(ev);
       const rawArrEval = effIn
         ? evaluateStaffArrivalStatus({ checkInTime: effIn, scheduleStart: sched.startTime, settings: state.settings, manualMealOverride: mealOverride })
         : null;

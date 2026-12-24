@@ -2171,7 +2171,8 @@ export function processStaffAttendancePeriod({
       const reviewOut = normalizeTimeString(review?.check_out_time || '');
       const checkIn = (isLewatHari && reviewIn) ? reviewIn : (uploadedIn || reviewIn || '');
       const checkOut = (isLewatHari && reviewOut) ? reviewOut : (uploadedOut || reviewOut || '');
-      const reholzOntime = (isReholzEmp || isReholzEmployeeRecord(emp, ev)) && isReholzKetOntime(ev);
+      const hasCustomSched = schedule.ruleSource === 'manual_exception' || schedule.ruleSource === 'custom_personnel';
+      const reholzOntime = !hasCustomSched && (isReholzEmp || isReholzEmployeeRecord(emp, ev)) && isReholzKetOntime(ev);
 
       const rawArrivalEval = checkIn
         ? evaluateStaffArrivalStatus({
@@ -2497,7 +2498,8 @@ export function processStaffMealAllowanceReport({
       const revOut = normalizeTimeString(review?.check_out_time || '');
       const checkIn = (isLewatHari && revIn) ? revIn : (ev?.check_in || revIn || '');
       const checkOut = (isLewatHari && revOut) ? revOut : (ev?.check_out || revOut || '');
-      const reholzOntime = (isReholzEmp || isReholzEmployeeRecord(emp, ev)) && isReholzKetOntime(ev);
+      const hasCustomSched = schedule.ruleSource === 'manual_exception' || schedule.ruleSource === 'custom_personnel';
+      const reholzOntime = !hasCustomSched && (isReholzEmp || isReholzEmployeeRecord(emp, ev)) && isReholzKetOntime(ev);
       const hasPlannedCt = Boolean(empPlannedCt && empPlannedCt.has(dateStr));
 
       let attCode = '';
@@ -2977,7 +2979,44 @@ export function resolveStaffWorkSchedule(emp = {}, workDate = '2026-11-02', sett
   const isReholz = isReholzCompanyEntity(emp?.company_entity || '') ||
     /RADIN|REHOLZ/.test(String(emp?.department || '').toUpperCase());
 
-  // 1. PT Radin Mitra Lestari (ReHolz) — holds phase 2 regardless of Pasuruan / Surabaya station
+  // 1. Manual per-employee exception takes top priority across all entities & positions
+  const manual = (ws.manualExceptions || []).find(ex =>
+    (nikKey && ex.employee_no && compactNik(ex.employee_no) === nikKey) ||
+    (nameKey && ex.full_name && normKey(ex.full_name) === nameKey)
+  );
+  if (manual) {
+    return {
+      ruleSource: 'manual_exception',
+      homeBase: manual.homeBase || emp?.home_base || 'Pengecualian Manual',
+      isSunday,
+      isSaturday,
+      startTime: isSaturday ? manual.saturdayStart : manual.weekdayStart,
+      endTime: isSaturday ? manual.saturdayEnd : manual.weekdayEnd,
+      note: manual.reason || 'Pengecualian manual jadwal staff'
+    };
+  }
+
+  // 2. Flexible per-person custom schedule across all positions, departments, & entities
+  const customList = Array.isArray(ws.customPersonnel) && ws.customPersonnel.length
+    ? ws.customPersonnel
+    : (ws.kilnDryPersonnel || []);
+  const customPerson = customList.find(k =>
+    (nikKey && k.employee_no && compactNik(k.employee_no) === nikKey) ||
+    (nameKey && k.full_name && normKey(k.full_name) === nameKey)
+  );
+  if (customPerson) {
+    return {
+      ruleSource: 'custom_personnel',
+      homeBase: customPerson.homeBase || emp?.home_base || 'Jadwal Khusus',
+      isSunday,
+      isSaturday,
+      startTime: isSaturday ? customPerson.saturdayStart : customPerson.weekdayStart,
+      endTime: isSaturday ? customPerson.saturdayEnd : customPerson.weekdayEnd,
+      note: customPerson.notes || 'Jadwal Khusus Per Personil'
+    };
+  }
+
+  // 3. PT Radin Mitra Lestari (ReHolz) default policy when no per-person schedule applies
   if (isReholz) {
     return {
       ruleSource: 'radin_hold',
@@ -2987,40 +3026,6 @@ export function resolveStaffWorkSchedule(emp = {}, workDate = '2026-11-02', sett
       startTime: '08:00',
       endTime: isSaturday ? '12:00' : '17:00',
       note: ws.radinPolicy.notes
-    };
-  }
-
-  // 2. Manual per-employee exception takes top priority for PT MBM Staff
-  const manual = (ws.manualExceptions || []).find(ex =>
-    (ex.employee_no && compactNik(ex.employee_no) === nikKey) ||
-    (ex.full_name && normKey(ex.full_name) === nameKey)
-  );
-  if (manual) {
-    return {
-      ruleSource: 'manual_exception',
-      homeBase: manual.homeBase || 'Pengecualian Manual',
-      isSunday,
-      isSaturday,
-      startTime: isSaturday ? manual.saturdayStart : manual.weekdayStart,
-      endTime: isSaturday ? manual.saturdayEnd : manual.weekdayEnd,
-      note: manual.reason || 'Pengecualian manual jadwal staff'
-    };
-  }
-
-  // 3. Kiln Dry MMD per-person schedule
-  const kiln = (ws.kilnDryPersonnel || []).find(k =>
-    (k.employee_no && compactNik(k.employee_no) === nikKey) ||
-    (k.full_name && normKey(k.full_name) === nameKey)
-  );
-  if (kiln) {
-    return {
-      ruleSource: 'kiln_dry_mmd',
-      homeBase: 'Kiln Dry (MMD)',
-      isSunday,
-      isSaturday,
-      startTime: isSaturday ? kiln.saturdayStart : kiln.weekdayStart,
-      endTime: isSaturday ? kiln.saturdayEnd : kiln.weekdayEnd,
-      note: kiln.notes || 'Jadwal Khusus Kiln Dry'
     };
   }
 

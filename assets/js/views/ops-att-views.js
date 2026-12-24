@@ -32,7 +32,8 @@ import {
   getLocalTodayIso,
   getLocalCurrentMonthKey,
   isEmployeeActive,
-  formatDmyDash
+  formatDmyDash,
+  verifyPinRevealPassword
 } from '../workspace-logic.js?v=20261124-hrga-workspace-22';
 import {
   formatAppError,
@@ -1614,6 +1615,70 @@ export async function persistLeaveBalanceRows(ctx, state, rows = []) {
   syncOpsStateCache(state, ctx);
 }
 
+export async function deleteLeaveDateEntryAction(ctx, state, rec, dateIso, password = '') {
+  if (!verifyPinRevealPassword(password)) {
+    throw new Error('Password otorisasi salah.');
+  }
+  const targetNik = String(rec?.employee_no || '').trim();
+  const cleanDate = String(dateIso || '').slice(0, 10);
+  if (!targetNik || !/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) {
+    throw new Error('Data karyawan atau tanggal cuti tidak valid.');
+  }
+
+  const nextCt = (rec.diambil_dates || []).filter(d => d !== cleanDate);
+  const totalUsed = nextCt.length + Number(rec.pc_count || 0);
+  const nextRemaining = rec.eligible_for_leave
+    ? Math.max(0, Number(rec.annual_quota || 0) - Number(rec.cuti_bersama_used || 0) - totalUsed)
+    : 0;
+
+  const isLiveDb = !ctx?.isDemoMode && Boolean(ctx?.supabase);
+  if (!isLiveDb) {
+    await persistLeaveBalanceRows(ctx, state, [{
+      ...rec,
+      diambil_dates: nextCt,
+      remaining_leave: nextRemaining
+    }]);
+    return { nextCt, nextRemaining };
+  }
+
+  const { data, error } = await ctx.supabase.rpc('delete_employee_leave_date_rpc', {
+    p_employee_no: targetNik,
+    p_date_iso: cleanDate,
+    p_password: String(password ?? ''),
+    p_remaining_leave: nextRemaining
+  });
+
+  if (error) {
+    if (isMissingOpsRpcError(error)) {
+      await persistLeaveBalanceRows(ctx, state, [{
+        ...rec,
+        diambil_dates: nextCt,
+        remaining_leave: nextRemaining
+      }]);
+      return { nextCt, nextRemaining };
+    }
+    throw error;
+  }
+
+  if (data && data.ok === false) {
+    throw new Error(data.error || 'Gagal menghapus tanggal cuti.');
+  }
+
+  const updatedRow = data?.row && typeof data.row === 'object' ? data.row : null;
+  const idx = (state.cutiBalances || []).findIndex(b => compactNik(b.employee_no) === compactNik(targetNik));
+  if (idx >= 0) {
+    state.cutiBalances[idx] = {
+      ...state.cutiBalances[idx],
+      ...(updatedRow || {}),
+      diambil_dates: updatedRow?.diambil_dates || nextCt,
+      remaining_leave: updatedRow?.remaining_leave ?? nextRemaining
+    };
+  }
+  invalidateStaffRpcCaches();
+  syncOpsStateCache(state, ctx);
+  return { nextCt, nextRemaining: updatedRow?.remaining_leave ?? nextRemaining };
+}
+
 export async function renderStaffLeaveView(host, ctx) {
   const state = await loadOpsState(ctx, false, { domain: 'attendance' });
   if (!ctx?.isDemoMode && ctx?.supabase) {
@@ -2115,25 +2180,26 @@ export async function renderStaffLeaveView(host, ctx) {
     const dateIso = delBtn.dataset.date || '';
     const rec = allRecords.find(r => compactNik(r.employee_no) === compactNik(nik));
     if (!rec || !dateIso) return;
-    const nextCt = (rec.diambil_dates || []).filter(d => d !== dateIso);
-    const totalUsed = nextCt.length + Number(rec.pc_count || 0);
-    const nextRemaining = rec.eligible_for_leave
-      ? Math.max(0, Number(rec.annual_quota || 0) - Number(rec.cuti_bersama_used || 0) - totalUsed)
-      : 0;
-    try {
-      await persistLeaveBalanceRows(ctx, state, [{
-        ...rec,
-        diambil_dates: nextCt,
-        remaining_leave: nextRemaining
-      }]);
-      void recordWorkspaceActivity(ctx, { module: 'leave', action: 'delete_leave_ct', status: 'success', target_id: rec.employee_no, summary: `Menghapus tanggal CT ${dateIso} (${rec.employee_name})` });
-      paintLeaveTable();
-      showInlineBanner(host, `Tanggal CT ${formatDmyDash(dateIso)} (${rec.employee_name}) dihapus.`, 'ok');
-    } catch (err) {
-      const msg = formatAppError(err);
-      void recordWorkspaceActivity(ctx, { module: 'leave', action: 'delete_leave_ct', status: 'failed', target_id: rec.employee_no, summary: `Gagal menghapus tanggal CT ${dateIso}`, error_message: msg });
-      showInlineBanner(host, `Gagal menghapus tanggal CT: ${msg}`, 'error');
-    }
+    const { openDangerPasswordModal } = await import('../admin-modals.js?v=20261124-hrga-workspace-22');
+    openDangerPasswordModal({
+      kicker: 'OTORISASI HAPUS CUTI',
+      title: 'Hapus Tanggal Cuti (CT)',
+      message: `Masukkan password untuk menghapus cuti ${rec.employee_name} (${formatDmyDash(dateIso)}).`,
+      confirmLabel: 'Hapus Cuti',
+      cancelLabel: 'Batal',
+      onConfirm: async pwd => {
+        try {
+          await deleteLeaveDateEntryAction(ctx, state, rec, dateIso, pwd);
+          void recordWorkspaceActivity(ctx, { module: 'leave', action: 'delete_leave_ct', status: 'success', target_id: rec.employee_no, summary: `Menghapus tanggal CT ${dateIso} (${rec.employee_name})` });
+          paintLeaveTable();
+          showInlineBanner(host, `Tanggal CT ${formatDmyDash(dateIso)} (${rec.employee_name}) dihapus.`, 'ok');
+        } catch (err) {
+          const msg = formatAppError(err);
+          void recordWorkspaceActivity(ctx, { module: 'leave', action: 'delete_leave_ct', status: 'failed', target_id: rec.employee_no, summary: `Gagal menghapus tanggal CT ${dateIso}`, error_message: msg });
+          throw new Error(msg);
+        }
+      }
+    });
   });
 
   host.querySelector('#ops-leave-import')?.addEventListener('click', async () => {

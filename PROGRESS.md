@@ -2094,4 +2094,14 @@ Semua batas rentang nilai dan ambang rumus di bawah ini bersifat **fleksibel** d
 - [x] **56.7 — Verifikasi End-to-End, Audit UI Clean, Version Stamp, & Build Check**:
   - [x] Uji validasi password salah/benar pada hapus cuti (`deleteLeaveDateEntryAction` & `delete_employee_leave_date_rpc`), uji jadwal khusus karyawan lintas entitas/non-MMD di client & RPC live (termasuk override `reholz_ontime` saat ada jadwal khusus), jalankan `node --check`, double-stamp `stamp-version.mjs`, ko-eksekusi `compile_applet` + `lint_applet`, dan `restart_dev_server`.
 
+---
 
+## Phase 57: Jadwal Pasuruan untuk Karyawan `REHOLZ` Home Base `PASURUAN`
+
+- [x] **57.1 — Perbaikan Prioritas Jadwal Frontend (`assets/js/attendance-logic.js`)**:
+  - [x] Perbarui `resolveStaffWorkSchedule` agar karyawan `REHOLZ` dengan `home_base` `PASURUAN` mengikuti jadwal `ws.pasuruan` (`07:30–17:00`, Sabtu `07:30–12:00`), sedangkan `REHOLZ` `SURABAYA`/non-Pasuruan tetap memakai kebijakan `radin_hold` (`08:00`).
+- [x] **57.2 — Perbaikan Prioritas Jadwal RPC Backend (`get_staff_attendance_computed_rpc` & `get_staff_meal_report_rpc`)**:
+  - [x] Tambahkan cabang `WHEN company_entity = 'REHOLZ' AND NOT is_sby_jkt AND upper(home_base) ~* 'PASURUAN'` sebelum `WHEN company_entity = 'REHOLZ'` pada kedua RPC tanpa mengubah logika `reholz_ontime`, lembur, maupun kalender libur.
+- [x] **57.3 — Verifikasi Live & Build Check**:
+  - [x] Terkonfirmasi `ST 250604` **M. Iqbal Ramadhan** (`18 Des 2026`, `07:41:00`) menjadi **`T`** dengan **`eligible: false` / UM Rp 0**, serta `ST 260202`, `ST 231102`, dan `ST 000001` pada hari terlambat `> 07:30:59` menjadi **`T`**.
+  - [x] `node --check`, uji unit JS, uji RPC live, double-stamp `stamp-version.mjs`, `compile_applet` + `lint_applet`, dan `restart_dev_server`.

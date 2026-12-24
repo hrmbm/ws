@@ -3017,7 +3017,11 @@ export function resolveStaffWorkSchedule(emp = {}, workDate = '2026-11-02', sett
   }
 
   // 3. PT Radin Mitra Lestari (ReHolz) default policy when no per-person schedule applies
-  if (isReholz) {
+  //    Employees based in Pasuruan follow the Pasuruan schedule (07:30)
+  const canonHomeBase = normalizeHomeBase(emp?.home_base || '');
+  const isSbyJkt = canonHomeBase === 'SURABAYA' || canonHomeBase === 'JAKARTA';
+  const isPasuruan = canonHomeBase === 'PASURUAN';
+  if (isReholz && !isPasuruan) {
     return {
       ruleSource: 'radin_hold',
       homeBase: 'PT RADIN MITRA LESTARI (REHOLZ)',
@@ -3029,9 +3033,7 @@ export function resolveStaffWorkSchedule(emp = {}, workDate = '2026-11-02', sett
     };
   }
 
-  // 4. Surabaya & Jakarta vs Pasuruan Home Base (PT. Mitra Binamandiri Makmur)
-  const canonHomeBase = normalizeHomeBase(emp?.home_base || '');
-  const isSbyJkt = canonHomeBase === 'SURABAYA' || canonHomeBase === 'JAKARTA';
+  // 4. Surabaya & Jakarta vs Pasuruan Home Base (PT. Mitra Binamandiri Makmur & ReHolz Pasuruan)
   const block = isSbyJkt ? ws.surabayaJakarta : ws.pasuruan;
   return {
     ruleSource: isSbyJkt ? 'surabaya_jakarta' : 'pasuruan',

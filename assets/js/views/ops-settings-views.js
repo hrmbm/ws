@@ -29,9 +29,15 @@ import {
 import {
   DEFAULT_CANONICAL_SLOCS,
   DEFAULT_PA_RUBRIC_CONFIG,
+  DEFAULT_MEAL_TITIK_GROUPS,
+  normalizeMealTitikGroups,
   normalizeOpsSettings,
   normalizePaSettings
 } from '../ops-settings-logic.js?v=20261124-hrga-workspace-22';
+import {
+  runHrmsLeavePullForSettings,
+  runImportCutiXlsxForSettings
+} from './ops-att-views.js?v=20261124-hrga-workspace-22';
 import {
   formatAppError,
   savePortalSettingsBatch,
@@ -91,6 +97,7 @@ export async function renderOpsSettingsView(host, ctx) {
     !(s.attendance.mealExceptions || []).length)
     ? buildDefaultReholzSurabayaMealExceptions(employees)
     : (s.attendance.mealExceptions || []);
+  const effectiveMealTitikGroups = normalizeMealTitikGroups(s.attendance.mealTitikGroups, DEFAULT_MEAL_TITIK_GROUPS);
 
   const empOptions = (selectedNik = '') => {
     const normSel = compactNik(selectedNik);
@@ -124,6 +131,14 @@ export async function renderOpsSettingsView(host, ctx) {
       </td>
       <td><input type="text" class="input meal-exc-reason" value="${esc(mex.reason || '')}" placeholder="Contoh: Tunjangan makan bulanan"></td>
       <td><button type="button" class="btn btn-sm btn-secondary meal-exc-del">Hapus</button></td>
+    </tr>
+  `;
+
+  const buildMealTitikRowHtml = (grp = {}) => `
+    <tr class="meal-titik-row">
+      <td style="width:240px;vertical-align:top"><input type="text" class="input meal-titik-name" value="${esc(grp.name || '')}" placeholder="Contoh: HR&GA"></td>
+      <td><textarea class="input meal-titik-members" rows="2" placeholder="Nama karyawan (pisah baris baru atau koma)">${esc((grp.members || []).join(', '))}</textarea></td>
+      <td style="width:90px;vertical-align:top"><button type="button" class="btn btn-sm btn-secondary meal-titik-del">Hapus</button></td>
     </tr>
   `;
 
@@ -312,8 +327,9 @@ export async function renderOpsSettingsView(host, ctx) {
             <label class="ops-check"><input id="set-att-lock-rev" type="checkbox" ${s.attendance.preserveConfirmedReviews ? 'checked' : ''}> <span>Kunci penyesuaian HR terkonfirmasi</span></label>
             <label class="ops-check"><input id="set-att-meal-manual-h" type="checkbox" ${s.attendance.mealAutoOnManualHadir ? 'checked' : ''}> <span>Otomatis Uang Makan saat manual H tanpa tap</span></label>
             <label class="ops-check"><input id="set-att-rep-inc-h" type="checkbox" ${s.attendance.includeHInReportTotals ? 'checked' : ''}> <span>Tampilkan kolom H pada grup kode Report Absensi</span></label>
-            <label class="ops-check"><input id="set-att-rep-sum-pg" type="checkbox" ${s.attendance.reportSummaryShowPg !== false ? 'checked' : ''}> <span>Tampilkan kolom akhir PG pada Report Absensi</span></label>
-            <label class="ops-check"><input id="set-att-rep-sum-pot" type="checkbox" ${s.attendance.reportSummaryShowPot !== false ? 'checked' : ''}> <span>Tampilkan kolom akhir Total POT pada Report Absensi</span></label>
+            <label class="ops-check"><input id="set-att-rep-sum-pg" type="checkbox" ${s.attendance.reportSummaryShowPg !== false ? 'checked' : ''}> <span>Tampilkan kolom akhir Tot PG (= I) pada Report Absensi</span></label>
+            <label class="ops-check"><input id="set-att-rep-sum-totl" type="checkbox" ${s.attendance.reportSummaryShowTotL !== false ? 'checked' : ''}> <span>Tampilkan kolom akhir Tot L (= 0.5 &times; L) pada Report Absensi</span></label>
+            <label class="ops-check"><input id="set-att-rep-sum-pot" type="checkbox" ${s.attendance.reportSummaryShowPot !== false ? 'checked' : ''}> <span>Tampilkan kolom akhir Tot Pot (= Tot PG + Tot L) pada Report Absensi</span></label>
           </div>
           <div class="ops-subbox" style="margin-top:12px">
             <div class="ops-head" style="margin-bottom:8px">
@@ -412,6 +428,28 @@ export async function renderOpsSettingsView(host, ctx) {
               </div>
             ` : ''}
           </div>
+          <div class="ops-subbox" style="margin-top:12px">
+            <div class="ops-head" style="margin-bottom:8px">
+              <div>
+                <h4>Titik Pembagian Uang Makan (Filter &ldquo;Per Titik Pembagian&rdquo;)</h4>
+              </div>
+              <button type="button" class="btn btn-sm btn-secondary" id="meal-titik-add">+ Tambah Titik</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Nama Titik Pembagian</th>
+                    <th>Daftar Nama Karyawan (Pisah koma atau baris baru)</th>
+                    <th>Aksi</th>
+                  </tr>
+                </thead>
+                <tbody id="meal-titik-tbody">
+                  ${effectiveMealTitikGroups.length ? effectiveMealTitikGroups.map(grp => buildMealTitikRowHtml(grp)).join('') : '<tr class="meal-titik-empty"><td colspan="3" class="empty">Belum ada kelompok Titik Pembagian. Klik "+ Tambah Titik".</td></tr>'}
+                </tbody>
+              </table>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -441,7 +479,12 @@ export async function renderOpsSettingsView(host, ctx) {
             <label class="ops-field"><span>Warna Stabilo Label Section (Summary/Indoor/dll)</span><input id="set-drv-sec-hl" type="color" class="input" value="${esc(s.driver.sectionHighlightColor || '#ffff00')}" style="padding:3px 6px;height:38px"></label>
             <label class="ops-field"><span>Ekstra / 0.5j OT Hari Biasa (&gt;15j)</span><input id="set-drv-wk-ext" type="number" class="input" value="${s.driver.extraWeekdayHalfHourIncrement}"></label>
             <label class="ops-field"><span>Ekstra / 0.5j OT Hari Besar (&gt;12j)</span><input id="set-drv-hol-ext" type="number" class="input" value="${s.driver.extraHolidayHalfHourIncrement}"></label>
+            <label class="ops-field"><span>Tarif Uang Makan Driver / Hari Masuk (Rp)</span><input id="set-drv-meal-amt" type="number" class="input" value="${s.driver.driverMealAmount ?? 7500}"></label>
             <label class="ops-check"><input id="set-drv-confirmed" type="checkbox" ${s.driver.payrollRulesConfirmed ? 'checked' : ''}> <span>Aturan Payroll Driver Aktif</span></label>
+            <label class="ops-check"><input id="set-drv-meal-enabled" type="checkbox" ${s.driver.driverMealEnabled !== false ? 'checked' : ''}> <span>Aktifkan Uang Makan Driver</span></label>
+            <label class="ops-check"><input id="set-drv-meal-ex-hol" type="checkbox" ${s.driver.driverMealExcludeHolidays !== false ? 'checked' : ''}> <span>Uang Makan Driver Kecuali Hari Libur</span></label>
+            <label class="ops-check"><input id="set-drv-meal-single" type="checkbox" ${s.driver.driverMealAllowSinglePunch !== false ? 'checked' : ''}> <span>Absen 1x (Hanya Clock In / Out) Tetap Dapat Uang Makan</span></label>
+            <label class="ops-check"><input id="set-drv-ekstra-meal" type="checkbox" ${s.driver.driverEkstraMealEnabled === true ? 'checked' : ''}> <span>Aktifkan Ekstra Meal Driver</span></label>
           </div>
         </div>
 
@@ -563,13 +606,36 @@ export async function renderOpsSettingsView(host, ctx) {
       </div>
 
       <!-- TAB 4: CUTI POLICY -->
-      <div class="card ops-card ${activeTab === 'cuti' ? '' : 'hidden'}" data-panel="cuti">
-        <h3>Aturan Kuota &amp; Gerbang Konfirmasi Cuti</h3>
-        <div class="ops-form-grid">
-          <label class="ops-field"><span>Kuota Cuti Tahunan Default</span><input id="set-cuti-quota" type="number" class="input" value="${s.cuti.defaultAnnualQuota}"></label>
-          <label class="ops-field"><span>Potongan Cuti Bersama</span><input id="set-cuti-bersama" type="number" class="input" value="${s.cuti.cutiBersamaDeduction}"></label>
-          <label class="ops-field"><span>Ambang Hari Peringatan Pembaruan</span><input id="set-cuti-days" type="number" class="input" value="${s.cuti.confirmationDaysThreshold}"></label>
-          <label class="ops-check"><input id="set-cuti-gate" type="checkbox" ${s.cuti.enableConfirmationGate ? 'checked' : ''}> <span>Aktifkan Gerbang Konfirmasi Pembaruan Cuti</span></label>
+      <div class="ops-stack ${activeTab === 'cuti' ? '' : 'hidden'}" data-panel="cuti">
+        <div class="card ops-card">
+          <h3>Aturan Kuota &amp; Gerbang Konfirmasi Cuti</h3>
+          <div class="ops-form-grid">
+            <label class="ops-field"><span>Kuota Cuti Tahunan Default</span><input id="set-cuti-quota" type="number" class="input" value="${s.cuti.defaultAnnualQuota}"></label>
+            <label class="ops-field"><span>Potongan Cuti Bersama</span><input id="set-cuti-bersama" type="number" class="input" value="${s.cuti.cutiBersamaDeduction}"></label>
+            <label class="ops-field"><span>Ambang Hari Peringatan Pembaruan</span><input id="set-cuti-days" type="number" class="input" value="${s.cuti.confirmationDaysThreshold}"></label>
+            <label class="ops-check"><input id="set-cuti-gate" type="checkbox" ${s.cuti.enableConfirmationGate ? 'checked' : ''}> <span>Aktifkan Gerbang Konfirmasi Pembaruan Cuti</span></label>
+          </div>
+        </div>
+        <div class="card ops-card">
+          <div class="ops-head">
+            <div>
+              <h3>Sinkronisasi &amp; Import Data Annual Leave (HRMS / XLSX)</h3>
+            </div>
+            <div class="ops-actions">
+              <button type="button" class="btn btn-secondary" id="set-cuti-pull-hrms">Tarik Cuti HRMS</button>
+              <input id="set-cuti-file" type="file" accept=".xls,.xlsx" class="input" style="max-width:240px" aria-label="Import file Cuti.xlsx">
+              <button type="button" class="btn btn-primary" id="set-cuti-import">Import XLSX</button>
+            </div>
+          </div>
+          <div id="set-cuti-hrms-progress" class="hrms-progress-wrap hidden" style="margin-top:12px" role="status" aria-live="polite">
+            <div class="hrms-progress-head">
+              <span id="set-cuti-progress-label" class="hrms-progress-label">Menghubungi Cloud Relay &amp; HRMS…</span>
+              <span id="set-cuti-progress-pct" class="hrms-progress-pct">0%</span>
+            </div>
+            <div class="hrms-progress-track">
+              <div id="set-cuti-progress-fill" class="hrms-progress-fill"></div>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -2081,6 +2147,76 @@ export async function renderOpsSettingsView(host, ctx) {
   host.querySelector('#drv-wk-tariff-add')?.addEventListener('click', () => addTariffRow('drv-wk-tariff-tbody', 'drv-wk-row'));
   host.querySelector('#drv-hol-tariff-add')?.addEventListener('click', () => addTariffRow('drv-hol-tariff-tbody', 'drv-hol-row'));
 
+  const bindMealTitikDel = btn => {
+    btn?.addEventListener('click', () => {
+      const tbodyEl = btn.closest('#meal-titik-tbody');
+      btn.closest('.meal-titik-row')?.remove();
+      if (tbodyEl && !tbodyEl.querySelector('.meal-titik-row')) {
+        tbodyEl.innerHTML = '<tr class="meal-titik-empty"><td colspan="3" class="empty">Belum ada kelompok Titik Pembagian. Klik "+ Tambah Titik".</td></tr>';
+      }
+    });
+  };
+  host.querySelectorAll('.meal-titik-del').forEach(bindMealTitikDel);
+  host.querySelector('#meal-titik-add')?.addEventListener('click', () => {
+    const tbody = host.querySelector('#meal-titik-tbody');
+    tbody?.querySelector('.meal-titik-empty')?.remove();
+    const wrap = document.createElement('tbody');
+    wrap.innerHTML = buildMealTitikRowHtml({ name: '', members: [] });
+    const tr = wrap.firstElementChild;
+    if (!tr || !tbody) return;
+    bindMealTitikDel(tr.querySelector('.meal-titik-del'));
+    tbody.appendChild(tr);
+  });
+
+  host.querySelector('#set-cuti-pull-hrms')?.addEventListener('click', async e => {
+    const btn = e.currentTarget;
+    if (!btn || btn.disabled) return;
+    btn.disabled = true;
+    const origText = btn.textContent;
+    btn.textContent = 'Menarik Cuti HRMS…';
+    const progBox = host.querySelector('#set-cuti-hrms-progress');
+    const progLbl = host.querySelector('#set-cuti-progress-label');
+    const progPct = host.querySelector('#set-cuti-progress-pct');
+    const progFill = host.querySelector('#set-cuti-progress-fill');
+    try {
+      await runHrmsLeavePullForSettings({
+        host,
+        ctx,
+        state,
+        onProgress: (pct, label) => {
+          if (!progBox) return;
+          if (pct <= 0) {
+            progBox.classList.add('hidden');
+            return;
+          }
+          progBox.classList.remove('hidden');
+          if (progLbl && label) progLbl.textContent = label;
+          if (progPct) progPct.textContent = `${Math.round(pct)}%`;
+          if (progFill) progFill.style.setProperty('--hrms-progress', `${Math.round(pct)}%`);
+        }
+      });
+    } finally {
+      btn.disabled = false;
+      btn.textContent = origText;
+      setTimeout(() => progBox?.classList.add('hidden'), 2200);
+    }
+  });
+
+  host.querySelector('#set-cuti-import')?.addEventListener('click', async e => {
+    const btn = e.currentTarget;
+    const file = host.querySelector('#set-cuti-file')?.files?.[0];
+    if (!btn || btn.disabled) return;
+    btn.disabled = true;
+    const origText = btn.textContent;
+    btn.textContent = 'Mengimpor…';
+    try {
+      await runImportCutiXlsxForSettings({ file, host, ctx, state });
+    } finally {
+      btn.disabled = false;
+      btn.textContent = origText;
+    }
+  });
+
   // Meal override actions
   host.querySelector('#meal-ov-add')?.addEventListener('click', async () => {
     const empSel = host.querySelector('#meal-ov-emp');
@@ -2296,6 +2432,14 @@ export async function renderOpsSettingsView(host, ctx) {
         };
       }).filter(x => x.employee_no || x.full_name);
 
+      const mealTitikGroups = [...host.querySelectorAll('.meal-titik-row')].map(tr => ({
+        name: tr.querySelector('.meal-titik-name')?.value?.trim() || '',
+        members: String(tr.querySelector('.meal-titik-members')?.value || '')
+          .split(/[\n,;]+/)
+          .map(x => x.trim())
+          .filter(Boolean)
+      })).filter(g => g.name);
+
       const next = normalizeOpsSettings({
         attendance: {
           ...s.attendance,
@@ -2334,9 +2478,11 @@ export async function renderOpsSettingsView(host, ctx) {
           includeHInReportTotals,
           staffReportTotalColumns,
           reportSummaryShowPg: Boolean(host.querySelector('#set-att-rep-sum-pg')?.checked),
+          reportSummaryShowTotL: Boolean(host.querySelector('#set-att-rep-sum-totl')?.checked),
           reportSummaryShowH: false,
           reportSummaryShowPot: Boolean(host.querySelector('#set-att-rep-sum-pot')?.checked),
           reportSummaryShowTotal: false,
+          mealTitikGroups: mealTitikGroups.length ? mealTitikGroups : s.attendance.mealTitikGroups,
           reportPotMultiplier: host.querySelector('#set-att-pot-mult')?.value ?? 0.5,
           reportPotPgMultiplier: host.querySelector('#set-att-pot-pg-mult')?.value ?? 1,
           codebook,
@@ -2395,6 +2541,11 @@ export async function renderOpsSettingsView(host, ctx) {
           extraWeekdayHalfHourIncrement: host.querySelector('#set-drv-wk-ext').value,
           extraHolidayHalfHourIncrement: host.querySelector('#set-drv-hol-ext').value,
           payrollRulesConfirmed: host.querySelector('#set-drv-confirmed').checked,
+          driverMealEnabled: Boolean(host.querySelector('#set-drv-meal-enabled')?.checked),
+          driverMealAmount: Number(host.querySelector('#set-drv-meal-amt')?.value ?? 7500),
+          driverMealExcludeHolidays: Boolean(host.querySelector('#set-drv-meal-ex-hol')?.checked),
+          driverMealAllowSinglePunch: Boolean(host.querySelector('#set-drv-meal-single')?.checked),
+          driverEkstraMealEnabled: Boolean(host.querySelector('#set-drv-ekstra-meal')?.checked),
           weekdayOvertimeTariff: readTariffRows('.drv-wk-row', DEFAULT_WEEKDAY_OVERTIME_TARIFF),
           holidayOvertimeTariff: readTariffRows('.drv-hol-row', DEFAULT_HOLIDAY_OVERTIME_TARIFF),
           signatories: {

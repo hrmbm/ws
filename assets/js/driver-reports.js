@@ -860,6 +860,7 @@ function buildSummaryTableHtml(payroll, { includeFillerRows = true } = {}) {
       <td class="c">${fmtFixed1(r.overtimeHours)}</td>
       <td class="num">${fmtRpCell(r.normalPay)}</td>
       <td class="num">${fmtRpCell(r.overtimePay)}</td>
+      <td class="num">${fmtRpCell(r.driverMealPay || 0)}</td>
       <td class="num">${fmtRpCell(r.ekstraMealPay)}</td>
       <td class="num">${fmtRpCell(r.priorShortfall)}</td>
       <td class="num">${fmtRpCell(r.grossPay)}</td>
@@ -868,7 +869,7 @@ function buildSummaryTableHtml(payroll, { includeFillerRows = true } = {}) {
     </tr>
   `).join('') + Array.from({ length: fillerCount }, () => `
     <tr class="drv-empty-row">
-      <td>&nbsp;</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td>
+      <td>&nbsp;</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td>
     </tr>
   `).join('');
 
@@ -878,24 +879,25 @@ function buildSummaryTableHtml(payroll, { includeFillerRows = true } = {}) {
         <tr>
           <th rowspan="3" style="width:24px">NO</th>
           <th rowspan="3">NAMA</th>
-          <th rowspan="3" style="width:68px">NIK</th>
-          <th rowspan="3" style="width:74px">UPAH PER<br>BULAN</th>
-          <th colspan="5">${esc(win.headerLabel)}</th>
-          <th rowspan="3" style="width:88px">KEKURANGAN<br>GAJI PERIODE LALU</th>
-          <th rowspan="3" style="width:74px">UPAH BRUTO</th>
-          <th rowspan="3" style="width:72px">JUMLAH<br>POT. BPJS</th>
-          <th rowspan="3" style="width:74px">UPAH NETTO</th>
+          <th rowspan="3" style="width:66px">NIK</th>
+          <th rowspan="3" style="width:72px">UPAH PER<br>BULAN</th>
+          <th colspan="6">${esc(win.headerLabel)}</th>
+          <th rowspan="3" style="width:84px">KEKURANGAN<br>GAJI PERIODE LALU</th>
+          <th rowspan="3" style="width:72px">UPAH BRUTO</th>
+          <th rowspan="3" style="width:70px">JUMLAH<br>POT. BPJS</th>
+          <th rowspan="3" style="width:72px">UPAH NETTO</th>
         </tr>
         <tr>
           <th colspan="2">TOTAL</th>
-          <th colspan="3">TOTAL UPAH</th>
+          <th colspan="4">TOTAL UPAH</th>
         </tr>
         <tr>
-          <th style="width:40px">HADIR</th>
-          <th style="width:46px">LEMBUR</th>
-          <th style="width:68px">HADIR (RP)</th>
-          <th style="width:68px">LEMBUR</th>
-          <th style="width:66px">EKSTRA<br>MEAL</th>
+          <th style="width:38px">HADIR</th>
+          <th style="width:44px">LEMBUR</th>
+          <th style="width:64px">HADIR (RP)</th>
+          <th style="width:64px">LEMBUR</th>
+          <th style="width:62px">UANG<br>MAKAN</th>
+          <th style="width:62px">EKSTRA<br>MEAL</th>
         </tr>
       </thead>
       <tbody>${bodyRows}</tbody>
@@ -906,6 +908,7 @@ function buildSummaryTableHtml(payroll, { includeFillerRows = true } = {}) {
           <th class="c">${fmtFixed1(tot.overtimeHours)}</th>
           <th class="num">${fmtRpCell(tot.normalPay, true)}</th>
           <th class="num">${fmtRpCell(tot.overtimePay, true)}</th>
+          <th class="num">${fmtRpCell(tot.driverMealPay || 0, true)}</th>
           <th class="num">${fmtRpCell(tot.ekstraMealPay, true)}</th>
           <th class="num">${fmtRpCell(tot.priorShortfall, true)}</th>
           <th class="num">${fmtRpCell(tot.grossPay, true)}</th>
@@ -1173,7 +1176,7 @@ export async function renderDriverReportsView(host, ctx, helpers) {
       return '<button type="button" class="btn btn-primary" id="drv-adj-save-all">Simpan Penyesuaian</button>';
     }
     const deptSumGross = ['Support', 'Indoor', 'Outdoor', 'Radin'].reduce((s, k) => s + (payroll.deptTotals[k]?.grossPay || 0), 0);
-    const matchedAll = deptSumGross === payroll.summaryTotals.grossPay;
+    const matchedAll = deptSumGross === (payroll.summaryTotals.grossPay - (payroll.summaryTotals.driverMealPay || 0));
     return `<span class="pill ${matchedAll ? 'green' : 'danger'}">${matchedAll ? 'Rekonsiliasi Cocok' : 'Selisih Rekonsiliasi'}</span>`;
   };
 
@@ -1242,6 +1245,7 @@ export async function renderDriverReportsView(host, ctx, helpers) {
               <th>Jam Kerja</th>
               <th class="num">Hadir</th>
               <th class="num">Lembur</th>
+              <th class="num">Uang Makan</th>
               <th class="num">Ekstra Meal</th>
               <th class="num">Upah</th>
               <th>Departemen</th>
@@ -1258,7 +1262,7 @@ export async function renderDriverReportsView(host, ctx, helpers) {
       .filter(s => s.presentDays > 0 || s.overtimeHours > 0)
       .map(s => `${s.code}: ${s.presentDays.toFixed(1)}h / OT ${s.overtimeHours}j`)
       .join(' · ');
-    const dayPayTotal = r.metrics.normalPay + r.metrics.overtimePay + (r.metrics.ekstraMealPay || 0);
+    const dayPayTotal = r.metrics.normalPay + r.metrics.overtimePay + (r.metrics.driverMealPay || 0) + (r.metrics.ekstraMealPay || 0);
     return `
       <tr>
         <td class="nowrap" data-sort-value="${esc(r.work_date)}"><b>${esc(formatDmyDash(r.work_date))}</b>${r.isOvernight ? ' <span class="pill gold">Lewat Hari</span>' : ''}</td>
@@ -1266,6 +1270,7 @@ export async function renderDriverReportsView(host, ctx, helpers) {
         <td class="nowrap">${esc(r.effectiveIn || '-')} – ${esc(r.effectiveOut || '-')}</td>
         <td class="num">${fmtFixed1(r.metrics.presentDays)}</td>
         <td class="num">${fmtFixed1(r.metrics.overtimeHours)}</td>
+        <td class="num nowrap">Rp ${(r.metrics.driverMealPay || 0).toLocaleString('id-ID')}</td>
         <td class="num nowrap">Rp ${(r.metrics.ekstraMealPay || 0).toLocaleString('id-ID')}</td>
         <td class="num nowrap"><b>Rp ${dayPayTotal.toLocaleString('id-ID')}</b></td>
         <td>${esc(splitText || '-')}</td>
@@ -1357,7 +1362,7 @@ export async function renderDriverReportsView(host, ctx, helpers) {
       {
         initialCount: 25,
         chunkSize: 35,
-        emptyHtml: '<tr><td colspan="8" class="empty">Belum ada aktivitas driver pada periode ini.</td></tr>'
+        emptyHtml: '<tr><td colspan="9" class="empty">Belum ada aktivitas driver pada periode ini.</td></tr>'
       }
     );
   }
@@ -1450,10 +1455,10 @@ export async function renderDriverReportsView(host, ctx, helpers) {
 
   host.querySelector('#drv-rep-xlsx')?.addEventListener('click', async () => {
     const aoa = [
-      ['NO', 'NAMA', 'NIK', 'UPAH PER BULAN', 'HADIR', 'LEMBUR', 'HADIR (RP)', 'LEMBUR (RP)', 'EKSTRA MEAL (RP)', 'KEKURANGAN GAJI PERIODE LALU', 'UPAH BRUTO', 'POT. BPJS', 'UPAH NETTO'],
+      ['NO', 'NAMA', 'NIK', 'UPAH PER BULAN', 'HADIR', 'LEMBUR', 'HADIR (RP)', 'LEMBUR (RP)', 'UANG MAKAN (RP)', 'EKSTRA MEAL (RP)', 'KEKURANGAN GAJI PERIODE LALU', 'UPAH BRUTO', 'POT. BPJS', 'UPAH NETTO'],
       ...payroll.summaryRows.map((r, i) => [
         i + 1, r.driver_name, r.employee_no, r.monthlyWage, Number(r.presentDays.toFixed(1)), Number(r.overtimeHours.toFixed(1)),
-        r.normalPay, r.overtimePay, r.ekstraMealPay || 0, r.priorShortfall, r.grossPay, r.bpjsDeduction, r.netPay
+        r.normalPay, r.overtimePay, r.driverMealPay || 0, r.ekstraMealPay || 0, r.priorShortfall, r.grossPay, r.bpjsDeduction, r.netPay
       ])
     ];
     await exportSheetXlsx(`Laporan_Upah_Driver_${win.periodKey}.xlsx`, 'Summary Upah', aoa);

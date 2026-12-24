@@ -245,7 +245,7 @@ export function buildMasterPaSheetHtml(record = {}, paSettings = null) {
               <th class="pa-m-att-hdr">Terlambat</th>
               <th class="pa-m-att-hdr">Mangkir</th>
               <th class="pa-m-att-hdr">SDR</th>
-              <th class="pa-m-att-hdr">ITB</th>
+              <th class="pa-m-att-hdr">Dtg Siang</th>
               <th class="pa-m-att-hdr">P. Gaji</th>
               <th class="pa-m-att-hdr">P. Cuti</th>
               <th class="pa-m-att-hdr">Plg Awal</th>
@@ -261,7 +261,7 @@ export function buildMasterPaSheetHtml(record = {}, paSettings = null) {
               <td class="pa-m-att-val">${esc(fmtAttVal(att.terlambat))}</td>
               <td class="pa-m-att-val">${esc(fmtAttVal(att.mangkir))}</td>
               <td class="pa-m-att-val">${esc(fmtAttVal(att.sdr))}</td>
-              <td class="pa-m-att-val">${esc(fmtAttVal(att.itb))}</td>
+              <td class="pa-m-att-val">${esc(fmtAttVal(att.ds ?? att.itb))}</td>
               <td class="pa-m-att-val">${att.p_gaji === null || att.p_gaji === undefined || att.p_gaji === '' ? '0' : esc(fmtAttVal(att.p_gaji))}</td>
               <td class="pa-m-att-val">${esc(fmtAttVal(att.p_cuti))}</td>
               <td class="pa-m-att-val">${esc(fmtAttVal(att.pulang_awal))}</td>
@@ -1557,7 +1557,7 @@ function renderPaDetailPaneHtml(entry, paSettings = null) {
             return `
               <label class="ops-field">
                 <span>${esc(f.label)}</span>
-                <input type="number" step="0.5" min="0" class="input" data-pa-att="${f.key}" value="${inputVal}" ${f.key === 'p_gaji' ? 'placeholder="-"' : ''}>
+                <input type="number" step="0.5" min="0" class="input" data-pa-att="${f.key}" value="${inputVal}" ${f.key === 'p_gaji' ? 'placeholder="0"' : ''}>
               </label>
             `;
           }).join('')}

@@ -301,6 +301,67 @@ export const DEFAULT_PA_RUBRIC_CONFIG = {
   }
 };
 
+export const DEFAULT_MEAL_TITIK_GROUPS = [
+  { name: 'HR&GA', members: ['DIANA ANITA SARI', 'WENDYS SINAR PRIAMBODO', 'AYUK NUR KOTIFAH', 'SAMSUL HARIYADI'] },
+  { name: 'PURCHASING', members: ['ANDRIANTO', 'RORO CICILIA DEWAYANI', 'FIFI NOFITA', 'DEVI SEPTIA NINGSIH', 'ABD. KHAMID', 'CHOIRIL', 'JUWADI'] },
+  { name: 'R&D', members: ['DIAN HARI P', 'LUTFIYAN ELFARUDIN', 'SUWARDI', 'DIAH RACHMAWATI', 'DINDA PUNGKY KUSUMANING ATI', 'IIB ASYHADI ACHMADULLOH', 'MOHAMMAD NUR HAYRUBI', 'ZUMROTUL ULA', 'ACHMAD URFANDI', 'BAYU PRIAMBUDI'] },
+  { name: 'EXIM - MARKETING', members: ['WAHYU AISYAH', 'VIVI SINTIASARI', 'KOMARUDIN', 'NUR LAILI RAMADHANI', 'MANILLATUL URSIYAH', 'ELISABETH KIRANA ANGESTI PRASETYA'] },
+  { name: 'F&A', members: ['MISWANDOKO', 'PRIAGUNG JATMIKO', 'FIRMAN FIRLANA', 'JONI PURWITO', 'CHOIRUL ANAM', 'PRIZKY ZACHARIAS SOPAMENA', 'WINARDIANTO HADI SUSILAH', 'RISCA EVI DAMAYANTI', 'NUR ISTRIAWATI NINGSIH', 'RYAN JONATHAN SUGIHARTO'] },
+  { name: 'PPIC OUTDOOR', members: ['YOYOK W', 'MUHAMMAD BURHAN', 'PUTRI RAHMA MAULIDA', 'BOY SAMUEL SUGITANTOEI', 'EKO HERMAWAN', 'SILFI ROIHANAH'] },
+  { name: 'GUDANG', members: ['AGNES MARIA MIEKE CANDRA SARI', 'LUKMAN HAKIM', 'AHMAD ALI ASHAR'] },
+  { name: 'PPC INDOOR', members: ['EKO WAHYONO', 'CHABIBULLOH', 'MOHAMMAD SOFI', 'MUHAMMAD UMAR FARUQ', 'SUMIDIYANTO', 'WIDYANTO ZAKA FIRMANSYAH', 'DANI CALVIN FERDYANTO', 'RADEN ADI SUSANTO'] },
+  { name: 'DRIVER', members: ['BUDI HARTOYO', 'SUGENG PURWANTO', 'SURYANTO', 'TEGUH SUSANTO', 'ACHMAD FAUZI', 'MUHAMMAD FATKHAN', 'M. KHUSEN'] },
+  { name: 'QC OUTDOOR', members: ['BUDI SANTOSO', 'AKHMAD SOLIKAN', 'JOKO SETYO SAPUTRO', 'MUHAMMAD RIFKY AMIRULLOH', 'MASKUR', 'KRIS HANDOYO', 'YUSUF DAVID PRATWIJAYA', 'ADAM FEBRIANSYAH', 'SILVESTER DIMAS SENOAJI MARIONO', 'ABDUL AJIS', 'MOKH. NUR FAIZIN', 'NUR HASAN', 'SUYITNO', 'RUDI HARTONO', 'SUNARDI NANANG'] },
+  { name: 'QC INDOOR', members: ['AHMAD SAIKHU', 'ROCHAMIM', 'SUTADI', 'HENDIK PUSPITO', 'MOHAMAD ARIF RAHMAN'] }
+];
+
+export function normalizeMealTitikGroups(raw = []) {
+  const src = Array.isArray(raw) && raw.length ? raw : DEFAULT_MEAL_TITIK_GROUPS;
+  const out = [];
+  const seenGroup = new Set();
+  for (const g of src) {
+    if (!g || typeof g !== 'object') continue;
+    const name = String(g.name || g.titik || '').trim().toUpperCase();
+    if (!name || seenGroup.has(name)) continue;
+    seenGroup.add(name);
+    const rawMembers = Array.isArray(g.members)
+      ? g.members
+      : String(g.members || '').split(/[\n,;]+/);
+    const members = [];
+    const seenM = new Set();
+    for (const m of rawMembers) {
+      const clean = String(m || '').trim().replace(/\s+/g, ' ').toUpperCase();
+      if (!clean || seenM.has(clean)) continue;
+      seenM.add(clean);
+      members.push(clean);
+    }
+    out.push({ name, members });
+  }
+  return out.length ? out : structuredClone(DEFAULT_MEAL_TITIK_GROUPS);
+}
+
+export function resolveEmployeeTitikGroupName(empOrRow = {}, titikGroups = DEFAULT_MEAL_TITIK_GROUPS) {
+  const nameKey = String(empOrRow?.employee_name || empOrRow?.full_name || '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toUpperCase();
+  const compactName = nameKey.replace(/[^A-Z0-9]/g, '');
+  const list = normalizeMealTitikGroups(titikGroups);
+  if (nameKey) {
+    for (const grp of list) {
+      for (const member of grp.members || []) {
+        const cleanMem = String(member || '').trim().replace(/\s+/g, ' ').toUpperCase();
+        if (!cleanMem) continue;
+        if (cleanMem === nameKey) return grp.name;
+        const compactMem = cleanMem.replace(/[^A-Z0-9]/g, '');
+        if (compactMem && compactMem === compactName) return grp.name;
+      }
+    }
+  }
+  const fallbackDept = String(empOrRow?.department || '').trim().toUpperCase() || 'LAINNYA';
+  return fallbackDept;
+}
+
 export const DEFAULT_OPS_SETTINGS = {
   attendance: {
     timezone: 'Asia/Jakarta',
@@ -349,11 +410,13 @@ export const DEFAULT_OPS_SETTINGS = {
     includeHInReportTotals: false,
     staffReportTotalColumns: [...DEFAULT_STAFF_REPORT_TOTAL_COLUMNS],
     reportSummaryShowPg: true,
+    reportSummaryShowTotL: true,
     reportSummaryShowH: false,
     reportSummaryShowPot: true,
     reportSummaryShowTotal: false,
     reportPotMultiplier: 0.5,
     reportPotPgMultiplier: 1,
+    mealTitikGroups: structuredClone(DEFAULT_MEAL_TITIK_GROUPS),
     sourcePriority: ['mitra_transaksi', 'laporan_absensi_sync', 'mitra_presensi', 'radin_xlsx'],
     workSchedules: structuredClone(DEFAULT_WORK_SCHEDULES),
     codebook: { ...DEFAULT_STAFF_CODEBOOK }
@@ -388,6 +451,11 @@ export const DEFAULT_OPS_SETTINGS = {
     pphFeeRate: 0.02,
     extraWeekdayHalfHourIncrement: 13000,
     extraHolidayHalfHourIncrement: 14500,
+    driverMealEnabled: true,
+    driverMealAmount: 7500,
+    driverMealExcludeHolidays: true,
+    driverMealAllowSinglePunch: true,
+    driverEkstraMealEnabled: false,
     payrollPeriodPresets: ['1-15', '16-end'],
     sections: ['Support', 'Indoor', 'Outdoor', 'Radin'],
     reportLocationLabel: 'PASURUAN',
@@ -786,11 +854,13 @@ export function normalizeOpsSettings(raw = {}) {
       includeHInReportTotals,
       staffReportTotalColumns: rawCols.length ? rawCols : defaultCols,
       reportSummaryShowPg: hasV34SummarySchema ? att.reportSummaryShowPg !== false : true,
+      reportSummaryShowTotL: att.reportSummaryShowTotL !== false,
       reportSummaryShowH: hasV34SummarySchema ? Boolean(att.reportSummaryShowH) : false,
       reportSummaryShowPot: att.reportSummaryShowPot !== false,
       reportSummaryShowTotal: hasV34SummarySchema ? Boolean(att.reportSummaryShowTotal) : false,
       reportPotMultiplier: sanitizeNum(att.reportPotMultiplier, defAtt.reportPotMultiplier, 0, 5),
       reportPotPgMultiplier: sanitizeNum(att.reportPotPgMultiplier, defAtt.reportPotPgMultiplier, 0, 5),
+      mealTitikGroups: normalizeMealTitikGroups(att.mealTitikGroups),
       sourcePriority: Array.isArray(att.sourcePriority) && att.sourcePriority.length
         ? att.sourcePriority.map(s => String(s || '').trim()).filter(Boolean)
         : [...defAtt.sourcePriority],
@@ -829,6 +899,11 @@ export function normalizeOpsSettings(raw = {}) {
       pphFeeRate: sanitizeNum(drv.pphFeeRate, defDrv.pphFeeRate, 0, 1),
       extraWeekdayHalfHourIncrement: Math.round(sanitizeNum(drv.extraWeekdayHalfHourIncrement, defDrv.extraWeekdayHalfHourIncrement, 0)),
       extraHolidayHalfHourIncrement: Math.round(sanitizeNum(drv.extraHolidayHalfHourIncrement, defDrv.extraHolidayHalfHourIncrement, 0)),
+      driverMealEnabled: drv.driverMealEnabled !== false,
+      driverMealAmount: Math.round(sanitizeNum(drv.driverMealAmount, defDrv.driverMealAmount, 0, 500000)),
+      driverMealExcludeHolidays: drv.driverMealExcludeHolidays !== false,
+      driverMealAllowSinglePunch: drv.driverMealAllowSinglePunch !== false,
+      driverEkstraMealEnabled: Boolean(drv.driverEkstraMealEnabled),
       payrollPeriodPresets: Array.isArray(drv.payrollPeriodPresets) && drv.payrollPeriodPresets.length
         ? drv.payrollPeriodPresets
         : [...defDrv.payrollPeriodPresets],
@@ -997,15 +1072,17 @@ export function resolveStaffReportSummaryColumns(settingsOrAttCfg = DEFAULT_OPS_
     ? normalizeOpsSettings(settingsOrAttCfg).attendance
     : normalizeOpsSettings({ attendance: settingsOrAttCfg && typeof settingsOrAttCfg === 'object' ? settingsOrAttCfg : {} }).attendance;
   const cols = [];
-  if (att.reportSummaryShowPg !== false) cols.push({ key: 'PG', label: 'PG' });
+  if (att.reportSummaryShowPg !== false) cols.push({ key: 'TOT_PG', label: 'Tot PG' });
+  if (att.reportSummaryShowTotL !== false) cols.push({ key: 'TOT_L', label: 'Tot L' });
   if (att.reportSummaryShowH === true) cols.push({ key: 'H', label: 'H' });
-  if (att.reportSummaryShowPot !== false) cols.push({ key: 'TOTAL_POT', label: 'Total POT' });
+  if (att.reportSummaryShowPot !== false) cols.push({ key: 'TOTAL_POT', label: 'Tot Pot' });
   if (att.reportSummaryShowTotal === true) cols.push({ key: 'TOTAL', label: 'Total' });
   return {
     columns: cols,
     multiplier: sanitizeNum(att.reportPotMultiplier, 0.5, 0, 5),
     pgMultiplier: sanitizeNum(att.reportPotPgMultiplier, 1, 0, 5),
     showPg: att.reportSummaryShowPg !== false,
+    showTotL: att.reportSummaryShowTotL !== false,
     showH: Boolean(att.reportSummaryShowH),
     showPot: att.reportSummaryShowPot !== false,
     showTotal: Boolean(att.reportSummaryShowTotal)
@@ -1023,12 +1100,25 @@ export function computeStaffReportSummaryMetrics(countsOrRow = {}, settingsOrAtt
     : {};
   const hRaw = Number(src.H ?? src.h_days ?? 0);
   const lRaw = Number(src.L ?? src.l_days ?? 0);
-  const pgRaw = Number(src.PG ?? src.pg_days ?? src.pg ?? src.p_gaji ?? 0);
+  const iSource = src.I ?? src.i_days ?? src.TOT_PG ?? src.PG ?? src.pg_days ?? src.pg ?? src.p_gaji ?? 0;
+  const iRaw = Number(iSource);
   const H = Number.isFinite(hRaw) ? Math.round(hRaw * 100) / 100 : 0;
-  const PG = Number.isFinite(pgRaw) ? Math.round(pgRaw * 100) / 100 : 0;
-  const L = Number.isFinite(lRaw) ? lRaw : 0;
-  const POT = Math.round(((L * mult) + (PG * pgMult)) * 100) / 100;
-  const TOTAL = Math.round((H + POT) * 100) / 100;
-  return { H, PG, POT, TOTAL_POT: POT, TOTAL, multiplier: mult, pgMultiplier: pgMult };
+  const L = Number.isFinite(lRaw) ? Math.round(lRaw * 100) / 100 : 0;
+  const TOT_PG = Number.isFinite(iRaw) ? Math.round((iRaw * pgMult) * 100) / 100 : 0;
+  const TOT_L = Math.round((L * mult) * 100) / 100;
+  const TOTAL_POT = Math.round((TOT_PG + TOT_L) * 100) / 100;
+  const TOTAL = Math.round((H + TOTAL_POT) * 100) / 100;
+  return {
+    H,
+    L,
+    PG: TOT_PG,
+    TOT_PG,
+    TOT_L,
+    POT: TOTAL_POT,
+    TOTAL_POT,
+    TOTAL,
+    multiplier: mult,
+    pgMultiplier: pgMult
+  };
 }
 

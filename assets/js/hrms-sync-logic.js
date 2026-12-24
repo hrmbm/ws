@@ -783,10 +783,13 @@ export function buildHrmsLeavePostPayload(leaveRecords = []) {
     const cutiBisaDiambil = Math.max(0, jumlahCuti - cutiBerjalan);
     const sisaCuti = Math.max(0, Number(rec.remaining_leave || 0));
 
+    const isReholz = normalizeCompanyEntity(rec.pt_entity || rec.company_entity || 'MITRA') === 'REHOLZ';
+    const plantLabel = isReholz ? 'PT Radin Mitra Lestari' : 'PT Mitra Binamandiri Makmur';
     entries.push({
       nik,
       nama,
-      department: normalizeCompanyEntity(rec.pt_entity || 'MITRA') === 'REHOLZ' ? 'RADIN' : 'MITRA',
+      plant: plantLabel,
+      department: plantLabel,
       tanggalMasuk,
       bulanMasuk,
       jumlahCuti,
@@ -806,6 +809,76 @@ export function buildHrmsLeavePostPayload(leaveRecords = []) {
     });
   }
   return { entries, count: entries.length };
+}
+
+export async function queueAnnualLeaveDeltaToHrms({
+  changedRecords = [],
+  reason = 'annual_leave_change',
+  action = 'hrms_leave_delta_sync',
+  changeDetails = null,
+  hrmsConfig = null,
+  supabaseClient = null,
+  supabaseUrl = '',
+  supabaseAnonKey = '',
+  isSupabaseConfigured = false,
+  actor = {},
+  fetchFn = fetch
+} = {}) {
+  const { entries = [] } = buildHrmsLeavePostPayload(changedRecords);
+  if (!entries.length) return { ok: true, skipped: true, count: 0 };
+
+  const normCfg = hrmsConfig ? normalizeHrmsConnectorConfig(hrmsConfig) : {};
+  const isStaticPagesHost = typeof window !== 'undefined' && /\.github\.io$/i.test(String(window.location?.hostname || ''));
+  const token = supabaseClient ? await getHrmsWorkspaceAccessToken(supabaseClient, false).catch(() => '') : '';
+
+  if (!isStaticPagesHost) {
+    try {
+      const originBase = typeof window !== 'undefined' ? window.location.origin : '';
+      const targetUrl = originBase ? new URL('api/hrms/leave-sync-delta', originBase).href : '/api/hrms/leave-sync-delta';
+      const headers = { 'Content-Type': 'application/json' };
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const resp = await fetchFn(targetUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          entries,
+          reason,
+          action,
+          changeDetails,
+          actor,
+          webAppUrl: normCfg.webAppUrl || '',
+          email: normCfg.email || '',
+          password: normCfg.password || ''
+        })
+      });
+      if (resp.status !== 404 && resp.status !== 405) {
+        const json = await resp.json().catch(() => ({}));
+        if (resp.ok && json?.ok) return json;
+        return { ok: false, error: json?.error || `HTTP ${resp.status}`, ...json };
+      }
+    } catch {
+      // Fall through to Edge relay if local proxy unreachable
+    }
+  }
+
+  if (isSupabaseConfigured && supabaseUrl && supabaseAnonKey && normCfg.webAppUrl && normCfg.email && normCfg.password) {
+    return invokeEdgeHrmsProxy({
+      supabaseClient,
+      supabaseUrl,
+      supabaseAnonKey,
+      action: 'post_leave',
+      webAppUrl: normCfg.webAppUrl,
+      payload: {
+        action: 'hrms_sync_post_leave',
+        email: normCfg.email,
+        password: normCfg.password,
+        sequential: true,
+        entries
+      },
+      fetchFn
+    });
+  }
+  return { ok: false, skipped: true, error: 'Backend queue sinkronisasi HRMS tidak tersedia.' };
 }
 
 export async function getHrmsWorkspaceAccessToken(supabaseClient, forceRefresh = false) {

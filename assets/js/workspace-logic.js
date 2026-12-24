@@ -1732,10 +1732,12 @@ export function buildRecruitmentConclusionSummary({
         position: display,
         cvScreeningCount: 0,
         invitedCount: 0,
+        pipelineCandidates: new Set(),
         hrTestCandidates: new Set(),
         hrCandidates: new Set(),
         userCandidates: new Set(),
         finalCandidates: new Set(),
+        transferredToOsCandidates: new Set(),
         acceptedCandidates: new Set()
       });
     }
@@ -1779,10 +1781,17 @@ export function buildRecruitmentConclusionSummary({
   const invitedRows = buildInvitedCandidatesViewRows({ manualInvites: invitedCandidates, applicants, stage1Leads, indexes: idx });
   for (const row of invitedRows) {
     if (hasDateFilter && !isIsoDateInRange(row.inviteDate, range)) continue;
-    ensureBucket(row.appliedPosition).invitedCount += 1;
+    const b = ensureBucket(row.appliedPosition);
+    b.invitedCount += 1;
+    const pKey = row.applicantId
+      ? `app:${row.applicantId}`
+      : row.stage1Id
+        ? `stage1:${row.stage1Id}`
+        : `name:${normalizePersonName(row.name || '')}`;
+    b.pipelineCandidates.add(pKey);
   }
 
-  // 3. HR Test (DISC Completed + HR Pretest) & Interview / Accepted from applicants (including shared same-NIK continuity)
+  // 3. HR Test (DISC Completed + HR Pretest) & Interview / Transferred to OS / Accepted from applicants
   const hiredEmpByApplicantId = new Map((employees || []).filter(e => e.applicant_id).map(e => [e.applicant_id, e]));
   const coveredDirectInterviewIds = new Set();
 
@@ -1798,29 +1807,37 @@ export function buildRecruitmentConclusionSummary({
     if (hasDisc) {
       if (!hasDateFilter || isIsoDateInRange(discDate, range)) {
         bucket.hrTestCandidates.add(candKey);
+        bucket.pipelineCandidates.add(candKey);
       }
     } else if (matchedLead) {
-      // Ensure effective recommendation aligns with Lead Register scoring
       resolveLeadEffectiveRecommendation(matchedLead, { vacancies, scoringConfig });
       const leadDate = normalizeIsoDateOnly(matchedLead.created_at || '');
       if (!hasDateFilter || isIsoDateInRange(leadDate, range)) {
         bucket.hrTestCandidates.add(candKey);
+        bucket.pipelineCandidates.add(candKey);
       }
     }
 
     const sharedInts = resolveSharedInterviewsForApplicant(app, applicants, interviews, idx);
     let hasAcceptedIntInRange = false;
+    let hasOsIntInRange = false;
     for (const row of sharedInts) {
       if (row.applicant_id === app.id && row.id) coveredDirectInterviewIds.add(row.id);
       const intDate = normalizeIsoDateOnly(row.interview_date || row.created_at || '');
       if (hasDateFilter && !isIsoDateInRange(intDate, range)) continue;
+      bucket.pipelineCandidates.add(candKey);
+      const normDec = normalizeInterviewDecision(row.decision);
+      if (normDec === 'Transferred to OS') {
+        bucket.transferredToOsCandidates.add(candKey);
+        hasOsIntInRange = true;
+      }
       if (row.interview_stage === 'HR 1' || row.interview_stage === 'HR 2') {
         bucket.hrCandidates.add(candKey);
       } else if (row.interview_stage === 'User 1' || row.interview_stage === 'User 2') {
         bucket.userCandidates.add(candKey);
       } else if (row.interview_stage === 'Final Interview') {
         bucket.finalCandidates.add(candKey);
-        if (normalizeInterviewDecision(row.decision) === 'Accepted') {
+        if (normDec === 'Accepted') {
           bucket.acceptedCandidates.add(candKey);
           hasAcceptedIntInRange = true;
         }
@@ -1832,6 +1849,13 @@ export function buildRecruitmentConclusionSummary({
       const hiredDate = normalizeIsoDateOnly(empRec?.join_date || app.created_at || '');
       if (!hasDateFilter || isIsoDateInRange(hiredDate, range)) {
         bucket.acceptedCandidates.add(candKey);
+        bucket.pipelineCandidates.add(candKey);
+      }
+    } else if (app.stage === 'os_sent' && !hasOsIntInRange && !hasAcceptedIntInRange) {
+      const osDate = normalizeIsoDateOnly(app.updated_at || app.created_at || '');
+      if (!hasDateFilter || isIsoDateInRange(osDate, range)) {
+        bucket.transferredToOsCandidates.add(candKey);
+        bucket.pipelineCandidates.add(candKey);
       }
     }
   }
@@ -1843,7 +1867,10 @@ export function buildRecruitmentConclusionSummary({
     resolveLeadEffectiveRecommendation(lead, { vacancies, scoringConfig });
     const leadDate = normalizeIsoDateOnly(lead.created_at || '');
     if (hasDateFilter && !isIsoDateInRange(leadDate, range)) continue;
-    ensureBucket(pos).hrTestCandidates.add(`stage1:${lead.id}`);
+    const b = ensureBucket(pos);
+    const s1Key = `stage1:${lead.id}`;
+    b.hrTestCandidates.add(s1Key);
+    b.pipelineCandidates.add(s1Key);
   }
 
   // 4. Remaining standalone/stage1 interviews not covered by applicant buckets
@@ -1863,6 +1890,12 @@ export function buildRecruitmentConclusionSummary({
       : row.stage1_id
         ? `stage1:${row.stage1_id}`
         : `name:${normalizePersonName(row.candidate_name)}`;
+    bucket.pipelineCandidates.add(candKey);
+
+    const normDec = normalizeInterviewDecision(row.decision);
+    if (normDec === 'Transferred to OS') {
+      bucket.transferredToOsCandidates.add(candKey);
+    }
 
     if (row.interview_stage === 'HR 1' || row.interview_stage === 'HR 2') {
       bucket.hrCandidates.add(candKey);
@@ -1870,7 +1903,7 @@ export function buildRecruitmentConclusionSummary({
       bucket.userCandidates.add(candKey);
     } else if (row.interview_stage === 'Final Interview') {
       bucket.finalCandidates.add(candKey);
-      if (normalizeInterviewDecision(row.decision) === 'Accepted') {
+      if (normDec === 'Accepted') {
         bucket.acceptedCandidates.add(candKey);
       }
     }
@@ -1878,23 +1911,44 @@ export function buildRecruitmentConclusionSummary({
 
   const ordered = [...buckets.values()].filter(b => {
     const hasActivity = b.cvScreeningCount > 0 || b.invitedCount > 0 || b.hrTestCandidates.size > 0 ||
-      b.hrCandidates.size > 0 || b.userCandidates.size > 0 || b.finalCandidates.size > 0 || b.acceptedCandidates.size > 0;
+      b.hrCandidates.size > 0 || b.userCandidates.size > 0 || b.finalCandidates.size > 0 ||
+      b.transferredToOsCandidates.size > 0 || b.acceptedCandidates.size > 0;
     if (hasDateFilter) return hasActivity;
     if (b.position !== 'Unspecified') return true;
     return hasActivity;
   });
 
-  const rows = ordered.map((b, idx) => ({
-    no: idx + 1,
-    position: b.position,
-    cvScreeningCount: b.cvScreeningCount,
-    invitedCount: b.invitedCount,
-    hrTestCount: b.hrTestCandidates.size,
-    hrInterviewCount: b.hrCandidates.size,
-    userInterviewCount: b.userCandidates.size,
-    finalInterviewCount: b.finalCandidates.size,
-    acceptedCount: b.acceptedCandidates.size
-  }));
+  const rows = ordered.map((b, idx) => {
+    const invitedCount = b.invitedCount;
+    const hrTestCount = b.hrTestCandidates.size;
+    const hrInterviewCount = b.hrCandidates.size;
+    const userInterviewCount = b.userCandidates.size;
+    const finalInterviewCount = b.finalCandidates.size;
+    const transferredToOsCount = b.transferredToOsCandidates.size;
+    const acceptedCount = b.acceptedCandidates.size;
+    const downstreamFloor = Math.max(
+      b.pipelineCandidates.size,
+      invitedCount,
+      hrTestCount,
+      hrInterviewCount,
+      userInterviewCount,
+      finalInterviewCount,
+      transferredToOsCount,
+      acceptedCount
+    );
+    return {
+      no: idx + 1,
+      position: b.position,
+      cvScreeningCount: Math.max(b.cvScreeningCount, downstreamFloor),
+      invitedCount,
+      hrTestCount,
+      hrInterviewCount,
+      userInterviewCount,
+      finalInterviewCount,
+      transferredToOsCount,
+      acceptedCount
+    };
+  });
 
   const totals = rows.reduce((acc, r) => ({
     cvScreeningCount: acc.cvScreeningCount + r.cvScreeningCount,
@@ -1903,6 +1957,7 @@ export function buildRecruitmentConclusionSummary({
     hrInterviewCount: acc.hrInterviewCount + r.hrInterviewCount,
     userInterviewCount: acc.userInterviewCount + r.userInterviewCount,
     finalInterviewCount: acc.finalInterviewCount + r.finalInterviewCount,
+    transferredToOsCount: acc.transferredToOsCount + r.transferredToOsCount,
     acceptedCount: acc.acceptedCount + r.acceptedCount
   }), {
     cvScreeningCount: 0,
@@ -1911,6 +1966,7 @@ export function buildRecruitmentConclusionSummary({
     hrInterviewCount: 0,
     userInterviewCount: 0,
     finalInterviewCount: 0,
+    transferredToOsCount: 0,
     acceptedCount: 0
   });
 
@@ -1942,7 +1998,9 @@ export function buildConclusionSummaryFromTrackingRows({
         hrInterviewCount: 0,
         userInterviewCount: 0,
         finalInterviewCount: 0,
-        acceptedCount: 0
+        transferredToOsCount: 0,
+        acceptedCount: 0,
+        pipelineRowCount: 0
       });
     }
     return buckets.get(key);
@@ -1952,20 +2010,30 @@ export function buildConclusionSummaryFromTrackingRows({
     const subFirst = String(r?.sub || '').split('·')[0]?.trim() || '';
     const b = ensureBucket(r?.position || subFirst);
     const inRange = d => !hasDateFilter || isIsoDateInRange(normalizeIsoDateOnly(d), range);
-    if (inRange(r?.inviteDate)) b.invitedCount += 1;
-    if ((r?.hrTestLabel || r?.hrTestDone) && inRange(r?.hrTestDate)) b.hrTestCount += 1;
+    let touched = false;
+    if (inRange(r?.inviteDate)) { b.invitedCount += 1; touched = true; }
+    if ((r?.hrTestLabel || r?.hrTestDone) && inRange(r?.hrTestDate)) { b.hrTestCount += 1; touched = true; }
     if ((r?.hr1 || r?.hr2) && (!hasDateFilter || [r?.hr1?.date, r?.hr2?.date].some(d => d && isIsoDateInRange(normalizeIsoDateOnly(d), range)))) {
       b.hrInterviewCount += 1;
+      touched = true;
     }
     if ((r?.user1 || r?.user2) && (!hasDateFilter || [r?.user1?.date, r?.user2?.date].some(d => d && isIsoDateInRange(normalizeIsoDateOnly(d), range)))) {
       b.userInterviewCount += 1;
+      touched = true;
     }
     if (r?.finalInt && inRange(r?.finalInt?.date)) {
       b.finalInterviewCount += 1;
+      touched = true;
+    }
+    if (r?.decision === 'Transferred to OS' && (!hasDateFilter || [r?.finalInt?.date, r?.user2?.date, r?.user1?.date, r?.hr2?.date, r?.hr1?.date, r?.decisionDate].some(d => d && isIsoDateInRange(normalizeIsoDateOnly(d), range)))) {
+      b.transferredToOsCount += 1;
+      touched = true;
     }
     if (r?.decision === 'Accepted' && (!hasDateFilter || [r?.finalInt?.date, r?.decisionDate, r?.joinDate].some(d => d && isIsoDateInRange(normalizeIsoDateOnly(d), range)))) {
       b.acceptedCount += 1;
+      touched = true;
     }
+    if (touched) b.pipelineRowCount += 1;
   }
 
   for (const scr of (cvScreenings || [])) {
@@ -1978,10 +2046,30 @@ export function buildConclusionSummaryFromTrackingRows({
     }
   }
 
-  const rows = [...buckets.values()].map((b, idx) => ({
-    no: idx + 1,
-    ...b
-  }));
+  const rows = [...buckets.values()].map((b, idx) => {
+    const downstreamFloor = Math.max(
+      b.pipelineRowCount,
+      b.invitedCount,
+      b.hrTestCount,
+      b.hrInterviewCount,
+      b.userInterviewCount,
+      b.finalInterviewCount,
+      b.transferredToOsCount,
+      b.acceptedCount
+    );
+    return {
+      no: idx + 1,
+      position: b.position,
+      cvScreeningCount: Math.max(b.cvScreeningCount, downstreamFloor),
+      invitedCount: b.invitedCount,
+      hrTestCount: b.hrTestCount,
+      hrInterviewCount: b.hrInterviewCount,
+      userInterviewCount: b.userInterviewCount,
+      finalInterviewCount: b.finalInterviewCount,
+      transferredToOsCount: b.transferredToOsCount,
+      acceptedCount: b.acceptedCount
+    };
+  });
 
   const totals = rows.reduce((acc, r) => ({
     cvScreeningCount: acc.cvScreeningCount + r.cvScreeningCount,
@@ -1990,6 +2078,7 @@ export function buildConclusionSummaryFromTrackingRows({
     hrInterviewCount: acc.hrInterviewCount + r.hrInterviewCount,
     userInterviewCount: acc.userInterviewCount + r.userInterviewCount,
     finalInterviewCount: acc.finalInterviewCount + r.finalInterviewCount,
+    transferredToOsCount: acc.transferredToOsCount + r.transferredToOsCount,
     acceptedCount: acc.acceptedCount + r.acceptedCount
   }), {
     cvScreeningCount: 0,
@@ -1998,6 +2087,7 @@ export function buildConclusionSummaryFromTrackingRows({
     hrInterviewCount: 0,
     userInterviewCount: 0,
     finalInterviewCount: 0,
+    transferredToOsCount: 0,
     acceptedCount: 0
   });
 
@@ -3097,6 +3187,7 @@ export function buildConclusionExportRows(summary = {}) {
       'HR Interview': r.hrInterviewCount || 0,
       'User Interview': r.userInterviewCount || 0,
       'Final Interview': r.finalInterviewCount || 0,
+      'Transferred to OS': r.transferredToOsCount || 0,
       Accepted: r.acceptedCount || 0
     }));
     if (summary.totals) {
@@ -3109,6 +3200,7 @@ export function buildConclusionExportRows(summary = {}) {
         'HR Interview': summary.totals.hrInterviewCount || 0,
         'User Interview': summary.totals.userInterviewCount || 0,
         'Final Interview': summary.totals.finalInterviewCount || 0,
+        'Transferred to OS': summary.totals.transferredToOsCount || 0,
         Accepted: summary.totals.acceptedCount || 0
       });
     }
@@ -3756,6 +3848,162 @@ export function resolvePaScopeForProfile(profile = {}, permMap = {}, scopeMap = 
     departments: [],
     employeeNiks: []
   };
+}
+
+export function matchTransferredToOsCandidates(rawEntries = [], {
+  applicants = [],
+  stage1Leads = [],
+  invitedCandidates = [],
+  interviews = [],
+  indexes = null
+} = {}) {
+  const idx = indexes || buildWorkspaceIndexes({ applicants, invitedCandidates, stage1Leads, interviews });
+  const pool = [];
+  const pushPool = item => {
+    const name = String(item.candidate_name || '').trim();
+    const norm = normalizePersonName(name);
+    if (!norm) return;
+    pool.push({
+      ...item,
+      normName: norm,
+      compactName: norm.replace(/[^a-z0-9]/g, ''),
+      cleanNik: String(item.candidate_nik || '').replace(/\D/g, '')
+    });
+  };
+
+  for (const app of (applicants || [])) {
+    if (!app || app.stage === 'stage1_pending') continue;
+    const appData = app.application_data || {};
+    pushPool({
+      source_type: 'applicant',
+      applicant_id: app.id,
+      stage1_id: null,
+      candidate_name: app.full_name || '',
+      candidate_nik: String(app.nik || appData.nik || '').replace(/\D/g, ''),
+      candidate_whatsapp: appData.telepon || app.whatsapp || '',
+      applied_position: app.position || appData.posisi || '',
+      sourceLabel: 'Applicants'
+    });
+  }
+
+  for (const lead of (stage1Leads || [])) {
+    if (!lead) continue;
+    const matchedApp = findMatchingApplicantForLead(lead, { applicants, interviews, invitedCandidates, indexes: idx });
+    if (matchedApp) continue;
+    pushPool({
+      source_type: 'stage1',
+      applicant_id: null,
+      stage1_id: lead.id,
+      candidate_name: lead.full_name || '',
+      candidate_nik: String(lead.nik || '').replace(/\D/g, ''),
+      candidate_whatsapp: lead.whatsapp || '',
+      applied_position: lead.position || '',
+      sourceLabel: 'Lead Register'
+    });
+  }
+
+  for (const inv of (invitedCandidates || [])) {
+    if (!inv || inv.linked_applicant_id || inv.linked_stage1_id) continue;
+    pushPool({
+      source_type: 'invited',
+      applicant_id: null,
+      stage1_id: null,
+      candidate_name: inv.candidate_name || '',
+      candidate_nik: String(inv.candidate_nik || '').replace(/\D/g, ''),
+      candidate_whatsapp: inv.whatsapp || '',
+      applied_position: inv.applied_position || '',
+      sourceLabel: 'Invited'
+    });
+  }
+
+  for (const row of (interviews || [])) {
+    if (!row || row.applicant_id || row.stage1_id) continue;
+    pushPool({
+      source_type: row.source_type || 'manual',
+      applicant_id: null,
+      stage1_id: null,
+      candidate_name: row.candidate_name || '',
+      candidate_nik: String(row.candidate_nik || '').replace(/\D/g, ''),
+      candidate_whatsapp: row.candidate_whatsapp || '',
+      applied_position: row.applied_position || '',
+      sourceLabel: 'Interview'
+    });
+  }
+
+  const findMatch = entry => {
+    const rawName = typeof entry === 'string' ? entry : (entry?.name || entry?.nama || entry?.candidate_name || '');
+    const rawNik = typeof entry === 'string' ? '' : String(entry?.nik || entry?.candidate_nik || '').replace(/\D/g, '');
+    const rawPos = typeof entry === 'string' ? '' : String(entry?.position || entry?.posisi || entry?.applied_position || '').trim();
+    const norm = normalizePersonName(rawName);
+    const compact = norm.replace(/[^a-z0-9]/g, '');
+    if (!norm && !rawNik) return null;
+
+    if (rawNik) {
+      const byNik = pool.find(p => p.cleanNik && p.cleanNik === rawNik);
+      if (byNik) return { matched: byNik, inputName: rawName || byNik.candidate_name, inputPos: rawPos };
+    }
+    const exact = pool.filter(p => p.normName === norm || (compact && p.compactName === compact));
+    if (exact.length === 1) return { matched: exact[0], inputName: rawName, inputPos: rawPos };
+    if (exact.length > 1) {
+      const posFiltered = rawPos
+        ? exact.find(p => String(p.applied_position || '').toLowerCase() === rawPos.toLowerCase())
+        : null;
+      return { matched: posFiltered || exact[0], inputName: rawName, inputPos: rawPos };
+    }
+    return { matched: null, inputName: rawName.trim(), inputNik: rawNik, inputPos: rawPos };
+  };
+
+  const results = [];
+  const seenKeys = new Set();
+  for (const entry of (Array.isArray(rawEntries) ? rawEntries : [])) {
+    const res = findMatch(entry);
+    if (!res) continue;
+    const key = res.matched
+      ? (res.matched.applicant_id ? `app:${res.matched.applicant_id}` : res.matched.stage1_id ? `s1:${res.matched.stage1_id}` : `name:${res.matched.normName}`)
+      : `unmatched:${normalizePersonName(res.inputName)}`;
+    if (!key || seenKeys.has(key)) continue;
+    seenKeys.add(key);
+
+    if (res.matched) {
+      const existingInt = (interviews || []).find(i =>
+        (res.matched.applicant_id && i.applicant_id === res.matched.applicant_id) ||
+        (res.matched.stage1_id && i.stage1_id === res.matched.stage1_id) ||
+        normalizePersonName(i.candidate_name || '') === res.matched.normName
+      ) || null;
+      results.push({
+        matched: true,
+        sourceLabel: res.matched.sourceLabel,
+        source_type: res.matched.source_type,
+        applicant_id: res.matched.applicant_id || null,
+        stage1_id: res.matched.stage1_id || null,
+        candidate_name: res.matched.candidate_name,
+        candidate_nik: res.matched.candidate_nik || '',
+        candidate_whatsapp: res.matched.candidate_whatsapp || '',
+        applied_position: res.matched.applied_position || res.inputPos || '',
+        existingInterviewId: existingInt?.id || null,
+        existingInterviewStage: existingInt?.interview_stage || '',
+        existingDecision: existingInt?.decision || '',
+        inputName: res.inputName
+      });
+    } else {
+      results.push({
+        matched: false,
+        sourceLabel: 'Tidak di List',
+        source_type: 'manual',
+        applicant_id: null,
+        stage1_id: null,
+        candidate_name: res.inputName,
+        candidate_nik: res.inputNik || '',
+        candidate_whatsapp: '',
+        applied_position: res.inputPos || '',
+        existingInterviewId: null,
+        existingInterviewStage: '',
+        existingDecision: '',
+        inputName: res.inputName
+      });
+    }
+  }
+  return results;
 }
 
 

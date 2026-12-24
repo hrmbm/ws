@@ -11,7 +11,7 @@ export const LENGKAP_TEMPLATE_URL = new URL('../../Lengkap.xlsx', import.meta.ur
 
 const LENGKAP_DET_WIDTHS = [18, 18, 13, 12, 12, 18, 10, 10, 10, 10, 10, 15, 11, 11];
 const RINGKAS_DET_WIDTHS = [23, 20, 13, 15, 15, 21, 15, 15, 15, 15, 15, 17, 13, 13];
-const COL_LETTERS_10 = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J'];
+const COL_LETTERS_11 = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K'];
 const COL_LETTERS_14 = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N'];
 
 const textEncoder = new TextEncoder();
@@ -439,19 +439,19 @@ function resolveSheet1DynamicTemplates(rowMap, sharedStrings, defaults) {
       no: oddCells.get('A')?.s ?? defaults.oddNo,
       pos: oddCells.get('B')?.s ?? defaults.oddPos,
       num: oddCells.get('D')?.s ?? oddCells.get('A')?.s ?? defaults.oddNum,
-      acc: oddCells.get('J')?.s ?? oddCells.get('D')?.s ?? defaults.oddAcc
+      acc: oddCells.get('K')?.s ?? oddCells.get('J')?.s ?? oddCells.get('D')?.s ?? defaults.oddAcc
     },
     even: {
       no: evenCells.get('A')?.s ?? oddCells.get('A')?.s ?? defaults.evenNo,
       pos: evenCells.get('B')?.s ?? oddCells.get('B')?.s ?? defaults.evenPos,
       num: evenCells.get('D')?.s ?? evenCells.get('A')?.s ?? defaults.evenNum,
-      acc: evenCells.get('J')?.s ?? evenCells.get('D')?.s ?? defaults.evenAcc
+      acc: evenCells.get('K')?.s ?? evenCells.get('J')?.s ?? evenCells.get('D')?.s ?? defaults.evenAcc
     },
     tot: {
       A: totCells.get('A')?.s ?? defaults.totA,
       B: totCells.get('B')?.s ?? defaults.totB,
       num: totCells.get('D')?.s ?? defaults.totNum,
-      acc: totCells.get('J')?.s ?? totCells.get('D')?.s ?? defaults.totAcc
+      acc: totCells.get('K')?.s ?? totCells.get('J')?.s ?? totCells.get('D')?.s ?? defaults.totAcc
     },
     spacer: spacerCells.get('A')?.s ?? null,
     foot: {
@@ -462,7 +462,7 @@ function resolveSheet1DynamicTemplates(rowMap, sharedStrings, defaults) {
   };
 }
 
-function replaceSheetDataAndMerges(sheetXml, ns, newSheetDataInnerXml, newMergesList, { lastCol = 'J', lastRow = 30, conditionalEndRow = null } = {}) {
+function replaceSheetDataAndMerges(sheetXml, ns, newSheetDataInnerXml, newMergesList, { lastCol = 'K', lastRow = 30, conditionalEndRow = null } = {}) {
   let out = sheetXml.replace(
     /<(?:x:)?sheetData>[\s\S]*?<\/(?:x:)?sheetData>/,
     () => `<${ns}sheetData>${newSheetDataInnerXml}</${ns}sheetData>`
@@ -545,7 +545,8 @@ function populateRingkasSheet1(sheetXml, sharedStrings, { summaryRows, totals, t
         xmlCellNum(ns, `G${rowIdx}`, st.num, r.hrInterviewCount || 0),
         xmlCellNum(ns, `H${rowIdx}`, st.num, r.userInterviewCount || 0),
         xmlCellNum(ns, `I${rowIdx}`, st.num, r.finalInterviewCount || 0),
-        xmlCellNum(ns, `J${rowIdx}`, st.acc, r.acceptedCount || 0)
+        xmlCellNum(ns, `J${rowIdx}`, st.num, r.transferredToOsCount || 0),
+        xmlCellNum(ns, `K${rowIdx}`, st.acc, r.acceptedCount || 0)
       ];
       bodyRows.push(`<${ns}row r="${rowIdx}" ht="${tpl.dataHt}" customHeight="1">${cells.join('')}</${ns}row>`);
       rowMerges.push(`B${rowIdx}:C${rowIdx}`);
@@ -554,10 +555,10 @@ function populateRingkasSheet1(sheetXml, sharedStrings, { summaryRows, totals, t
   } else {
     const emptyCells = [
       xmlCellStr(ns, `A${rowIdx}`, tpl.odd.pos, 'No position pipeline summary data available.'),
-      ...COL_LETTERS_10.slice(1).map(col => xmlCellBlankStyle(ns, `${col}${rowIdx}`, tpl.odd.pos))
+      ...COL_LETTERS_11.slice(1).map(col => xmlCellBlankStyle(ns, `${col}${rowIdx}`, tpl.odd.pos))
     ];
     bodyRows.push(`<${ns}row r="${rowIdx}" ht="24" customHeight="1">${emptyCells.join('')}</${ns}row>`);
-    rowMerges.push(`A${rowIdx}:J${rowIdx}`);
+    rowMerges.push(`A${rowIdx}:K${rowIdx}`);
     rowIdx++;
   }
 
@@ -572,13 +573,14 @@ function populateRingkasSheet1(sheetXml, sharedStrings, { summaryRows, totals, t
     xmlCellNum(ns, `G${totRow}`, tpl.tot.num, totals.hrInterviewCount),
     xmlCellNum(ns, `H${totRow}`, tpl.tot.num, totals.userInterviewCount),
     xmlCellNum(ns, `I${totRow}`, tpl.tot.num, totals.finalInterviewCount),
-    xmlCellNum(ns, `J${totRow}`, tpl.tot.acc, totals.acceptedCount)
+    xmlCellNum(ns, `J${totRow}`, tpl.tot.num, totals.transferredToOsCount),
+    xmlCellNum(ns, `K${totRow}`, tpl.tot.acc, totals.acceptedCount)
   ];
   bodyRows.push(`<${ns}row r="${totRow}" ht="${tpl.totHt}" customHeight="1">${totCells.join('')}</${ns}row>`);
   rowMerges.push(`B${totRow}:C${totRow}`);
 
   const spacerRow = totRow + 1;
-  const spacerCells = COL_LETTERS_10.map(col => xmlCellBlankStyle(ns, `${col}${spacerRow}`, tpl.spacer ?? 4));
+  const spacerCells = COL_LETTERS_11.map(col => xmlCellBlankStyle(ns, `${col}${spacerRow}`, tpl.spacer ?? 4));
   bodyRows.push(`<${ns}row r="${spacerRow}" ht="${tpl.spacerHt}" customHeight="1">${spacerCells.join('')}</${ns}row>`);
 
   const footRow = totRow + 2;
@@ -586,15 +588,15 @@ function populateRingkasSheet1(sheetXml, sharedStrings, { summaryRows, totals, t
     xmlCellStr(ns, `A${footRow}`, tpl.foot.left, tpl.foot.companyText),
     ...['B', 'C', 'D', 'E'].map(col => xmlCellBlankStyle(ns, `${col}${footRow}`, tpl.foot.left)),
     xmlCellStr(ns, `F${footRow}`, tpl.foot.right, `Generated ${generatedAt}`),
-    ...['G', 'H', 'I', 'J'].map(col => xmlCellBlankStyle(ns, `${col}${footRow}`, tpl.foot.right))
+    ...['G', 'H', 'I', 'J', 'K'].map(col => xmlCellBlankStyle(ns, `${col}${footRow}`, tpl.foot.right))
   ];
   bodyRows.push(`<${ns}row r="${footRow}" ht="${tpl.footHt}" customHeight="1">${footCells.join('')}</${ns}row>`);
-  rowMerges.push(`A${footRow}:E${footRow}`, `F${footRow}:J${footRow}`);
+  rowMerges.push(`A${footRow}:E${footRow}`, `F${footRow}:K${footRow}`);
 
   const fixedMerges = [
-    'A1:F1', 'G1:J1', 'A2:F2', 'G2:J2', 'A3:J3',
-    'A5:B5', 'A6:B7', 'C5:D5', 'C6:D7', 'E5:F5', 'E6:F7', 'G5:H5', 'G6:H7', 'I5:J5', 'I6:J7',
-    'A9:H9', 'I9:J9', 'B10:C10'
+    'A1:F1', 'G1:K1', 'A2:F2', 'G2:K2', 'A3:K3',
+    'A5:B5', 'A6:B7', 'C5:D5', 'C6:D7', 'E5:F5', 'E6:F7', 'G5:H5', 'G6:H7', 'I5:K5', 'I6:K7',
+    'A9:H9', 'I9:K9', 'B10:C10'
   ];
 
   return replaceSheetDataAndMerges(
@@ -602,7 +604,7 @@ function populateRingkasSheet1(sheetXml, sharedStrings, { summaryRows, totals, t
     ns,
     [...headerRows, ...bodyRows].join(''),
     [...fixedMerges, ...rowMerges],
-    { lastCol: 'J', lastRow: footRow }
+    { lastCol: 'K', lastRow: footRow }
   );
 }
 
@@ -732,7 +734,8 @@ function populateLengkapSheet1(sheetXml, sharedStrings, { summaryRows, totals, t
         xmlCellNum(ns, `G${rowIdx}`, st.num, r.hrInterviewCount || 0),
         xmlCellNum(ns, `H${rowIdx}`, st.num, r.userInterviewCount || 0),
         xmlCellNum(ns, `I${rowIdx}`, st.num, r.finalInterviewCount || 0),
-        xmlCellNum(ns, `J${rowIdx}`, st.acc, r.acceptedCount || 0)
+        xmlCellNum(ns, `J${rowIdx}`, st.os ?? st.num, r.transferredToOsCount || 0),
+        xmlCellNum(ns, `K${rowIdx}`, st.acc, r.acceptedCount || 0)
       ];
       bodyRows.push(`<${ns}row r="${rowIdx}" ht="${tpl.dataHt}" customHeight="1">${cells.join('')}</${ns}row>`);
       rowMerges.push(`B${rowIdx}:C${rowIdx}`);
@@ -741,10 +744,10 @@ function populateLengkapSheet1(sheetXml, sharedStrings, { summaryRows, totals, t
   } else {
     const emptyCells = [
       xmlCellStr(ns, `A${rowIdx}`, tpl.odd.pos, 'No position pipeline summary data available.'),
-      ...COL_LETTERS_10.slice(1).map(col => xmlCellBlankStyle(ns, `${col}${rowIdx}`, tpl.odd.pos))
+      ...COL_LETTERS_11.slice(1).map(col => xmlCellBlankStyle(ns, `${col}${rowIdx}`, tpl.odd.pos))
     ];
     bodyRows.push(`<${ns}row r="${rowIdx}" ht="24" customHeight="1">${emptyCells.join('')}</${ns}row>`);
-    rowMerges.push(`A${rowIdx}:J${rowIdx}`);
+    rowMerges.push(`A${rowIdx}:K${rowIdx}`);
     rowIdx++;
   }
 
@@ -759,7 +762,8 @@ function populateLengkapSheet1(sheetXml, sharedStrings, { summaryRows, totals, t
     xmlCellNum(ns, `G${totRow}`, tpl.tot.num, totals.hrInterviewCount),
     xmlCellNum(ns, `H${totRow}`, tpl.tot.num, totals.userInterviewCount),
     xmlCellNum(ns, `I${totRow}`, tpl.tot.num, totals.finalInterviewCount),
-    xmlCellNum(ns, `J${totRow}`, tpl.tot.acc, totals.acceptedCount)
+    xmlCellNum(ns, `J${totRow}`, tpl.tot.os ?? tpl.tot.num, totals.transferredToOsCount),
+    xmlCellNum(ns, `K${totRow}`, tpl.tot.acc, totals.acceptedCount)
   ];
   bodyRows.push(`<${ns}row r="${totRow}" ht="${tpl.totHt}" customHeight="1">${totCells.join('')}</${ns}row>`);
   rowMerges.push(`B${totRow}:C${totRow}`);
@@ -772,15 +776,15 @@ function populateLengkapSheet1(sheetXml, sharedStrings, { summaryRows, totals, t
     xmlCellStr(ns, `A${footRow}`, tpl.foot.left, tpl.foot.companyText),
     ...['B', 'C', 'D', 'E', 'F'].map(col => xmlCellBlankStyle(ns, `${col}${footRow}`, tpl.foot.left)),
     xmlCellStr(ns, `G${footRow}`, tpl.foot.right, `Generated ${generatedAt}`),
-    ...['H', 'I', 'J'].map(col => xmlCellBlankStyle(ns, `${col}${footRow}`, tpl.foot.right))
+    ...['H', 'I', 'J', 'K'].map(col => xmlCellBlankStyle(ns, `${col}${footRow}`, tpl.foot.right))
   ];
   bodyRows.push(`<${ns}row r="${footRow}" ht="${tpl.footHt}" customHeight="1">${footCells.join('')}</${ns}row>`);
-  rowMerges.push(`A${footRow}:F${footRow}`, `G${footRow}:J${footRow}`);
+  rowMerges.push(`A${footRow}:F${footRow}`, `G${footRow}:K${footRow}`);
 
   const fixedMerges = [
-    'A1:B1', 'C1:G1', 'H1:J1', 'A2:G3', 'H2:J2', 'H3:J3',
-    'A5:B5', 'A6:B7', 'C5:D5', 'C6:D7', 'E5:F5', 'E6:F7', 'G5:H5', 'G6:H7', 'I5:J5', 'I6:J7',
-    'A9:H9', 'I9:J9', 'B10:C10'
+    'A1:B1', 'C1:G1', 'H1:K1', 'A2:G3', 'H2:K2', 'H3:K3',
+    'A5:B5', 'A6:B7', 'C5:D5', 'C6:D7', 'E5:F5', 'E6:F7', 'G5:H5', 'G6:H7', 'I5:K5', 'I6:K7',
+    'A9:H9', 'I9:K9', 'B10:C10'
   ];
 
   return replaceSheetDataAndMerges(
@@ -788,7 +792,7 @@ function populateLengkapSheet1(sheetXml, sharedStrings, { summaryRows, totals, t
     ns,
     [...headerRows, ...bodyRows].join(''),
     [...fixedMerges, ...rowMerges],
-    { lastCol: 'J', lastRow: footRow }
+    { lastCol: 'K', lastRow: footRow }
   );
 }
 
@@ -936,6 +940,7 @@ export function applyTrackingDataToEntries(
     hrInterviewCount: Number(summary?.totals?.hrInterviewCount || 0),
     userInterviewCount: Number(summary?.totals?.userInterviewCount || 0),
     finalInterviewCount: Number(summary?.totals?.finalInterviewCount || 0),
+    transferredToOsCount: Number(summary?.totals?.transferredToOsCount || 0),
     acceptedCount: Number(summary?.totals?.acceptedCount || 0)
   };
   const totalInterviews = totals.hrInterviewCount + totals.userInterviewCount + totals.finalInterviewCount;

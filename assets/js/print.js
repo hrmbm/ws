@@ -1777,6 +1777,7 @@ export function buildTrackingReportHtml({ summary = { rows: [], totals: {} }, ro
     hrInterviewCount: 0,
     userInterviewCount: 0,
     finalInterviewCount: 0,
+    transferredToOsCount: 0,
     acceptedCount: 0
   };
   const summaryRows = summary?.rows || [];
@@ -1792,9 +1793,10 @@ export function buildTrackingReportHtml({ summary = { rows: [], totals: {} }, ro
         <td class="num">${r.hrInterviewCount}</td>
         <td class="num">${r.userInterviewCount}</td>
         <td class="num">${r.finalInterviewCount}</td>
+        <td class="num">${r.transferredToOsCount || 0}</td>
         <td class="num strong-acc">${r.acceptedCount}</td>
       </tr>`).join('')
-    : `<tr><td colspan="9" class="empty">No position pipeline summary data available.</td></tr>`;
+    : `<tr><td colspan="10" class="empty">No position pipeline summary data available.</td></tr>`;
 
   const detailBody = rows.length
     ? rows.map(r => `<tr>
@@ -1941,14 +1943,15 @@ export function buildTrackingReportHtml({ summary = { rows: [], totals: {} }, ro
       <table class="summary-table">
         <colgroup>
           <col style="width:4%">
-          <col style="width:26%">
-          <col style="width:10%">
-          <col style="width:10%">
-          <col style="width:10%">
-          <col style="width:10%">
-          <col style="width:10%">
-          <col style="width:10%">
-          <col style="width:10%">
+          <col style="width:23%">
+          <col style="width:9%">
+          <col style="width:8%">
+          <col style="width:8%">
+          <col style="width:9.5%">
+          <col style="width:9.5%">
+          <col style="width:9.5%">
+          <col style="width:10.5%">
+          <col style="width:9%">
         </colgroup>
         <thead>
           <tr>
@@ -1960,6 +1963,7 @@ export function buildTrackingReportHtml({ summary = { rows: [], totals: {} }, ro
             <th class="num">HR INTERVIEW</th>
             <th class="num">USER INTERVIEW</th>
             <th class="num">FINAL INTERVIEW</th>
+            <th class="num">TRANSFERRED TO OS</th>
             <th class="num">ACCEPTED</th>
           </tr>
         </thead>
@@ -1974,6 +1978,7 @@ export function buildTrackingReportHtml({ summary = { rows: [], totals: {} }, ro
             <td class="num">${totals.hrInterviewCount}</td>
             <td class="num">${totals.userInterviewCount}</td>
             <td class="num">${totals.finalInterviewCount}</td>
+            <td class="num">${totals.transferredToOsCount || 0}</td>
             <td class="num">${totals.acceptedCount}</td>
           </tr>
         </tfoot>

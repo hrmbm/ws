@@ -204,7 +204,7 @@ export const PA_ABSENCE_FIELDS = [
   { key: 'terlambat', label: 'Terlambat' },
   { key: 'mangkir', label: 'Mangkir' },
   { key: 'sdr', label: 'SDR' },
-  { key: 'itb', label: 'ITB' },
+  { key: 'ds', label: 'Dtg Siang' },
   { key: 'p_gaji', label: 'P. Gaji' },
   { key: 'p_cuti', label: 'P. Cuti' },
   { key: 'pulang_awal', label: 'Plg awal / Stgh hari' },
@@ -398,10 +398,17 @@ export function suggestPaStepFromScore(totalScore = 0, paSettings = null) {
   return '-1';
 }
 
+function snapAutoDisciplineScore(val) {
+  const n = Math.round(Number(val) || 0);
+  if (n <= 8) return 1;
+  if (n <= 16) return 9;
+  return 20;
+}
+
 export function calculateDisciplineScore(att1Yr = {}, { monthsWithData = 12, warnings = {}, paSettings = null } = {}) {
   const t = Math.max(0, Number(att1Yr?.terlambat || 0));
   const a = Math.max(0, Number(att1Yr?.mangkir || 0));
-  const itb = Math.max(0, Number(att1Yr?.itb || 0));
+  const ds = Math.max(0, Number(att1Yr?.ds ?? att1Yr?.itb ?? 0));
   const pgRaw = att1Yr?.p_gaji;
   const pg = pgRaw === null || pgRaw === undefined || pgRaw === '' ? 0 : Math.max(0, Number(pgRaw) || 0);
   const pc = Math.max(0, Number(att1Yr?.p_cuti || 0));
@@ -423,20 +430,21 @@ export function calculateDisciplineScore(att1Yr = {}, { monthsWithData = 12, war
   const bMin = Number(bands.baik.min);
   const bMax = Number(bands.baik.max);
 
-  // Resmi mengikuti 3 kelompok terpisah (tanpa nilai di tengah antar kelompok):
-  // Default Aspect 6: Kurang (1-4), Cukup (9-12), Baik (17-20)
+  // Rumus Disiplin (Poin 6): Keterlambatan (T), Ijin Tidak Bekerja (I / P. Gaji), Datang Siang (DS), A, PA, PC & SP
+  // Range nilai auto dikunci ke 3 kategori saja: 1 (Kurang), 9 (Cukup), 20 (Baik).
   const normMonths = Math.max(1, Math.min(12, Number(monthsWithData || 12)));
   const tRate = t / normMonths;
   const paRate = pa / normMonths;
-  const izinCountRate = (a + itb + pg + pc) / normMonths;
-  const weightedIzinRate = (a * 2 + itb * 1 + pg * 1.5 + pc * 0.5) / normMonths;
+  const dsRate = ds / normMonths;
+  const izinCountRate = (a + ds + pg + pc) / normMonths;
+  const weightedIzinRate = (a * 2 + pg * 1.5 + ds * 1.0 + pc * 0.5) / normMonths;
 
   const isKurang = (dr.sp2Sp3TriggersKurang !== false && (hasSp3 || hasSp2))
     || a >= dr.aMinKurang
     || tRate > dr.tRateKurang
     || izinCountRate >= dr.izinRateKurang
     || paRate >= dr.paRateKurang
-    || (hasSp1 && (tRate > 2 || a >= 1 || paRate > 1.5));
+    || (hasSp1 && (tRate > 2 || a >= 1 || paRate > 1.5 || dsRate > 1.5));
 
   if (isKurang) {
     const kSpan = Math.max(0, kMax - kMin);
@@ -446,7 +454,7 @@ export function calculateDisciplineScore(att1Yr = {}, { monthsWithData = 12, war
       + (a >= dr.aMinKurang ? (a - dr.aMinKurang + 1) * 0.35 : 0)
       + (hasSp2 ? 1.2 : 0)
       + (hasSp3 ? 2.5 : 0);
-    return Math.max(kMin, Math.min(kMax, kMax - Math.min(kSpan, Math.round(load))));
+    return snapAutoDisciplineScore(Math.max(kMin, Math.min(kMax, kMax - Math.min(kSpan, Math.round(load)))));
   }
 
   const isBaik = (!dr.tgrnSp1DisallowsBaik || (!hasSp1 && !hasTgrn))
@@ -454,16 +462,16 @@ export function calculateDisciplineScore(att1Yr = {}, { monthsWithData = 12, war
     && !hasSp3
     && a <= dr.aMaxBaik
     && pg <= dr.pgMaxBaik
-    && itb <= dr.iMaxBaik
+    && ds <= dr.iMaxBaik
     && tRate <= dr.tRateBaik
     && paRate <= dr.paRateBaik
     && weightedIzinRate <= dr.izinRateBaik;
 
   if (isBaik) {
-    if (t === 0 && a === 0 && itb === 0 && pg === 0 && pc === 0 && pa === 0) return bMax;
+    if (t === 0 && a === 0 && ds === 0 && pg === 0 && pc === 0 && pa === 0) return snapAutoDisciplineScore(bMax);
     const bSpan = Math.max(0, bMax - bMin);
     const rawPen = (tRate * 1.6) + (paRate * 1.4) + (weightedIzinRate * 4.0);
-    return Math.max(bMin, Math.min(bMax, bMax - Math.min(bSpan, Math.ceil(rawPen))));
+    return snapAutoDisciplineScore(Math.max(bMin, Math.min(bMax, bMax - Math.min(bSpan, Math.ceil(rawPen)))));
   }
 
   const cSpan = Math.max(0, cMax - cMin);
@@ -471,10 +479,11 @@ export function calculateDisciplineScore(att1Yr = {}, { monthsWithData = 12, war
     + (paRate / Math.max(1, dr.paRateKurang))
     + (izinCountRate / Math.max(1, dr.izinRateKurang))
     + (a * 0.45)
-    + (itb * 0.12)
+    + (pg * 0.15)
+    + (ds * 0.12)
     + (hasTgrn ? 0.35 : 0)
     + (hasSp1 ? 0.65 : 0);
-  return Math.max(cMin, Math.min(cMax, cMax - Math.min(cSpan, Math.floor(cukupLoad * 1.35))));
+  return snapAutoDisciplineScore(Math.max(cMin, Math.min(cMax, cMax - Math.min(cSpan, Math.floor(cukupLoad * 1.35)))));
 }
 
 export function indexMonthlyRecapsByNik(monthlyRecaps = [], year = 2026) {
@@ -530,8 +539,8 @@ export function aggregateOneYearAttendanceForEmployee(arg1 = {}, arg2 = null) {
     terlambat: 0,
     mangkir: 0,
     sdr: 0,
-    itb: 0,
-    p_gaji: null,
+    ds: 0,
+    p_gaji: 0,
     p_cuti: 0,
     pulang_awal: 0,
     cuti: 0,
@@ -541,7 +550,6 @@ export function aggregateOneYearAttendanceForEmployee(arg1 = {}, arg2 = null) {
     months_covered: []
   };
 
-  let hasPgData = false;
   let pgTotal = 0;
 
   const monthMap = new Map();
@@ -575,15 +583,8 @@ export function aggregateOneYearAttendanceForEmployee(arg1 = {}, arg2 = null) {
     totals.terlambat += Number(rec.t_days ?? rec.T ?? 0);
     totals.mangkir += Number(rec.a_days ?? rec.A ?? 0);
     totals.sdr += Number(rec.s_days ?? rec.S ?? 0);
-    totals.itb += Number(rec.i_days ?? rec.I ?? 0);
-    const recPg = rec.pg_days ?? rec.PG ?? rec.pg;
-    if (recPg !== null && recPg !== undefined && recPg !== '') {
-      const nPg = Number(recPg);
-      if (Number.isFinite(nPg)) {
-        hasPgData = true;
-        pgTotal += Math.max(0, nPg);
-      }
-    }
+    totals.ds += Number(rec.ds_days ?? rec.DS ?? 0);
+    pgTotal += Math.max(0, Number(rec.i_days ?? rec.I ?? 0) || 0);
     totals.p_cuti += Number(rec.pc_days ?? rec.PC ?? 0);
     totals.pulang_awal += Number(rec.pa_days ?? rec.PA ?? 0);
     totals.cuti += Number(rec.ct_days ?? rec.CT ?? 0);
@@ -616,15 +617,8 @@ export function aggregateOneYearAttendanceForEmployee(arg1 = {}, arg2 = null) {
     totals.terlambat += Number(c.T || 0);
     totals.mangkir += Number(c.A || 0);
     totals.sdr += Number(c.S || 0);
-    totals.itb += Number(c.I || 0);
-    const decPg = c.PG ?? c.pg ?? c.P_GAJI;
-    if (decPg !== null && decPg !== undefined && decPg !== '') {
-      const nDecPg = Number(decPg);
-      if (Number.isFinite(nDecPg)) {
-        hasPgData = true;
-        pgTotal += Math.max(0, nDecPg);
-      }
-    }
+    totals.ds += Number(c.DS || 0);
+    pgTotal += Math.max(0, Number(c.I || 0) || 0);
     totals.p_cuti += Number(c.PC || 0);
     totals.pulang_awal += Number(c.PA || 0);
     totals.cuti += Number(c.CT || 0);
@@ -633,10 +627,10 @@ export function aggregateOneYearAttendanceForEmployee(arg1 = {}, arg2 = null) {
     totals.off_days += Number(c.L || 0);
   }
 
-  for (const k of ['terlambat', 'mangkir', 'sdr', 'itb', 'p_cuti', 'pulang_awal', 'cuti', 'cuti_ist', 'present_days', 'off_days']) {
+  for (const k of ['terlambat', 'mangkir', 'sdr', 'ds', 'p_cuti', 'pulang_awal', 'cuti', 'cuti_ist', 'present_days', 'off_days']) {
     totals[k] = Math.round((Number(totals[k]) || 0) * 100) / 100;
   }
-  totals.p_gaji = hasPgData ? Math.round(pgTotal * 100) / 100 : null;
+  totals.p_gaji = Math.round(pgTotal * 100) / 100;
 
   return totals;
 }
@@ -649,19 +643,22 @@ export function buildPaRecordSummary(record = {}, employee = {}, oneYearAttendan
   const a4 = clampAspectScore('aspect_4', record?.aspect_4 ?? scores.aspect_4, paSettings);
   const a5 = clampAspectScore('aspect_5', record?.aspect_5 ?? scores.aspect_5, paSettings);
 
+  const recDs = record?.attendance_1yr?.ds;
+  const dsVal = (recDs !== null && recDs !== undefined && recDs !== '')
+    ? (Number.isFinite(Number(recDs)) ? Number(recDs) : 0)
+    : Number(oneYearAttendance?.ds ?? record?.attendance_1yr?.itb ?? oneYearAttendance?.itb ?? 0);
+
   const recPg = record?.attendance_1yr?.p_gaji;
   const rawPg = (recPg !== null && recPg !== undefined && recPg !== '')
     ? recPg
-    : oneYearAttendance?.p_gaji;
-  const pgVal = (rawPg === null || rawPg === undefined || rawPg === '')
-    ? null
-    : (Number.isFinite(Number(rawPg)) ? Number(rawPg) : null);
+    : (oneYearAttendance?.p_gaji ?? 0);
+  const pgVal = Number.isFinite(Number(rawPg)) ? Number(rawPg) : 0;
 
   const att = {
     terlambat: Number(record?.attendance_1yr?.terlambat ?? oneYearAttendance?.terlambat ?? 0),
     mangkir: Number(record?.attendance_1yr?.mangkir ?? oneYearAttendance?.mangkir ?? 0),
     sdr: Number(record?.attendance_1yr?.sdr ?? oneYearAttendance?.sdr ?? 0),
-    itb: Number(record?.attendance_1yr?.itb ?? oneYearAttendance?.itb ?? 0),
+    ds: dsVal,
     p_gaji: pgVal,
     p_cuti: Number(record?.attendance_1yr?.p_cuti ?? oneYearAttendance?.p_cuti ?? 0),
     pulang_awal: Number(record?.attendance_1yr?.pulang_awal ?? oneYearAttendance?.pulang_awal ?? 0),

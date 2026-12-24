@@ -53,6 +53,7 @@ import {
   maskPin,
   buildTrackingExportRows,
   buildConclusionExportRows,
+  matchTransferredToOsCandidates,
   buildWorkspaceIndexes,
   getMemoizedDiscResult,
   paginateRows,
@@ -7298,7 +7299,154 @@ async function renderRecruitmentSettings(force = false) {
     persistRecruitVacancies,
     persistRecruitApplySchema,
     persistRecruitFormSchema,
-    persistRecruitPermanentMapPins
+    persistRecruitPermanentMapPins,
+    matchTransferredToOsCandidates,
+    getTransferredOsData: async (forceSlices = false) => {
+      const needed = ['applicants', 'stage1Leads', 'invitedCandidates', 'interviews', 'employees'];
+      if (!isDemoMode && supabase) {
+        const toLoad = forceSlices ? needed : needed.filter(s => !loadedSlices.has(s));
+        if (toLoad.length) {
+          await refreshWorkspaceSlices(toLoad).catch(() => {});
+        }
+      }
+      return {
+        applicants,
+        stage1Leads,
+        invitedCandidates,
+        interviews,
+        employees,
+        indexes: getWorkspaceIndexes(),
+        todayIso: getLocalTodayIso()
+      };
+    },
+    upsertTransferredToOsInterviews: async ({
+      entries = [],
+      interviewer = {},
+      stage = 'Final Interview',
+      interviewDate = ''
+    } = {}) => {
+      const cleanStage = ['Final Interview', 'HR 1'].includes(stage) ? stage : 'Final Interview';
+      const cleanDate = String(interviewDate || getLocalTodayIso()).slice(0, 10);
+      const picEmpId = interviewer?.employeeId || null;
+      const picNik = String(interviewer?.nik || '').trim();
+      const picName = String(interviewer?.name || '').trim();
+      if (!picName) throw new Error('Interviewer wajib dipilih atau diisi.');
+      const safeEntries = (Array.isArray(entries) ? entries : []).filter(Boolean);
+      if (!safeEntries.length) throw new Error('Belum ada kandidat yang dipilih untuk diunggah.');
+
+      const nowIso = new Date().toISOString();
+      let savedCount = 0;
+
+      for (let i = 0; i < safeEntries.length; i += 1) {
+        const cand = safeEntries[i];
+        const existingSameStage = interviews.find(row =>
+          row.interview_stage === cleanStage && (
+            (cand.applicant_id && String(row.applicant_id || '') === String(cand.applicant_id)) ||
+            (cand.stage1_id && String(row.stage1_id || '') === String(cand.stage1_id)) ||
+            (!cand.applicant_id && !cand.stage1_id && String(row.candidate_name || '').trim().toLowerCase() === String(cand.candidate_name || '').trim().toLowerCase())
+          )
+        ) || null;
+
+        const basePayload = {
+          source_type: cand.source_type || (cand.applicant_id ? 'applicant' : cand.stage1_id ? 'stage1' : 'manual'),
+          applicant_id: cand.applicant_id || null,
+          stage1_id: cand.stage1_id || null,
+          candidate_name: String(cand.candidate_name || '').trim(),
+          candidate_nik: String(cand.candidate_nik || '').trim(),
+          candidate_whatsapp: String(cand.candidate_whatsapp || '').trim(),
+          applied_position: String(cand.applied_position || '').trim(),
+          interview_stage: cleanStage,
+          ...(interviewDateColMissing ? {} : { interview_date: cleanDate }),
+          pic_employee_id: picEmpId,
+          pic_nik: picNik,
+          pic_name: picName,
+          notes: existingSameStage?.notes || 'Uploaded via Transferred to OS Settings',
+          decision: 'Transferred to OS',
+          rejection_reason_category: '',
+          rejection_reason_detail: '',
+          work_start_date: null,
+          salary: null,
+          ...(interviewSalaryTierColMissing ? {} : { salary_tier: existingSameStage?.salary_tier || 'umk_or_above' }),
+          contract_duration_months: null,
+          contract_start_date: null,
+          contract_end_date: null,
+          official_position: '',
+          ...(interviewOfficialDeptColMissing ? {} : { official_department: '' }),
+          assigned_nik: '',
+          ...(interviewContractNoColMissing ? {} : { contract_number: '' }),
+          updated_at: nowIso
+        };
+
+        if (isDemoMode || !supabase) {
+          const savedRow = {
+            ...basePayload,
+            id: existingSameStage?.id || `intv-os-${Date.now()}-${i}`,
+            created_at: existingSameStage?.created_at || nowIso
+          };
+          const idx = interviews.findIndex(r => String(r.id) === String(savedRow.id));
+          if (idx >= 0) interviews[idx] = savedRow;
+          else interviews.unshift(savedRow);
+        } else {
+          if (interviewsTableMissing) {
+            throw new Error('Tabel candidate_interviews belum tersedia di database.');
+          }
+          const persist = body => (existingSameStage?.id
+            ? supabase.from('candidate_interviews').update(body).eq('id', existingSameStage.id).select('*').single()
+            : supabase.from('candidate_interviews').insert({ ...body, created_by: currentUserId }).select('*').single());
+
+          let { data: savedRow, error } = await persist(basePayload);
+          if (error && isMissingSchemaError(error)) {
+            const msg = String(error.message || '').toLowerCase();
+            if (msg.includes('interview_date')) interviewDateColMissing = true;
+            if (msg.includes('contract_number')) interviewContractNoColMissing = true;
+            if (msg.includes('official_department')) interviewOfficialDeptColMissing = true;
+            if (msg.includes('salary_tier')) interviewSalaryTierColMissing = true;
+            const fallbackBody = { ...basePayload };
+            if (interviewDateColMissing) delete fallbackBody.interview_date;
+            if (interviewContractNoColMissing) delete fallbackBody.contract_number;
+            if (interviewOfficialDeptColMissing) delete fallbackBody.official_department;
+            if (interviewSalaryTierColMissing) delete fallbackBody.salary_tier;
+            ({ data: savedRow, error } = await persist(fallbackBody));
+          }
+          if (error) throw error;
+          const finalRow = savedRow || { ...basePayload, id: existingSameStage?.id || `intv-os-${Date.now()}-${i}` };
+          const idx = interviews.findIndex(r => String(r.id) === String(finalRow.id));
+          if (idx >= 0) interviews[idx] = finalRow;
+          else interviews.unshift(finalRow);
+
+          if (cand.applicant_id) {
+            const appRef = applicants.find(a => a.id === cand.applicant_id);
+            if (appRef && appRef.stage !== 'hired') {
+              await supabase.from('applicants')
+                .update({ stage: 'os_sent', updated_at: nowIso })
+                .eq('id', cand.applicant_id)
+                .then(async res => {
+                  if (res?.error) {
+                    await supabase.from('applicants')
+                      .update({ stage: 'stage4_pending', updated_at: nowIso })
+                      .eq('id', cand.applicant_id);
+                  }
+                });
+            }
+          }
+        }
+
+        if (cand.applicant_id) {
+          const appIdx = applicants.findIndex(a => String(a.id) === String(cand.applicant_id));
+          if (appIdx >= 0 && applicants[appIdx].stage !== 'hired') {
+            applicants[appIdx] = { ...applicants[appIdx], stage: 'os_sent', updated_at: nowIso };
+          }
+        }
+        savedCount += 1;
+      }
+
+      workspaceIndexesCache = null;
+      bumpDataRevision();
+      if (!isDemoMode && supabase) {
+        void syncWorkspaceSliceCache(['interviews', 'applicants', 'meta']);
+      }
+      return { savedCount };
+    }
   }, force);
 }
 

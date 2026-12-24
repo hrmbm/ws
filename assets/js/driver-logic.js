@@ -195,12 +195,51 @@ export function lookupOvertimeTariff(hoursInput, isHoliday = false, settings = D
   return Math.round(lower.amount + extraSteps * inc);
 }
 
+export function computeDriverDayMealAllowance({
+  workDate = '',
+  dayRule = null,
+  punchIn = '',
+  punchOut = '',
+  rec = null,
+  effIn = '',
+  effOut = '',
+  calendarMap = new Map(),
+  settings = DEFAULT_OPS_SETTINGS
+} = {}) {
+  const cfg = normalizeOpsSettings(settings).driver;
+  if (cfg.driverMealEnabled === false) return { days: 0, amount: 0, reason: 'Uang Makan Driver dinonaktifkan di Settings.' };
+
+  const rule = dayRule || getDriverDayRule(workDate, calendarMap, settings);
+  const isHolidayDay = rule?.dayKind === 'SUNDAY' || rule?.dayKind === 'HOLIDAY' || rule?.dayKind === 'SUNDAY_HOLIDAY';
+  if (cfg.driverMealExcludeHolidays !== false && isHolidayDay) {
+    return { days: 0, amount: 0, reason: `Hari libur (${rule?.dayLabel || 'Libur'}): tidak mendapat Uang Makan.` };
+  }
+
+  const hasIn = Boolean(String(punchIn || '').trim() || (rec?.resolved && String(effIn || '').trim()));
+  const hasOut = Boolean(String(punchOut || '').trim() || (rec?.resolved && String(effOut || '').trim()));
+  const hasAttendance = cfg.driverMealAllowSinglePunch !== false ? (hasIn || hasOut) : (hasIn && hasOut);
+  if (!hasAttendance) {
+    return { days: 0, amount: 0, reason: 'Belum ada clock-in atau clock-out.' };
+  }
+
+  const amount = Math.max(0, Math.round(Number(cfg.driverMealAmount ?? 7500) || 0));
+  return {
+    days: amount > 0 ? 1 : 0,
+    amount,
+    reason: hasIn && hasOut
+      ? `Hadir (${rule?.dayLabel || 'Hari Kerja'}): Uang Makan Rp ${amount.toLocaleString('id-ID')}.`
+      : `Hadir (1× tap ${hasIn ? 'Clock-In' : 'Clock-Out'}): Uang Makan Rp ${amount.toLocaleString('id-ID')}.`
+  };
+}
+
 export function computeDriverDayMetrics({
   workDate,
   startTime,
   endTime,
   checkoutDate = '',
   isOvernight = false,
+  hasPunchIn = undefined,
+  hasPunchOut = undefined,
   calendarMap = new Map(),
   settings = DEFAULT_OPS_SETTINGS
 }) {
@@ -211,7 +250,19 @@ export function computeDriverDayMetrics({
   const quota = dayRule.normalQuotaHours;
   const auditSteps = [];
 
+  const resolvedIn = hasPunchIn !== undefined ? Boolean(hasPunchIn) : Boolean(String(startTime || '').trim());
+  const resolvedOut = hasPunchOut !== undefined ? Boolean(hasPunchOut) : Boolean(String(endTime || '').trim());
+  const mealRes = computeDriverDayMealAllowance({
+    workDate,
+    dayRule,
+    punchIn: resolvedIn ? (startTime || '00:00') : '',
+    punchOut: resolvedOut ? (endTime || '00:00') : '',
+    calendarMap,
+    settings
+  });
+
   if (totalMinutes <= 0) {
+    if (mealRes.amount > 0) auditSteps.push(mealRes.reason);
     return {
       dayRule,
       totalMinutes: 0,
@@ -224,7 +275,11 @@ export function computeDriverDayMetrics({
       normalPay: 0,
       overtimePay: 0,
       ekstraMealPay: 0,
-      auditSteps: ['Durasi kerja 0 menit (tidak ada jam masuk/pulang lengkap).']
+      driverMealDays: mealRes.days,
+      driverMealPay: mealRes.amount,
+      auditSteps: mealRes.amount > 0
+        ? ['Durasi kerja 0 menit (tidak ada jam masuk/pulang lengkap).', ...auditSteps]
+        : ['Durasi kerja 0 menit (tidak ada jam masuk/pulang lengkap).']
     };
   }
 
@@ -266,12 +321,15 @@ export function computeDriverDayMetrics({
 
   const normalPay = Math.round(presentDays * cfg.defaultDailyWage);
   const overtimePay = lookupOvertimeTariff(overtimeHours, dayRule.isHolidayTariff, settings);
-  const ekstraMealPay = calculateEkstraMeal(overtimeHours, settings);
+  const ekstraMealPay = cfg.driverEkstraMealEnabled === true ? calculateEkstraMeal(overtimeHours, settings) : 0;
   if (overtimeHours > 0) {
     auditSteps.push(`Tarif ${dayRule.isHolidayTariff ? 'Lembur Hari Minggu/Besar' : 'Lembur Hari Biasa'} (${overtimeHours}j) = Rp ${overtimePay.toLocaleString('id-ID')}.`);
   }
   if (ekstraMealPay > 0) {
     auditSteps.push(`Ekstra Meal lembur (${overtimeHours}j) = Rp ${ekstraMealPay.toLocaleString('id-ID')}.`);
+  }
+  if (mealRes.amount > 0) {
+    auditSteps.push(mealRes.reason);
   }
 
   return {
@@ -286,6 +344,8 @@ export function computeDriverDayMetrics({
     normalPay,
     overtimePay,
     ekstraMealPay,
+    driverMealDays: mealRes.days,
+    driverMealPay: mealRes.amount,
     auditSteps
   };
 }
@@ -638,6 +698,8 @@ export function reconcileDriverSchedulesAndAttendance({
         endTime: effOut,
         checkoutDate: effOutDate,
         isOvernight,
+        hasPunchIn: Boolean(punchIn || (rec?.resolved && effIn)),
+        hasPunchOut: Boolean(punchOut || (rec?.resolved && effOut)),
         calendarMap: calMap,
         settings
       });
@@ -814,6 +876,8 @@ export function calculateDriverPayrollPeriod({
     let totalNormalPay = 0;
     let totalOvertimePay = 0;
     let totalEkstraMealPay = 0;
+    let totalDriverMealDays = 0;
+    let totalDriverMealPay = 0;
 
     const deptAgg = {};
     cfg.sections.forEach(sec => {
@@ -827,6 +891,8 @@ export function calculateDriverPayrollPeriod({
       totalNormalPay += day.metrics.normalPay;
       totalOvertimePay += day.metrics.overtimePay;
       totalEkstraMealPay += day.metrics.ekstraMealPay || 0;
+      totalDriverMealDays += day.metrics.driverMealDays || 0;
+      totalDriverMealPay += day.metrics.driverMealPay || 0;
 
       for (const sec of cfg.sections) {
         const s = day.bySection[sec];
@@ -868,7 +934,9 @@ export function calculateDriverPayrollPeriod({
     const roundedNormalPay = Math.round(totalNormalPay);
     const roundedOtPay = Math.round(totalOvertimePay);
     const roundedEkstraMealPay = Math.round(totalEkstraMealPay);
-    const grossPay = roundedNormalPay + roundedOtPay + roundedEkstraMealPay + totalShortfall;
+    const roundedDriverMealDays = Math.round(totalDriverMealDays);
+    const roundedDriverMealPay = Math.round(totalDriverMealPay);
+    const grossPay = roundedNormalPay + roundedOtPay + roundedEkstraMealPay + roundedDriverMealPay + totalShortfall;
     const netPay = grossPay - bpjsAmount;
 
     summaryRows.push({
@@ -881,6 +949,8 @@ export function calculateDriverPayrollPeriod({
       normalPay: roundedNormalPay,
       overtimePay: roundedOtPay,
       ekstraMealPay: roundedEkstraMealPay,
+      driverMealDays: roundedDriverMealDays,
+      driverMealPay: roundedDriverMealPay,
       priorShortfall: totalShortfall,
       grossPay,
       bpjsDeduction: bpjsAmount,
@@ -931,12 +1001,14 @@ export function calculateDriverPayrollPeriod({
     acc.normalPay += r.normalPay;
     acc.overtimePay += r.overtimePay;
     acc.ekstraMealPay += r.ekstraMealPay || 0;
+    acc.driverMealDays += r.driverMealDays || 0;
+    acc.driverMealPay += r.driverMealPay || 0;
     acc.priorShortfall += r.priorShortfall;
     acc.grossPay += r.grossPay;
     acc.bpjsDeduction += r.bpjsDeduction || 0;
     acc.netPay += r.netPay ?? r.grossPay;
     return acc;
-  }, { presentDays: 0, normalHours: 0, overtimeHours: 0, normalPay: 0, overtimePay: 0, ekstraMealPay: 0, priorShortfall: 0, grossPay: 0, bpjsDeduction: 0, netPay: 0 });
+  }, { presentDays: 0, normalHours: 0, overtimeHours: 0, normalPay: 0, overtimePay: 0, ekstraMealPay: 0, driverMealDays: 0, driverMealPay: 0, priorShortfall: 0, grossPay: 0, bpjsDeduction: 0, netPay: 0 });
 
   const summaryTotals = sumSummary(summaryRows);
   const deptTotals = {};

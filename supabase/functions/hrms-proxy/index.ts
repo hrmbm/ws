@@ -539,11 +539,18 @@ async function postLeavesViaGasRpc(
       const k = normNik(nik);
       const existingRowNumber = Number(entry.rowNumber) || rowNumByNik.get(k) || 0;
       const isUpdate = existingRowNumber > 0;
+      const rawPtHint = String(entry.plant || entry.department || entry.pt_entity || 'MITRA').trim();
+      const plantName = /RADIN|REHOLZ|RML/i.test(rawPtHint)
+        ? 'PT Radin Mitra Lestari'
+        : 'PT Mitra Binamandiri Makmur';
       const gasPayload = {
         rowNumber: existingRowNumber,
         nik,
+        NIK: nik,
         nama: String(entry.nama || '').trim(),
-        department: String(entry.department || 'MITRA').trim(),
+        plant: plantName,
+        Plant: plantName,
+        department: plantName,
         tanggalMasuk: String(entry.tanggalMasuk || ''),
         bulanMasuk: String(entry.bulanMasuk || ''),
         jumlahCuti: Number(entry.jumlahCuti || 0),

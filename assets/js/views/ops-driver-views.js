@@ -669,7 +669,7 @@ export async function renderDriverManagementView(host, ctx) {
           </td>
           <td class="num">${r.metrics.presentDays} hr<br><small>(${r.metrics.normalHours}j)</small></td>
           <td class="num"><b>${r.metrics.overtimeHours} j</b>${r.metrics.breakDeductionHours ? `<br><small>pot. ${r.metrics.breakDeductionHours}j</small>` : ''}</td>
-          <td class="num"><b>${fmtIdr(r.metrics.normalPay + r.metrics.overtimePay)}</b></td>
+          <td class="num"><b>${fmtIdr(r.metrics.normalPay + r.metrics.overtimePay + (r.metrics.driverMealPay || 0) + (r.metrics.ekstraMealPay || 0))}</b>${(r.metrics.driverMealPay || 0) > 0 ? `<br><small>incl. UM ${fmtIdr(r.metrics.driverMealPay)}</small>` : ''}</td>
           <td>
             ${r.anomalyType
               ? `<span class="pill danger">${esc(r.anomalyType)}</span>`
@@ -748,7 +748,8 @@ export async function renderDriverManagementView(host, ctx) {
         <b>Simulasi Hitungan Otomatis:</b> Total Durasi <b>${(m.totalMinutes / 60).toFixed(2)} jam</b> &rarr;
         Hadir <b>${m.presentDays} hari (${m.normalHours}j)</b> = <b>${fmtIdr(m.normalPay)}</b> ·
         Lembur Bersih <b>${m.overtimeHours} jam</b>${m.breakDeductionHours ? ` (dikurangi istirahat ${m.breakDeductionHours}j)` : ''} = <b>${fmtIdr(m.overtimePay)}</b> ·
-        Total = <b>${fmtIdr(m.normalPay + m.overtimePay)}</b>
+        Uang Makan = <b>${fmtIdr(m.driverMealPay || 0)}</b> ·
+        Total = <b>${fmtIdr(m.normalPay + m.overtimePay + (m.driverMealPay || 0) + (m.ekstraMealPay || 0))}</b>
       `;
     };
 

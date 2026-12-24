@@ -734,11 +734,18 @@ export async function postLeavesViaGasRpc(
       const k = normNik(nik);
       const existingRowNumber = Number(entry.rowNumber) || rowNumByNik.get(k) || 0;
       const isUpdate = existingRowNumber > 0;
+      const rawPtHint = String(entry.plant || entry.department || entry.pt_entity || 'MITRA').trim();
+      const plantName = /RADIN|REHOLZ|RML/i.test(rawPtHint)
+        ? 'PT Radin Mitra Lestari'
+        : 'PT Mitra Binamandiri Makmur';
       const gasPayload = {
         rowNumber: existingRowNumber,
         nik,
+        NIK: nik,
         nama: String(entry.nama || '').trim(),
-        department: String(entry.department || 'MITRA').trim(),
+        plant: plantName,
+        Plant: plantName,
+        department: plantName,
         tanggalMasuk: String(entry.tanggalMasuk || ''),
         bulanMasuk: String(entry.bulanMasuk || ''),
         jumlahCuti: Number(entry.jumlahCuti || 0),
@@ -1449,6 +1456,573 @@ export function createApp({ warmOnStart = true } = {}) {
           : (err?.message || 'Gagal mengirim Annual Leave ke HRMS.')
       });
     }
+  });
+
+  // --- Sequential FIFO Backend Queue for Annual Leave Delta Sync + 00:00 WIB Midnight Reconciliation ---
+  const runtimeSyncState = {
+    lastBearerToken: '',
+    lastHrmsConfig: null,
+    lastMidnightRunWibDate: '',
+    queue: [],
+    processing: false,
+    jobSeq: 0,
+    reconcileTimer: null
+  };
+
+  const getServerSupabaseAccess = (reqBearerToken = '') => {
+    const pub = getPublicSupabaseCfg();
+    const serviceRoleKey = String(process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+    const bearer = String(reqBearerToken || runtimeSyncState.lastBearerToken || '').trim();
+    const authToken = serviceRoleKey || bearer;
+    return {
+      supabaseUrl: pub.supabaseUrl,
+      apiKey: serviceRoleKey || pub.supabaseKey,
+      authToken
+    };
+  };
+
+  const formatWibParts = (dateObj = new Date()) => {
+    const dFmt = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Jakarta',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false
+    });
+    const parts = Object.fromEntries(dFmt.formatToParts(dateObj).map(p => [p.type, p.value]));
+    return {
+      isoDate: `${parts.year}-${parts.month}-${parts.day}`,
+      hour: Number(parts.hour || 0),
+      minute: Number(parts.minute || 0)
+    };
+  };
+
+  const recordLeaveBackendActivity = async ({
+    bearerToken = '',
+    action = 'hrms_leave_delta_sync',
+    status = 'success',
+    summary = '',
+    targetType = 'annual_leave_sync',
+    targetId = '',
+    errorMessage = null,
+    details = {},
+    actor = {}
+  } = {}) => {
+    const { supabaseUrl, apiKey, authToken } = getServerSupabaseAccess(bearerToken);
+    if (!supabaseUrl || !apiKey || !authToken) return { ok: false, skipped: true };
+    try {
+      const resp = await fetch(`${supabaseUrl}/rest/v1/rpc/log_workspace_activity_rpc`, {
+        method: 'POST',
+        headers: {
+          apikey: apiKey,
+          Authorization: `Bearer ${authToken}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          p_module: 'leave',
+          p_action: String(action || 'hrms_leave_delta_sync'),
+          p_status: status === 'failed' ? 'failed' : 'success',
+          p_summary: String(summary || action).slice(0, 400),
+          p_target_type: String(targetType || 'annual_leave_sync').slice(0, 80),
+          p_target_id: String(targetId || '').slice(0, 120),
+          p_error_message: errorMessage ? String(errorMessage).slice(0, 600) : null,
+          p_details: details && typeof details === 'object' ? details : {},
+          p_actor_username: actor?.username || 'system_backend',
+          p_actor_nik: actor?.nik || 'SYSTEM',
+          p_actor_name: actor?.name || 'HR&GA Backend Sync'
+        }),
+        signal: AbortSignal.timeout(10000)
+      });
+      if (!resp.ok) return { ok: false, status: resp.status };
+      return await resp.json().catch(() => ({ ok: true }));
+    } catch (err) {
+      return { ok: false, error: err?.message || String(err) };
+    }
+  };
+
+  const resolveServerHrmsCredentials = async (explicitCfg = {}, reqBearerToken = '') => {
+    const directUrl = validateHrmsUrl(explicitCfg?.webAppUrl || process.env.HRMS_WEB_APP_URL || '');
+    const directEmail = String(explicitCfg?.email || process.env.HRMS_EMAIL || '').trim();
+    const directPass = String(explicitCfg?.password || process.env.HRMS_PASSWORD || '');
+    if (directUrl && directEmail && directPass) {
+      return { webAppUrl: directUrl, email: directEmail, password: directPass };
+    }
+    if (runtimeSyncState.lastHrmsConfig?.webAppUrl && runtimeSyncState.lastHrmsConfig?.email && runtimeSyncState.lastHrmsConfig?.password) {
+      return runtimeSyncState.lastHrmsConfig;
+    }
+    const { supabaseUrl, apiKey, authToken } = getServerSupabaseAccess(reqBearerToken);
+    if (supabaseUrl && apiKey && authToken) {
+      try {
+        const res = await fetch(`${supabaseUrl}/rest/v1/portal_settings?key=eq.hrms_connector_config_v1&select=value&limit=1`, {
+          headers: { apikey: apiKey, Authorization: `Bearer ${authToken}` },
+          signal: AbortSignal.timeout(8000)
+        });
+        if (res.ok) {
+          const rows = await res.json().catch(() => []);
+          const val = Array.isArray(rows) && rows[0]?.value ? rows[0].value : null;
+          const u = validateHrmsUrl(val?.webAppUrl);
+          const e = String(val?.email || '').trim();
+          const p = String(val?.password || '');
+          if (u && e && p) {
+            runtimeSyncState.lastHrmsConfig = { webAppUrl: u, email: e, password: p };
+            return runtimeSyncState.lastHrmsConfig;
+          }
+        }
+      } catch {}
+    }
+    return null;
+  };
+
+  const executeSingleLeaveSyncJob = async job => {
+    const startedAt = Date.now();
+    const nikList = (job.entries || []).map(e => String(e?.nik || '').trim()).filter(Boolean);
+    const targetId = nikList.slice(0, 6).join(', ') + (nikList.length > 6 ? ` (+${nikList.length - 6})` : '');
+    let resolvedCfg = null;
+    try {
+      resolvedCfg = await resolveServerHrmsCredentials(job.hrmsConfig, job.bearerToken);
+      if (!resolvedCfg) {
+        const errMsg = 'Kredensial HRMS (URL, Email, Password) belum tersedia di server atau Settings.';
+        await recordLeaveBackendActivity({
+          bearerToken: job.bearerToken,
+          action: job.action || 'hrms_leave_delta_sync',
+          status: 'failed',
+          summary: `Gagal auto-sync Annual Leave (${nikList.length} karyawan): kredensial HRMS belum lengkap.`,
+          targetId,
+          errorMessage: errMsg,
+          actor: job.actor,
+          details: {
+            jobId: job.jobId,
+            reason: job.reason || 'mutation',
+            niks: nikList,
+            changeDetails: job.changeDetails || null,
+            durationMs: Date.now() - startedAt
+          }
+        });
+        return { ok: false, error: errMsg };
+      }
+
+      const rpcRes = await postLeavesViaGasRpc(
+        resolvedCfg.webAppUrl,
+        resolvedCfg.email,
+        resolvedCfg.password,
+        job.entries,
+        { skipExistingLookup: false, sequential: true }
+      );
+      const durationMs = Date.now() - startedAt;
+      if (!rpcRes?.ok) {
+        const errMsg = rpcRes?.error || 'Gagal mengirim perubahan Annual Leave ke HRMS.';
+        await recordLeaveBackendActivity({
+          bearerToken: job.bearerToken,
+          action: job.action || 'hrms_leave_delta_sync',
+          status: 'failed',
+          summary: `Gagal kirim perubahan Annual Leave ke HRMS (${nikList.length} karyawan): ${errMsg}`,
+          targetId,
+          errorMessage: errMsg,
+          actor: job.actor,
+          details: {
+            jobId: job.jobId,
+            reason: job.reason || 'mutation',
+            niks: nikList,
+            changeDetails: job.changeDetails || null,
+            hrmsCode: rpcRes?.code || '',
+            errors: rpcRes?.data?.errors || null,
+            durationMs
+          }
+        });
+        return { ok: false, error: errMsg, details: rpcRes?.data || null };
+      }
+
+      const data = rpcRes.data || {};
+      const partialErrs = Array.isArray(data.errors) ? data.errors : [];
+      const hasErrors = partialErrs.length > 0;
+      await recordLeaveBackendActivity({
+        bearerToken: job.bearerToken,
+        action: job.action || 'hrms_leave_delta_sync',
+        status: hasErrors && Number(data.appliedCount || 0) === 0 ? 'failed' : 'success',
+        summary: `Auto-sync HRMS Annual Leave (${job.reason || 'update'}): ${data.appliedCount || 0}/${nikList.length} tersinkron (Update: ${data.updatedCount || 0}, Tambah: ${data.addedCount || 0}${hasErrors ? `, Gagal: ${partialErrs.length}` : ''}).`,
+        targetId,
+        errorMessage: hasErrors ? partialErrs.map(x => `${x.nik || '-'}: ${x.error || 'gagal'}`).join('; ') : null,
+        actor: job.actor,
+        details: {
+          jobId: job.jobId,
+          batchId: data.batchId || '',
+          reason: job.reason || 'mutation',
+          niks: nikList,
+          appliedCount: data.appliedCount || 0,
+          updatedCount: data.updatedCount || 0,
+          addedCount: data.addedCount || 0,
+          errors: partialErrs,
+          changeDetails: job.changeDetails || null,
+          durationMs
+        }
+      });
+      return { ok: true, data };
+    } catch (err) {
+      const errMsg = err?.message || 'Error tak terduga saat antrian kirim Annual Leave ke HRMS.';
+      await recordLeaveBackendActivity({
+        bearerToken: job.bearerToken,
+        action: job.action || 'hrms_leave_delta_sync',
+        status: 'failed',
+        summary: `Gagal auto-sync Annual Leave ke HRMS (${nikList.length} karyawan): ${errMsg}`,
+        targetId,
+        errorMessage: errMsg,
+        actor: job.actor,
+        details: {
+          jobId: job.jobId,
+          reason: job.reason || 'mutation',
+          niks: nikList,
+          changeDetails: job.changeDetails || null,
+          durationMs: Date.now() - startedAt
+        }
+      });
+      return { ok: false, error: errMsg };
+    }
+  };
+
+  const processLeaveSyncQueue = async () => {
+    if (runtimeSyncState.processing) return;
+    runtimeSyncState.processing = true;
+    try {
+      while (runtimeSyncState.queue.length > 0) {
+        const job = runtimeSyncState.queue.shift();
+        const result = await executeSingleLeaveSyncJob(job);
+        if (typeof job.resolve === 'function') job.resolve(result);
+        if (runtimeSyncState.queue.length > 0) {
+          await new Promise(r => setTimeout(r, 350));
+        }
+      }
+    } finally {
+      runtimeSyncState.processing = false;
+    }
+  };
+
+  const enqueueLeaveSyncDeltaJob = ({
+    entries = [],
+    reason = 'annual_leave_update',
+    action = 'hrms_leave_delta_sync',
+    bearerToken = '',
+    actor = {},
+    hrmsConfig = null,
+    changeDetails = null,
+    waitForCompletion = false
+  } = {}) => {
+    runtimeSyncState.jobSeq += 1;
+    const jobId = `LQ-${Date.now()}-${runtimeSyncState.jobSeq}`;
+    if (bearerToken) runtimeSyncState.lastBearerToken = bearerToken;
+    if (hrmsConfig?.webAppUrl && hrmsConfig?.email && hrmsConfig?.password) {
+      runtimeSyncState.lastHrmsConfig = {
+        webAppUrl: validateHrmsUrl(hrmsConfig.webAppUrl) || hrmsConfig.webAppUrl,
+        email: String(hrmsConfig.email).trim(),
+        password: String(hrmsConfig.password)
+      };
+    }
+
+    let completionPromise = null;
+    let resolveFn = null;
+    if (waitForCompletion) {
+      completionPromise = new Promise(resolve => {
+        resolveFn = resolve;
+      });
+    }
+    const queuePosition = runtimeSyncState.queue.length + (runtimeSyncState.processing ? 1 : 0) + 1;
+    runtimeSyncState.queue.push({
+      jobId,
+      entries: Array.isArray(entries) ? entries : [],
+      reason,
+      action,
+      bearerToken,
+      actor,
+      hrmsConfig,
+      changeDetails,
+      enqueuedAt: new Date().toISOString(),
+      resolve: resolveFn
+    });
+    void processLeaveSyncQueue();
+    return {
+      jobId,
+      queuePosition,
+      pendingCount: runtimeSyncState.queue.length,
+      completionPromise
+    };
+  };
+
+  const runWsToHrmsLeaveReconciliation = async ({
+    bearerToken = '',
+    trigger = 'midnight_schedule',
+    hrmsConfig = null
+  } = {}) => {
+    const startedAt = Date.now();
+    const { isoDate: todayWib } = formatWibParts(new Date());
+    const { supabaseUrl, apiKey, authToken } = getServerSupabaseAccess(bearerToken);
+    if (!supabaseUrl || !apiKey || !authToken) {
+      return { ok: false, skipped: true, reason: 'missing_supabase_auth' };
+    }
+    const creds = await resolveServerHrmsCredentials(hrmsConfig, bearerToken);
+    if (!creds) {
+      await recordLeaveBackendActivity({
+        bearerToken: authToken,
+        action: 'hrms_midnight_reconcile',
+        status: 'failed',
+        summary: `Sinkronisasi Cuti ${trigger} (${todayWib}) dilewati: kredensial HRMS belum tersedia.`,
+        errorMessage: 'Kredensial HRMS belum tersedia di server/Settings.',
+        details: { trigger, todayWib }
+      });
+      return { ok: false, reason: 'missing_hrms_credentials' };
+    }
+
+    const sbHeaders = { apikey: apiKey, Authorization: `Bearer ${authToken}` };
+    const fetchJson = async url => {
+      const r = await fetch(url, { headers: sbHeaders, signal: AbortSignal.timeout(15000) });
+      if (!r.ok) throw new Error(`Supabase HTTP ${r.status} on ${url}`);
+      return r.json();
+    };
+
+    try {
+      const [empRows, leaveRows, opsSettingsRows] = await Promise.all([
+        fetchJson(`${supabaseUrl}/rest/v1/employees?select=id,employee_no,full_name,company_entity,department,position,home_base,join_date,status`),
+        fetchJson(`${supabaseUrl}/rest/v1/employee_leave_balances?select=*`),
+        fetchJson(`${supabaseUrl}/rest/v1/portal_settings?key=eq.hrga_ops_settings_v1&select=value&limit=1`).catch(() => [])
+      ]);
+
+      const { reconcileAnnualLeaveRecords } = await import('./assets/js/attendance-logic.js');
+      const { buildHrmsLeavePostPayload } = await import('./assets/js/hrms-sync-logic.js');
+      const opsSettings = Array.isArray(opsSettingsRows) && opsSettingsRows[0]?.value ? opsSettingsRows[0].value : undefined;
+      const pcReviews = await fetchJson(`${supabaseUrl}/rest/v1/staff_attendance_reviews?final_code=eq.PC&is_confirmed=eq.true&select=employee_no,work_date,final_code,reason,is_confirmed`).catch(() => []);
+
+      const reconciled = reconcileAnnualLeaveRecords({
+        employees: Array.isArray(empRows) ? empRows : [],
+        existingBalances: Array.isArray(leaveRows) ? leaveRows : [],
+        staffReviews: Array.isArray(pcReviews) ? pcReviews : [],
+        settings: opsSettings,
+        asOfDate: todayWib
+      });
+
+      const oldByNik = new Map();
+      for (const row of Array.isArray(leaveRows) ? leaveRows : []) {
+        const nk = String(row?.employee_no || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+        if (nk) oldByNik.set(nk, row);
+      }
+
+      const wsRenewalsToPersist = [];
+      for (const rec of reconciled) {
+        if (rec.unmatched_employee) continue;
+        const nk = String(rec.employee_no || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+        const prev = oldByNik.get(nk);
+        const prevRem = Number(prev?.remaining_leave ?? -1);
+        const prevQuota = Number(prev?.annual_quota ?? -1);
+        const prevLabel = String(prev?.period_label || '');
+        if (!prev || prevLabel !== String(rec.period_label || '') || prevQuota !== Number(rec.annual_quota || 0) || prevRem !== Number(rec.remaining_leave || 0)) {
+          wsRenewalsToPersist.push({
+            employee_id: rec.employee_id || null,
+            employee_no: rec.employee_no,
+            employee_name: rec.employee_name,
+            pt_entity: rec.pt_entity,
+            home_base: rec.plant,
+            join_date: rec.join_date || null,
+            annual_quota: Number(rec.annual_quota || 0),
+            cuti_bersama_used: Number(rec.cuti_bersama_used || 0),
+            diambil_dates: Array.isArray(rec.diambil_dates) ? rec.diambil_dates : [],
+            pending_dates: Array.isArray(rec.pending_dates) ? rec.pending_dates : [],
+            remaining_leave: Number(rec.remaining_leave || 0),
+            renewal_date: rec.renewal_date || null,
+            period_label: rec.period_label || '',
+            status: rec.status || (rec.eligible_for_leave ? 'active' : 'pending_review'),
+            notes: rec.notes || ''
+          });
+        }
+      }
+
+      if (wsRenewalsToPersist.length > 0) {
+        await fetch(`${supabaseUrl}/rest/v1/employee_leave_balances?on_conflict=employee_no`, {
+          method: 'POST',
+          headers: {
+            ...sbHeaders,
+            'Content-Type': 'application/json',
+            Prefer: 'resolution=merge-duplicates'
+          },
+          body: JSON.stringify(wsRenewalsToPersist),
+          signal: AbortSignal.timeout(15000)
+        }).catch(() => {});
+      }
+
+      const hrmsPull = await pullLeavesViaGasRpc(creds.webAppUrl, creds.email, creds.password);
+      if (!hrmsPull?.ok) {
+        const errMsg = hrmsPull?.error || 'Gagal menarik data cuti HRMS saat rekonsiliasi.';
+        await recordLeaveBackendActivity({
+          bearerToken: authToken,
+          action: 'hrms_midnight_reconcile',
+          status: 'failed',
+          summary: `Sinkronisasi Cuti ${trigger} (${todayWib}) gagal tarik data HRMS: ${errMsg}`,
+          errorMessage: errMsg,
+          details: { trigger, todayWib, autoRenewedWs: wsRenewalsToPersist.length }
+        });
+        return { ok: false, error: errMsg };
+      }
+
+      const hrmsByNik = new Map();
+      for (const hr of hrmsPull.data?.leaves || []) {
+        const nk = String(hr?.NIK ?? hr?.nik ?? hr?.No ?? hr?.NO ?? hr?.employee_no ?? '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+        if (nk && !hrmsByNik.has(nk)) hrmsByNik.set(nk, hr);
+      }
+
+      const { entries: wsEntries } = buildHrmsLeavePostPayload(reconciled.filter(r => !r.unmatched_employee));
+      const normText = v => String(v ?? '').trim().toUpperCase();
+      const normNum = v => Number(v || 0);
+      const parseHrmsDateSlot = (hr, idx) => {
+        const isoObj = hr?.__CUTI_DATE_ISO && typeof hr.__CUTI_DATE_ISO === 'object' ? hr.__CUTI_DATE_ISO : null;
+        const raw = (isoObj && (isoObj[`CT${idx}`] || isoObj[`CT ${idx}`])) || hr?.[`ct${idx}`] || hr?.[`CT${idx}`] || hr?.[`CT ${idx}`] || hr?.[`PENGAMBILAN ${idx}`] || '';
+        const s = String(raw || '').trim();
+        if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+        const m = s.match(/^(\d{2})[\/\-](\d{2})[\/\-](\d{4})$/);
+        return m ? `${m[3]}-${m[2]}-${m[1]}` : '';
+      };
+
+      const diffEntries = [];
+      const diffNiks = [];
+      for (const ent of wsEntries) {
+        const nk = String(ent.nik || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+        const hr = hrmsByNik.get(nk);
+        if (!hr) {
+          diffEntries.push(ent);
+          diffNiks.push({ nik: ent.nik, diffs: ['missing_in_hrms'] });
+          continue;
+        }
+        const diffs = [];
+        const hrPlantRaw = String(hr.Plant ?? hr.PLANT ?? hr.plant ?? hr.PT ?? hr.pt ?? hr.DEPARTEMENT ?? hr.department ?? '').trim();
+        const hrPlantNorm = /RADIN|REHOLZ|RML/i.test(hrPlantRaw) ? 'PT RADIN MITRA LESTARI' : (/MITRA|MBM/i.test(hrPlantRaw) ? 'PT MITRA BINAMANDIRI MAKMUR' : normText(hrPlantRaw));
+        if (hrPlantNorm !== normText(ent.plant)) diffs.push('Plant');
+        if (normNum(hr.jumlahCuti ?? hr['JUMLAH CUTI'] ?? hr['Jumlah Cuti'] ?? hr.annual_quota) !== normNum(ent.jumlahCuti)) diffs.push('Jumlah Cuti');
+        if (normNum(hr.cutiBerjalan ?? hr['CUTI BERJALAN'] ?? hr['Cuti Bersama'] ?? hr.cuti_bersama_used) !== normNum(ent.cutiBerjalan)) diffs.push('Cuti Bersama');
+        if (normNum(hr.sisaCuti ?? hr['SISA CUTI'] ?? hr['Sisa Cuti'] ?? hr.remaining_leave) !== normNum(ent.sisaCuti)) diffs.push('Sisa Cuti');
+        if (normText(hr.periodeCuti ?? hr['PERIODE CUTI'] ?? hr['Periode Cuti'] ?? hr.period_label) !== normText(ent.periodeCuti)) diffs.push('Periode');
+        for (let slot = 1; slot <= 6; slot++) {
+          if (parseHrmsDateSlot(hr, slot) !== String(ent[`ct${slot}`] || '')) {
+            diffs.push(`CT${slot}`);
+          }
+        }
+        if (diffs.length > 0) {
+          diffEntries.push({ ...ent, rowNumber: Number(hr._rowNumber || 0) || undefined });
+          diffNiks.push({ nik: ent.nik, diffs });
+        }
+      }
+
+      if (diffEntries.length === 0) {
+        await recordLeaveBackendActivity({
+          bearerToken: authToken,
+          action: 'hrms_midnight_reconcile',
+          status: 'success',
+          summary: `Cek sinkronisasi Cuti ${trigger} (${todayWib}): ${wsEntries.length} karyawan sudah 100% sesuai antara WS dan HRMS.`,
+          details: { trigger, todayWib, checkedCount: wsEntries.length, autoRenewedWs: wsRenewalsToPersist.length, diffCount: 0, durationMs: Date.now() - startedAt }
+        });
+        return { ok: true, checkedCount: wsEntries.length, diffCount: 0, autoRenewedWs: wsRenewalsToPersist.length };
+      }
+
+      const qRes = enqueueLeaveSyncDeltaJob({
+        entries: diffEntries,
+        reason: `${trigger}_reconcile_${todayWib}`,
+        action: 'hrms_midnight_reconcile_push',
+        bearerToken: authToken,
+        hrmsConfig: creds,
+        changeDetails: { trigger, todayWib, checkedCount: wsEntries.length, autoRenewedWs: wsRenewalsToPersist.length, diffs: diffNiks },
+        waitForCompletion: true
+      });
+      const pushOut = await qRes.completionPromise;
+      return {
+        ok: Boolean(pushOut?.ok),
+        checkedCount: wsEntries.length,
+        diffCount: diffEntries.length,
+        autoRenewedWs: wsRenewalsToPersist.length,
+        jobId: qRes.jobId,
+        pushResult: pushOut
+      };
+    } catch (err) {
+      await recordLeaveBackendActivity({
+        bearerToken: authToken,
+        action: 'hrms_midnight_reconcile',
+        status: 'failed',
+        summary: `Cek sinkronisasi Cuti ${trigger} (${todayWib}) error: ${err?.message || err}`,
+        errorMessage: err?.message || String(err),
+        details: { trigger, todayWib, durationMs: Date.now() - startedAt }
+      });
+      return { ok: false, error: err?.message || String(err) };
+    }
+  };
+
+  if (warmOnStart && !runtimeSyncState.reconcileTimer) {
+    runtimeSyncState.reconcileTimer = setInterval(() => {
+      const wib = formatWibParts(new Date());
+      if (wib.hour === 0 && wib.minute === 0 && runtimeSyncState.lastMidnightRunWibDate !== wib.isoDate) {
+        runtimeSyncState.lastMidnightRunWibDate = wib.isoDate;
+        void runWsToHrmsLeaveReconciliation({ trigger: 'midnight_00_wib' });
+      }
+    }, 30000);
+    if (typeof runtimeSyncState.reconcileTimer.unref === 'function') {
+      runtimeSyncState.reconcileTimer.unref();
+    }
+  }
+
+  app.post('/api/hrms/leave-sync-delta', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const authHeader = String(req.headers.authorization || '').trim();
+    const bearerToken = authHeader.replace(/^Bearer\s+/i, '').trim();
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const entries = Array.isArray(body.entries) ? body.entries : [];
+    if (!entries.length) {
+      return res.status(400).json({ ok: false, error: 'Tidak ada baris Annual Leave berubah untuk diantrekan ke HRMS.' });
+    }
+    const hrmsCfg = body.webAppUrl || body.email || body.password
+      ? { webAppUrl: body.webAppUrl, email: body.email, password: body.password }
+      : null;
+
+    const queued = enqueueLeaveSyncDeltaJob({
+      entries,
+      reason: String(body.reason || 'annual_leave_change'),
+      action: String(body.action || 'hrms_leave_delta_sync'),
+      bearerToken,
+      actor: body.actor && typeof body.actor === 'object' ? body.actor : {},
+      hrmsConfig: hrmsCfg,
+      changeDetails: body.changeDetails || null,
+      waitForCompletion: body.waitForCompletion === true
+    });
+
+    if (body.waitForCompletion === true && queued.completionPromise) {
+      const result = await queued.completionPromise;
+      return res.status(result?.ok ? 200 : 502).json({
+        ok: Boolean(result?.ok),
+        queued: true,
+        jobId: queued.jobId,
+        queuePosition: queued.queuePosition,
+        ...(result?.data || { error: result?.error || 'Gagal menyinkronkan ke HRMS.' })
+      });
+    }
+
+    return res.status(202).json({
+      ok: true,
+      queued: true,
+      jobId: queued.jobId,
+      queuePosition: queued.queuePosition,
+      pendingCount: queued.pendingCount,
+      entryCount: entries.length
+    });
+  });
+
+  app.post('/api/hrms/leave-reconcile-now', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const authHeader = String(req.headers.authorization || '').trim();
+    const bearerToken = authHeader.replace(/^Bearer\s+/i, '').trim();
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    if (bearerToken) runtimeSyncState.lastBearerToken = bearerToken;
+    const hrmsCfg = body.webAppUrl || body.email || body.password
+      ? { webAppUrl: body.webAppUrl, email: body.email, password: body.password }
+      : null;
+    const out = await runWsToHrmsLeaveReconciliation({
+      bearerToken,
+      trigger: String(body.trigger || 'manual_or_catchup'),
+      hrmsConfig: hrmsCfg
+    });
+    return res.status(out?.ok ? 200 : 502).json(out);
   });
 
   app.post('/api/hrms/pull-attendance', async (req, res) => {

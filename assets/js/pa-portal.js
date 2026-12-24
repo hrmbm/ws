@@ -239,7 +239,8 @@ function loadDraftForSelected() {
     employee: emp,
     year: selectedYear,
     monthlyRecaps,
-    decemberSummaryRow: decRowByNik.get(selectedNik) || null
+    decemberSummaryRow: decRowByNik.get(selectedNik) || null,
+    opsSettings: opsSettingsFull
   });
   const syncedWarn = warningsByNik.get(selectedNik) || { tgrn_tertulis: 0, sp1: 0, sp2: 0, sp3: 0 };
   const isFinal = existing?.status === 'finalized';

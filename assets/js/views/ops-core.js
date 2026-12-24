@@ -130,7 +130,7 @@ export const STATIONERY_DEPTS_KEY = 'hrga_atk_departments_v1';
 export const STATIONERY_MATERIAL_META_KEY = 'hrga_atk_material_meta_v1';
 export const STAFF_MONTHLY_RECAPS_KEY = 'hrga_staff_monthly_recaps_v1';
 export const PA_RECORDS_SETTINGS_KEY = 'hrga_pa_records_v1';
-export { PA_EVALUATOR_MAPPINGS_KEY, DEMO_PA_EVALUATOR_MAPPINGS_KEY };
+export { PA_EVALUATOR_MAPPINGS_KEY, DEMO_PA_EVALUATOR_MAPPINGS_KEY, normalizeOpsSettings };
 export const ATK_STOCK_CLEANUP_KEY = 'hrga_atk_stock_reset_v22';
 export const OPS_STATE_IDB_KEY = 'ops_state_snapshot';
 export const OPS_STATE_TTL_MS = 120000;
@@ -727,10 +727,11 @@ export async function callStaffComputedRpc(sb, { startDate, endDate, entity = 'A
   return runFetch();
 }
 
-export async function callStaffMealRpc(sb, { anchorDate, entity = 'ALL', force = false } = {}) {
+export async function callStaffMealRpc(sb, { anchorDate, endDate = '', entity = 'ALL', force = false } = {}) {
   if (!sb || typeof sb.rpc !== 'function' || !anchorDate) return null;
   const normEntity = entity || 'ALL';
-  const key = `${anchorDate}|${normEntity}`;
+  const cleanEnd = /^\d{4}-\d{2}-\d{2}$/.test(String(endDate || '').trim()) ? String(endDate).trim() : '';
+  const key = `${anchorDate}|${cleanEnd}|${normEntity}`;
   const now = Date.now();
   const cached = staffMealRpcStore.get(key);
 
@@ -739,7 +740,8 @@ export async function callStaffMealRpc(sb, { anchorDate, entity = 'ALL', force =
     const task = (async () => {
       const rpcRes = await safeRpcCall(sb, 'get_staff_meal_report_rpc', {
         p_anchor_date: anchorDate,
-        p_entity: normEntity
+        p_entity: normEntity,
+        p_end_date: cleanEnd || null
       });
       if (!rpcRes?.error && rpcRes?.data && Array.isArray(rpcRes.data.rows)) {
         const winStart = rpcRes.data.window?.startDate || '';
@@ -1717,7 +1719,7 @@ export function getStaffCodeClass(code) {
 }
 
 export async function syncPcLeaveAdjustmentsBatch(ctx, state, changes = []) {
-  if (!Array.isArray(changes) || !changes.length) return;
+  if (!Array.isArray(changes) || !changes.length) return { updatedRows: [] };
   const isLiveDb = !ctx?.isDemoMode && Boolean(ctx?.supabase);
   const employees = isLiveDb ? await ensureLiveEmployeesLoaded(ctx) : getAllKnownEmployees(ctx);
   const empUuidByNik = new Map();
@@ -1735,6 +1737,7 @@ export async function syncPcLeaveAdjustmentsBatch(ctx, state, changes = []) {
   const recByNik = new Map(reconciled.map(r => [compactNik(r.employee_no), r]));
   const touchedNiks = new Set(changes.map(c => compactNik(c.nik)).filter(Boolean));
   const upserts = [];
+  const updatedReconciled = [];
   for (const nk of touchedNiks) {
     const rec = recByNik.get(nk);
     if (!rec) continue;
@@ -1765,11 +1768,12 @@ export async function syncPcLeaveAdjustmentsBatch(ctx, state, changes = []) {
     if (existIdx >= 0) state.cutiBalances[existIdx] = { ...state.cutiBalances[existIdx], ...dbRow };
     else (state.cutiBalances ||= []).push(dbRow);
     upserts.push(dbRow);
+    updatedReconciled.push({ ...dbRow, pc_dates: rec.pc_dates || [] });
   }
-  if (!upserts.length) return;
+  if (!upserts.length) return { updatedRows: [] };
   if (ctx.isDemoMode || !ctx.supabase) {
     saveDemoOpsState(state);
-    return;
+    return { updatedRows: updatedReconciled };
   }
   try {
     const { error } = await ctx.supabase.from('employee_leave_balances').upsert(upserts, { onConflict: 'id' });
@@ -1783,6 +1787,7 @@ export async function syncPcLeaveAdjustmentsBatch(ctx, state, changes = []) {
       await ctx.supabase.from('employee_leave_balances').upsert(noIdUpserts, { onConflict: 'employee_no,period_label' });
     } catch {}
   }
+  return { updatedRows: updatedReconciled };
 }
 
 export async function getDashboardModuleSummary(ctx) {

@@ -23,7 +23,8 @@ import {
   normalizeStaffAttendanceCode,
   buildCutiHrmsExportAoa,
   CUTI_HRMS_SHEET_MERGES,
-  CUTI_HRMS_COL_WIDTHS
+  CUTI_HRMS_COL_WIDTHS,
+  resolveLeavePlantDisplay
 } from '../attendance-logic.js?v=20261124-hrga-workspace-22';
 import {
   parseEmployeeWorksheetAoa,
@@ -47,7 +48,8 @@ import {
   callHrmsCloudRelayEndpoint,
   warmHrmsCloudRelay,
   canUserPostToHrms,
-  buildHrmsLeavePostPayload
+  buildHrmsLeavePostPayload,
+  queueAnnualLeaveDeltaToHrms
 } from '../hrms-sync-logic.js?v=20261124-hrga-workspace-22';
 import {
   recordWorkspaceActivity
@@ -1679,6 +1681,203 @@ export async function deleteLeaveDateEntryAction(ctx, state, rec, dateIso, passw
   return { nextCt, nextRemaining: updatedRow?.remaining_leave ?? nextRemaining };
 }
 
+function hasLeaveBalanceRowChanged(prevRow, nextRow) {
+  if (!prevRow) return true;
+  const prevCt = Array.isArray(prevRow.diambil_dates) ? [...prevRow.diambil_dates].sort().join(',') : '';
+  const nextCt = Array.isArray(nextRow.diambil_dates) ? [...nextRow.diambil_dates].sort().join(',') : '';
+  return (
+    Number(prevRow.annual_quota || 0) !== Number(nextRow.annual_quota || 0) ||
+    Number(prevRow.cuti_bersama_used || 0) !== Number(nextRow.cuti_bersama_used || 0) ||
+    Number(prevRow.remaining_leave || 0) !== Number(nextRow.remaining_leave || 0) ||
+    String(prevRow.period_label || '') !== String(nextRow.period_label || '') ||
+    prevCt !== nextCt
+  );
+}
+
+export async function runImportCutiXlsxForSettings({ file, host, ctx, state, onDone } = {}) {
+  if (!file) {
+    showInlineBanner(host, 'Pilih file Cuti.xlsx terlebih dahulu.', 'error');
+    return { ok: false, count: 0 };
+  }
+  const activeState = state || await loadOpsState(ctx, false, { domain: 'attendance' });
+  const refDate = getLocalTodayIso();
+  const isLiveDb = !ctx?.isDemoMode && Boolean(ctx?.supabase);
+  const knownForImport = isLiveDb ? await ensureLiveEmployeesLoaded(ctx) : getAllKnownEmployees(ctx);
+  const prevByNik = new Map(
+    (activeState.cutiBalances || []).map(b => [compactNik(b?.employee_no || ''), b])
+  );
+  const XLSX = await loadXlsx();
+  const wb = XLSX.read(await file.arrayBuffer());
+  const sh = wb.Sheets[wb.SheetNames[0]];
+  const aoa = XLSX.utils.sheet_to_json(sh, { header: 1, defval: '' });
+  const parsed = parseCutiSpreadsheetRows(aoa, knownForImport, activeState.settings, sh);
+  const normalized = parsed.rows.map(r => {
+    const emp = knownForImport.find(e => compactNik(e.employee_no) === compactNik(r.employee_no));
+    const elig = computeOneYearLeaveEligibility(emp?.join_date || r.join_date || '', refDate, activeState.settings);
+    const quota = elig.eligible ? (Number(r.annual_quota) > 0 ? Number(r.annual_quota) : elig.annualQuota) : 0;
+    const bersama = elig.eligible ? Number(r.cuti_bersama_used ?? elig.cutiBersamaUsed) : 0;
+    const diambil = normalizeLeaveDateEntries(r.diambil_dates || [], 'CT').filter(d => d.source !== 'PC').map(d => d.date);
+    const safeEmpId = isLiveDb
+      ? (normalizeUuidOrNull(emp?.id) || normalizeUuidOrNull(r.employee_id) || null)
+      : (emp?.id || r.employee_id || null);
+    return {
+      ...r,
+      id: `cuti-${compactNik(r.employee_no || emp?.employee_no || '').toLowerCase()}`,
+      employee_id: safeEmpId,
+      join_date: elig.joinDate || null,
+      period_label: elig.periodLabel || r.period_label,
+      annual_quota: quota,
+      cuti_bersama_used: bersama,
+      diambil_dates: diambil,
+      remaining_leave: elig.eligible ? Math.max(0, quota - bersama - diambil.length) : 0,
+      renewal_date: elig.renewalDate || r.renewal_date || null,
+      eligible_for_leave: elig.eligible,
+      status: normalizeLeaveDbStatus('', elig.eligible)
+    };
+  });
+  try {
+    await persistLeaveBalanceRows(ctx, activeState, normalized);
+    const changedRows = normalized.filter(nr => hasLeaveBalanceRowChanged(prevByNik.get(compactNik(nr.employee_no)), nr));
+    if (changedRows.length) {
+      const hrmsCfg = normalizeHrmsConnectorConfig(
+        (typeof ctx?.getHrmsConfig === 'function' ? await Promise.resolve(ctx.getHrmsConfig()).catch(() => null) : null) ||
+        activeState.hrmsConfig ||
+        readStoredDemoHrmsConfig() ||
+        {}
+      );
+      void queueAnnualLeaveDeltaToHrms({
+        changedRecords: changedRows,
+        reason: 'import_leave_xlsx',
+        action: 'import_leave_xlsx',
+        changeDetails: { fileName: file.name, changedCount: changedRows.length },
+        hrmsConfig: hrmsCfg,
+        supabaseClient: ctx?.supabase || null,
+        supabaseUrl: SUPABASE_URL,
+        supabaseAnonKey: SUPABASE_PUBLISHABLE_KEY,
+        isSupabaseConfigured,
+        actor: ctx?.profile || null
+      });
+    }
+    void recordWorkspaceActivity(ctx, { module: 'leave', action: 'import_leave_xlsx', status: 'success', target_id: file.name, summary: `Import ${normalized.length} baris Annual Leave dari "${file.name}" (${changedRows.length} berubah)` });
+    if (typeof onDone === 'function') await Promise.resolve(onDone(normalized));
+    showInlineBanner(host, `Import ${normalized.length} baris Cuti selesai (${parsed.errors.length} baris error Excel dibersihkan).`, 'ok');
+    return { ok: true, count: normalized.length, changedCount: changedRows.length };
+  } catch (err) {
+    const msg = formatAppError(err);
+    void recordWorkspaceActivity(ctx, { module: 'leave', action: 'import_leave_xlsx', status: 'failed', target_id: file.name, summary: `Gagal import Annual Leave dari "${file.name}"`, error_message: msg });
+    showInlineBanner(host, `Gagal menyimpan data cuti: ${msg}`, 'error');
+    return { ok: false, count: 0, error: msg };
+  }
+}
+
+export async function runHrmsLeavePullForSettings({ host, ctx, state, onProgress, onDone } = {}) {
+  const activeState = state || await loadOpsState(ctx, false, { domain: 'attendance' });
+  const refDate = getLocalTodayIso();
+  const reportProg = (pct, label) => {
+    if (typeof onProgress === 'function') onProgress(pct, label);
+  };
+  const executePull = async cfgToUse => {
+    reportProg(10, 'Menghubungi Cloud Relay & login ke HRMS…');
+    try {
+      const res = await callHrmsLeavePullEndpoint(ctx, cfgToUse);
+      const rawLeaves = Array.isArray(res?.leaves) ? res.leaves : (Array.isArray(res?.data) ? res.data : []);
+      if (!rawLeaves.length) {
+        reportProg(0, '');
+        showInlineBanner(host, 'Data cuti dari HRMS kosong.', 'warn');
+        return { ok: false, count: 0 };
+      }
+      reportProg(60, 'Memastikan daftar karyawan & UUID database…');
+      const knownEmployees = (!ctx?.isDemoMode && ctx?.supabase)
+        ? await ensureLiveEmployeesLoaded(ctx)
+        : getAllKnownEmployees(ctx);
+      reportProg(75, `Memetakan ${rawLeaves.length} baris cuti berdasarkan NIK & Plant…`);
+      const parsed = parseHrmsLeavePullRows(rawLeaves, knownEmployees, activeState.settings, refDate);
+      if (parsed.rows.length) {
+        reportProg(86, `Menyimpan ${parsed.rows.length} saldo & riwayat cuti ke database…`);
+        await persistLeaveBalanceRows(ctx, activeState, parsed.rows);
+      }
+      reportProg(100, `Sinkronisasi Cuti HRMS selesai (${parsed.rows.length} karyawan)!`);
+      void recordWorkspaceActivity(ctx, {
+        module: 'hrms',
+        action: 'pull_leave',
+        status: 'success',
+        summary: `Tarik ${parsed.rows.length} data Annual Leave dari HRMS via Cloud Relay`,
+        details: { count: parsed.rows.length, underOneYear: parsed.underOneYearCount }
+      });
+      if (typeof onDone === 'function') await Promise.resolve(onDone(parsed));
+      showInlineBanner(
+        host,
+        `Tarik Cuti HRMS selesai: ${parsed.rows.length} karyawan disinkronkan via Cloud Relay berdasarkan NIK (${parsed.underOneYearCount} belum genap 1 tahun → hak 0).`,
+        'ok'
+      );
+      return { ok: true, count: parsed.rows.length };
+    } catch (err) {
+      reportProg(0, '');
+      void recordWorkspaceActivity(ctx, {
+        module: 'hrms',
+        action: 'pull_leave',
+        status: 'failed',
+        summary: 'Gagal menarik Annual Leave dari HRMS via Cloud Relay',
+        error_message: formatAppError(err)
+      });
+      throw err;
+    }
+  };
+
+  const rawCfg = (typeof ctx?.getHrmsConfig === 'function' ? await ctx.getHrmsConfig() : null)
+    || activeState.hrmsConfig
+    || readStoredDemoHrmsConfig();
+  const cfg = normalizeHrmsConnectorConfig(rawCfg || {});
+  if (!hasCompleteHrmsConnectorConfig(cfg)) {
+    reportProg(0, '');
+    openHrmsLeaveCredsModal({
+      mode: 'pull',
+      initialConfig: cfg,
+      onSubmit: async creds => {
+        const nextCfg = normalizeHrmsConnectorConfig({
+          ...cfg,
+          ...creds,
+          updatedAt: new Date().toISOString()
+        });
+        if (creds.saveToSettings && typeof ctx?.onSaveHrmsConfig === 'function') {
+          await Promise.resolve(ctx.onSaveHrmsConfig(nextCfg)).catch(() => {});
+          activeState.hrmsConfig = nextCfg;
+        }
+        await executePull(nextCfg);
+      }
+    });
+    return { ok: false, prompted: true };
+  }
+  try {
+    return await executePull(cfg);
+  } catch (err) {
+    reportProg(0, '');
+    const msg = formatAppError(err, 'Gagal menarik Annual Leave dari HRMS.');
+    if (/email|password|login|kredensial|konfigurasi hrms/i.test(msg)) {
+      openHrmsLeaveCredsModal({
+        mode: 'pull',
+        initialConfig: cfg,
+        errorMessage: msg,
+        onSubmit: async creds => {
+          const nextCfg = normalizeHrmsConnectorConfig({
+            ...cfg,
+            ...creds,
+            updatedAt: new Date().toISOString()
+          });
+          if (creds.saveToSettings && typeof ctx?.onSaveHrmsConfig === 'function') {
+            await Promise.resolve(ctx.onSaveHrmsConfig(nextCfg)).catch(() => {});
+            activeState.hrmsConfig = nextCfg;
+          }
+          await executePull(nextCfg);
+        }
+      });
+      return { ok: false, prompted: true };
+    }
+    showInlineBanner(host, msg, 'error');
+    return { ok: false, error: msg };
+  }
+}
+
 export async function renderStaffLeaveView(host, ctx) {
   const state = await loadOpsState(ctx, false, { domain: 'attendance' });
   if (!ctx?.isDemoMode && ctx?.supabase) {
@@ -1732,11 +1931,8 @@ export async function renderStaffLeaveView(host, ctx) {
           <div class="ops-actions">
             <button type="button" class="btn btn-secondary" id="ops-leave-refresh">&#8635; Refresh</button>
             <button type="button" class="btn btn-secondary" id="ops-leave-add-toggle">+ Input Cuti (CT)</button>
-            <button type="button" class="btn btn-primary" id="ops-leave-export-xlsx">Export XLSX &#8595;</button>
-            <button type="button" class="btn btn-secondary" id="ops-leave-pull-hrms">Tarik Cuti HRMS</button>
             ${canPostLeave ? '<button type="button" class="btn btn-secondary" id="ops-leave-post-hrms">Post Cuti HRMS</button>' : ''}
-            <input id="ops-leave-file" type="file" accept=".xls,.xlsx" class="input" style="max-width:210px" aria-label="Import file Cuti.xlsx">
-            <button type="button" class="btn btn-primary" id="ops-leave-import">Import XLSX</button>
+            <button type="button" class="btn btn-primary" id="ops-leave-export-xlsx">Export XLSX &#8595;</button>
           </div>
         </div>
         <div class="ops-staff-controls-row" style="margin-top:12px">
@@ -1914,11 +2110,8 @@ export async function renderStaffLeaveView(host, ctx) {
         const statusCell = r.eligible_for_leave
           ? `<small>${esc(tenureStr)}</small><br><small class="stf-code-muted">${esc(r.period_label)}</small>`
           : `<span class="pill gold">${esc(tenureStr)}</span><br><small class="stf-code-muted">${esc(r.period_label)}</small>`;
-        const plantLabel = String(r.plant || r.home_base || r.pt_entity || '-').trim();
-        const companyTag = normalizeCompanyEntity(r.pt_entity || 'MITRA') === 'REHOLZ' ? 'RADIN' : 'MITRA';
-        const plantCellHtml = plantLabel && plantLabel !== companyTag
-          ? `<b>${esc(plantLabel)}</b><br><small class="stf-code-muted">${esc(companyTag)}</small>`
-          : `<b>${esc(plantLabel)}</b>`;
+        const plantLabel = resolveLeavePlantDisplay(null, r, r.pt_entity);
+        const plantCellHtml = `<b>${esc(plantLabel)}</b>`;
         return `
           <tr>
             <td class="nowrap"><code>${esc(r.employee_no || '-')}</code></td>
@@ -1950,6 +2143,42 @@ export async function renderStaffLeaveView(host, ctx) {
         host.dataset.leavePage = String(nextPage);
         host.dataset.leavePageSize = String(nextSize);
         paintLeaveTable();
+
+  const renewedRows = allRecords.filter(r => r.cycleRenewed === true);
+  if (renewedRows.length && host.dataset.leaveAutoRenewSynced !== refDate) {
+    host.dataset.leaveAutoRenewSynced = refDate;
+    void (async () => {
+      try {
+        await persistLeaveBalanceRows(ctx, state, renewedRows);
+        void recordWorkspaceActivity(ctx, {
+          module: 'leave',
+          action: 'auto_cycle_renewal',
+          status: 'success',
+          summary: `Terbit cuti baru otomatis untuk ${renewedRows.length} karyawan (${renewedRows.slice(0, 5).map(r => r.employee_name).join(', ')})`
+        });
+        void queueAnnualLeaveDeltaToHrms({
+          changedRecords: renewedRows,
+          reason: 'auto_cycle_renewal',
+          action: 'auto_cycle_renewal',
+          changeDetails: { renewedCount: renewedRows.length, asOfDate: refDate },
+          hrmsConfig: hrmsCfgForGate,
+          supabaseClient: ctx?.supabase || null,
+          supabaseUrl: SUPABASE_URL,
+          supabaseAnonKey: SUPABASE_PUBLISHABLE_KEY,
+          isSupabaseConfigured,
+          actor: ctx?.profile || null
+        });
+      } catch (renewErr) {
+        void recordWorkspaceActivity(ctx, {
+          module: 'leave',
+          action: 'auto_cycle_renewal',
+          status: 'failed',
+          summary: `Gagal auto-terbit cuti baru (${renewedRows.length} karyawan)`,
+          error_message: formatAppError(renewErr)
+        });
+      }
+    })();
+  }
       });
     }
   };
@@ -2093,6 +2322,19 @@ export async function renderStaffLeaveView(host, ctx) {
       }
       try {
         await persistLeaveBalanceRows(ctx, state, [rowToSave]);
+        const updatedRow = buildRecords().find(r => compactNik(r.employee_no) === compactNik(targetRec.employee_no)) || rowToSave;
+        void queueAnnualLeaveDeltaToHrms({
+          changedRecords: [updatedRow],
+          reason: 'save_leave_ct',
+          action: 'save_leave_ct',
+          changeDetails: { addedDates: datesToAdd, employeeNo: targetRec.employee_no },
+          hrmsConfig: hrmsCfgForGate,
+          supabaseClient: ctx?.supabase || null,
+          supabaseUrl: SUPABASE_URL,
+          supabaseAnonKey: SUPABASE_PUBLISHABLE_KEY,
+          isSupabaseConfigured,
+          actor: ctx?.profile || null
+        });
         void recordWorkspaceActivity(ctx, {
           module: 'leave',
           action: 'save_leave_ct',
@@ -2102,7 +2344,7 @@ export async function renderStaffLeaveView(host, ctx) {
         });
         closeModal();
         paintLeaveTable();
-        showInlineBanner(host, `Cuti (CT) ${targetRec.employee_name} (${datesToAdd.map(formatDmyDash).join(', ')}) tersimpan & otomatis masuk Attendance Management.`, 'ok');
+        showInlineBanner(host, `Cuti (CT) ${targetRec.employee_name} (${datesToAdd.map(formatDmyDash).join(', ')}) tersimpan & otomatis disinkronkan ke Attendance & HRMS.`, 'ok');
       } catch (err) {
         const msg = formatAppError(err);
         void recordWorkspaceActivity(ctx, { module: 'leave', action: 'save_leave_ct', status: 'failed', target_id: targetRec.employee_no, summary: `Gagal menyimpan cuti ${targetRec.employee_name}`, error_message: msg });
@@ -2190,6 +2432,21 @@ export async function renderStaffLeaveView(host, ctx) {
       onConfirm: async pwd => {
         try {
           await deleteLeaveDateEntryAction(ctx, state, rec, dateIso, pwd);
+          const updatedAfterDel = buildRecords().find(r => compactNik(r.employee_no) === compactNik(rec.employee_no));
+          if (updatedAfterDel) {
+            void queueAnnualLeaveDeltaToHrms({
+              changedRecords: [updatedAfterDel],
+              reason: 'delete_leave_ct',
+              action: 'delete_leave_ct',
+              changeDetails: { deletedDate: dateIso, employeeNo: rec.employee_no },
+              hrmsConfig: hrmsCfgForGate,
+              supabaseClient: ctx?.supabase || null,
+              supabaseUrl: SUPABASE_URL,
+              supabaseAnonKey: SUPABASE_PUBLISHABLE_KEY,
+              isSupabaseConfigured,
+              actor: ctx?.profile || null
+            });
+          }
           void recordWorkspaceActivity(ctx, { module: 'leave', action: 'delete_leave_ct', status: 'success', target_id: rec.employee_no, summary: `Menghapus tanggal CT ${dateIso} (${rec.employee_name})` });
           paintLeaveTable();
           showInlineBanner(host, `Tanggal CT ${formatDmyDash(dateIso)} (${rec.employee_name}) dihapus.`, 'ok');
@@ -2200,56 +2457,6 @@ export async function renderStaffLeaveView(host, ctx) {
         }
       }
     });
-  });
-
-  host.querySelector('#ops-leave-import')?.addEventListener('click', async () => {
-    const file = host.querySelector('#ops-leave-file')?.files?.[0];
-    if (!file) {
-      showInlineBanner(host, 'Pilih file Cuti.xlsx terlebih dahulu.', 'error');
-      return;
-    }
-    const isLiveDb = !ctx?.isDemoMode && Boolean(ctx?.supabase);
-    const knownForImport = isLiveDb ? await ensureLiveEmployeesLoaded(ctx) : getAllKnownEmployees(ctx);
-    const XLSX = await loadXlsx();
-    const wb = XLSX.read(await file.arrayBuffer());
-    const sh = wb.Sheets[wb.SheetNames[0]];
-    const aoa = XLSX.utils.sheet_to_json(sh, { header: 1, defval: '' });
-    const parsed = parseCutiSpreadsheetRows(aoa, knownForImport, state.settings, sh);
-    const normalized = parsed.rows.map(r => {
-      const emp = knownForImport.find(e => compactNik(e.employee_no) === compactNik(r.employee_no))
-        || employees.find(e => compactNik(e.employee_no) === compactNik(r.employee_no));
-      const elig = computeOneYearLeaveEligibility(emp?.join_date || r.join_date || '', refDate, state.settings);
-      const quota = elig.eligible ? (Number(r.annual_quota) > 0 ? Number(r.annual_quota) : elig.annualQuota) : 0;
-      const bersama = elig.eligible ? Number(r.cuti_bersama_used ?? elig.cutiBersamaUsed) : 0;
-      const diambil = normalizeLeaveDateEntries(r.diambil_dates || [], 'CT').filter(d => d.source !== 'PC').map(d => d.date);
-      const safeEmpId = isLiveDb
-        ? (normalizeUuidOrNull(emp?.id) || normalizeUuidOrNull(r.employee_id) || null)
-        : (emp?.id || r.employee_id || null);
-      return {
-        ...r,
-        id: `cuti-${compactNik(r.employee_no || emp?.employee_no || '').toLowerCase()}`,
-        employee_id: safeEmpId,
-        join_date: elig.joinDate || null,
-        period_label: elig.periodLabel || r.period_label,
-        annual_quota: quota,
-        cuti_bersama_used: bersama,
-        diambil_dates: diambil,
-        remaining_leave: elig.eligible ? Math.max(0, quota - bersama - diambil.length) : 0,
-        renewal_date: elig.renewalDate || r.renewal_date || null,
-        eligible_for_leave: elig.eligible,
-        status: normalizeLeaveDbStatus('', elig.eligible)
-      };
-    });
-    try {
-      await persistLeaveBalanceRows(ctx, state, normalized);
-      void recordWorkspaceActivity(ctx, { module: 'leave', action: 'import_leave_xlsx', status: 'success', target_id: file.name, summary: `Import ${normalized.length} baris Annual Leave dari "${file.name}"` });
-      paintLeaveTable();
-      showInlineBanner(host, `Import ${normalized.length} baris Cuti selesai (${parsed.errors.length} baris error Excel dibersihkan).`, 'ok');
-    } catch (err) {
-      const msg = formatAppError(err);
-      void recordWorkspaceActivity(ctx, { module: 'leave', action: 'import_leave_xlsx', status: 'failed', target_id: file.name, summary: `Gagal import Annual Leave dari "${file.name}"`, error_message: msg });
-      showInlineBanner(host, `Gagal menyimpan data cuti: ${msg}`, 'error');
-    }
   });
 
   warmHrmsCloudRelay(SUPABASE_URL, { isSupabaseConfigured });

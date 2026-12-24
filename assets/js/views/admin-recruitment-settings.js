@@ -1283,6 +1283,333 @@ async function renderRecruitMapPinsTab(host, ctx) {
   });
 }
 
+let transferredOsDraftRawText = '';
+let transferredOsDraftParsedRows = [];
+let transferredOsDraftInterviewerVal = '';
+let transferredOsDraftCustomPic = '';
+let transferredOsDraftStage = 'Final Interview';
+let transferredOsDraftDate = '';
+let transferredOsIncludeUnmatched = false;
+
+function parseTransferredOsTextToEntries(text = '') {
+  const lines = String(text || '')
+    .split(/\r?\n/)
+    .map(l => l.trim())
+    .filter(Boolean);
+  const out = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const parts = line.split(/[,\t;|]+/).map(p => p.trim());
+    const first = parts[0] || '';
+    if (i === 0 && /^(nama|name|candidate|kandidat|no)$/i.test(first)) {
+      continue;
+    }
+    if (parts.length >= 2 && /^\d+$/.test(first) && parts[1]) {
+      out.push({ name: parts[1], nik: parts[2] || '', position: parts[3] || '' });
+    } else if (first) {
+      out.push({ name: first, nik: parts[1] || '', position: parts[2] || '' });
+    }
+  }
+  return out;
+}
+
+async function renderRecruitTransferredOsTab(host, ctx) {
+  const osData = ctx.getTransferredOsData
+    ? await ctx.getTransferredOsData(false)
+    : { applicants: [], stage1Leads: [], invitedCandidates: [], interviews: [], employees: [], todayIso: new Date().toISOString().slice(0, 10) };
+
+  if (!transferredOsDraftDate) {
+    transferredOsDraftDate = osData.todayIso || new Date().toISOString().slice(0, 10);
+  }
+
+  const empOptions = (osData.employees || [])
+    .filter(e => String(e.employment_status || '').toUpperCase() !== 'NONAKTIF')
+    .sort((a, b) => String(a.full_name || '').localeCompare(String(b.full_name || ''), 'id'));
+
+  const picCandidates = [];
+  const seenPic = new Set();
+  for (const emp of empOptions) {
+    const name = String(emp.full_name || '').trim();
+    if (!name || seenPic.has(name.toLowerCase())) continue;
+    seenPic.add(name.toLowerCase());
+    picCandidates.push({
+      val: `emp:${emp.id}`,
+      employeeId: emp.id,
+      nik: emp.employee_no || '',
+      name,
+      dept: emp.department || ''
+    });
+  }
+  for (const fallbackName of ['Samsul Hariyadi', 'Diana Anita Sari', 'Ayuk Nur Kotifah']) {
+    if (!seenPic.has(fallbackName.toLowerCase())) {
+      seenPic.add(fallbackName.toLowerCase());
+      picCandidates.push({
+        val: `name:${fallbackName}`,
+        employeeId: null,
+        nik: '',
+        name: fallbackName,
+        dept: 'HR&GA'
+      });
+    }
+  }
+
+  if (!transferredOsDraftInterviewerVal && picCandidates.length) {
+    const samsul = picCandidates.find(p => p.name.toLowerCase().includes('samsul'));
+    transferredOsDraftInterviewerVal = samsul ? samsul.val : picCandidates[0].val;
+  }
+
+  const rawEntries = transferredOsDraftParsedRows.length
+    ? transferredOsDraftParsedRows
+    : parseTransferredOsTextToEntries(transferredOsDraftRawText);
+
+  const previewRows = rawEntries.length && ctx.matchTransferredToOsCandidates
+    ? ctx.matchTransferredToOsCandidates(rawEntries, osData)
+    : [];
+
+  const matchedCount = previewRows.filter(r => r.matched).length;
+  const unmatchedCount = previewRows.filter(r => !r.matched).length;
+  const selectableRows = previewRows.filter(r => r.matched || transferredOsIncludeUnmatched);
+
+  host.innerHTML = `
+    <div class="recruit-tab-card">
+      <div class="recruit-tab-head">
+        <div>
+          <h3>Upload Transferred to OS</h3>
+          <p class="field-hint">Unggah file XLSX/CSV/TXT atau tempel daftar nama kandidat. Kandidat yang sesuai list akan otomatis masuk ke Interview dengan keputusan <b>Transferred to OS</b> pada interviewer yang dipilih.</p>
+        </div>
+      </div>
+
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin:14px 0;">
+        <label class="field">
+          <span>Interviewer (PIC)</span>
+          <select id="os-upload-interviewer" class="input">
+            ${picCandidates.map(p => `<option value="${esc(p.val)}" ${transferredOsDraftInterviewerVal === p.val ? 'selected' : ''}>${esc(p.name)}${p.dept ? ` (${esc(p.dept)})` : ''}</option>`).join('')}
+            <option value="__custom__" ${transferredOsDraftInterviewerVal === '__custom__' ? 'selected' : ''}>+ Nama Interviewer Lainnya…</option>
+          </select>
+        </label>
+        ${transferredOsDraftInterviewerVal === '__custom__' ? `
+          <label class="field">
+            <span>Nama Interviewer Custom</span>
+            <input type="text" id="os-upload-custom-pic" class="input" value="${esc(transferredOsDraftCustomPic)}" placeholder="Masukkan nama interviewer">
+          </label>
+        ` : ''}
+        <label class="field">
+          <span>Tahap Interview</span>
+          <select id="os-upload-stage" class="input">
+            <option value="Final Interview" ${transferredOsDraftStage === 'Final Interview' ? 'selected' : ''}>Final Interview</option>
+            <option value="HR 1" ${transferredOsDraftStage === 'HR 1' ? 'selected' : ''}>HR 1 Interview</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Tanggal Transferred to OS</span>
+          <input type="date" id="os-upload-date" class="input" value="${esc(transferredOsDraftDate)}">
+        </label>
+      </div>
+
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px;margin-bottom:14px;">
+        <div class="field">
+          <span>Upload Daftar Kandidat (XLSX / CSV / TXT)</span>
+          <input type="file" id="os-upload-file" class="input" accept=".xlsx,.xls,.csv,.txt">
+          <small class="field-hint">Kolom <b>Nama</b> / kolom pertama wajib berisi nama kandidat. Opsional kolom <b>NIK</b> dan <b>Posisi</b>.</small>
+        </div>
+        <label class="field">
+          <span>Atau Tempel Daftar Nama Kandidat (1 nama per baris)</span>
+          <textarea id="os-upload-text" class="input" rows="4" placeholder="Contoh:\nBUDI SANTOSO\nSITI AMINAH">${esc(transferredOsDraftRawText)}</textarea>
+        </label>
+      </div>
+
+      <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px;">
+        <label style="display:inline-flex;align-items:center;gap:8px;font-size:13px;">
+          <input type="checkbox" id="os-include-unmatched" ${transferredOsIncludeUnmatched ? 'checked' : ''}>
+          <span>Ikutkan kandidat yang tidak ada di list sebagai data Interview manual</span>
+        </label>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <button type="button" class="btn btn-secondary btn-xs" id="os-clear-list-btn">Bersihkan Daftar</button>
+          <button type="button" class="btn btn-primary" id="os-save-btn" ${selectableRows.length ? '' : 'disabled'}>
+            Simpan Transferred to OS (${selectableRows.length})
+          </button>
+        </div>
+      </div>
+
+      ${previewRows.length ? `
+        <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px;font-size:12.5px;">
+          <span class="status-pill green">Cocok di List: ${matchedCount}</span>
+          <span class="status-pill ${unmatchedCount ? 'gold' : 'gray'}">Tidak di List: ${unmatchedCount}</span>
+          <span class="status-pill blue">Siap Disimpan: ${selectableRows.length}</span>
+        </div>
+        <div class="table-wrap" style="max-height:360px;overflow:auto;">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th style="width:40px">Pilih</th>
+                <th>Nama Kandidat</th>
+                <th>Sumber List</th>
+                <th>Posisi</th>
+                <th>Status Interview Sebelumnya</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${previewRows.map((r, idx) => {
+                const disabled = !r.matched && !transferredOsIncludeUnmatched;
+                return `
+                  <tr>
+                    <td><input type="checkbox" class="os-row-check" data-os-idx="${idx}" ${disabled ? 'disabled' : 'checked'}></td>
+                    <td><b>${esc(r.candidate_name)}</b>${r.candidate_nik ? `<br><small>NIK ${esc(r.candidate_nik)}</small>` : ''}</td>
+                    <td><span class="status-pill ${r.matched ? 'green' : 'gray'}">${esc(r.sourceLabel)}</span></td>
+                    <td>${esc(r.applied_position || '—')}</td>
+                    <td>${r.existingInterviewId ? `${esc(r.existingInterviewStage || '-')} · ${esc(r.existingDecision || '-')}` : 'Belum ada record interview'}</td>
+                  </tr>
+                `;
+              }).join('')}
+            </tbody>
+          </table>
+        </div>
+      ` : '<div class="empty-state" style="padding:18px;border:1px dashed var(--line);border-radius:10px;text-align:center;color:var(--muted);">Unggah file XLSX/CSV/TXT atau tempel daftar nama kandidat untuk melihat pratinjau pencocokan list.</div>'}
+    </div>
+  `;
+
+  $('#os-upload-interviewer', host)?.addEventListener('change', e => {
+    transferredOsDraftInterviewerVal = e.target.value || '';
+    void renderRecruitTransferredOsTab(host, ctx);
+  });
+  $('#os-upload-custom-pic', host)?.addEventListener('input', e => {
+    transferredOsDraftCustomPic = e.target.value || '';
+  });
+  $('#os-upload-stage', host)?.addEventListener('change', e => {
+    transferredOsDraftStage = e.target.value || 'Final Interview';
+  });
+  $('#os-upload-date', host)?.addEventListener('change', e => {
+    transferredOsDraftDate = e.target.value || '';
+  });
+  $('#os-include-unmatched', host)?.addEventListener('change', e => {
+    transferredOsIncludeUnmatched = Boolean(e.target.checked);
+    void renderRecruitTransferredOsTab(host, ctx);
+  });
+
+  $('#os-upload-text', host)?.addEventListener('change', e => {
+    transferredOsDraftRawText = e.target.value || '';
+    transferredOsDraftParsedRows = [];
+    void renderRecruitTransferredOsTab(host, ctx);
+  });
+
+  $('#os-upload-file', host)?.addEventListener('change', async e => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const lowerName = file.name.toLowerCase();
+      if (lowerName.endsWith('.xlsx') || lowerName.endsWith('.xls')) {
+        const XLSX = await ctx.loadXlsxLib();
+        const buf = await file.arrayBuffer();
+        const wb = XLSX.read(buf, { type: 'array' });
+        const sheet = wb.Sheets[wb.SheetNames[0]];
+        const rows = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '' });
+        const entries = [];
+        let nameIdx = 0;
+        let nikIdx = -1;
+        let posIdx = -1;
+        let startRow = 0;
+        if (rows.length && Array.isArray(rows[0])) {
+          const hdr = rows[0].map(c => String(c || '').trim().toLowerCase());
+          const foundName = hdr.findIndex(h => h.includes('nama') || h === 'name' || h.includes('kandidat'));
+          const foundNik = hdr.findIndex(h => h.includes('nik'));
+          const foundPos = hdr.findIndex(h => h.includes('posisi') || h.includes('position'));
+          if (foundName >= 0 || foundNik >= 0 || foundPos >= 0) {
+            if (foundName >= 0) nameIdx = foundName;
+            nikIdx = foundNik;
+            posIdx = foundPos;
+            startRow = 1;
+          }
+        }
+        for (let i = startRow; i < rows.length; i += 1) {
+          const row = Array.isArray(rows[i]) ? rows[i] : [];
+          let nm = String(row[nameIdx] || '').trim();
+          if (!nm && row[1] && /^\d+$/.test(String(row[0] || '').trim())) nm = String(row[1] || '').trim();
+          if (!nm) continue;
+          entries.push({
+            name: nm,
+            nik: nikIdx >= 0 ? String(row[nikIdx] || '').trim() : '',
+            position: posIdx >= 0 ? String(row[posIdx] || '').trim() : ''
+          });
+        }
+        transferredOsDraftParsedRows = entries;
+        transferredOsDraftRawText = entries.map(x => x.name).join('\n');
+      } else {
+        const text = await file.text();
+        transferredOsDraftRawText = text;
+        transferredOsDraftParsedRows = parseTransferredOsTextToEntries(text);
+      }
+      await renderRecruitTransferredOsTab(host, ctx);
+      ctx.say(`File "${file.name}" terbaca (${transferredOsDraftParsedRows.length} baris kandidat).`);
+    } catch (err) {
+      ctx.say(formatAppError(err, 'Gagal membaca file daftar kandidat Transferred to OS.'));
+    }
+  });
+
+  $('#os-clear-list-btn', host)?.addEventListener('click', () => {
+    transferredOsDraftRawText = '';
+    transferredOsDraftParsedRows = [];
+    void renderRecruitTransferredOsTab(host, ctx);
+  });
+
+  $('#os-save-btn', host)?.addEventListener('click', async btnEv => {
+    const btn = btnEv.currentTarget;
+    const textNow = $('#os-upload-text', host)?.value ?? transferredOsDraftRawText;
+    if (textNow !== transferredOsDraftRawText && !transferredOsDraftParsedRows.length) {
+      transferredOsDraftRawText = textNow;
+    }
+
+    const pickedIndices = new Set(
+      $$('.os-row-check', host)
+        .filter(cb => cb.checked && !cb.disabled)
+        .map(cb => Number(cb.dataset.osIdx))
+    );
+    const chosen = previewRows.filter((_, idx) => pickedIndices.has(idx));
+    if (!chosen.length) {
+      ctx.say('Pilih minimal 1 kandidat yang cocok dengan list untuk disimpan.');
+      return;
+    }
+
+    const selectedPicVal = $('#os-upload-interviewer', host)?.value || transferredOsDraftInterviewerVal;
+    let interviewer = null;
+    if (selectedPicVal === '__custom__') {
+      const customName = ($('#os-upload-custom-pic', host)?.value || transferredOsDraftCustomPic || '').trim();
+      if (!customName) {
+        ctx.say('Isi nama interviewer custom terlebih dahulu.');
+        return;
+      }
+      interviewer = { employeeId: null, nik: '', name: customName };
+    } else {
+      const found = picCandidates.find(p => p.val === selectedPicVal);
+      if (!found) {
+        ctx.say('Pilih interviewer terlebih dahulu.');
+        return;
+      }
+      interviewer = { employeeId: found.employeeId, nik: found.nik, name: found.name };
+    }
+
+    btn.disabled = true;
+    btn.textContent = 'Menyimpan…';
+    try {
+      const res = await ctx.upsertTransferredToOsInterviews({
+        entries: chosen,
+        interviewer,
+        stage: $('#os-upload-stage', host)?.value || transferredOsDraftStage,
+        interviewDate: $('#os-upload-date', host)?.value || transferredOsDraftDate
+      });
+      transferredOsDraftRawText = '';
+      transferredOsDraftParsedRows = [];
+      await renderRecruitTransferredOsTab(host, ctx);
+      ctx.say(`Berhasil menyimpan ${res?.savedCount || chosen.length} kandidat sebagai Transferred to OS (Interviewer: ${interviewer.name}).`);
+    } catch (err) {
+      ctx.say(formatAppError(err, 'Gagal menyimpan daftar Transferred to OS.'));
+      if (btn.isConnected) {
+        btn.disabled = false;
+        btn.textContent = `Simpan Transferred to OS (${chosen.length})`;
+      }
+    }
+  });
+}
+
 async function renderRecruitTabBody(ctx) {
   const host = $('#recruit-tab-host', ctx.content);
   if (!host) return;
@@ -1300,6 +1627,8 @@ async function renderRecruitTabBody(ctx) {
     renderRecruitFormFieldsTab(host, ctx);
   } else if (activeTab === 'map-pins') {
     await renderRecruitMapPinsTab(host, ctx);
+  } else if (activeTab === 'transferred-os') {
+    await renderRecruitTransferredOsTab(host, ctx);
   } else {
     renderRecruitOverviewTab(host, ctx);
   }
@@ -1315,7 +1644,8 @@ export async function renderRecruitmentSettingsView(content, ctx, force = false)
     { id: 'apply-fields', label: '/apply Fields & Order' },
     { id: 'apply-scoring', label: '/apply Vacancies & Scoring' },
     { id: 'form-fields', label: '/form Fields & Sections' },
-    { id: 'map-pins', label: 'Leads Map Pins' }
+    { id: 'map-pins', label: 'Leads Map Pins' },
+    { id: 'transferred-os', label: 'Upload Transferred to OS' }
   ];
 
   content.innerHTML = `

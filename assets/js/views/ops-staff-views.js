@@ -32,6 +32,7 @@ import {
   evaluateStaffArrivalStatus,
   evaluateStaffDepartureStatus,
   groupMealReportByDepartment,
+  groupMealReportRowsByTitik,
   isReholzEmployeeRecord,
   isReholzKetOntime,
   getStaffAdjustmentPriorityRank
@@ -59,7 +60,8 @@ import {
   buildHrmsAttendanceRecapPostPayload,
   normalizeHrmsConnectorConfig,
   hasCompleteHrmsConnectorConfig,
-  callHrmsCloudRelayEndpoint
+  callHrmsCloudRelayEndpoint,
+  queueAnnualLeaveDeltaToHrms
 } from '../hrms-sync-logic.js?v=20261124-hrga-workspace-22';
 import {
   PA_MONTH_NAMES_DISPLAY
@@ -1231,7 +1233,21 @@ export async function renderStaffManagementView(host, ctx) {
       syncOpsStateCache(state, ctx);
     }
     if (prevWasPc) {
-      await syncPcLeaveAdjustmentsBatch(ctx, state, [{ nik, workDate, action: 'remove' }]);
+      const pcRes = await syncPcLeaveAdjustmentsBatch(ctx, state, [{ nik, workDate, action: 'remove' }]);
+      if (pcRes?.updatedRows?.length) {
+        void queueAnnualLeaveDeltaToHrms({
+          changedRecords: pcRes.updatedRows,
+          reason: 'pc_attendance_remove',
+          action: 'pc_leave_sync',
+          changeDetails: { nik, workDate, op: 'remove' },
+          hrmsConfig: state.hrmsConfig || readStoredDemoHrmsConfig() || {},
+          supabaseClient: ctx?.supabase || null,
+          supabaseUrl: SUPABASE_URL,
+          supabaseAnonKey: SUPABASE_PUBLISHABLE_KEY,
+          isSupabaseConfigured,
+          actor: ctx?.profile || null
+        });
+      }
     }
 
     updateKpiCards();
@@ -1480,7 +1496,21 @@ export async function renderStaffManagementView(host, ctx) {
     }
 
     if (pcLeaveChanges.length) {
-      await syncPcLeaveAdjustmentsBatch(ctx, state, pcLeaveChanges);
+      const pcRes = await syncPcLeaveAdjustmentsBatch(ctx, state, pcLeaveChanges);
+      if (pcRes?.updatedRows?.length) {
+        void queueAnnualLeaveDeltaToHrms({
+          changedRecords: pcRes.updatedRows,
+          reason: 'pc_attendance_sync',
+          action: 'pc_leave_sync',
+          changeDetails: { count: pcLeaveChanges.length },
+          hrmsConfig: state.hrmsConfig || readStoredDemoHrmsConfig() || {},
+          supabaseClient: ctx?.supabase || null,
+          supabaseUrl: SUPABASE_URL,
+          supabaseAnonKey: SUPABASE_PUBLISHABLE_KEY,
+          isSupabaseConfigured,
+          actor: ctx?.profile || null
+        });
+      }
     }
 
     if (ctx.isDemoMode) saveDemoOpsState(state);
@@ -1568,10 +1598,11 @@ export async function renderStaffReportsView(host, ctx) {
     const seedSettings = getCachedOpsSettings();
     const bootPeriod = host.dataset.staffRepPeriod || getStaffPayrollPeriodKeyForDate(todayIsoBoot, seedSettings);
     const bootMealAnchor = host.dataset.staffMealAnchor || todayIsoBoot;
+    const bootMealEndDate = host.dataset.staffMealEndDate || '';
     const bootAbsWin = getStaffPayrollPeriodWindow(bootPeriod, seedSettings);
 
     const prefetchTask = activeCardBoot === 'uang_makan'
-      ? callStaffMealRpc(ctx.supabase, { anchorDate: bootMealAnchor, entity: entityFilterBoot })
+      ? callStaffMealRpc(ctx.supabase, { anchorDate: bootMealAnchor, endDate: bootMealEndDate, entity: entityFilterBoot })
       : callStaffComputedRpc(ctx.supabase, { startDate: bootAbsWin.startDate, endDate: bootAbsWin.endDate, entity: entityFilterBoot, mode: 'report' });
 
     const [loadedState] = await Promise.all([
@@ -1631,7 +1662,7 @@ export async function renderStaffReportsView(host, ctx) {
   const legendHtml = legendCodes
     .map(c => `<span><b>${c}</b> = ${esc(codebook[c] || DEFAULT_STAFF_CODEBOOK[c] || c)}</span>`)
     .join('')
-    + `<span><b>Total POT</b> = ${esc(formatReportMetricNumber(summaryColsBoot.multiplier))} (L), ${esc(formatReportMetricNumber(summaryColsBoot.pgMultiplier))} (PG)</span>`;
+    + `<span><b>Tot Pot</b> = Tot PG (${esc(formatReportMetricNumber(summaryColsBoot.pgMultiplier))}×I) + Tot L (${esc(formatReportMetricNumber(summaryColsBoot.multiplier))}×L)</span>`;
 
   host.innerHTML = `
     <div class="ops-stack">
@@ -1683,6 +1714,7 @@ export async function renderStaffReportsView(host, ctx) {
     const periodKey = host.dataset.staffRepPeriod || getStaffPayrollPeriodKeyForDate(todayIso, state.settings);
     host.dataset.staffRepPeriod = periodKey;
     const mealAnchor = host.dataset.staffMealAnchor || todayIso;
+    const mealEndDate = host.dataset.staffMealEndDate || '';
     const entityFilter = host.dataset.staffRepEntity || 'ALL';
     const query = (host.dataset.staffRepQuery || '').trim().toLowerCase();
 
@@ -1705,7 +1737,7 @@ export async function renderStaffReportsView(host, ctx) {
     const endCols = buildCombinedSummaryCols(summaryCols);
 
     const absWin = getStaffPayrollPeriodWindow(periodKey, state.settings);
-    const mealWin = getWeeklyMealPeriodWindow(mealAnchor, state.settings);
+    const mealWin = getWeeklyMealPeriodWindow(mealAnchor, state.settings, mealEndDate);
     const [repYearNum, repMonthNum] = periodKey.split('-').map(n => Number(n));
     const isHistoricalMonthlyMode = Boolean(
       activeCard === 'absensi' &&
@@ -1758,7 +1790,7 @@ export async function renderStaffReportsView(host, ctx) {
         L: monthRecaps.reduce((s, r) => s + Number(r.l_days || 0), 0),
         DS: monthRecaps.reduce((s, r) => s + Number(r.ds_days || 0), 0)
       };
-      const summaryTotals = { PG: 0, H: 0, TOTAL_POT: 0, POT: 0, TOTAL: 0 };
+      const summaryTotals = { PG: 0, TOT_PG: 0, TOT_L: 0, H: 0, TOTAL_POT: 0, POT: 0, TOTAL: 0 };
       const histStart = `${repYearNum}-${String(repMonthNum).padStart(2, '0')}-01`;
       const histLastDay = new Date(repYearNum, repMonthNum, 0).getDate();
       const histEnd = `${repYearNum}-${String(repMonthNum).padStart(2, '0')}-${String(histLastDay).padStart(2, '0')}`;
@@ -1766,7 +1798,9 @@ export async function renderStaffReportsView(host, ctx) {
       const discTotals = emptyDiscCounts();
       monthRecaps.forEach(r => {
         const sm = computeStaffReportSummaryMetrics(r, state.settings);
-        summaryTotals.PG = Math.round((summaryTotals.PG + sm.PG) * 100) / 100;
+        summaryTotals.TOT_PG = Math.round((summaryTotals.TOT_PG + sm.TOT_PG) * 100) / 100;
+        summaryTotals.PG = summaryTotals.TOT_PG;
+        summaryTotals.TOT_L = Math.round((summaryTotals.TOT_L + sm.TOT_L) * 100) / 100;
         summaryTotals.H = Math.round((summaryTotals.H + sm.H) * 100) / 100;
         summaryTotals.TOTAL_POT = Math.round((summaryTotals.TOTAL_POT + sm.TOTAL_POT) * 100) / 100;
         summaryTotals.POT = summaryTotals.TOTAL_POT;
@@ -1837,12 +1871,14 @@ export async function renderStaffReportsView(host, ctx) {
         totalCols.forEach(c => {
           absTotalsVal[c] = filteredSummaries.reduce((s, r) => s + Number(r.counts?.[c] || 0), 0);
         });
-        const summaryTotalsVal = { PG: 0, H: 0, TOTAL_POT: 0, POT: 0, TOTAL: 0 };
+        const summaryTotalsVal = { PG: 0, TOT_PG: 0, TOT_L: 0, H: 0, TOTAL_POT: 0, POT: 0, TOTAL: 0 };
         const discByNikVal = summarizeAssistanceDisciplinaryCountsByNik(assistanceRecords, { startDate: computedVal.window.startDate, endDate: computedVal.window.endDate });
         const discTotalsVal = emptyDiscCounts();
         filteredSummaries.forEach(r => {
           const sm = computeStaffReportSummaryMetrics(r.counts, state.settings);
-          summaryTotalsVal.PG = Math.round((summaryTotalsVal.PG + sm.PG) * 100) / 100;
+          summaryTotalsVal.TOT_PG = Math.round((summaryTotalsVal.TOT_PG + sm.TOT_PG) * 100) / 100;
+          summaryTotalsVal.PG = summaryTotalsVal.TOT_PG;
+          summaryTotalsVal.TOT_L = Math.round((summaryTotalsVal.TOT_L + sm.TOT_L) * 100) / 100;
           summaryTotalsVal.H = Math.round((summaryTotalsVal.H + sm.H) * 100) / 100;
           summaryTotalsVal.TOTAL_POT = Math.round((summaryTotalsVal.TOTAL_POT + sm.TOTAL_POT) * 100) / 100;
           summaryTotalsVal.POT = summaryTotalsVal.TOTAL_POT;
@@ -1876,12 +1912,14 @@ export async function renderStaffReportsView(host, ctx) {
       totalCols.forEach(c => {
         absTotalsFallback[c] = computedFallback.summaries.reduce((s, r) => s + Number(r.counts?.[c] || 0), 0);
       });
-      const summaryTotalsFallback = { PG: 0, H: 0, TOTAL_POT: 0, POT: 0, TOTAL: 0 };
+      const summaryTotalsFallback = { PG: 0, TOT_PG: 0, TOT_L: 0, H: 0, TOTAL_POT: 0, POT: 0, TOTAL: 0 };
       const discByNikFallback = summarizeAssistanceDisciplinaryCountsByNik(assistanceRecords, { startDate: computedFallback.window.startDate, endDate: computedFallback.window.endDate });
       const discTotalsFallback = emptyDiscCounts();
       computedFallback.summaries.forEach(r => {
         const sm = computeStaffReportSummaryMetrics(r.counts, state.settings);
-        summaryTotalsFallback.PG = Math.round((summaryTotalsFallback.PG + sm.PG) * 100) / 100;
+        summaryTotalsFallback.TOT_PG = Math.round((summaryTotalsFallback.TOT_PG + sm.TOT_PG) * 100) / 100;
+        summaryTotalsFallback.PG = summaryTotalsFallback.TOT_PG;
+        summaryTotalsFallback.TOT_L = Math.round((summaryTotalsFallback.TOT_L + sm.TOT_L) * 100) / 100;
         summaryTotalsFallback.H = Math.round((summaryTotalsFallback.H + sm.H) * 100) / 100;
         summaryTotalsFallback.TOTAL_POT = Math.round((summaryTotalsFallback.TOTAL_POT + sm.TOTAL_POT) * 100) / 100;
         summaryTotalsFallback.POT = summaryTotalsFallback.TOTAL_POT;
@@ -1898,13 +1936,14 @@ export async function renderStaffReportsView(host, ctx) {
     };
 
     const loadBackendMeal = async () => {
-      const memoKey = `${mealAnchor}|${entityFilter}|${query}`;
+      const memoKey = `${mealAnchor}|${mealEndDate}|${entityFilter}|${query}`;
       if (mealReportMemo.has(memoKey)) return mealReportMemo.get(memoKey);
 
       let fullMeal = null;
       if (useLiveRpc) {
         const mealData = await callStaffMealRpc(ctx.supabase, {
           anchorDate: mealAnchor,
+          endDate: mealEndDate,
           entity: entityFilter
         });
         if (mealData && Array.isArray(mealData.rows)) {
@@ -1992,6 +2031,7 @@ export async function renderStaffReportsView(host, ctx) {
       }
       const mealRepFallback = processStaffMealAllowanceReport({
         anchorDateIso: mealAnchor,
+        endDateIso: mealEndDate,
         employees: getFilteredEmployees({ forMeal: true }),
         rawEvents: state.rawEvents,
         calendarDays: state.calendarDays,
@@ -2018,11 +2058,16 @@ export async function renderStaffReportsView(host, ctx) {
     if (paintSeq !== reportPaintSeq) return;
 
     const getComputedAbsensi = () => absCtx || absReportMemo.get(`${periodKey}|${entityFilter}|${query}`);
-    const getComputedMeal = () => mealCtx || mealReportMemo.get(`${mealAnchor}|${entityFilter}|${query}`);
+    const getComputedMeal = () => mealCtx || mealReportMemo.get(`${mealAnchor}|${mealEndDate}|${entityFilter}|${query}`);
     const computed = absCtx?.computed || null;
     const absTotals = absCtx?.absTotals || {};
     const mealRep = mealCtx?.mealRep || null;
-    const groupedMeal = mealCtx?.groupedMeal || null;
+    const selectedMealDept = host.dataset.staffMealDept || 'ALL';
+    const groupedMeal = mealCtx?.groupedMeal
+      ? (selectedMealDept === '__TITIK__'
+          ? groupMealReportRowsByTitik(mealRep, state.settings)
+          : mealCtx.groupedMeal)
+      : null;
 
     const calHolidayDates = new Set(
       (state.calendarDays || [])
@@ -2104,10 +2149,19 @@ export async function renderStaffReportsView(host, ctx) {
       return `<tr><td class="${nameTd}"><b>${esc(r.employee_name)}</b></td><td class="${nikTd}"><code>${esc(r.employee_no)}</code></td>${dayCells}${totCells}</tr>`;
     };
 
+    const summaryHeaderTooltip = c => {
+      if (c.isDisc) return `Jumlah ${c.label} dari Employee Assistance`;
+      if (c.key === 'TOT_PG' || c.key === 'PG') return 'Tot PG = Total I';
+      if (c.key === 'TOT_L') return `Tot L = ${formatReportMetricNumber(summaryColsMeta.multiplier)} × L`;
+      if (c.key === 'TOTAL_POT') return 'Tot Pot = Tot PG + Tot L';
+      if (c.key === 'TOTAL') return 'H + Tot Pot';
+      return 'Jumlah Hadir';
+    };
+
     const buildAbsensiTableHtml = ({ forPrint = false } = {}) => {
       const absData = computed || getComputedAbsensi().computed;
       const totalsData = computed ? absTotals : getComputedAbsensi().absTotals;
-      const sumTotals = absCtx?.summaryTotals || getComputedAbsensi().summaryTotals || { PG: 0, H: 0, TOTAL_POT: 0, POT: 0, TOTAL: 0 };
+      const sumTotals = absCtx?.summaryTotals || getComputedAbsensi().summaryTotals || { PG: 0, TOT_PG: 0, TOT_L: 0, H: 0, TOTAL_POT: 0, POT: 0, TOTAL: 0 };
       const discTotalsData = absCtx?.discTotals || getComputedAbsensi()?.discTotals || emptyDiscCounts();
       const colMeta = resolveAbsHolidayAndOffCols(absData);
       const cls = forPrint ? 'stf-print-table' : 'stf-matrix-table';
@@ -2122,7 +2176,7 @@ export async function renderStaffReportsView(host, ctx) {
               <th rowspan="2" class="${forPrint ? '' : 'stf-sticky-nik'}">NIK</th>
               <th colspan="${absData.window.dayMeta.length}">Tanggal (${esc(formatDmyDash(absData.window.startDate))} s/d ${esc(formatDmyDash(absData.window.endDate))})</th>
               <th colspan="${totalCols.length}">Total</th>
-              ${endCols.map(c => `<th rowspan="2" class="num stf-tot-th stf-summary-end-th" title="${c.isDisc ? esc(`Jumlah ${c.label} dari Employee Assistance`) : (c.key === 'TOTAL_POT' ? `Total POT = ${esc(formatReportMetricNumber(summaryColsMeta.multiplier))}(L) + ${esc(formatReportMetricNumber(summaryColsMeta.pgMultiplier))}(PG)` : (c.key === 'PG' ? 'Potong Gaji' : (c.key === 'TOTAL' ? 'H + POT' : 'Jumlah Hadir')))}">${esc(c.label)}</th>`).join('')}
+              ${endCols.map(c => `<th rowspan="2" class="num stf-tot-th stf-summary-end-th" title="${esc(summaryHeaderTooltip(c))}">${esc(c.label)}</th>`).join('')}
             </tr>
             <tr>
               ${absData.window.dayMeta.map(m => {
@@ -2155,9 +2209,8 @@ export async function renderStaffReportsView(host, ctx) {
       `;
     };
 
-    const selectedMealDept = host.dataset.staffMealDept || 'ALL';
     const visibleMealDepts = groupedMeal
-      ? (selectedMealDept === 'ALL'
+      ? (selectedMealDept === 'ALL' || selectedMealDept === '__TITIK__'
           ? groupedMeal.departments
           : groupedMeal.departments.filter(d => d.department === selectedMealDept))
       : [];
@@ -2342,7 +2395,7 @@ export async function renderStaffReportsView(host, ctx) {
       const hCtx = absCtx || {};
       const rows = hCtx.monthlyRows || [];
       const totals = hCtx.monthlyTotals || {};
-      const sumTotals = hCtx.summaryTotals || { PG: 0, H: 0, TOTAL_POT: 0, POT: 0, TOTAL: 0 };
+      const sumTotals = hCtx.summaryTotals || { PG: 0, TOT_PG: 0, TOT_L: 0, H: 0, TOTAL_POT: 0, POT: 0, TOTAL: 0 };
       const discByNik = hCtx.discByNik || new Map();
       const discTotals = hCtx.discTotals || emptyDiscCounts();
       const cls = forPrint ? 'stf-print-table' : 'stf-matrix-table';
@@ -2367,7 +2420,7 @@ export async function renderStaffReportsView(host, ctx) {
               <th class="num stf-tot-th">L</th>
               <th class="num stf-tot-th">DS</th>
               <th class="l">Keterangan</th>
-              ${endCols.map(c => `<th class="num stf-tot-th stf-summary-end-th" title="${c.isDisc ? esc(`Jumlah ${c.label} dari Employee Assistance`) : (c.key === 'TOTAL_POT' ? `Total POT = ${esc(formatReportMetricNumber(summaryColsMeta.multiplier))}(L) + ${esc(formatReportMetricNumber(summaryColsMeta.pgMultiplier))}(PG)` : (c.key === 'PG' ? 'Potong Gaji' : (c.key === 'TOTAL' ? 'H + POT' : 'Jumlah Hadir')))}">${esc(c.label)}</th>`).join('')}
+              ${endCols.map(c => `<th class="num stf-tot-th stf-summary-end-th" title="${esc(summaryHeaderTooltip(c))}">${esc(c.label)}</th>`).join('')}
             </tr>
           </thead>
           <tbody>
@@ -2537,14 +2590,16 @@ export async function renderStaffReportsView(host, ctx) {
             </div>
             <div class="ops-actions">
               <select id="ops-meal-dept-filter" class="input" aria-label="Filter departemen uang makan">
-                <option value="ALL" ${selectedMealDept === 'ALL' ? 'selected' : ''}>Semua Departemen (${groupedMeal.departments.length})</option>
-                ${groupedMeal.departments.map(d => `<option value="${esc(d.department)}" ${selectedMealDept === d.department ? 'selected' : ''}>${esc(d.department)} (${d.rows.length})</option>`).join('')}
+                <option value="ALL" ${selectedMealDept === 'ALL' ? 'selected' : ''}>Semua Departemen (${mealCtx?.groupedMeal?.departments?.length ?? groupedMeal.departments.length})</option>
+                <option value="__TITIK__" ${selectedMealDept === '__TITIK__' ? 'selected' : ''}>Per Titik Pembagian</option>
+                ${(mealCtx?.groupedMeal?.departments || groupedMeal.departments).map(d => `<option value="${esc(d.department)}" ${selectedMealDept === d.department ? 'selected' : ''}>${esc(d.department)} (${d.rows.length})</option>`).join('')}
               </select>
               <div class="ops-period-stepper">
                 <button type="button" class="btn btn-sm btn-secondary" id="ops-meal-prev">&lt; Prev</button>
                 <input id="ops-meal-anchor" type="date" class="input" value="${esc(mealRep.window.startDate)}" aria-label="Pilih tanggal minggu uang makan">
                 <button type="button" class="btn btn-sm btn-secondary" id="ops-meal-next">Next &gt;</button>
               </div>
+              <button type="button" class="btn btn-sm ${mealEndDate ? 'btn-primary' : 'btn-secondary'}" id="ops-meal-custom-btn" title="Pilih rentang tanggal custom (cut off / akhir tahun)">Custom Rentang</button>
             </div>
           </div>
 
@@ -2590,16 +2645,82 @@ export async function renderStaffReportsView(host, ctx) {
       resultsHost.querySelector('#ops-meal-anchor')?.addEventListener('change', e => {
         if (e.target.value) {
           host.dataset.staffMealAnchor = e.target.value;
+          host.dataset.staffMealEndDate = '';
           paintStaffReportResults();
         }
       });
       resultsHost.querySelector('#ops-meal-prev')?.addEventListener('click', () => {
         host.dataset.staffMealAnchor = shiftIsoDate(mealRep.window.startDate, -7);
+        host.dataset.staffMealEndDate = '';
         paintStaffReportResults();
       });
       resultsHost.querySelector('#ops-meal-next')?.addEventListener('click', () => {
         host.dataset.staffMealAnchor = shiftIsoDate(mealRep.window.startDate, 7);
+        host.dataset.staffMealEndDate = '';
         paintStaffReportResults();
+      });
+      resultsHost.querySelector('#ops-meal-custom-btn')?.addEventListener('click', () => {
+        document.getElementById('ops-meal-custom-modal')?.remove();
+        const modal = document.createElement('div');
+        modal.id = 'ops-meal-custom-modal';
+        modal.className = 'modal-backdrop';
+        const curStart = mealRep?.window?.startDate || mealAnchor;
+        const curEnd = mealRep?.window?.endDate || curStart;
+        modal.innerHTML = `
+          <section class="employee-modal-card" style="max-width:440px" role="dialog" aria-modal="true" aria-labelledby="ops-meal-custom-title">
+            <div class="employee-modal-head">
+              <div><h2 id="ops-meal-custom-title">Custom Rentang Tanggal Uang Makan</h2></div>
+              <button type="button" class="modal-close" id="ops-meal-custom-close" aria-label="Tutup">&times;</button>
+            </div>
+            <form id="ops-meal-custom-form" class="ops-stack" autocomplete="off">
+              <div class="ops-form-grid" style="grid-template-columns:repeat(2,minmax(0,1fr))">
+                <label class="ops-field"><span>Dari Tanggal</span>
+                  <input id="ops-meal-custom-from" type="date" class="input" value="${esc(curStart)}" required>
+                </label>
+                <label class="ops-field"><span>Sampai Tanggal</span>
+                  <input id="ops-meal-custom-to" type="date" class="input" value="${esc(curEnd)}" required>
+                </label>
+              </div>
+              <div id="ops-meal-custom-err" class="form-error"></div>
+              <div class="employee-modal-actions" style="justify-content:space-between;margin-top:6px">
+                <button type="button" class="btn btn-secondary" id="ops-meal-custom-reset">Reset Mingguan</button>
+                <div style="display:flex;gap:8px">
+                  <button type="button" class="btn btn-secondary" id="ops-meal-custom-cancel">Batal</button>
+                  <button type="submit" class="btn btn-primary">Terapkan</button>
+                </div>
+              </div>
+            </form>
+          </section>
+        `;
+        document.body.append(modal);
+        const closeCustom = () => modal.remove();
+        modal.querySelector('#ops-meal-custom-close')?.addEventListener('click', closeCustom);
+        modal.querySelector('#ops-meal-custom-cancel')?.addEventListener('click', closeCustom);
+        modal.addEventListener('click', ev => { if (ev.target === modal) closeCustom(); });
+        modal.querySelector('#ops-meal-custom-reset')?.addEventListener('click', () => {
+          host.dataset.staffMealEndDate = '';
+          closeCustom();
+          paintStaffReportResults();
+        });
+        modal.querySelector('#ops-meal-custom-form')?.addEventListener('submit', ev => {
+          ev.preventDefault();
+          const dFrom = modal.querySelector('#ops-meal-custom-from')?.value || '';
+          const dTo = modal.querySelector('#ops-meal-custom-to')?.value || '';
+          const errBox = modal.querySelector('#ops-meal-custom-err');
+          if (!dFrom || !dTo || dTo < dFrom) {
+            if (errBox) errBox.textContent = 'Pastikan tanggal akhir sama dengan atau setelah tanggal awal.';
+            return;
+          }
+          const spanDays = Math.round((new Date(`${dTo}T00:00:00Z`) - new Date(`${dFrom}T00:00:00Z`)) / 86400000) + 1;
+          if (spanDays > 31) {
+            if (errBox) errBox.textContent = 'Maksimal rentang custom adalah 31 hari.';
+            return;
+          }
+          host.dataset.staffMealAnchor = dFrom;
+          host.dataset.staffMealEndDate = dTo;
+          closeCustom();
+          paintStaffReportResults();
+        });
       });
     }
   };

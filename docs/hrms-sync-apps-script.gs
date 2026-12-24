@@ -526,12 +526,15 @@ function getEmployeeLeaves(token) {
       });
     }
 
+    var rawEntHint = String(leaveRow.Plant || leaveRow.PLANT || leaveRow.PT || emp.PERUSAHAAN || emp.company_entity || 'MITRA');
+    var plantLabel = /RADIN|REHOLZ|RML/i.test(rawEntHint) ? 'PT Radin Mitra Lestari' : 'PT Mitra Binamandiri Makmur';
     out.push({
       NIK: nikRaw,
       NAMA: String(emp.NAMA || emp.full_name || leaveRow.NAMA || ''),
-      PT: String(leaveRow.PT || emp.PERUSAHAAN || emp.company_entity || 'MITRA'),
-      PLANT: String(emp['HOME BASE'] || leaveRow.PLANT || ''),
-      PERUSAHAAN: String(emp.PERUSAHAAN || emp.company_entity || 'MITRA'),
+      Plant: plantLabel,
+      PT: plantLabel,
+      PLANT: plantLabel,
+      PERUSAHAAN: plantLabel,
       'TGL MASUK': ent.joinDate,
       annual_quota: ent.annualQuota,
       cuti_bersama_used: ent.cutiBersamaUsed,

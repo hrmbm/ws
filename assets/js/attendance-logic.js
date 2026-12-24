@@ -6,7 +6,9 @@ import {
   normalizeOpsSettings,
   calculateEkstraMeal,
   calculateEkstraMealUnits,
-  formatStaffMealCellBadge
+  formatStaffMealCellBadge,
+  normalizeMealTitikGroups,
+  resolveEmployeeTitikGroupName
 } from './ops-settings-logic.js';
 import {
   normalizeCompanyEntity,
@@ -315,6 +317,34 @@ export function isReholzKetOntime(ev = null) {
   return /^on\s*[\s_-]*time$/i.test(ket);
 }
 
+const GENERIC_ATT_CODES = new Set(['H', 'HADIR', 'M', 'R', '-', '—', 'PERLU_PEMERIKSAAN_HR', 'OFF', 'O', 'LIBUR']);
+
+export function extractDinasLuarDisplayCode(ev = null) {
+  if (!ev || typeof ev !== 'object') return '';
+  if (ev.ev_dl_code && !GENERIC_ATT_CODES.has(normKey(ev.ev_dl_code))) {
+    return normKey(ev.ev_dl_code);
+  }
+  const p = ev.raw_payload && typeof ev.raw_payload === 'object' ? ev.raw_payload : {};
+  const src = p._source && typeof p._source === 'object' ? p._source : {};
+  const candidates = [
+    p.rawCode,
+    p.attCode,
+    src.rawCode,
+    src.rawAttCode,
+    p.timeOff,
+    p.timeOffCode,
+    src.rawTimeOff,
+    ev.raw_code,
+    ev.source_status
+  ];
+  for (const cand of candidates) {
+    const clean = normKey(cand);
+    if (!clean || GENERIC_ATT_CODES.has(clean)) continue;
+    return clean;
+  }
+  return '';
+}
+
 export function isAutoDayOffEvent(ev = null) {
   if (!ev || typeof ev !== 'object') return false;
   const p = ev.raw_payload && typeof ev.raw_payload === 'object' ? ev.raw_payload : {};
@@ -353,12 +383,17 @@ export function getStaffAdjustmentPriorityRank(dayInfo = {}, effectiveCode = nul
   const inVal = String(dayInfo?.check_in || '').trim();
   const outVal = String(dayInfo?.check_out || '').trim();
   const flags = Array.isArray(dayInfo?.ruleFlags) ? dayInfo.ruleFlags : [];
+  const hasIncompleteFlag = flags.some(f => f === 'Tanpa Clock Out' || f === 'Tanpa Clock In');
   const nonPunchCodes = new Set(['OFF', 'L', 'S', 'I', 'A', 'CT', 'CI', 'PC', 'DS', 'PG', '-']);
 
   if (!inVal && !outVal && !nonPunchCodes.has(code)) {
     return 1; // 1. Kosong Absen Keduanya
   }
-  if ((Boolean(inVal) !== Boolean(outVal)) && (!nonPunchCodes.has(code) || code === 'H' || code === 'T' || code === 'PA')) {
+  if (
+    (Boolean(inVal) !== Boolean(outVal)) &&
+    !dayInfo?.reholzOntime &&
+    (hasIncompleteFlag || !nonPunchCodes.has(code) && code !== 'H')
+  ) {
     return 2; // 2. Kosong Absen Salah Satu
   }
   if (code === 'T' || flags.includes('T')) return 3;   // 3. Terlambat
@@ -1948,16 +1983,29 @@ function formatShortIdDate(isoDate) {
   return `${ID_DAY_FULL[dow]}, ${formatDmyDash(isoDate)}`;
 }
 
-export function getWeeklyMealPeriodWindow(anchorDateIso = '2026-11-06', settings = DEFAULT_OPS_SETTINGS) {
+export function getWeeklyMealPeriodWindow(anchorDateIso = '2026-11-06', settings = DEFAULT_OPS_SETTINGS, endDateIso = '') {
   const cfg = normalizeOpsSettings(settings).attendance;
-  const startDow = cfg.mealPeriodStartDay ?? 5; // Default 5 = Jumat
-  const lengthDays = Math.max(1, cfg.mealPeriodLengthDays ?? 7);
   const cleanAnchor = /^\d{4}-\d{2}-\d{2}$/.test(String(anchorDateIso || '').trim())
     ? String(anchorDateIso).trim()
     : '2026-11-06';
-  const anchorDow = new Date(`${cleanAnchor}T00:00:00Z`).getUTCDay();
-  const backDays = (anchorDow - startDow + 7) % 7;
-  const startDate = shiftIsoDate(cleanAnchor, -backDays);
+  const cleanEnd = /^\d{4}-\d{2}-\d{2}$/.test(String(endDateIso || '').trim())
+    ? String(endDateIso).trim()
+    : '';
+  let startDate = '';
+  let lengthDays = 7;
+
+  if (cleanEnd && cleanEnd >= cleanAnchor) {
+    startDate = cleanAnchor;
+    const msA = Date.parse(`${cleanAnchor}T00:00:00Z`);
+    const msB = Date.parse(`${cleanEnd}T00:00:00Z`);
+    lengthDays = Math.min(31, Math.max(1, Math.round((msB - msA) / 86400000) + 1));
+  } else {
+    const startDow = cfg.mealPeriodStartDay ?? 5; // Default 5 = Jumat
+    lengthDays = Math.max(1, cfg.mealPeriodLengthDays ?? 7);
+    const anchorDow = new Date(`${cleanAnchor}T00:00:00Z`).getUTCDay();
+    const backDays = (anchorDow - startDow + 7) % 7;
+    startDate = shiftIsoDate(cleanAnchor, -backDays);
+  }
 
   const dates = [];
   const dayMeta = [];
@@ -1980,6 +2028,7 @@ export function getWeeklyMealPeriodWindow(anchorDateIso = '2026-11-06', settings
   return {
     startDate,
     endDate,
+    isCustomRange: Boolean(cleanEnd && cleanEnd >= cleanAnchor),
     dates,
     dayMeta,
     label: `${formatShortIdDate(startDate)} s/d ${formatShortIdDate(endDate)}`
@@ -2208,12 +2257,14 @@ export function processStaffAttendancePeriod({
         : rawDepartureEval;
 
       const hasIncompletePair = Boolean(checkIn) !== Boolean(checkOut);
+      const dlCode = reholzOntime ? extractDinasLuarDisplayCode(ev) : '';
       const ruleFlags = [];
+      if (dlCode) ruleFlags.push(dlCode);
       const isLateByRule = !reholzOntime && !(isDriver && attCfg.exemptDriverLateFlag) && Boolean(arrivalEval?.isLate);
       const isEarlyByRule = !reholzOntime && !(isDriver && attCfg.exemptDriverLateFlag) && Boolean(departureEval?.isEarlyLeave);
       if (isLateByRule) ruleFlags.push('T');
       if (isEarlyByRule) ruleFlags.push('PA');
-      if (hasIncompletePair && attCfg.mealRequireCheckout !== false) {
+      if (hasIncompletePair && attCfg.mealRequireCheckout !== false && !reholzOntime) {
         ruleFlags.push(checkIn ? 'Tanpa Clock Out' : 'Tanpa Clock In');
       }
 
@@ -2237,7 +2288,16 @@ export function processStaffAttendancePeriod({
         const rawNorm = isAutoDayOffEvent(ev)
           ? 'OFF'
           : normalizeStaffAttendanceCode(ev.source_status || ev.raw_code, { isReholz });
-        if (['S', 'I', 'A', 'CT', 'CI', 'PC', 'L', 'OFF', 'DS', 'PG'].includes(rawNorm)) {
+        const isReholzDlPunch = Boolean(
+          reholzOntime && (checkIn || checkOut) && dlCode
+          && !REHOLZ_S_CODES.has(dlCode)
+          && !REHOLZ_I_CODES.has(dlCode)
+          && !REHOLZ_CT_CODES.has(dlCode)
+          && !REHOLZ_CI_CODES.has(dlCode)
+          && !REHOLZ_OFF_CODES.has(dlCode)
+          && !['A', 'PC', 'PG', 'DS', 'S', 'I', 'CT', 'CI', 'OFF'].includes(dlCode)
+        );
+        if (!isReholzDlPunch && ['S', 'I', 'A', 'CT', 'CI', 'PC', 'L', 'OFF', 'DS', 'PG'].includes(rawNorm)) {
           finalCode = rawNorm;
         } else if (checkIn && checkOut) {
           if (isOffDay || reholzOntime) {
@@ -2354,6 +2414,8 @@ export function processStaffAttendancePeriod({
         overtimeHours: staffOtHours,
         ekstraMealAmount,
         raw_code: ev?.raw_code || '',
+        dlCode,
+        reholzOntime,
         code: finalCode,
         is_confirmed: isConfirmed,
         needs_review: needsReview,
@@ -2406,6 +2468,7 @@ export function processStaffAttendancePeriod({
 
 export function processStaffMealAllowanceReport({
   anchorDateIso = '2026-11-06',
+  endDateIso = '',
   employees = [],
   rawEvents = [],
   calendarDays = [],
@@ -2417,7 +2480,7 @@ export function processStaffMealAllowanceReport({
 } = {}) {
   const cfg = normalizeSettingsFast(settings);
   const attCfg = cfg.attendance;
-  const win = getWeeklyMealPeriodWindow(anchorDateIso, cfg);
+  const win = getWeeklyMealPeriodWindow(anchorDateIso, cfg, endDateIso);
   const dailyAmount = Math.round(Number(attCfg.mealAllowanceAmount || 0));
 
   const calByDate = new Map(calendarDays.map(c => [c.cal_date, c]));
@@ -2510,7 +2573,17 @@ export function processStaffMealAllowanceReport({
         const rawNorm = isAutoDayOffEvent(ev)
           ? 'OFF'
           : normalizeStaffAttendanceCode(ev.source_status || ev.raw_code, { isReholz });
-        if (['S', 'I', 'A', 'CT', 'CI', 'PC', 'L', 'OFF', 'DS', 'PG'].includes(rawNorm)) attCode = rawNorm;
+        const dlCodeMeal = reholzOntime ? extractDinasLuarDisplayCode(ev) : '';
+        const isReholzDlPunch = Boolean(
+          reholzOntime && (checkIn || checkOut) && dlCodeMeal
+          && !REHOLZ_S_CODES.has(dlCodeMeal)
+          && !REHOLZ_I_CODES.has(dlCodeMeal)
+          && !REHOLZ_CT_CODES.has(dlCodeMeal)
+          && !REHOLZ_CI_CODES.has(dlCodeMeal)
+          && !REHOLZ_OFF_CODES.has(dlCodeMeal)
+          && !['A', 'PC', 'PG', 'DS', 'S', 'I', 'CT', 'CI', 'OFF'].includes(dlCodeMeal)
+        );
+        if (!isReholzDlPunch && ['S', 'I', 'A', 'CT', 'CI', 'PC', 'L', 'OFF', 'DS', 'PG'].includes(rawNorm)) attCode = rawNorm;
         else if (checkIn || checkOut) attCode = 'H';
         else if (isOffDay) attCode = 'OFF';
         else if (hasPlannedCt) attCode = 'CT';
@@ -2760,6 +2833,100 @@ export function groupMealReportByDepartment(mealReport = null) {
   };
 }
 
+export function groupMealReportRowsByTitik(mealReport = null, settings = DEFAULT_OPS_SETTINGS) {
+  const base = mealReport && typeof mealReport === 'object'
+    ? mealReport
+    : {
+        window: { dayMeta: [] },
+        dailyAmount: 0,
+        saturdayAmount: 0,
+        rows: [],
+        dailyTotals: [],
+        grandTotalEligibleDays: 0,
+        grandTotalAmount: 0,
+        grandTotalEkstraMealAmount: 0,
+        grandTotalCombinedAmount: 0
+      };
+  const cfg = normalizeSettingsFast(settings).attendance;
+  const titikGroups = normalizeMealTitikGroups(cfg.mealTitikGroups);
+  const dayCount = Array.isArray(base.window?.dayMeta) ? base.window.dayMeta.length : 0;
+  const orderMap = new Map(titikGroups.map((g, idx) => [g.name, idx]));
+  const groupsMap = new Map();
+
+  for (const row of base.rows || []) {
+    const titikName = resolveEmployeeTitikGroupName(row, titikGroups);
+    const groupKey = titikName;
+    if (!groupsMap.has(groupKey)) {
+      groupsMap.set(groupKey, {
+        department: titikName,
+        rawDepartment: titikName,
+        isTitikGroup: true,
+        isSeededTitik: orderMap.has(titikName),
+        titikOrder: orderMap.has(titikName) ? orderMap.get(titikName) : 999,
+        company_entity: isReholzCompanyEntity(row?.company_entity || '') ? 'REHOLZ' : 'MITRA',
+        isReholz: isReholzCompanyEntity(row?.company_entity || ''),
+        rows: [],
+        dailyTotals: Array.from({ length: dayCount }, (_, i) => ({
+          work_date: base.window?.dayMeta?.[i]?.dateStr || '',
+          eligibleCount: 0,
+          totalAmount: 0,
+          ekstraMealCount: 0,
+          totalEkstraMealAmount: 0,
+          totalCombinedAmount: 0
+        })),
+        totalEligibleDays: 0,
+        totalAmount: 0,
+        totalEkstraMealAmount: 0,
+        totalCombinedAmount: 0
+      });
+    }
+    const g = groupsMap.get(groupKey);
+    const memberOrder = (() => {
+      if (!g.isSeededTitik) return 999;
+      const grp = titikGroups[g.titikOrder];
+      const rk = normKey(row?.employee_name || '');
+      const idx = (grp?.members || []).findIndex(m => normKey(m) === rk);
+      return idx >= 0 ? idx : 998;
+    })();
+    g.rows.push({ ...row, _titikMemberOrder: memberOrder });
+    g.totalEligibleDays += Number(row.totalEligibleDays || 0);
+    g.totalAmount += Number(row.totalAmount || 0);
+    g.totalEkstraMealAmount += Number(row.totalEkstraMealAmount || 0);
+    g.totalCombinedAmount += Number(row.totalCombinedAmount ?? row.totalAmount ?? 0);
+
+    (row.days || []).forEach((d, idx) => {
+      const dt = g.dailyTotals[idx];
+      if (!dt) return;
+      if (d.eligible) {
+        dt.eligibleCount += 1;
+        dt.totalAmount += Number(d.amount || 0);
+      }
+      if ((d.ekstraMealAmount || 0) > 0) {
+        dt.ekstraMealCount += 1;
+        dt.totalEkstraMealAmount += Number(d.ekstraMealAmount || 0);
+      }
+      dt.totalCombinedAmount += Number(d.amount || 0) + Number(d.ekstraMealAmount || 0);
+    });
+  }
+
+  for (const g of groupsMap.values()) {
+    g.rows.sort((a, b) =>
+      (a._titikMemberOrder - b._titikMemberOrder) ||
+      String(a.employee_name || '').localeCompare(String(b.employee_name || ''), 'id')
+    );
+  }
+
+  const departments = [...groupsMap.values()].sort((a, b) =>
+    (a.titikOrder - b.titikOrder) ||
+    a.department.localeCompare(b.department, 'id')
+  );
+
+  return {
+    departments,
+    global: base
+  };
+}
+
 export function computeEmployeeDirectoryDelta(incomingRows = [], existingEmployees = []) {
   const existingByNik = new Map(existingEmployees.map(e => [compactNik(e.employee_no), e]));
   const incomingKeys = new Set();
@@ -2880,6 +3047,7 @@ export function parseCutiSpreadsheetRows(aoa = [], employees = [], settings = DE
   const cfg = normalizeOpsSettings(settings).cuti;
   const headerIdx = findHeaderRowIndex(aoa, [/NAMA/, /CUTI/]);
   const start = headerIdx >= 0 ? headerIdx + 2 : 2;
+  const empByNik = new Map(employees.map(e => [compactNik(e.employee_no), e]));
   const empByName = new Map(employees.map(e => [normKey(e.full_name), e]));
   const rows = [];
   const errors = [];
@@ -2891,11 +3059,12 @@ export function parseCutiSpreadsheetRows(aoa = [], employees = [], settings = DE
     const rawName = String(r[1] || '').trim();
     if (!rawName || /^JUMLAH|^TOTAL/i.test(rawName)) continue;
 
-    if (Number.isFinite(Number(r[0])) && String(r[0] ?? '').trim() !== '') {
+    const firstCellStr = String(r[0] ?? '').trim();
+    const isNikCol0 = /^[A-Z]{1,4}\s*\d+/i.test(firstCellStr) || /ST|RD|RM/i.test(firstCellStr);
+    if (!isNikCol0 && Number.isFinite(Number(r[0])) && firstCellStr !== '') {
       seenNumericNo = true;
     }
 
-    // Detect spreadsheet formula errors (#REF! etc.) both from string values, SheetJS cell metadata, or blank No column
     const rowNum = i + 1;
     const sheetHasErr = sheet
       ? ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q'].some(col => {
@@ -2905,12 +3074,12 @@ export function parseCutiSpreadsheetRows(aoa = [], employees = [], settings = DE
       : false;
     const rowHasRefErr = sheetHasErr
       || r.some(cell => typeof cell === 'string' && /^#(REF|VALUE|NAME|DIV|N\/A)!/i.test(cell.trim()))
-      || (seenNumericNo && String(r[0] ?? '').trim() === '');
+      || (!isNikCol0 && seenNumericNo && firstCellStr === '');
     if (rowHasRefErr) {
       errors.push(`Baris ${rowNum} (${rawName}) mengandung error Excel (#REF!), nilai dihitung ulang bersih oleh sistem.`);
     }
 
-    const emp = empByName.get(normKey(rawName)) || null;
+    const emp = (isNikCol0 ? empByNik.get(compactNik(firstCellStr)) : null) || empByName.get(normKey(rawName)) || null;
     const joinDate = parseExcelOrTextDate(r[3]);
     const renewalDate = parseExcelOrTextDate(r[15]);
     const annualQuota = Number.isFinite(Number(r[5])) ? Number(r[5]) : cfg.defaultAnnualQuota;
@@ -2923,11 +3092,13 @@ export function parseCutiSpreadsheetRows(aoa = [], employees = [], settings = DE
     }
 
     const remaining = Math.max(0, annualQuota - bersama - diambilDates.length);
+    const ptEntity = emp ? normalizeCompanyEntity(emp.company_entity) : normalizeCompanyEntity(r[2] || 'MITRA');
     rows.push({
       id: `cuti-imp-${i}`,
-      employee_no: emp?.employee_no || '',
+      employee_no: emp?.employee_no || (isNikCol0 ? firstCellStr : ''),
       employee_name: rawName,
-      pt_entity: emp ? normalizeCompanyEntity(emp.company_entity) : normalizeCompanyEntity(r[2] || 'MITRA'),
+      pt_entity: ptEntity,
+      plant: resolveLeavePlantDisplay(emp, { PT: r[2], plant: r[2] }, ptEntity),
       join_date: joinDate,
       period_label: String(r[16] || '').trim(),
       annual_quota: annualQuota,
@@ -3731,28 +3902,21 @@ export function normalizeLeaveDbStatus(status = '', eligible = true) {
   return eligible ? 'active' : 'pending_review';
 }
 
-export function resolveLeavePlantDisplay(emp = null, raw = {}, ptEntity = 'MITRA') {
+export function resolveLeavePlantDisplay(emp = null, raw = {}, ptEntity = '') {
   const normPt = normalizeCompanyEntity(
     ptEntity ||
     emp?.company_entity ||
+    raw?.pt_entity ||
+    raw?.Plant ||
+    raw?.PLANT ||
+    raw?.plant ||
     raw?.PT ||
     raw?.pt ||
-    raw?.pt_entity ||
     raw?.PERUSAHAAN ||
+    raw?.DEPARTEMENT ||
     'MITRA'
   );
-  const rawPlant =
-    raw?.PLANT ??
-    raw?.plant ??
-    raw?.['HOME BASE'] ??
-    raw?.home_base ??
-    emp?.home_base ??
-    '';
-  const cleanPlant = String(rawPlant || '').trim();
-  if (cleanPlant) {
-    return normalizeHomeBase(cleanPlant) || cleanPlant.toUpperCase();
-  }
-  return normPt === 'REHOLZ' ? 'RADIN' : 'MITRA';
+  return normPt === 'REHOLZ' ? 'PT Radin Mitra Lestari' : 'PT Mitra Binamandiri Makmur';
 }
 
 export function reconcileAnnualLeaveRecords({
@@ -3805,8 +3969,19 @@ export function reconcileAnnualLeaveRecords({
     const joinDate = emp.join_date || existing?.join_date || '';
     const elig = computeOneYearLeaveEligibility(joinDate, refIso, cfg);
 
-    const storedManualEntries = normalizeLeaveDateEntries(existing?.diambil_dates || [], 'CT')
+    const storedManualAll = normalizeLeaveDateEntries(existing?.diambil_dates || [], 'CT')
       .filter(e => e.source !== 'PC');
+    const storedManualEntries = (elig.eligible && elig.periodStart && elig.periodEnd)
+      ? storedManualAll.filter(e => e.date >= elig.periodStart && e.date <= elig.periodEnd)
+      : (elig.eligible ? storedManualAll : []);
+    const cycleRenewed = Boolean(
+      elig.eligible &&
+      existing &&
+      (
+        existing.eligible_for_leave === false ||
+        (existing.period_label && existing.period_label !== elig.periodLabel)
+      )
+    );
     const allPcEntries = normalizeLeaveDateEntries(pcByNik.get(nk) || [], 'PC');
     const activePcEntries = elig.eligible && elig.periodStart && elig.periodEnd
       ? allPcEntries.filter(p => p.date >= elig.periodStart && p.date <= elig.periodEnd)
@@ -3859,12 +4034,14 @@ export function reconcileAnnualLeaveRecords({
       annual_quota: annualQuota,
       cuti_bersama_used: cutiBersama,
       diambil_dates: mergedEntries.filter(e => e.source === 'CT').map(e => e.date),
+      pc_dates: mergedEntries.filter(e => e.source === 'PC').map(e => e.date),
       taken_entries: mergedEntries,
       ct_count: ctCount,
       pc_count: pcCount,
       pending_dates: pendingEntries.map(e => e.date),
       remaining_leave: remainingLeave,
       renewal_date: elig.renewalDate || null,
+      cycleRenewed,
       unmatched_employee: false,
       confirmation_required: Boolean(existing?.confirmation_required),
       status: normalizeLeaveDbStatus(existing?.status || '', elig.eligible),
@@ -4073,9 +4250,9 @@ export const CUTI_HRMS_SHEET_MERGES = [
 ];
 
 export const CUTI_HRMS_COL_WIDTHS = [
-  { wch: 6 },
+  { wch: 16 },
   { wch: 28 },
-  { wch: 14 },
+  { wch: 28 },
   { wch: 15 },
   { wch: 14 },
   { wch: 13 },
@@ -4095,9 +4272,9 @@ export const CUTI_HRMS_COL_WIDTHS = [
 export function buildCutiHrmsExportAoa(records = [], settings = DEFAULT_OPS_SETTINGS) {
   const cfg = normalizeSettingsFast(settings).cuti;
   const headerRow1 = [
-    'NO',
+    'NIK',
     'NAMA',
-    'DEPARTEMENT',
+    'Plant',
     'TANGGAL MASUK',
     'BULAN MASUK',
     'JUMLAH CUTI',
@@ -4134,24 +4311,21 @@ export function buildCutiHrmsExportAoa(records = [], settings = DEFAULT_OPS_SETT
   ];
 
   const rows = [];
-  let seq = 0;
   for (const rec of (Array.isArray(records) ? records : [])) {
     if (!rec || typeof rec !== 'object') continue;
     const empName = String(rec.employee_name || rec.full_name || '').trim();
     if (!empName) continue;
-    seq += 1;
+    const empNik = String(rec.employee_no || '').trim();
 
     const joinIso = parseExcelOrTextDate(rec.join_date || '') || '';
     const joinMonthIdx = joinIso ? Math.max(0, Math.min(11, Number(joinIso.slice(5, 7)) - 1)) : -1;
-    const bulanMasuk = joinMonthIdx >= 0 ? (CUTI_HRMS_MONTH_NAMES[joinMonthIdx] || '') : '';
+    const bulanMasuk = joinMonthIdx >= 0 ? (CUTI_MONTHS_FOR_EXPORT(joinMonthIdx)) : '';
     const tglMasuk = joinIso ? formatDmyDash(joinIso) : '';
 
     const renewalIso = parseExcelOrTextDate(rec.renewal_date || '') || '';
     const terbitCutiBaru = renewalIso ? formatDmyDash(renewalIso) : '';
 
-    const deptEntity = normalizeCompanyEntity(rec.pt_entity || rec.company_entity || 'MITRA') === 'REHOLZ'
-      ? 'RADIN'
-      : 'MITRA';
+    const plantLabel = resolveLeavePlantDisplay(null, rec, rec.pt_entity || rec.company_entity || 'MITRA');
 
     const rawCt = Array.isArray(rec.diambil_dates) ? rec.diambil_dates : [];
     const ctDates = [...new Set(
@@ -4178,9 +4352,9 @@ export function buildCutiHrmsExportAoa(records = [], settings = DEFAULT_OPS_SETT
     );
 
     rows.push([
-      seq,
+      empNik,
       empName,
-      deptEntity,
+      plantLabel,
       tglMasuk,
       bulanMasuk,
       jumlahCuti,
@@ -4199,6 +4373,10 @@ export function buildCutiHrmsExportAoa(records = [], settings = DEFAULT_OPS_SETT
   }
 
   return [headerRow1, headerRow2, ...rows];
+}
+
+function CUTI_MONTHS_FOR_EXPORT(idx) {
+  return CUTI_HRMS_MONTH_NAMES[idx] || '';
 }
 
 

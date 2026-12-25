@@ -2913,6 +2913,18 @@ table th[data-no-sort="true"]::after {
 .cs-edit-modal-card {
   width: min(1320px, calc(100vw - 24px)) !important;
   max-width: min(1320px, calc(100vw - 24px)) !important;
+  max-height: calc(100vh - 16px) !important;
+  padding: 14px 18px !important;
+  overflow: visible !important;
+}
+
+.cs-edit-modal-card .employee-modal-head {
+  margin-bottom: 8px;
+  padding-bottom: 6px;
+}
+
+.cs-edit-modal-card .employee-modal-head h2 {
+  font-size: 16px;
 }
 
 .cs-edit-brush-bar {
@@ -2931,8 +2943,10 @@ table th[data-no-sort="true"]::after {
 }
 
 .cs-edit-body {
-  max-height: 74vh;
-  overflow: auto;
+  max-height: none;
+  overflow: visible;
+  border: 0;
+  background: transparent;
 }
 
 .cs-cell-overridden {
@@ -2944,7 +2958,7 @@ table th[data-no-sort="true"]::after {
   display: block;
   width: 100%;
   min-width: 0;
-  height: 22px;
+  height: 19px;
   border: 0;
   background: transparent;
   padding: 0;
@@ -2953,7 +2967,7 @@ table th[data-no-sort="true"]::after {
   text-align: center;
   text-transform: uppercase;
   font: inherit;
-  font-size: 10.5px;
+  font-size: 10px;
   font-weight: 700;
   color: inherit;
   outline: none;
@@ -3008,7 +3022,7 @@ table th[data-no-sort="true"]::after {
   display: block;
   width: 100%;
   min-width: 0;
-  height: 22px;
+  height: 19px;
 }
 
 .cs-th-day-locked {
@@ -3050,20 +3064,49 @@ table th[data-no-sort="true"]::after {
   background: #ffffff;
 }
 
+.cs-sheet-box.is-modal-editor {
+  padding: 8px 12px;
+}
+
+.cs-sheet-box.is-modal-editor .cs-sheet-title {
+  font-size: 11px;
+  margin-bottom: 4px;
+}
+
+.cs-sheet-box.is-modal-editor .cs-sheet-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 28px;
+  font-size: 9.5px;
+  margin-bottom: 5px;
+  line-height: 1.3;
+}
+
+.cs-sheet-box.is-modal-editor .cs-sheet-meta div span {
+  width: auto;
+  margin-right: 4px;
+}
+
+.cs-sheet-box.is-modal-editor .cs-note-row {
+  margin-top: 5px;
+  font-size: 9.5px;
+}
+
 .cs-sheet-box.is-modal-editor .cs-grid-table {
-  font-size: 10.5px;
+  font-size: 10px;
 }
 
 .cs-sheet-box.is-modal-editor .cs-grid-table th,
 .cs-sheet-box.is-modal-editor .cs-grid-table td {
-  height: 24px;
+  height: 20px;
+  line-height: 1.1;
   padding: 0;
   overflow: hidden;
 }
 
 .cs-sheet-box.is-modal-editor .cs-grid-table .cs-waktu,
 .cs-sheet-box.is-modal-editor .cs-grid-table .cs-sec-label {
-  padding: 2px 4px;
+  padding: 0 4px;
 }
 
 .cs-col-vlabel { width: 28px; }

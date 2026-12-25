@@ -1149,9 +1149,9 @@ function openDriverChecksheetEditModal({
         </div>
         <button type="button" class="modal-close" id="drv-cs-edit-close" aria-label="Tutup">&times;</button>
       </div>
-      <div id="drv-cs-edit-body" class="cs-edit-body ops-modal-scroll"></div>
-      <div id="drv-cs-edit-err" class="form-error" role="alert" style="margin-top:8px"></div>
-      <div class="employee-modal-actions" style="justify-content:space-between;margin-top:12px">
+      <div id="drv-cs-edit-body" class="cs-edit-body"></div>
+      <div id="drv-cs-edit-err" class="form-error" role="alert" style="margin-top:4px;min-height:0"></div>
+      <div class="employee-modal-actions" style="justify-content:space-between;margin-top:8px">
         <button type="button" class="btn btn-secondary" id="drv-cs-edit-reset">Reset Periode Ini</button>
         <div style="display:flex;gap:8px">
           <button type="button" class="btn btn-secondary" id="drv-cs-edit-cancel">Batal</button>

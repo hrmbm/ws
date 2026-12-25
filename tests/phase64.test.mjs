@@ -278,3 +278,38 @@ test('Phase 64: Driver reconciliation anomalies exclude NO_SCHEDULE on complete 
   assert.equal(rec.anomalies.length, 2);
   assert.deepEqual(rec.anomalies.map(a => a.anomalyType).sort(), ['MISSING_CHECKIN', 'MISSING_CHECKOUT']);
 });
+
+test('Phase 64: Custom Rentang works across month/year boundaries and guards >31 days', async () => {
+  const { getDriverPeriodWindow, calculateDriverPayrollPeriod } = await import('../assets/js/driver-logic.js');
+  const win = getDriverPeriodWindow('2026-12', 'P1', '2026-12-29', '2027-01-03');
+  assert.equal(win.isCustomRange, true);
+  assert.equal(win.halfPeriod, 'CUSTOM');
+  assert.deepEqual(win.dates, ['2026-12-29', '2026-12-30', '2026-12-31', '2027-01-01', '2027-01-02', '2027-01-03']);
+  assert.equal(win.headerLabel, '29-12-2026 s/d 03-01-2027');
+
+  // >31 days falls back to standard month/half
+  const overWin = getDriverPeriodWindow('2026-12', 'P1', '2026-11-01', '2026-12-15');
+  assert.equal(overWin.isCustomRange, false);
+  assert.equal(overWin.halfPeriod, 'P1');
+
+  const settings = normalizeOpsSettings({
+    ...DEFAULT_OPS_SETTINGS,
+    driver: { ...DEFAULT_OPS_SETTINGS.driver, payrollRulesConfirmed: true, defaultDailyWage: 100000, bpjsPeriodRule: 'none' }
+  });
+  const payroll = calculateDriverPayrollPeriod({
+    monthKey: '2026-12',
+    halfPeriod: 'P1',
+    customStartDate: '2026-12-29',
+    customEndDate: '2027-01-03',
+    drivers: [{ employee_no: 'KT 1', full_name: 'BUDI', position: 'SOPIR', is_active: true }],
+    rawEvents: [
+      { employee_no: 'KT 1', work_date: '2026-12-30', check_in: '07:00', check_out: '15:00', source_type: 'fingerprint' },
+      { employee_no: 'KT 1', work_date: '2027-01-02', check_in: '07:00', check_out: '12:00', source_type: 'fingerprint' },
+      { employee_no: 'KT 1', work_date: '2026-12-10', check_in: '07:00', check_out: '15:00', source_type: 'fingerprint' } // outside custom range
+    ],
+    settings
+  });
+  assert.equal(payroll.summaryTotals.presentDays, 2);
+  assert.equal(payroll.summaryTotals.normalPay, 200000);
+  assert.equal(payroll.checksheets[0].dayMeta.length, 6);
+});

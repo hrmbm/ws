@@ -1550,6 +1550,8 @@ export async function renderDriverReportsView(host, ctx, helpers) {
   const allEmployees = getAllKnownEmployees(ctx);
   const monthKey = host.dataset.drvRepMonth || getLocalCurrentMonthKey();
   const halfPeriod = host.dataset.drvRepHalf || getCurrentDriverHalfPeriod();
+  const customStart = host.dataset.drvCustomStart || '';
+  const customEnd = host.dataset.drvCustomEnd || '';
   const activeCard = forcedMode || host.dataset.drvRepCard || 'upah';
   if (forcedMode) host.dataset.drvRepCard = forcedMode;
   const eligibleDrivers = getEligibleDrivers(allEmployees, state.settings, {
@@ -1561,6 +1563,8 @@ export async function renderDriverReportsView(host, ctx, helpers) {
   const payroll = calculateDriverPayrollPeriod({
     monthKey,
     halfPeriod,
+    customStartDate: customStart,
+    customEndDate: customEnd,
     drivers: eligibleDrivers,
     schedules: state.driverSchedules,
     rawEvents: state.rawEvents,
@@ -1605,7 +1609,8 @@ export async function renderDriverReportsView(host, ctx, helpers) {
       return `<div class="table-wrap">${buildDeptTableHtml(resolvedUpahTab, payroll, { includeFillerRows: false })}</div>`;
     }
     if (resolvedUpahTab === 'kurang_gaji') {
-      const isP2 = win.halfPeriod === 'P2' || win.halfPeriod === 'FULL';
+      const isP2 = win.halfPeriod === 'P2' || win.halfPeriod === 'FULL'
+        || Boolean(win.isCustomRange && (win.startDate.slice(0, 7) !== win.endDate.slice(0, 7) || Number(win.endDate.slice(8, 10)) > 15));
       return `
         <div class="table-wrap">
           <table>
@@ -1804,10 +1809,12 @@ export async function renderDriverReportsView(host, ctx, helpers) {
             <button type="button" class="btn btn-secondary" id="drv-rep-refresh">&#8635; Refresh</button>
             <input type="month" id="drv-rep-month" class="input" value="${esc(monthKey)}" aria-label="Pilih bulan laporan driver">
             <select id="drv-rep-half" class="input" aria-label="Pilih periode payroll driver">
-              <option value="P1" ${halfPeriod === 'P1' ? 'selected' : ''}>1 – 15 (Non BPJS)</option>
-              <option value="P2" ${halfPeriod === 'P2' ? 'selected' : ''}>16 – Akhir Bulan (Pot. BPJS)</option>
-              <option value="FULL" ${halfPeriod === 'FULL' ? 'selected' : ''}>1 – Akhir Bulan (Pot. BPJS)</option>
+              <option value="P1" ${!win.isCustomRange && halfPeriod === 'P1' ? 'selected' : ''}>1 – 15 (Non BPJS)</option>
+              <option value="P2" ${!win.isCustomRange && halfPeriod === 'P2' ? 'selected' : ''}>16 – Akhir Bulan (Pot. BPJS)</option>
+              <option value="FULL" ${!win.isCustomRange && halfPeriod === 'FULL' ? 'selected' : ''}>1 – Akhir Bulan (Pot. BPJS)</option>
+              ${win.isCustomRange ? `<option value="CUSTOM" selected>${esc(win.headerLabel)}</option>` : ''}
             </select>
+            <button type="button" class="btn ${win.isCustomRange ? 'btn-primary' : 'btn-secondary'}" id="drv-rep-custom-btn" title="Pilih rentang tanggal custom (cut off / akhir tahun)">Custom Rentang</button>
             ${forcedMode === 'checksheet' ? '' : '<button type="button" class="btn btn-primary" id="drv-rep-xlsx">Download Excel</button><button type="button" class="btn btn-primary" id="drv-rep-pdf-all">Print PDF</button>'}
             ${isSingleReportMode ? '' : '<button type="button" class="btn btn-primary" id="drv-rep-print-all">Print Semua</button>'}
           </div>
@@ -1953,11 +1960,86 @@ export async function renderDriverReportsView(host, ctx, helpers) {
 
   host.querySelector('#drv-rep-month')?.addEventListener('change', e => {
     host.dataset.drvRepMonth = e.target.value || getLocalCurrentMonthKey();
+    host.dataset.drvCustomStart = '';
+    host.dataset.drvCustomEnd = '';
     void runDrvSub();
   });
   host.querySelector('#drv-rep-half')?.addEventListener('change', e => {
+    if (e.target.value === 'CUSTOM') return;
     host.dataset.drvRepHalf = e.target.value || getCurrentDriverHalfPeriod();
+    host.dataset.drvCustomStart = '';
+    host.dataset.drvCustomEnd = '';
     void runDrvSub();
+  });
+  host.querySelector('#drv-rep-custom-btn')?.addEventListener('click', () => {
+    document.getElementById('drv-rep-custom-modal')?.remove();
+    const curStart = win.startDate || '';
+    const curEnd = win.endDate || curStart;
+    const modal = document.createElement('div');
+    modal.id = 'drv-rep-custom-modal';
+    modal.className = 'modal-backdrop';
+    modal.innerHTML = `
+      <section class="employee-modal-card" style="max-width:440px" role="dialog" aria-modal="true" aria-labelledby="drv-custom-title">
+        <div class="employee-modal-head">
+          <div><h2 id="drv-custom-title">Custom Rentang Tanggal ${forcedMode === 'checksheet' ? 'Time Checksheet' : 'Driver Cost Summary'}</h2></div>
+          <button type="button" class="modal-close" id="drv-custom-close" aria-label="Tutup">&times;</button>
+        </div>
+        <form id="drv-custom-form" class="ops-stack" autocomplete="off">
+          <div class="ops-form-grid" style="grid-template-columns:repeat(2,minmax(0,1fr))">
+            <label class="ops-field"><span>Dari Tanggal</span>
+              <input id="drv-custom-from" type="date" class="input" value="${esc(curStart)}" required>
+            </label>
+            <label class="ops-field"><span>Sampai Tanggal</span>
+              <input id="drv-custom-to" type="date" class="input" value="${esc(curEnd)}" required>
+            </label>
+          </div>
+          <div id="drv-custom-err" class="form-error"></div>
+          <div class="employee-modal-actions" style="justify-content:space-between;margin-top:6px">
+            <button type="button" class="btn btn-secondary" id="drv-custom-reset">Reset Periode</button>
+            <div style="display:flex;gap:8px">
+              <button type="button" class="btn btn-secondary" id="drv-custom-cancel">Batal</button>
+              <button type="submit" class="btn btn-primary">Terapkan</button>
+            </div>
+          </div>
+        </form>
+      </section>
+    `;
+    document.body.appendChild(modal);
+    const closeCustom = () => {
+      document.removeEventListener('keydown', onEsc);
+      modal.remove();
+    };
+    const onEsc = ev => { if (ev.key === 'Escape') closeCustom(); };
+    document.addEventListener('keydown', onEsc);
+    modal.addEventListener('click', ev => { if (ev.target === modal) closeCustom(); });
+    modal.querySelector('#drv-custom-close')?.addEventListener('click', closeCustom);
+    modal.querySelector('#drv-custom-cancel')?.addEventListener('click', closeCustom);
+    modal.querySelector('#drv-custom-reset')?.addEventListener('click', () => {
+      host.dataset.drvCustomStart = '';
+      host.dataset.drvCustomEnd = '';
+      closeCustom();
+      void runDrvSub();
+    });
+    modal.querySelector('#drv-custom-form')?.addEventListener('submit', ev => {
+      ev.preventDefault();
+      const dFrom = modal.querySelector('#drv-custom-from')?.value || '';
+      const dTo = modal.querySelector('#drv-custom-to')?.value || '';
+      const errBox = modal.querySelector('#drv-custom-err');
+      if (!dFrom || !dTo || dTo < dFrom) {
+        if (errBox) errBox.textContent = 'Pastikan tanggal akhir sama dengan atau setelah tanggal awal.';
+        return;
+      }
+      const spanDays = Math.round((new Date(`${dTo}T00:00:00Z`) - new Date(`${dFrom}T00:00:00Z`)) / 86400000) + 1;
+      if (spanDays > 31) {
+        if (errBox) errBox.textContent = 'Maksimal rentang custom adalah 31 hari.';
+        return;
+      }
+      host.dataset.drvCustomStart = dFrom;
+      host.dataset.drvCustomEnd = dTo;
+      host.dataset.drvRepMonth = dFrom.slice(0, 7);
+      closeCustom();
+      void runDrvSub();
+    });
   });
   const csFilterSel = host.querySelector('#drv-cs-filter');
   csFilterSel?.addEventListener('change', e => {
@@ -2095,7 +2177,8 @@ export async function renderDriverReportsView(host, ctx, helpers) {
 
   host.querySelector('#drv-adj-save-all')?.addEventListener('click', async () => {
     const nextPeriodMap = { ...(state.driverAdjustments?.[win.periodKey] || {}) };
-    const isP2 = win.halfPeriod === 'P2' || win.halfPeriod === 'FULL';
+    const isP2 = win.halfPeriod === 'P2' || win.halfPeriod === 'FULL'
+      || Boolean(win.isCustomRange && (win.startDate.slice(0, 7) !== win.endDate.slice(0, 7) || Number(win.endDate.slice(8, 10)) > 15));
     const defaultBpjs = isP2 ? state.settings.driver.bpjsDefaultAmount : 0;
 
     host.querySelectorAll('tr[data-adj-nik]').forEach(tr => {

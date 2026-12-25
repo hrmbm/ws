@@ -100,43 +100,7 @@ export function getEligibleDrivers(employees = [], settings = DEFAULT_OPS_SETTIN
     .sort((a, b) => String(a.full_name || '').localeCompare(String(b.full_name || '')));
 }
 
-export function getDriverPeriodWindow(monthKey = '2026-11', halfPeriod = 'P1', customStartDate = '', customEndDate = '') {
-  const isoRe = /^\d{4}-\d{2}-\d{2}$/;
-  const cs = String(customStartDate || '').trim();
-  const ce = String(customEndDate || '').trim();
-  if (isoRe.test(cs) && isoRe.test(ce) && ce >= cs) {
-    const startUtc = new Date(`${cs}T00:00:00Z`);
-    const endUtc = new Date(`${ce}T00:00:00Z`);
-    const spanDays = Math.round((endUtc - startUtc) / 86400000) + 1;
-    if (Number.isFinite(spanDays) && spanDays >= 1 && spanDays <= 31) {
-      const dates = [];
-      for (let i = 0; i < spanDays; i++) {
-        const dt = new Date(startUtc.getTime() + i * 86400000);
-        dates.push(`${dt.getUTCFullYear()}-${pad2(dt.getUTCMonth() + 1)}-${pad2(dt.getUTCDate())}`);
-      }
-      const nextDate = new Date(endUtc.getTime() + 86400000);
-      const startDmy = `${pad2(startUtc.getUTCDate())}-${pad2(startUtc.getUTCMonth() + 1)}-${startUtc.getUTCFullYear()}`;
-      const endDmy = `${pad2(endUtc.getUTCDate())}-${pad2(endUtc.getUTCMonth() + 1)}-${endUtc.getUTCFullYear()}`;
-      const printDateLabel = `${pad2(nextDate.getUTCDate())}-${pad2(nextDate.getUTCMonth() + 1)}-${nextDate.getUTCFullYear()}`;
-      return {
-        periodKey: `CUSTOM_${cs}_${ce}`,
-        monthKey: cs.slice(0, 7),
-        year: startUtc.getUTCFullYear(),
-        month: startUtc.getUTCMonth() + 1,
-        halfPeriod: 'CUSTOM',
-        isCustomRange: true,
-        startDay: startUtc.getUTCDate(),
-        endDay: endUtc.getUTCDate(),
-        startDate: cs,
-        endDate: ce,
-        dates,
-        headerLabel: `${startDmy} s/d ${endDmy}`,
-        checksheetLabel: `${startDmy} s/d ${endDmy}`,
-        printDateLabel
-      };
-    }
-  }
-
+export function getDriverPeriodWindow(monthKey = '2026-11', halfPeriod = 'P1') {
   const m = String(monthKey || '2026-11').match(/^(\d{4})-(\d{2})/);
   const year = m ? Number(m[1]) : 2026;
   const month = m ? Number(m[2]) : 11;
@@ -162,7 +126,6 @@ export function getDriverPeriodWindow(monthKey = '2026-11', halfPeriod = 'P1', c
     year,
     month,
     halfPeriod: half,
-    isCustomRange: false,
     startDay,
     endDay,
     startDate: `${year}-${pad2(month)}-${pad2(startDay)}`,
@@ -685,8 +648,6 @@ function allocateDayAcrossDepartments({
 export function reconcileDriverSchedulesAndAttendance({
   monthKey = '2026-11',
   halfPeriod = 'P1',
-  customStartDate = '',
-  customEndDate = '',
   drivers = [],
   schedules = [],
   rawEvents = [],
@@ -694,7 +655,7 @@ export function reconcileDriverSchedulesAndAttendance({
   calendarDays = [],
   settings = DEFAULT_OPS_SETTINGS
 }) {
-  const win = getDriverPeriodWindow(monthKey, halfPeriod, customStartDate, customEndDate);
+  const win = getDriverPeriodWindow(monthKey, halfPeriod);
   const calMap = new Map((calendarDays || []).map(c => [c.cal_date, c]));
   const recMap = new Map(
     (reconciliations || [])
@@ -1259,8 +1220,6 @@ function applyChecksheetAllocationToDay({
 export function calculateDriverPayrollPeriod({
   monthKey = '2026-11',
   halfPeriod = 'P1',
-  customStartDate = '',
-  customEndDate = '',
   drivers = [],
   schedules = [],
   rawEvents = [],
@@ -1279,8 +1238,6 @@ export function calculateDriverPayrollPeriod({
   const reconciliation = reconcileDriverSchedulesAndAttendance({
     monthKey,
     halfPeriod,
-    customStartDate,
-    customEndDate,
     drivers,
     schedules,
     rawEvents,
@@ -1291,8 +1248,7 @@ export function calculateDriverPayrollPeriod({
 
   const win = reconciliation.window;
   const periodAdj = adjustmentsByPeriod?.[win.periodKey] || adjustmentsByPeriod || {};
-  const isPeriod2 = win.halfPeriod === 'P2' || win.halfPeriod === 'FULL'
-    || Boolean(win.isCustomRange && (win.startDate.slice(0, 7) !== win.endDate.slice(0, 7) || Number(win.endDate.slice(8, 10)) > 15));
+  const isPeriod2 = win.halfPeriod === 'P2' || win.halfPeriod === 'FULL';
   const defaultBpjs = cfg.bpjsPeriodRule === 'always' || (cfg.bpjsPeriodRule === 'period2_only' && isPeriod2)
     ? cfg.bpjsDefaultAmount
     : 0;

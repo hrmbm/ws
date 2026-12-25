@@ -608,14 +608,55 @@ function populateRingkasSheet1(sheetXml, sharedStrings, { summaryRows, totals, t
   );
 }
 
-function populateRingkasSheet2(sheetXml, { rows, periodLine }) {
+function buildRingkasSheet2RowXml(r, idx, widths, colStyles, ns) {
+  const rNum = 6 + idx;
+  const hrTestLabel = r.hrTestLabel || (r.hrTestDone ? 'DISC Completed' : '');
+  const vals = [
+    r.name || '-',
+    r.position || '-',
+    r.inviteSource || '-',
+    formatRingkasStage(r.inviteStatus || '-', r.inviteDate),
+    formatRingkasStage(r.formSubmittedDate ? 'Submitted' : '-', r.formSubmittedDate),
+    formatRingkasStage(hrTestLabel || '-', r.hrTestDate),
+    formatRingkasStage(r.hr1?.decision || '-', r.hr1?.date),
+    formatRingkasStage(r.hr2?.decision || '-', r.hr2?.date),
+    formatRingkasStage(r.user1?.decision || '-', r.user1?.date),
+    formatRingkasStage(r.user2?.decision || '-', r.user2?.date),
+    formatRingkasStage(r.finalInt?.decision || '-', r.finalInt?.date),
+    r.decision || '-',
+    r.decisionDate ? formatDmyDash(r.decisionDate) : '-',
+    r.joinDate ? formatDmyDash(r.joinDate) : '-'
+  ];
+  let maxLines = 1;
+  const cellsXml = vals.map((rawVal, ci) => {
+    const text = String(rawVal || '-').trim() || '-';
+    maxLines = Math.max(maxLines, estimateLines(text, widths[ci]));
+    return xmlCellStr(ns, `${COL_LETTERS_14[ci]}${rNum}`, colStyles[ci], text, { selfCloseIfEmpty: false });
+  });
+  const ht = maxLines <= 2 ? 32 : Math.min(120, Math.round((maxLines * 11.5 + 9) * 10) / 10);
+  return `<${ns}row r="${rNum}" ht="${ht}" customHeight="1">${cellsXml.join('')}</${ns}row>`;
+}
+
+function finalizeRingkasSheet2(sheetXml, ns, headerRows, bodyRows, rowCount) {
+  const fixedMerges = ['A1:J1', 'K1:N1', 'A2:J2', 'K2:N2', 'A3:N3'];
+  const extraMerges = rowCount ? [] : ['A6:N6'];
+  const lastRow = Math.max(6, 5 + rowCount);
+  return replaceSheetDataAndMerges(
+    sheetXml,
+    ns,
+    [...headerRows, ...bodyRows].join(''),
+    [...fixedMerges, ...extraMerges],
+    { lastCol: 'N', lastRow, conditionalEndRow: lastRow }
+  );
+}
+
+function prepareRingkasSheet2Parts(sheetXml, { rows, periodLine }) {
   const ns = detectSheetNs(sheetXml);
   const rowMap = extractRowsMap(sheetXml);
   const widths = extractColWidths(sheetXml, RINGKAS_DET_WIDTHS);
   const defaultStyles = [150, 146, 146, 148, 148, 148, 148, 148, 148, 148, 148, 146, 152, 152];
   const sampleRowXml = rowMap.get(6) || '';
   const colStyles = COL_LETTERS_14.map((col, idx) => getCellStyleIdFromRow(sampleRowXml, `${col}6`, defaultStyles[idx]));
-
   const headerRows = [];
   for (let r = 1; r <= 5; r++) {
     let rowXml = rowMap.get(r) || `<${ns}row r="${r}" />`;
@@ -625,57 +666,33 @@ function populateRingkasSheet2(sheetXml, { rows, periodLine }) {
     }
     headerRows.push(rowXml);
   }
-
-  const bodyRows = [];
-  const fixedMerges = ['A1:J1', 'K1:N1', 'A2:J2', 'K2:N2', 'A3:N3'];
-  const extraMerges = [];
-
-  if (rows.length) {
-    rows.forEach((r, idx) => {
-      const rNum = 6 + idx;
-      const hrTestLabel = r.hrTestLabel || (r.hrTestDone ? 'DISC Completed' : '');
-      const vals = [
-        r.name || '-',
-        r.position || '-',
-        r.inviteSource || '-',
-        formatRingkasStage(r.inviteStatus || '-', r.inviteDate),
-        formatRingkasStage(r.formSubmittedDate ? 'Submitted' : '-', r.formSubmittedDate),
-        formatRingkasStage(hrTestLabel || '-', r.hrTestDate),
-        formatRingkasStage(r.hr1?.decision || '-', r.hr1?.date),
-        formatRingkasStage(r.hr2?.decision || '-', r.hr2?.date),
-        formatRingkasStage(r.user1?.decision || '-', r.user1?.date),
-        formatRingkasStage(r.user2?.decision || '-', r.user2?.date),
-        formatRingkasStage(r.finalInt?.decision || '-', r.finalInt?.date),
-        r.decision || '-',
-        r.decisionDate ? formatDmyDash(r.decisionDate) : '-',
-        r.joinDate ? formatDmyDash(r.joinDate) : '-'
-      ];
-      let maxLines = 1;
-      const cellsXml = vals.map((rawVal, ci) => {
-        const text = String(rawVal || '-').trim() || '-';
-        maxLines = Math.max(maxLines, estimateLines(text, widths[ci]));
-        return xmlCellStr(ns, `${COL_LETTERS_14[ci]}${rNum}`, colStyles[ci], text, { selfCloseIfEmpty: false });
-      });
-      const ht = maxLines <= 2 ? 32 : Math.min(120, Math.round((maxLines * 11.5 + 9) * 10) / 10);
-      bodyRows.push(`<${ns}row r="${rNum}" ht="${ht}" customHeight="1">${cellsXml.join('')}</${ns}row>`);
-    });
-  } else {
+  const emptyBody = () => {
     const emptyCells = [
       xmlCellStr(ns, 'A6', colStyles[1], 'No candidate tracking records match this view.'),
       ...COL_LETTERS_14.slice(1).map(col => xmlCellBlankStyle(ns, `${col}6`, colStyles[1]))
     ];
-    bodyRows.push(`<${ns}row r="6" ht="28" customHeight="1">${emptyCells.join('')}</${ns}row>`);
-    extraMerges.push('A6:N6');
-  }
+    return [`<${ns}row r="6" ht="28" customHeight="1">${emptyCells.join('')}</${ns}row>`];
+  };
+  return { ns, widths, colStyles, headerRows, emptyBody };
+}
 
-  const lastRow = Math.max(6, 5 + rows.length);
-  return replaceSheetDataAndMerges(
-    sheetXml,
-    ns,
-    [...headerRows, ...bodyRows].join(''),
-    [...fixedMerges, ...extraMerges],
-    { lastCol: 'N', lastRow, conditionalEndRow: lastRow }
-  );
+function populateRingkasSheet2(sheetXml, { rows, periodLine }) {
+  const { ns, widths, colStyles, headerRows, emptyBody } = prepareRingkasSheet2Parts(sheetXml, { rows, periodLine });
+  const bodyRows = rows.length
+    ? rows.map((r, idx) => buildRingkasSheet2RowXml(r, idx, widths, colStyles, ns))
+    : emptyBody();
+  return finalizeRingkasSheet2(sheetXml, ns, headerRows, bodyRows, rows.length);
+}
+
+async function populateRingkasSheet2Async(sheetXml, { rows, periodLine }) {
+  const { ns, widths, colStyles, headerRows, emptyBody } = prepareRingkasSheet2Parts(sheetXml, { rows, periodLine });
+  if (!rows.length) return finalizeRingkasSheet2(sheetXml, ns, headerRows, emptyBody(), 0);
+  const bodyRows = [];
+  for (let idx = 0; idx < rows.length; idx += 1) {
+    if (idx > 0 && idx % 150 === 0) await new Promise(resolve => setTimeout(resolve, 0));
+    bodyRows.push(buildRingkasSheet2RowXml(rows[idx], idx, widths, colStyles, ns));
+  }
+  return finalizeRingkasSheet2(sheetXml, ns, headerRows, bodyRows, rows.length);
 }
 
 function populateLengkapSheet1(sheetXml, sharedStrings, { summaryRows, totals, totalInterviews, periodText, filterQuery, generatedAt }) {
@@ -809,12 +826,72 @@ function resolveLengkapDetailStyle(val, tone, colIdx, dyn) {
   return dyn[tone] ?? dyn.empty;
 }
 
-function populateLengkapSheet2(sheetXml, sharedStrings, stylesMeta, { rows, periodText, filterQuery }) {
+function buildLengkapSheet2RowXml(r, idx, widths, dynStyles, ns) {
+  const rNum = 7 + idx;
+  const hrTestLabel = r.hrTestLabel || (r.hrTestDone ? 'DISC Completed' : '');
+  const decLabel = r.decision || '-';
+  const decReason = r.rejectionReason ? String(r.rejectionReason).trim() : '';
+
+  const specs = [
+    { val: r.name || '-', tone: 'plain' },
+    { val: r.position || '-', tone: 'plain' },
+    { val: r.inviteSource || '-', tone: 'plain' },
+    {
+      val: formatLengkapStage(r.inviteStatus || '-', r.inviteDate),
+      tone: inferLengkapTone(r.inviteStatus || '-', { isInvite: true })
+    },
+    {
+      val: formatLengkapStage(r.formSubmittedDate ? 'Submitted' : '-', r.formSubmittedDate),
+      tone: inferLengkapTone(r.formSubmittedDate ? 'Submitted' : '-', { isFormSub: true })
+    },
+    {
+      val: formatLengkapStage(hrTestLabel || '-', r.hrTestDate),
+      tone: inferLengkapTone(hrTestLabel || '-', { isHrTest: true })
+    },
+    {
+      val: formatLengkapStage(r.hr1?.decision || '-', r.hr1?.date, r.hr1?.notes, { includeDashNote: true }),
+      tone: inferLengkapTone(r.hr1?.decision || '-')
+    },
+    {
+      val: formatLengkapStage(r.hr2?.decision || '-', r.hr2?.date, r.hr2?.notes, { includeDashNote: true }),
+      tone: inferLengkapTone(r.hr2?.decision || '-')
+    },
+    {
+      val: formatLengkapStage(r.user1?.decision || '-', r.user1?.date, r.user1?.notes, { includeDashNote: true }),
+      tone: inferLengkapTone(r.user1?.decision || '-')
+    },
+    {
+      val: formatLengkapStage(r.user2?.decision || '-', r.user2?.date, r.user2?.notes, { includeDashNote: true }),
+      tone: inferLengkapTone(r.user2?.decision || '-')
+    },
+    {
+      val: formatLengkapStage(r.finalInt?.decision || '-', r.finalInt?.date, r.finalInt?.notes, { includeDashNote: true }),
+      tone: inferLengkapTone(r.finalInt?.decision || '-')
+    },
+    {
+      val: decReason && decLabel !== '-' ? `${decLabel}\n${decReason}` : decLabel,
+      tone: inferLengkapTone(decLabel)
+    },
+    { val: r.decisionDate ? formatDmyDash(r.decisionDate) : '-', tone: 'empty' },
+    { val: r.joinDate ? formatDmyDash(r.joinDate) : '-', tone: 'empty' }
+  ];
+
+  let maxLines = 1;
+  const cellsXml = specs.map((spec, ci) => {
+    const text = String(spec.val || '-').trim() || '-';
+    maxLines = Math.max(maxLines, estimateLines(text, widths[ci]));
+    const styleId = resolveLengkapDetailStyle(text, spec.tone, ci, dynStyles);
+    return xmlCellStr(ns, `${COL_LETTERS_14[ci]}${rNum}`, styleId, text, { selfCloseIfEmpty: false });
+  });
+  const ht = maxLines <= 2 ? 24 : Math.min(180, Math.round((maxLines * 9.5 + 8) * 10) / 10);
+  return `<${ns}row r="${rNum}" ht="${ht}" customHeight="1">${cellsXml.join('')}</${ns}row>`;
+}
+
+function prepareLengkapSheet2Parts(sheetXml, sharedStrings, stylesMeta, { rows, periodText, filterQuery }) {
   const ns = detectSheetNs(sheetXml);
   const rowMap = extractRowsMap(sheetXml);
   const widths = extractColWidths(sheetXml, LENGKAP_DET_WIDTHS);
   const dynStyles = resolveLengkapDynamicStyles(rowMap, stylesMeta, sharedStrings);
-
   const headerRows = [];
   for (let r = 1; r <= 6; r++) {
     let rowXml = rowMap.get(r) || `<${ns}row r="${r}" />`;
@@ -828,82 +905,20 @@ function populateLengkapSheet2(sheetXml, sharedStrings, stylesMeta, { rows, peri
     }
     headerRows.push(rowXml);
   }
-
-  const fixedMerges = ['A1:D1', 'E1:J1', 'K1:N1', 'A2:G3', 'K2:N2', 'K3:N3'];
-  const extraMerges = [];
-  const bodyRows = [];
-
-  if (rows.length) {
-    rows.forEach((r, idx) => {
-      const rNum = 7 + idx;
-      const hrTestLabel = r.hrTestLabel || (r.hrTestDone ? 'DISC Completed' : '');
-      const decLabel = r.decision || '-';
-      const decReason = r.rejectionReason ? String(r.rejectionReason).trim() : '';
-
-      const specs = [
-        { val: r.name || '-', tone: 'plain' },
-        { val: r.position || '-', tone: 'plain' },
-        { val: r.inviteSource || '-', tone: 'plain' },
-        {
-          val: formatLengkapStage(r.inviteStatus || '-', r.inviteDate),
-          tone: inferLengkapTone(r.inviteStatus || '-', { isInvite: true })
-        },
-        {
-          val: formatLengkapStage(r.formSubmittedDate ? 'Submitted' : '-', r.formSubmittedDate),
-          tone: inferLengkapTone(r.formSubmittedDate ? 'Submitted' : '-', { isFormSub: true })
-        },
-        {
-          val: formatLengkapStage(hrTestLabel || '-', r.hrTestDate),
-          tone: inferLengkapTone(hrTestLabel || '-', { isHrTest: true })
-        },
-        {
-          val: formatLengkapStage(r.hr1?.decision || '-', r.hr1?.date, r.hr1?.notes, { includeDashNote: true }),
-          tone: inferLengkapTone(r.hr1?.decision || '-')
-        },
-        {
-          val: formatLengkapStage(r.hr2?.decision || '-', r.hr2?.date, r.hr2?.notes, { includeDashNote: true }),
-          tone: inferLengkapTone(r.hr2?.decision || '-')
-        },
-        {
-          val: formatLengkapStage(r.user1?.decision || '-', r.user1?.date, r.user1?.notes, { includeDashNote: true }),
-          tone: inferLengkapTone(r.user1?.decision || '-')
-        },
-        {
-          val: formatLengkapStage(r.user2?.decision || '-', r.user2?.date, r.user2?.notes, { includeDashNote: true }),
-          tone: inferLengkapTone(r.user2?.decision || '-')
-        },
-        {
-          val: formatLengkapStage(r.finalInt?.decision || '-', r.finalInt?.date, r.finalInt?.notes, { includeDashNote: true }),
-          tone: inferLengkapTone(r.finalInt?.decision || '-')
-        },
-        {
-          val: decReason && decLabel !== '-' ? `${decLabel}\n${decReason}` : decLabel,
-          tone: inferLengkapTone(decLabel)
-        },
-        { val: r.decisionDate ? formatDmyDash(r.decisionDate) : '-', tone: 'empty' },
-        { val: r.joinDate ? formatDmyDash(r.joinDate) : '-', tone: 'empty' }
-      ];
-
-      let maxLines = 1;
-      const cellsXml = specs.map((spec, ci) => {
-        const text = String(spec.val || '-').trim() || '-';
-        maxLines = Math.max(maxLines, estimateLines(text, widths[ci]));
-        const styleId = resolveLengkapDetailStyle(text, spec.tone, ci, dynStyles);
-        return xmlCellStr(ns, `${COL_LETTERS_14[ci]}${rNum}`, styleId, text, { selfCloseIfEmpty: false });
-      });
-      const ht = maxLines <= 2 ? 24 : Math.min(180, Math.round((maxLines * 9.5 + 8) * 10) / 10);
-      bodyRows.push(`<${ns}row r="${rNum}" ht="${ht}" customHeight="1">${cellsXml.join('')}</${ns}row>`);
-    });
-  } else {
+  const emptyBody = () => {
     const emptyCells = [
       xmlCellStr(ns, 'A7', dynStyles.empty, 'No candidate tracking records match this view.'),
       ...COL_LETTERS_14.slice(1).map(col => xmlCellBlankStyle(ns, `${col}7`, dynStyles.empty))
     ];
-    bodyRows.push(`<${ns}row r="7" ht="28" customHeight="1">${emptyCells.join('')}</${ns}row>`);
-    extraMerges.push('A7:N7');
-  }
+    return [`<${ns}row r="7" ht="28" customHeight="1">${emptyCells.join('')}</${ns}row>`];
+  };
+  return { ns, widths, dynStyles, headerRows, emptyBody };
+}
 
-  const lastRow = Math.max(7, 6 + rows.length);
+function finalizeLengkapSheet2(sheetXml, ns, headerRows, bodyRows, rowCount) {
+  const fixedMerges = ['A1:D1', 'E1:J1', 'K1:N1', 'A2:G3', 'K2:N2', 'K3:N3'];
+  const extraMerges = rowCount ? [] : ['A7:N7'];
+  const lastRow = Math.max(7, 6 + rowCount);
   return replaceSheetDataAndMerges(
     sheetXml,
     ns,
@@ -913,10 +928,26 @@ function populateLengkapSheet2(sheetXml, sharedStrings, stylesMeta, { rows, peri
   );
 }
 
-export function applyTrackingDataToEntries(
-  entries = [],
-  { summary = { rows: [], totals: {} }, rows = [], filterQuery = '', dateRangeLabel = '', templateFormat = 'lengkap' } = {}
-) {
+function populateLengkapSheet2(sheetXml, sharedStrings, stylesMeta, { rows, periodText, filterQuery }) {
+  const { ns, widths, dynStyles, headerRows, emptyBody } = prepareLengkapSheet2Parts(sheetXml, sharedStrings, stylesMeta, { rows, periodText, filterQuery });
+  const bodyRows = rows.length
+    ? rows.map((r, idx) => buildLengkapSheet2RowXml(r, idx, widths, dynStyles, ns))
+    : emptyBody();
+  return finalizeLengkapSheet2(sheetXml, ns, headerRows, bodyRows, rows.length);
+}
+
+async function populateLengkapSheet2Async(sheetXml, sharedStrings, stylesMeta, { rows, periodText, filterQuery }) {
+  const { ns, widths, dynStyles, headerRows, emptyBody } = prepareLengkapSheet2Parts(sheetXml, sharedStrings, stylesMeta, { rows, periodText, filterQuery });
+  if (!rows.length) return finalizeLengkapSheet2(sheetXml, ns, headerRows, emptyBody(), 0);
+  const bodyRows = [];
+  for (let idx = 0; idx < rows.length; idx += 1) {
+    if (idx > 0 && idx % 150 === 0) await new Promise(resolve => setTimeout(resolve, 0));
+    bodyRows.push(buildLengkapSheet2RowXml(rows[idx], idx, widths, dynStyles, ns));
+  }
+  return finalizeLengkapSheet2(sheetXml, ns, headerRows, bodyRows, rows.length);
+}
+
+function prepareTrackingSheetContext(entries = [], { summary = { rows: [], totals: {} }, rows = [], filterQuery = '', dateRangeLabel = '', templateFormat = 'lengkap' } = {}) {
   const entryMap = new Map(entries.map(e => [e.name, e]));
   const [sheet1Path, sheet2Path] = parseWorkbookSheets(entryMap);
   const s1Entry = entryMap.get(sheet1Path) || entryMap.get('xl/worksheets/sheet1.xml');
@@ -945,26 +976,48 @@ export function applyTrackingDataToEntries(
   };
   const totalInterviews = totals.hrInterviewCount + totals.userInterviewCount + totals.finalInterviewCount;
   const format = String(templateFormat || 'lengkap').trim().toLowerCase() === 'ringkas' ? 'ringkas' : 'lengkap';
+  return {
+    s1Entry,
+    s2Entry,
+    s1Xml: textDecoder.decode(s1Entry.data),
+    s2Xml: textDecoder.decode(s2Entry.data),
+    sharedStrings,
+    stylesMeta,
+    generatedAt,
+    periodText,
+    periodLine,
+    summaryRows,
+    totals,
+    totalInterviews,
+    format,
+    rows,
+    filterQuery
+  };
+}
 
-  const s1Xml = textDecoder.decode(s1Entry.data);
-  const s2Xml = textDecoder.decode(s2Entry.data);
-
-  if (format === 'ringkas') {
-    s1Entry.data = textEncoder.encode(
-      populateRingkasSheet1(s1Xml, sharedStrings, { summaryRows, totals, totalInterviews, periodLine, generatedAt })
-    );
-    s2Entry.data = textEncoder.encode(
-      populateRingkasSheet2(s2Xml, { rows, periodLine })
-    );
+export function applyTrackingDataToEntries(entries = [], payload = {}) {
+  const ctx = prepareTrackingSheetContext(entries, payload);
+  if (ctx.format === 'ringkas') {
+    ctx.s1Entry.data = textEncoder.encode(populateRingkasSheet1(ctx.s1Xml, ctx.sharedStrings, ctx));
+    ctx.s2Entry.data = textEncoder.encode(populateRingkasSheet2(ctx.s2Xml, ctx));
   } else {
-    s1Entry.data = textEncoder.encode(
-      populateLengkapSheet1(s1Xml, sharedStrings, { summaryRows, totals, totalInterviews, periodText, filterQuery, generatedAt })
-    );
-    s2Entry.data = textEncoder.encode(
-      populateLengkapSheet2(s2Xml, sharedStrings, stylesMeta, { rows, periodText, filterQuery })
-    );
+    ctx.s1Entry.data = textEncoder.encode(populateLengkapSheet1(ctx.s1Xml, ctx.sharedStrings, ctx));
+    ctx.s2Entry.data = textEncoder.encode(populateLengkapSheet2(ctx.s2Xml, ctx.sharedStrings, ctx.stylesMeta, ctx));
   }
+  return entries;
+}
 
+export async function applyTrackingDataToEntriesAsync(entries = [], payload = {}) {
+  const ctx = prepareTrackingSheetContext(entries, payload);
+  if (ctx.format === 'ringkas') {
+    ctx.s1Entry.data = textEncoder.encode(populateRingkasSheet1(ctx.s1Xml, ctx.sharedStrings, ctx));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    ctx.s2Entry.data = textEncoder.encode(await populateRingkasSheet2Async(ctx.s2Xml, ctx));
+  } else {
+    ctx.s1Entry.data = textEncoder.encode(populateLengkapSheet1(ctx.s1Xml, ctx.sharedStrings, ctx));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    ctx.s2Entry.data = textEncoder.encode(await populateLengkapSheet2Async(ctx.s2Xml, ctx.sharedStrings, ctx.stylesMeta, ctx));
+  }
   return entries;
 }
 
@@ -982,7 +1035,7 @@ export async function fetchMasterTrackingTemplateBytes(templateFormat = 'lengkap
 
 export async function buildTrackingWorkbookBytesFromTemplate(templateZipBytes, payload = {}) {
   const entries = await parseZipBytes(templateZipBytes);
-  applyTrackingDataToEntries(entries, payload);
+  await applyTrackingDataToEntriesAsync(entries, payload);
   return buildZipBytes(entries);
 }
 

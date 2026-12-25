@@ -32,7 +32,9 @@ import {
   safeRpcCall
 } from './ops-core.js?v=20261124-hrga-workspace-22';
 
-const DEMO_ASSISTANCE_STORAGE_KEY = 'hrga_demo_employee_assistance_v1';
+import { DEMO_KEYS, readDemoJson, writeDemoJson } from '../demo-adapter.js?v=20261124-hrga-workspace-22';
+
+const DEMO_ASSISTANCE_STORAGE_KEY = DEMO_KEYS.assistanceRecords;
 
 function deriveRecordLegacyFeedback(followUps = []) {
   const list = normalizeFollowUpList(followUps);
@@ -61,20 +63,14 @@ function defaultDateWindow() {
   return { startDate: monthStart, endDate: today };
 }
 
-function readDemoRecords() {
-  try {
-    const raw = JSON.parse(localStorage.getItem(DEMO_ASSISTANCE_STORAGE_KEY) || '[]');
-    return Array.isArray(raw) ? raw : [];
-  } catch {
-    return [];
-  }
-}
+const readDemoRecords = () => {
+  const raw = readDemoJson(DEMO_ASSISTANCE_STORAGE_KEY, []);
+  return Array.isArray(raw) ? raw : [];
+};
 
-function writeDemoRecords(rows = []) {
-  try {
-    localStorage.setItem(DEMO_ASSISTANCE_STORAGE_KEY, JSON.stringify(Array.isArray(rows) ? rows : []));
-  } catch {}
-}
+const writeDemoRecords = (rows = []) => {
+  writeDemoJson(DEMO_ASSISTANCE_STORAGE_KEY, Array.isArray(rows) ? rows : []);
+};
 
 function actorLabel(ctx) {
   return String(
@@ -87,7 +83,7 @@ function actorLabel(ctx) {
 
 async function fetchAssistanceBundle(ctx, { startDate, endDate }) {
   if (ctx?.isDemoMode || !ctx?.supabase) {
-    const ops = await loadOpsState(ctx, { domain: 'all' });
+    const ops = await loadOpsState(ctx, false, { domain: 'all' });
     const periodResult = processStaffAttendancePeriod(
       {
         employees: getAllKnownEmployees(ctx, ops),
@@ -228,12 +224,81 @@ async function saveAssistanceRecord(ctx, row = {}) {
 
 async function persistAllAutoRows(ctx, unsavedAutoRows = []) {
   if (!unsavedAutoRows.length) return 0;
-  let savedCount = 0;
-  for (const r of unsavedAutoRows) {
-    await saveAssistanceRecord(ctx, r);
-    savedCount += 1;
+  const payloads = unsavedAutoRows.map(r => buildPersistPayload(r, ctx));
+
+  if (ctx?.isDemoMode || !ctx?.supabase) {
+    const next = [...readDemoRecords()];
+    const nowIso = new Date().toISOString();
+    const actor = actorLabel(ctx);
+    for (let i = 0; i < unsavedAutoRows.length; i += 1) {
+      const row = unsavedAutoRows[i];
+      const payload = payloads[i];
+      const matchIdx = !row.isUnsavedAuto && row.id
+        ? next.findIndex(r => r.id === row.id)
+        : next.findIndex(r => r.alert_source === 'auto' && r.norm_nik === payload.norm_nik && r.period_key === payload.period_key && r.trigger_code === payload.trigger_code);
+      if (matchIdx >= 0) {
+        next[matchIdx] = { ...next[matchIdx], ...payload };
+      } else {
+        next.unshift({
+          id: `demo-ast-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
+          created_by: actor,
+          created_at: nowIso,
+          ...payload
+        });
+      }
+    }
+    writeDemoRecords(next);
+    return unsavedAutoRows.length;
   }
-  return savedCount;
+
+  const periodKeys = [...new Set(payloads.map(p => p.period_key).filter(Boolean))];
+  const existingMap = new Map();
+  if (periodKeys.length) {
+    const { data: dupRows, error: dupErr } = await ctx.supabase
+      .from('employee_assistance_records')
+      .select('id, norm_nik, period_key, trigger_code')
+      .eq('alert_source', 'auto')
+      .in('period_key', periodKeys);
+    if (dupErr) throw dupErr;
+    (dupRows || []).forEach(d => {
+      existingMap.set(`${d.norm_nik}|${d.period_key}|${d.trigger_code}`, d.id);
+    });
+  }
+
+  const actor = actorLabel(ctx);
+  const toInsert = [];
+  const toUpdate = [];
+  for (let i = 0; i < unsavedAutoRows.length; i += 1) {
+    const row = unsavedAutoRows[i];
+    const payload = payloads[i];
+    const persistedUuid = row.id && !String(row.id).startsWith('auto::') ? row.id : null;
+    const dupId = persistedUuid || existingMap.get(`${payload.norm_nik}|${payload.period_key}|${payload.trigger_code}`) || null;
+    if (dupId) {
+      toUpdate.push({ id: dupId, payload });
+    } else {
+      toInsert.push({ ...payload, created_by: actor });
+    }
+  }
+
+  if (toInsert.length) {
+    const { error: insErr } = await ctx.supabase
+      .from('employee_assistance_records')
+      .insert(toInsert);
+    if (insErr) throw insErr;
+  }
+
+  for (let i = 0; i < toUpdate.length; i += 5) {
+    const chunk = toUpdate.slice(i, i + 5);
+    await Promise.all(chunk.map(async item => {
+      const { error: updErr } = await ctx.supabase
+        .from('employee_assistance_records')
+        .update(item.payload)
+        .eq('id', item.id);
+      if (updErr) throw updErr;
+    }));
+  }
+
+  return unsavedAutoRows.length;
 }
 
 async function removeOrDismissAssistanceRecord(ctx, row = {}) {

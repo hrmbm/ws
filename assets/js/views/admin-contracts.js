@@ -1,14 +1,23 @@
-import { $, $$, esc, formatAppError, renderChunkedRows } from '../common.js?v=20261124-hrga-workspace-22';
-import { formatDmyDash } from '../workspace-logic.js?v=20261124-hrga-workspace-22';
+import { $, $$, esc, formatAppError, renderChunkedRows, savePortalSettingsBatch } from '../common.js?v=20261124-hrga-workspace-22';
+import { DEMO_KEYS, readDemoJson, writeDemoJson } from '../demo-adapter.js?v=20261124-hrga-workspace-22';
+import { formatDmyDash, isRootAdminAccount } from '../workspace-logic.js?v=20261124-hrga-workspace-22';
 import {
   CONTRACT_WORKFLOW_STORAGE_KEY,
+  DEFAULT_CONTRACT_SETTINGS,
+  PKWT_TYPE_SETTINGS_KEY,
+  DEMO_PKWT_TYPE_SETTINGS_KEY,
   DOC_TRACKING_FIELDS,
   buildContractWorkspaceQueue,
   formatContractCode,
   getContractPackageInfo,
   getPkwtTypeLabel,
   normalizeContractWorkflowRecord,
-  normalizeDocTrackingStatus
+  normalizeContractTemplateOverrides,
+  normalizeDocTrackingStatus,
+  computeNextPostedDocSequence,
+  buildDirectContractSyncPayloads,
+  applyContractCancellationRollback,
+  applyPkwtTypeToMap
 } from '../contract-logic.js?v=20261124-hrga-workspace-22';
 
 function saveDemoWorkflowMap(map) {
@@ -33,16 +42,26 @@ function readDemoWorkflowMap() {
 
 export async function fetchContractWorkflowMap({ isDemoMode, supabase }) {
   if (isDemoMode || !supabase) return readDemoWorkflowMap();
-  const { data, error } = await supabase
-    .from('contract_workflow_records')
-    .select('*')
-    .order('updated_at', { ascending: false })
-    .limit(500);
-  if (error) return null;
   const map = new Map();
-  for (const row of (data || [])) {
-    const norm = normalizeContractWorkflowRecord(row);
-    if (norm.queueKey) map.set(norm.queueKey, norm);
+  const pageSize = 500;
+  const maxPages = 20;
+  for (let page = 0; page < maxPages; page += 1) {
+    const from = page * pageSize;
+    const { data, error } = await supabase
+      .from('contract_workflow_records')
+      .select('*')
+      .order('updated_at', { ascending: false })
+      .range(from, from + pageSize - 1);
+    if (error) return page === 0 ? null : map;
+    const rows = Array.isArray(data) ? data : [];
+    for (const row of rows) {
+      const norm = normalizeContractWorkflowRecord(row);
+      if (norm.queueKey) map.set(norm.queueKey, norm);
+    }
+    if (rows.length < pageSize) break;
+    if (page === maxPages - 1) {
+      console.warn('fetchContractWorkflowMap reached cap (10,000 rows); older workflows omitted.');
+    }
   }
   return map;
 }
@@ -736,4 +755,522 @@ export async function renderContractsViewModule(content, ctx) {
   }, 160));
 
   applyFilter();
+}
+
+export function mapDbHistoryToLocal(row = {}) {
+  return {
+    id: row.id,
+    requestId: row.request_id ?? row.requestId ?? null,
+    employeeId: row.employee_id ?? row.employeeId ?? null,
+    createdEmployeeId: row.created_employee_id ?? row.createdEmployeeId ?? null,
+    applicantId: row.applicant_id ?? row.applicantId ?? null,
+    interviewId: row.interview_id ?? row.interviewId ?? null,
+    fullName: row.full_name ?? row.fullName ?? '',
+    employeeNik: row.employee_nik ?? row.employeeNik ?? '',
+    position: row.position ?? '',
+    contractNumber: row.contract_number ?? row.contractNumber ?? '',
+    docSequence: row.doc_sequence ?? row.docSequence ?? '',
+    contractStartDate: row.contract_start_date ?? row.contractStartDate ?? '',
+    contractEndDate: row.contract_end_date ?? row.contractEndDate ?? '',
+    salary: Number(row.salary ?? 0) || 0,
+    status: row.status || 'applied',
+    previousSnapshot: row.previous_snapshot ?? row.previousSnapshot ?? {},
+    appliedBy: row.applied_by_name ?? row.appliedBy ?? 'Administrator',
+    appliedAt: row.created_at ?? row.appliedAt ?? new Date().toISOString(),
+    cancelledBy: row.cancelled_by_name ?? row.cancelledBy ?? null,
+    cancelledAt: row.cancelled_at ?? row.cancelledAt ?? null
+  };
+}
+
+let contractWorkspaceInflight = null;
+export async function loadContractWorkspaceData(ctx, force = false) {
+  if (!force && ctx.getContractWorkspaceLoaded() && !ctx.isDemoMode && ctx.supabase) return;
+  if (!force && contractWorkspaceInflight) return contractWorkspaceInflight;
+  const task = (async () => {
+    const modalMod = await ctx.loadContractModalModule().catch(() => null);
+    const localOverrides = modalMod?.readSavedContractTemplateOverrides
+      ? modalMod.readSavedContractTemplateOverrides()
+      : {};
+    if (ctx.isDemoMode || !ctx.supabase) {
+      ctx.setContractSettings({ ...ctx.readSavedContractSettings(), templateOverrides: localOverrides });
+      const storedHist = readDemoJson(DEMO_KEYS.contractHistory, []);
+      if (Array.isArray(storedHist)) ctx.setContractHistory(storedHist);
+      const storedTypes = readDemoJson(DEMO_PKWT_TYPE_SETTINGS_KEY, {});
+      ctx.setContractPkwtTypes(storedTypes && typeof storedTypes === 'object' ? storedTypes : {});
+      ctx.setContractWorkflowMap((await fetchContractWorkflowMap({ isDemoMode: true, supabase: null })) || new Map());
+      return;
+    }
+    try {
+      const [settingsRes, tplOverrideRes, histSettingRes, histTableRes, pkwtTypeRes] = await Promise.all([
+        ctx.supabase.from('portal_settings').select('value').eq('key', 'contract_settings').maybeSingle(),
+        ctx.supabase.from('portal_settings').select('value').eq('key', 'contract_template_overrides').maybeSingle(),
+        ctx.supabase.from('portal_settings').select('value').eq('key', 'contract_history').maybeSingle(),
+        ctx.supabase.from('contract_history').select('*').order('created_at', { ascending: false }).limit(200),
+        ctx.supabase.from('portal_settings').select('value').eq('key', PKWT_TYPE_SETTINGS_KEY).maybeSingle()
+      ]);
+
+      const remoteOverrides = tplOverrideRes?.data?.value && typeof tplOverrideRes.data.value === 'object'
+        ? normalizeContractTemplateOverrides(tplOverrideRes.data.value)
+        : localOverrides;
+      if (tplOverrideRes?.data?.value && modalMod?.writeSavedContractTemplateOverrides) {
+        modalMod.writeSavedContractTemplateOverrides(remoteOverrides);
+      }
+
+      if (settingsRes?.data?.value && typeof settingsRes.data.value === 'object') {
+        const nextSettings = { ...DEFAULT_CONTRACT_SETTINGS, ...settingsRes.data.value, templateOverrides: remoteOverrides };
+        ctx.setContractSettings(nextSettings);
+        ctx.writeSavedContractSettings(nextSettings);
+      } else {
+        ctx.setContractSettings({ ...ctx.readSavedContractSettings(), templateOverrides: remoteOverrides });
+      }
+
+      if (histTableRes.error) {
+        ctx.setContractTablesMissing(true);
+        ctx.setContractHistory(Array.isArray(histSettingRes?.data?.value) ? histSettingRes.data.value : []);
+      } else {
+        ctx.setContractTablesMissing(false);
+        ctx.setContractHistory((histTableRes.data || []).map(mapDbHistoryToLocal));
+      }
+      ctx.setContractPkwtTypes(
+        pkwtTypeRes?.data?.value && typeof pkwtTypeRes.data.value === 'object'
+          ? pkwtTypeRes.data.value
+          : {}
+      );
+      const wfMap = await fetchContractWorkflowMap({ isDemoMode: false, supabase: ctx.supabase });
+      if (wfMap instanceof Map) ctx.setContractWorkflowMap(wfMap);
+      ctx.setContractWorkspaceLoaded(true);
+    } catch {
+      ctx.setContractSettings({ ...ctx.readSavedContractSettings(), templateOverrides: localOverrides });
+    }
+  })().finally(() => {
+    if (contractWorkspaceInflight === task) contractWorkspaceInflight = null;
+  });
+  contractWorkspaceInflight = task;
+  return task;
+}
+
+export async function persistPkwtTypeRefsData(ctx, refs = {}, pkwtType = 'pkwt') {
+  const nextMap = applyPkwtTypeToMap(ctx.getContractPkwtTypes(), { ...refs, pkwtType });
+  ctx.setContractPkwtTypes(nextMap);
+  if (ctx.isDemoMode || !ctx.supabase) {
+    writeDemoJson(DEMO_PKWT_TYPE_SETTINGS_KEY, nextMap);
+    return;
+  }
+  const { error } = await savePortalSettingsBatch(ctx.supabase, {
+    key: PKWT_TYPE_SETTINGS_KEY,
+    value: nextMap
+  });
+  if (error) throw error;
+}
+
+export async function saveContractSettingsData(ctx, nextSettings) {
+  const merged = { ...DEFAULT_CONTRACT_SETTINGS, ...ctx.getContractSettings(), ...nextSettings };
+  ctx.setContractSettings(merged);
+  ctx.writeSavedContractSettings(merged);
+  if (ctx.isDemoMode || !ctx.supabase) return;
+  const { error } = await savePortalSettingsBatch(ctx.supabase, {
+    key: 'contract_settings',
+    value: merged
+  });
+  if (error) throw error;
+}
+
+async function saveContractHistoryFallbackData(ctx) {
+  const history = ctx.getContractHistory();
+  if (ctx.isDemoMode || !ctx.supabase) {
+    writeDemoJson(DEMO_KEYS.contractHistory, history);
+    return;
+  }
+  const { error } = await savePortalSettingsBatch(ctx.supabase, {
+    key: 'contract_history',
+    value: history
+  });
+  if (error) throw error;
+}
+
+export async function saveContractTemplateOverridesData(ctx, nextOverrides) {
+  const clean = normalizeContractTemplateOverrides(nextOverrides);
+  ctx.setContractSettings({ ...DEFAULT_CONTRACT_SETTINGS, ...ctx.getContractSettings(), templateOverrides: clean });
+  const modalMod = await ctx.loadContractModalModule().catch(() => null);
+  modalMod?.writeSavedContractTemplateOverrides?.(clean);
+  modalMod?.clearContractTemplateCache?.();
+  if (ctx.isDemoMode || !ctx.supabase) return;
+  const { error } = await savePortalSettingsBatch(ctx.supabase, {
+    key: 'contract_template_overrides',
+    value: clean
+  });
+  if (error) throw error;
+}
+
+export async function syncPrintedContractToDirectoryData(ctx, queueKey, draftOverride = null) {
+  const printedContractsMap = ctx.getPrintedContractsMap();
+  const printed = draftOverride || printedContractsMap.get(queueKey);
+  if (!printed) {
+    throw new Error('Configure and save the PKWT contract draft first.');
+  }
+
+  const employees = ctx.getEmployees();
+  const interviews = ctx.getInterviews();
+  const applicants = ctx.getApplicants();
+  const profile = ctx.getCurrentAdminProfile();
+  const { isDemoMode, supabase } = ctx;
+
+  const queue = buildContractWorkspaceQueue({ employees, interviews, applicants });
+  const rec = queue.rows.find(r => r.queueKey === queueKey) || printed.record || {};
+  const currentEmployee = (rec.employeeId && employees.find(e => e.id === rec.employeeId)) ||
+    (rec.applicantId && employees.find(e => e.applicant_id === rec.applicantId)) ||
+    (rec.employeeNik && employees.find(e =>
+      String(e.employee_no || '').trim().toUpperCase() === String(rec.employeeNik || '').trim().toUpperCase()
+    )) ||
+    null;
+  const currentInterview = (rec.interviewId && interviews.find(i => i.id === rec.interviewId)) || null;
+  const nowIso = new Date().toISOString();
+
+  const sync = buildDirectContractSyncPayloads({
+    record: { ...rec, queueKey },
+    config: printed.config || {},
+    payload: printed.payload || {},
+    currentEmployee,
+    currentInterview,
+    appliedBy: profile?.displayName || 'HR Admin',
+    appliedAt: nowIso
+  });
+
+  const empFields = {
+    ...sync.employeePayload,
+    updated_at: nowIso
+  };
+
+  let targetEmployeeId = currentEmployee?.id || rec.employeeId || null;
+  let createdEmployeeId = null;
+
+  if (isDemoMode || !supabase) {
+    if (targetEmployeeId) {
+      const idx = employees.findIndex(e => e.id === targetEmployeeId);
+      if (idx >= 0) employees[idx] = { ...employees[idx], ...empFields };
+    } else {
+      const byNikIdx = employees.findIndex(e =>
+        String(e.employee_no || '').trim().toUpperCase() === String(empFields.employee_no || '').trim().toUpperCase()
+      );
+      if (byNikIdx >= 0) {
+        targetEmployeeId = employees[byNikIdx].id;
+        employees[byNikIdx] = { ...employees[byNikIdx], ...empFields };
+      } else {
+        targetEmployeeId = `emp-demo-${Date.now()}`;
+        createdEmployeeId = targetEmployeeId;
+        employees.unshift({ id: targetEmployeeId, ...empFields });
+      }
+    }
+    if (sync.interviewPatch?.id) {
+      const iIdx = interviews.findIndex(i => i.id === sync.interviewPatch.id);
+      if (iIdx >= 0) interviews[iIdx] = { ...interviews[iIdx], ...sync.interviewPatch };
+    }
+    if (sync.applicantId) {
+      const aIdx = applicants.findIndex(a => a.id === sync.applicantId);
+      if (aIdx >= 0) applicants[aIdx] = { ...applicants[aIdx], stage: 'hired' };
+    }
+  } else {
+    if (targetEmployeeId) {
+      const { error } = await supabase.from('employees').update({ ...empFields }).eq('id', targetEmployeeId);
+      if (error) throw error;
+    } else {
+      const existingByNik = employees.find(e =>
+        String(e.employee_no || '').trim().toUpperCase() === String(empFields.employee_no || '').trim().toUpperCase()
+      );
+      const { data: upserted, error } = await supabase.from('employees')
+        .upsert({ ...empFields }, { onConflict: 'employee_no' })
+        .select('id')
+        .single();
+      if (error) throw error;
+      targetEmployeeId = upserted?.id || existingByNik?.id || null;
+      if (!existingByNik && targetEmployeeId) createdEmployeeId = targetEmployeeId;
+    }
+    if (sync.interviewPatch?.id) {
+      const patchBody = { ...sync.interviewPatch };
+      delete patchBody.id;
+      await supabase.from('candidate_interviews').update(patchBody).eq('id', sync.interviewPatch.id);
+    }
+    if (sync.applicantId) {
+      await supabase.from('applicants')
+        .update({ stage: 'hired', updated_at: nowIso })
+        .eq('id', sync.applicantId);
+    }
+  }
+
+  const historyEntry = {
+    ...sync.historyEntry,
+    employeeId: targetEmployeeId,
+    createdEmployeeId
+  };
+
+  if (isDemoMode || !supabase || ctx.getContractTablesMissing()) {
+    ctx.setContractHistory([historyEntry, ...ctx.getContractHistory()]);
+    await saveContractHistoryFallbackData(ctx);
+  } else {
+    const { data: hData, error: hErr } = await supabase.from('contract_history').insert({
+      request_id: null,
+      employee_id: targetEmployeeId,
+      created_employee_id: createdEmployeeId,
+      applicant_id: historyEntry.applicantId || null,
+      interview_id: historyEntry.interviewId || null,
+      full_name: historyEntry.fullName,
+      employee_nik: historyEntry.employeeNik,
+      position: historyEntry.position,
+      contract_number: historyEntry.contractNumber,
+      doc_sequence: historyEntry.docSequence,
+      contract_start_date: historyEntry.contractStartDate || null,
+      contract_end_date: historyEntry.contractEndDate || null,
+      salary: historyEntry.salary || 0,
+      status: 'applied',
+      previous_snapshot: historyEntry.previousSnapshot || {},
+      applied_by: ctx.currentUserId || null,
+      applied_by_name: historyEntry.appliedBy
+    }).select('*').single();
+
+    if (hErr && ctx.isMissingSchemaError(hErr)) {
+      ctx.setContractTablesMissing(true);
+      ctx.setContractHistory([historyEntry, ...ctx.getContractHistory()]);
+      await saveContractHistoryFallbackData(ctx);
+    } else if (hErr) {
+      throw hErr;
+    } else if (hData) {
+      historyEntry.id = hData.id;
+      ctx.setContractHistory([mapDbHistoryToLocal(hData), ...ctx.getContractHistory()]);
+    }
+  }
+
+  printedContractsMap.set(queueKey, { ...printed, syncedAt: nowIso });
+  ctx.savePrintedContractsMap();
+  await persistPkwtTypeRefsData(ctx, {
+    interviewId: sync.interviewPatch?.id || rec.interviewId,
+    employeeId: targetEmployeeId,
+    applicantId: sync.applicantId,
+    employeeNik: sync.employeePayload?.employee_no
+  }, sync.pkwtType).catch(() => {});
+  ctx.invalidateWorkspaceSlices(['employees', 'interviews', 'applicants'], { invalidateContractWorkspace: true });
+  ctx.logWorkspaceActivity({
+    module: 'pkwt',
+    action: 'apply_contract',
+    status: 'success',
+    target_type: 'contract',
+    target_id: String(historyEntry.contractNumber || historyEntry.employeeNik || ''),
+    summary: `Apply kontrak PKWT ${historyEntry.contractNumber || ''} untuk ${historyEntry.fullName || ''} (${historyEntry.employeeNik || ''})`.trim(),
+    details: { position: historyEntry.position, start: historyEntry.contractStartDate, end: historyEntry.contractEndDate }
+  });
+  return historyEntry;
+}
+
+export async function cancelAppliedContractData(ctx, historyId) {
+  const profile = ctx.getCurrentAdminProfile();
+  if (!isRootAdminAccount(profile)) {
+    throw new Error('Only Administrator / Root Admin can cancel applied contracts.');
+  }
+  const contractHistory = ctx.getContractHistory();
+  const entry = contractHistory.find(h => h.id === historyId);
+  if (!entry) throw new Error('Contract history record not found.');
+
+  const employees = ctx.getEmployees();
+  const interviews = ctx.getInterviews();
+  const rollback = applyContractCancellationRollback(entry, { employees, interviews });
+  const nowIso = new Date().toISOString();
+  const { isDemoMode, supabase } = ctx;
+
+  if (isDemoMode || !supabase) {
+    let nextEmployees = rollback.updatedEmployees;
+    if (rollback.createdEmployeeToDelete) {
+      nextEmployees = nextEmployees.filter(e => e.id !== rollback.createdEmployeeToDelete);
+    }
+    ctx.setEmployees(nextEmployees);
+    ctx.setInterviews(rollback.updatedInterviews);
+  } else {
+    if (rollback.createdEmployeeToDelete) {
+      const { error } = await supabase.from('employees').delete().eq('id', rollback.createdEmployeeToDelete);
+      if (error) throw error;
+    } else if (rollback.employeeId && rollback.employeeRestore) {
+      const { error } = await supabase.from('employees')
+        .update({ ...rollback.employeeRestore, updated_at: nowIso })
+        .eq('id', rollback.employeeId);
+      if (error) throw error;
+    }
+    if (rollback.interviewId && rollback.interviewRestore) {
+      const { error } = await supabase.from('candidate_interviews')
+        .update({ ...rollback.interviewRestore, updated_at: nowIso })
+        .eq('id', rollback.interviewId);
+      if (error) throw error;
+    }
+    ctx.setEmployees(rollback.updatedEmployees);
+    ctx.setInterviews(rollback.updatedInterviews);
+  }
+
+  entry.status = 'cancelled';
+  entry.cancelledBy = profile?.displayName || 'Administrator';
+  entry.cancelledAt = nowIso;
+
+  if (isDemoMode || !supabase || ctx.getContractTablesMissing()) {
+    await saveContractHistoryFallbackData(ctx);
+  } else {
+    const { error } = await supabase.from('contract_history').update({
+      status: 'cancelled',
+      cancelled_by: ctx.currentUserId || null,
+      cancelled_by_name: entry.cancelledBy,
+      cancelled_at: nowIso
+    }).eq('id', entry.id);
+    if (error) throw error;
+  }
+  ctx.invalidateWorkspaceSlices(['employees', 'interviews', 'applicants'], { invalidateContractWorkspace: true });
+  const contractWorkflowMap = ctx.getContractWorkflowMap();
+  if (contractWorkflowMap.size) {
+    for (const wf of contractWorkflowMap.values()) {
+      if (wf.historyId === entry.id && wf.workflowStatus === 'posted') {
+        wf.workflowStatus = 'drafted';
+        wf.historyId = null;
+        if (!isDemoMode && supabase) {
+          await supabase.from('contract_workflow_records').update({ workflow_status: 'drafted', history_id: null }).eq('queue_key', wf.queueKey);
+        }
+      }
+    }
+  }
+  ctx.logWorkspaceActivity({
+    module: 'pkwt',
+    action: 'cancel_contract',
+    status: 'success',
+    target_type: 'contract',
+    target_id: String(entry.contractNumber || entry.employeeNik || entry.id),
+    summary: `Batalkan kontrak PKWT ${entry.contractNumber || ''} (${entry.fullName || ''})`.trim()
+  });
+}
+
+export async function openPkwtForRecordData(ctx, record, existingWorkflow = null) {
+  if (!ctx.getContractWorkspaceLoaded()) await loadContractWorkspaceData(ctx, false);
+  const qKey = record?.queueKey || (record?.employeeId ? `exp:${record.employeeId}` : record?.interviewId ? `intv:${record.interviewId}` : '');
+  const workflowMap = ctx.getContractWorkflowMap();
+  const wf = existingWorkflow || (qKey ? workflowMap.get(qKey) : null) || null;
+  if (wf?.workflowStatus === 'posted') {
+    ctx.say('PKWT sudah berstatus Posted. Unpost oleh Root Admin terlebih dahulu.');
+    return;
+  }
+  const contractSettings = ctx.getContractSettings();
+  const nextDocSequence = computeNextPostedDocSequence({
+    workflowRecords: workflowMap,
+    contractHistory: ctx.getContractHistory(),
+    lastDocSequence: contractSettings?.lastDocSequence || 0
+  });
+  const saveDraftAndRefresh = async ({ record: rec, config, payload, printed }) => {
+    const profile = ctx.getCurrentAdminProfile();
+    const saved = await persistContractDraft({
+      isDemoMode: ctx.isDemoMode,
+      supabase: ctx.supabase,
+      workflowMap,
+      record: rec,
+      config,
+      payload,
+      printed,
+      actorName: profile?.displayName || 'HR Admin'
+    });
+    ctx.getPrintedContractsMap().set(saved.queueKey, {
+      queueKey: saved.queueKey,
+      record: { ...rec, pkwtType: config.pkwtType },
+      config,
+      payload,
+      printedAt: printed ? new Date().toISOString() : null
+    });
+    ctx.savePrintedContractsMap();
+    await persistPkwtTypeRefsData(ctx, {
+      interviewId: rec.interviewId,
+      employeeId: rec.employeeId,
+      applicantId: rec.applicantId,
+      employeeNik: config.employeeNik || rec.employeeNik
+    }, config.pkwtType).catch(() => {});
+    ctx.say(printed ? `PKWT ${saved.contractNumber} dicetak & disimpan sebagai Drafted.` : `Draft PKWT ${saved.contractNumber} disimpan.`);
+    if (ctx.getActiveView() === 'contracts') await renderContractsEntry(ctx);
+  };
+  try {
+    const modalMod = await ctx.loadContractModalModule();
+    let settings = ctx.getContractSettings();
+    if (!settings?.templateOverrides) {
+      settings = { ...DEFAULT_CONTRACT_SETTINGS, ...settings, templateOverrides: modalMod.readSavedContractTemplateOverrides() };
+      ctx.setContractSettings(settings);
+    }
+    const wfSeqDigits = wf?.workflowStatus === 'drafted' && !wf.draftConfig
+      ? String(wf.docSequence || '').replace(/[^\d]/g, '')
+      : '';
+    const effectiveNextDocSeq = wfSeqDigits ? wfSeqDigits.padStart(3, '0') : nextDocSequence;
+    await modalMod.openPkwtConfigModal({
+      record,
+      contractSettings: settings,
+      nextDocSequence: effectiveNextDocSeq,
+      initialConfig: wf?.draftConfig || null,
+      onSaveDraft: args => saveDraftAndRefresh({ ...args, printed: false }),
+      onAfterPrint: args => saveDraftAndRefresh({ ...args, printed: true })
+    });
+  } catch (err) {
+    ctx.say(formatAppError(err, 'Unable to open PKWT configuration.'));
+  }
+}
+
+export async function renderContractsEntry(ctx, forceRefresh = false) {
+  const loadedSlices = ctx.getLoadedSlices();
+  if (!ctx.isDemoMode && ctx.supabase && (!loadedSlices.has('employees') || !loadedSlices.has('interviews'))) {
+    const missing = ['employees', 'interviews', 'applicants'].filter(s => !loadedSlices.has(s));
+    if (missing.length) await ctx.refreshWorkspaceSlices(missing);
+  }
+  await loadContractWorkspaceData(ctx, Boolean(forceRefresh));
+  const profile = ctx.getCurrentAdminProfile();
+  const rootAdmin = isRootAdminAccount(profile);
+  const contractWorkflowMap = ctx.getContractWorkflowMap();
+  await renderContractsViewModule(ctx.content, {
+    header: ctx.header,
+    emptyRow: ctx.emptyRow,
+    debounce: ctx.debounce,
+    say: ctx.say,
+    isRootAdmin: rootAdmin,
+    getEmployees: ctx.getEmployees,
+    getInterviews: ctx.getInterviews,
+    getApplicants: ctx.getApplicants,
+    getContractPkwtTypes: ctx.getContractPkwtTypes,
+    getContractWorkflowMap: () => contractWorkflowMap,
+    getActiveUmkThreshold: ctx.getActiveUmkThreshold,
+    openPkwtForRecord: (rec, wf) => openPkwtForRecordData(ctx, rec, wf),
+    postContractWorkflowRecord: async queueKey => {
+      const { saved } = await postContractWorkflow({
+        isDemoMode: ctx.isDemoMode,
+        supabase: ctx.supabase,
+        workflowMap: contractWorkflowMap,
+        queueKey,
+        actorName: profile?.displayName || 'HR Admin',
+        syncToDirectory: (qKey, draftOverride) => syncPrintedContractToDirectoryData(ctx, qKey, draftOverride)
+      });
+      const seqNum = Number(String(saved.docSequence || '').replace(/\D/g, '')) || 0;
+      if (seqNum > (Number(ctx.getContractSettings().lastDocSequence) || 0)) {
+        await saveContractSettingsData(ctx, { lastDocSequence: seqNum }).catch(() => {});
+      }
+    },
+    unpostContractWorkflowRecord: async queueKey => {
+      await unpostContractWorkflow({
+        isDemoMode: ctx.isDemoMode,
+        supabase: ctx.supabase,
+        workflowMap: contractWorkflowMap,
+        queueKey,
+        isRootAdmin: rootAdmin,
+        actorName: profile?.displayName || 'Administrator',
+        cancelHistoryIfApplied: async hId => {
+          const hit = ctx.getContractHistory().find(h => h.id === hId && h.status === 'applied');
+          if (hit) await cancelAppliedContractData(ctx, hId);
+        }
+      });
+    },
+    saveContractDocTracking: async (queueKey, docStatus) => {
+      await updateContractDocTracking({
+        isDemoMode: ctx.isDemoMode,
+        supabase: ctx.supabase,
+        workflowMap: contractWorkflowMap,
+        queueKey,
+        docStatus
+      });
+    },
+    loadAdminModalsModule: ctx.loadAdminModalsModule,
+    loadContractModalModule: ctx.loadContractModalModule,
+    onRefresh: () => ctx.loadView('contracts', true),
+    onRerender: () => renderContractsEntry(ctx)
+  });
 }

@@ -23,7 +23,7 @@ export async function renderUserManagementView(ctx) {
       const existingEmps = ctx.getEmployees();
       const [{ data, error }, empList] = await Promise.all([
         ctx.supabase.rpc('list_portal_users'),
-        existingEmps.length ? Promise.resolve(existingEmps) : ctx.fetchEmployeesSafe().catch(() => [])
+        existingEmps.length ? Promise.resolve(existingEmps) : ctx.fetchEmployees().catch(() => [])
       ]);
       if (Array.isArray(empList) && empList.length) ctx.setEmployees(empList);
       if (error) {

@@ -74,8 +74,10 @@ import {
   getStaffEmployeesList,
   renderBatchStatusBadge,
   chunkPunchesByEmpDate,
-  buildOpsPaginationHtml,
-  bindOpsPagination,
+  renderOpsPager,
+  bindDebouncedInput,
+  buildEntitySelectOptionsHtml,
+  mountOpsModal,
   loadXlsx,
   esc,
   showInlineBanner,
@@ -1455,12 +1457,11 @@ function openHrmsLeaveCredsModal({ mode = 'pull', initialConfig = {}, errorMessa
   const btnText = isPost ? 'Post Cuti HRMS' : 'Tarik Cuti HRMS';
   const busyText = isPost ? 'Mengirim Cuti ke HRMS…' : 'Menarik Cuti HRMS…';
   const norm = normalizeHrmsConnectorConfig(initialConfig);
-  const existing = document.getElementById('ops-leave-hrms-modal');
-  if (existing) existing.remove();
-  const modal = document.createElement('div');
-  modal.id = 'ops-leave-hrms-modal';
-  modal.className = 'modal-backdrop';
-  modal.innerHTML = `<section class="employee-modal-card" style="max-width:480px" role="dialog" aria-modal="true" aria-labelledby="ops-leave-hrms-title">
+  const { modal, close } = mountOpsModal({
+    id: 'ops-leave-hrms-modal',
+    closeSelectors: ['#ops-leave-hrms-close', '#ops-leave-hrms-cancel'],
+    closeOnBackdrop: false,
+    html: `<section class="employee-modal-card" style="max-width:480px" role="dialog" aria-modal="true" aria-labelledby="ops-leave-hrms-title">
     <div class="employee-modal-head">
       <div><h2 id="ops-leave-hrms-title">${esc(titleText)}</h2></div>
       <button type="button" class="modal-close" id="ops-leave-hrms-close" aria-label="Close">&times;</button>
@@ -1494,11 +1495,8 @@ function openHrmsLeaveCredsModal({ mode = 'pull', initialConfig = {}, errorMessa
         <button type="submit" class="btn btn-primary" id="ops-leave-hrms-submit">${esc(btnText)}</button>
       </div>
     </form>
-  </section>`;
-  document.body.append(modal);
-  const close = () => modal.remove();
-  modal.querySelector('#ops-leave-hrms-close')?.addEventListener('click', close);
-  modal.querySelector('#ops-leave-hrms-cancel')?.addEventListener('click', close);
+  </section>`
+  });
   const form = modal.querySelector('#ops-leave-hrms-form');
   const errBox = modal.querySelector('#ops-leave-hrms-err');
   const submitBtn = modal.querySelector('#ops-leave-hrms-submit');
@@ -1938,9 +1936,7 @@ export async function renderStaffLeaveView(host, ctx) {
         <div class="ops-staff-controls-row" style="margin-top:12px">
           <label class="ops-field"><span>Perusahaan</span>
             <select id="ops-leave-entity" class="input">
-              <option value="ALL" ${entityFilter === 'ALL' ? 'selected' : ''}>Semua Perusahaan</option>
-              <option value="MITRA" ${entityFilter === 'MITRA' ? 'selected' : ''}>PT. Mitra Binamandiri Makmur</option>
-              <option value="REHOLZ" ${entityFilter === 'REHOLZ' ? 'selected' : ''}>PT. Radin Mitra Lestari</option>
+              ${buildEntitySelectOptionsHtml(entityFilter)}
             </select>
           </label>
           <label class="ops-field"><span>Hak Cuti</span>
@@ -2136,13 +2132,14 @@ export async function renderStaffLeaveView(host, ctx) {
       }
     );
 
-    const pagerEl = host.querySelector('#ops-leave-pager');
-    if (pagerEl) {
-      pagerEl.innerHTML = buildOpsPaginationHtml(paged);
-      bindOpsPagination(pagerEl, paged, (nextPage, nextSize) => {
-        host.dataset.leavePage = String(nextPage);
-        host.dataset.leavePageSize = String(nextSize);
-        paintLeaveTable();
+    renderOpsPager(host.querySelector('#ops-leave-pager'), paged, (nextPage, nextSize) => {
+      host.dataset.leavePage = String(nextPage);
+      host.dataset.leavePageSize = String(nextSize);
+      paintLeaveTable();
+    });
+  };
+
+  paintLeaveTable();
 
   const renewedRows = allRecords.filter(r => r.cycleRenewed === true);
   if (renewedRows.length && host.dataset.leaveAutoRenewSynced !== refDate) {
@@ -2179,11 +2176,6 @@ export async function renderStaffLeaveView(host, ctx) {
       }
     })();
   }
-      });
-    }
-  };
-
-  paintLeaveTable();
 
   const expandIsoDates = (fromIso, toIso) => {
     const start = String(fromIso || '').slice(0, 10);
@@ -2201,15 +2193,15 @@ export async function renderStaffLeaveView(host, ctx) {
   };
 
   const openAddCardForNik = (nik = '') => {
-    document.getElementById('ops-leave-add-modal')?.remove();
     const matchedRec = nik
       ? allRecords.find(r => compactNik(r.employee_no) === compactNik(nik))
       : null;
 
-    const modal = document.createElement('div');
-    modal.id = 'ops-leave-add-modal';
-    modal.className = 'modal-backdrop';
-    modal.innerHTML = `
+    const { modal, close: closeModal } = mountOpsModal({
+      id: 'ops-leave-add-modal',
+      closeSelectors: ['#ops-leave-add-close', '#ops-leave-add-cancel'],
+      requirePointerDownOnBackdrop: true,
+      html: `
       <section class="employee-modal-card ops-leave-modal-card" style="max-width:560px" role="dialog" aria-modal="true" aria-labelledby="ops-leave-add-title">
         <div class="employee-modal-head">
           <div><h2 id="ops-leave-add-title">Input Cuti Tahunan (CT)</h2></div>
@@ -2237,9 +2229,8 @@ export async function renderStaffLeaveView(host, ctx) {
           </div>
         </form>
       </section>
-    `;
-
-    document.body.append(modal);
+    `
+    });
     const empPickSel = modal.querySelector('#ops-leave-add-emp');
     enhanceSearchableSelect(empPickSel, { placeholder: 'Cari NIK / nama karyawan…' });
     if (nik && empPickSel) {
@@ -2257,27 +2248,6 @@ export async function renderStaffLeaveView(host, ctx) {
     noteEl?.addEventListener('input', () => {
       noteEl.dataset.dirty = '1';
     });
-
-    const closeModal = () => {
-      document.removeEventListener('keydown', onKeyDown);
-      modal.remove();
-    };
-    const onKeyDown = ev => {
-      if (ev.key === 'Escape') closeModal();
-    };
-    document.addEventListener('keydown', onKeyDown);
-
-    let pointerDownOnBackdrop = false;
-    modal.addEventListener('mousedown', ev => {
-      pointerDownOnBackdrop = ev.target === modal;
-    });
-    modal.addEventListener('click', ev => {
-      if (pointerDownOnBackdrop && ev.target === modal) closeModal();
-      pointerDownOnBackdrop = false;
-    });
-
-    modal.querySelector('#ops-leave-add-close')?.addEventListener('click', closeModal);
-    modal.querySelector('#ops-leave-add-cancel')?.addEventListener('click', closeModal);
 
     const formEl = modal.querySelector('#ops-leave-add-form');
     const errEl = modal.querySelector('#ops-leave-add-err');
@@ -2402,13 +2372,11 @@ export async function renderStaffLeaveView(host, ctx) {
     host.dataset.leavePage = '1';
     paintLeaveTable();
   });
-  let searchTimer = null;
-  host.querySelector('#ops-leave-search')?.addEventListener('input', e => {
+  bindDebouncedInput(host.querySelector('#ops-leave-search'), e => {
     host.dataset.leaveQuery = e.target.value || '';
     host.dataset.leavePage = '1';
-    clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => paintLeaveTable(), 100);
-  });
+    paintLeaveTable();
+  }, 100);
 
   host.querySelector('#ops-leave-tbody')?.addEventListener('click', async event => {
     const rowAddBtn = event.target.closest('.ops-leave-row-add');

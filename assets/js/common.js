@@ -1,4 +1,4 @@
-import { SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY } from './config.js?v=20261221-53';
+import { SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY } from './config.js?v=20261124-hrga-workspace-22';
 
 export const $ = (selector, root=document) => root.querySelector(selector);
 export const $$ = (selector, root=document) => [...root.querySelectorAll(selector)];

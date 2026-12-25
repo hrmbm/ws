@@ -1,5 +1,5 @@
-import { supabase, isConfigured, createPublicSupabaseClient } from './supabase.js?v=20261221-53';
-import { CV_BUCKET, CV_PATH_PREFIX } from './config.js?v=20261221-53';
+import { supabase, isConfigured, createPublicSupabaseClient } from './supabase.js?v=20261124-hrga-workspace-22';
+import { CV_BUCKET, CV_PATH_PREFIX } from './config.js?v=20261124-hrga-workspace-22';
 import {
   $, esc, ageFrom, cacheCandidateNik, setBusy, formatDmyDash,
   parseDmyToIso,
@@ -9,20 +9,21 @@ import {
   uploadCandidateFileWithResilience,
   reportCandidatePortalEvent,
   flushPendingCandidatePortalLogs
-} from './common.js?v=20261221-53';
+} from './common.js?v=20261124-hrga-workspace-22';
 import {
   DEFAULT_STAGE2_SCHEMA,
   STEP_SECTION_DEFAULTS,
   STAGE2_SECTION_META,
   MANDATORY_STAGE2_SECTIONS,
   normalizeStage2Schema
-} from './form-schema.js?v=20261221-53';
+} from './form-schema.js?v=20261124-hrga-workspace-22';
 import {
   DEFAULT_VACANCIES,
   normalizeVacancyList,
   extractActivePositionNames,
   extractAllPositionNames
-} from './vacancy-logic.js?v=20261221-53';
+} from './vacancy-logic.js?v=20261124-hrga-workspace-22';
+import { DEMO_KEYS, detectDemoMode, readDemoJson } from './demo-adapter.js?v=20261124-hrga-workspace-22';
 
 const UPLOAD_RELAY_URL = new URL('../../api/public/candidate-upload', import.meta.url).href;
 const LOG_RELAY_URL = new URL('../../api/public/candidate-log', import.meta.url).href;
@@ -67,11 +68,8 @@ const queryAll = (selector, scope=document) => [...scope.querySelectorAll(select
 const choices = items => items.map(value => ({value,label:value}));
 const educationChoices = choices(['Tidak sekolah','SD / Sederajat','SMP / Sederajat','SMA / SMK','D1','D2','D3','D4','S1','S2','S3']);
 const stepTitles = ['Identitas','Keluarga & pendidikan','Kemampuan & pengalaman','Informasi tambahan','Lampiran'];
-const DEMO_RECRUITMENT_KEY = 'hrga_demo_recruitment_v1';
-const isDemoQuery = (() => {
-  try { return new URLSearchParams(location.search).get('demo') === '1'; }
-  catch { return false; }
-})();
+const DEMO_RECRUITMENT_KEY = DEMO_KEYS.recruitmentSettings;
+const isDemoQuery = detectDemoMode();
 
 const activeBrand = (() => {
   const fromBody = String(document.body?.dataset?.brand || '').trim().toLowerCase();
@@ -93,7 +91,7 @@ function applyReholzStage2BrandingIfNeeded() {
   if (!document.querySelector('link[href*="reholz-theme.css"]')) {
     const link = document.createElement('link');
     link.rel = 'stylesheet';
-    link.href = new URL('../css/reholz-theme.css?v=20261221-53', import.meta.url).href;
+    link.href = new URL('../css/reholz-theme.css?v=20261124-hrga-workspace-22', import.meta.url).href;
     document.head.appendChild(link);
   }
   const logoImg = document.querySelector('.candidate-topbar-brand img');
@@ -1432,8 +1430,8 @@ async function runOcr(canvas,generation){
   ktpPhotoDataUrl=canvasToKtpDataUrl(canvas);
   setOcrProgress('Menyiapkan mesin OCR lokal…');
   const [{ recognizeWithPaddle }, { extractKtpText }] = await Promise.all([
-    import('./ocr-engine.js?v=20261221-53'),
-    import('./ktp-ocr.js?v=20261221-53')
+    import('./ocr-engine.js?v=20261124-hrga-workspace-22'),
+    import('./ktp-ocr.js?v=20261124-hrga-workspace-22')
   ]);
   let result;
   try{
@@ -1890,12 +1888,8 @@ async function submitApplication(form){
 }
 
 function readDemoRecruitmentConfig() {
-  try {
-    const parsed = JSON.parse(localStorage.getItem(DEMO_RECRUITMENT_KEY) || 'null');
-    return parsed && typeof parsed === 'object' ? parsed : null;
-  } catch {
-    return null;
-  }
+  const parsed = readDemoJson(DEMO_RECRUITMENT_KEY, null);
+  return parsed && typeof parsed === 'object' ? parsed : null;
 }
 
 async function loadStage2Config(){

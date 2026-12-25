@@ -82,7 +82,8 @@ import {
   loadPaEvaluatorMappings,
   savePaEvaluatorMappings,
   invalidatePaEvaluatorMappingsCache,
-  invalidatePaWorkspaceCaches
+  invalidatePaWorkspaceCaches,
+  bindDebouncedInput
 } from './ops-core.js?v=20261124-hrga-workspace-22';
 
 export async function renderOpsSettingsView(host, ctx) {
@@ -1954,7 +1955,6 @@ export async function renderOpsSettingsView(host, ctx) {
 
   let logsOffset = 0;
   let logsTotal = 0;
-  let logsSearchTimer = null;
   const loadAndRenderActivityLogs = async () => {
     const tbody = host.querySelector('#ops-logs-tbody');
     const summaryEl = host.querySelector('#ops-logs-summary');
@@ -2026,11 +2026,10 @@ export async function renderOpsSettingsView(host, ctx) {
   host.querySelector('#ops-logs-status')?.addEventListener('change', () => { logsOffset = 0; void loadAndRenderActivityLogs(); });
   host.querySelector('#ops-logs-module')?.addEventListener('change', () => { logsOffset = 0; void loadAndRenderActivityLogs(); });
   host.querySelector('#ops-logs-limit')?.addEventListener('change', () => { logsOffset = 0; void loadAndRenderActivityLogs(); });
-  host.querySelector('#ops-logs-search')?.addEventListener('input', () => {
+  bindDebouncedInput(host.querySelector('#ops-logs-search'), () => {
     logsOffset = 0;
-    clearTimeout(logsSearchTimer);
-    logsSearchTimer = setTimeout(() => void loadAndRenderActivityLogs(), 220);
-  });
+    void loadAndRenderActivityLogs();
+  }, 220);
   host.querySelector('#ops-logs-prev')?.addEventListener('click', () => {
     const limitVal = Number(host.querySelector('#ops-logs-limit')?.value || 50) || 50;
     logsOffset = Math.max(0, logsOffset - limitVal);

@@ -967,7 +967,7 @@ export async function renderSystemImportView(content, ctx, opsCtx = null) {
       parsedRecruitVacancies = vacancies;
       recSubmit.disabled = false;
       recPreview.classList.remove('hidden');
-      recPreview.innerHTML = `<b>${vacancies.length} posisi /apply siap diimport</b><div style="margin-top:6px;max-height:140px;overflow:auto">${vacancies.map(v => `<div>• <b>${esc(v.name)}</b> — ${v.primaryDistricts.length} lokasi utama · ${v.questions.length} pertanyaan (Max ${calculateVacancyMaxScore(v)} pts)</div>`).join('')}</div>`;
+      recPreview.innerHTML = `<b>${vacancies.length} posisi /apply siap diimport</b><div style="margin-top:6px;max-height:140px;overflow:auto">${vacancies.slice(0, 20).map(v => `<div>• <b>${esc(v.name)}</b> — ${v.primaryDistricts.length} lokasi utama · ${v.questions.length} pertanyaan (Max ${calculateVacancyMaxScore(v)} pts)</div>`).join('')}${vacancies.length > 20 ? `<div>… dan ${vacancies.length - 20} posisi lainnya</div>` : ''}</div>`;
     } catch (err) {
       recError.textContent = formatAppError(err, 'Gagal membaca file konfigurasi /apply.');
     }

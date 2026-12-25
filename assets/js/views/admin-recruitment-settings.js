@@ -1290,6 +1290,9 @@ let transferredOsDraftCustomPic = '';
 let transferredOsDraftStage = 'Final Interview';
 let transferredOsDraftDate = '';
 let transferredOsIncludeUnmatched = false;
+let transferredOsPreviewPage = 0;
+let transferredOsUncheckedIdxSet = new Set();
+const TRANSFERRED_OS_PAGE_SIZE = 50;
 
 function parseTransferredOsTextToEntries(text = '') {
   const lines = String(text || '')
@@ -1368,7 +1371,12 @@ async function renderRecruitTransferredOsTab(host, ctx) {
 
   const matchedCount = previewRows.filter(r => r.matched).length;
   const unmatchedCount = previewRows.filter(r => !r.matched).length;
-  const selectableRows = previewRows.filter(r => r.matched || transferredOsIncludeUnmatched);
+  const selectableRows = previewRows.filter((r, idx) => (r.matched || transferredOsIncludeUnmatched) && !transferredOsUncheckedIdxSet.has(idx));
+  const totalPages = Math.max(1, Math.ceil(previewRows.length / TRANSFERRED_OS_PAGE_SIZE));
+  if (transferredOsPreviewPage >= totalPages) transferredOsPreviewPage = totalPages - 1;
+  if (transferredOsPreviewPage < 0) transferredOsPreviewPage = 0;
+  const pageStart = transferredOsPreviewPage * TRANSFERRED_OS_PAGE_SIZE;
+  const visibleRows = previewRows.slice(pageStart, pageStart + TRANSFERRED_OS_PAGE_SIZE);
 
   host.innerHTML = `
     <div class="recruit-tab-card">
@@ -1449,11 +1457,13 @@ async function renderRecruitTransferredOsTab(host, ctx) {
               </tr>
             </thead>
             <tbody>
-              ${previewRows.map((r, idx) => {
+              ${visibleRows.map((r, offset) => {
+                const idx = pageStart + offset;
                 const disabled = !r.matched && !transferredOsIncludeUnmatched;
+                const checked = !disabled && !transferredOsUncheckedIdxSet.has(idx);
                 return `
                   <tr>
-                    <td><input type="checkbox" class="os-row-check" data-os-idx="${idx}" ${disabled ? 'disabled' : 'checked'}></td>
+                    <td><input type="checkbox" class="os-row-check" data-os-idx="${idx}" ${disabled ? 'disabled' : (checked ? 'checked' : '')}></td>
                     <td><b>${esc(r.candidate_name)}</b>${r.candidate_nik ? `<br><small>NIK ${esc(r.candidate_nik)}</small>` : ''}</td>
                     <td><span class="status-pill ${r.matched ? 'green' : 'gray'}">${esc(r.sourceLabel)}</span></td>
                     <td>${esc(r.applied_position || '—')}</td>
@@ -1464,6 +1474,15 @@ async function renderRecruitTransferredOsTab(host, ctx) {
             </tbody>
           </table>
         </div>
+        ${totalPages > 1 ? `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px;font-size:12.5px;">
+            <span class="muted">Menampilkan ${pageStart + 1}–${Math.min(previewRows.length, pageStart + visibleRows.length)} dari ${previewRows.length} kandidat</span>
+            <div style="display:flex;gap:6px;">
+              <button type="button" class="btn btn-secondary btn-xs" id="os-page-prev" ${transferredOsPreviewPage <= 0 ? 'disabled' : ''}>Prev</button>
+              <button type="button" class="btn btn-secondary btn-xs" id="os-page-next" ${transferredOsPreviewPage >= totalPages - 1 ? 'disabled' : ''}>Next</button>
+            </div>
+          </div>
+        ` : ''}
       ` : '<div class="empty-state" style="padding:18px;border:1px dashed var(--line);border-radius:10px;text-align:center;color:var(--muted);">Unggah file XLSX/CSV/TXT atau tempel daftar nama kandidat untuk melihat pratinjau pencocokan list.</div>'}
     </div>
   `;
@@ -1489,7 +1508,37 @@ async function renderRecruitTransferredOsTab(host, ctx) {
   $('#os-upload-text', host)?.addEventListener('change', e => {
     transferredOsDraftRawText = e.target.value || '';
     transferredOsDraftParsedRows = [];
+    transferredOsPreviewPage = 0;
+    transferredOsUncheckedIdxSet.clear();
     void renderRecruitTransferredOsTab(host, ctx);
+  });
+
+  host.addEventListener('change', e => {
+    const cb = e.target?.closest?.('.os-row-check');
+    if (!cb) return;
+    const idx = Number(cb.dataset.osIdx);
+    if (!Number.isFinite(idx)) return;
+    if (cb.checked) transferredOsUncheckedIdxSet.delete(idx);
+    else transferredOsUncheckedIdxSet.add(idx);
+    const saveBtn = $('#os-save-btn', host);
+    if (saveBtn) {
+      const nextCount = previewRows.filter((r, i) => (r.matched || transferredOsIncludeUnmatched) && !transferredOsUncheckedIdxSet.has(i)).length;
+      saveBtn.disabled = nextCount === 0;
+      saveBtn.textContent = `Simpan Transferred to OS (${nextCount})`;
+    }
+  });
+
+  $('#os-page-prev', host)?.addEventListener('click', () => {
+    if (transferredOsPreviewPage > 0) {
+      transferredOsPreviewPage -= 1;
+      void renderRecruitTransferredOsTab(host, ctx);
+    }
+  });
+  $('#os-page-next', host)?.addEventListener('click', () => {
+    if (transferredOsPreviewPage < totalPages - 1) {
+      transferredOsPreviewPage += 1;
+      void renderRecruitTransferredOsTab(host, ctx);
+    }
   });
 
   $('#os-upload-file', host)?.addEventListener('change', async e => {
@@ -1538,6 +1587,8 @@ async function renderRecruitTransferredOsTab(host, ctx) {
         transferredOsDraftRawText = text;
         transferredOsDraftParsedRows = parseTransferredOsTextToEntries(text);
       }
+      transferredOsPreviewPage = 0;
+      transferredOsUncheckedIdxSet.clear();
       await renderRecruitTransferredOsTab(host, ctx);
       ctx.say(`File "${file.name}" terbaca (${transferredOsDraftParsedRows.length} baris kandidat).`);
     } catch (err) {
@@ -1548,6 +1599,8 @@ async function renderRecruitTransferredOsTab(host, ctx) {
   $('#os-clear-list-btn', host)?.addEventListener('click', () => {
     transferredOsDraftRawText = '';
     transferredOsDraftParsedRows = [];
+    transferredOsPreviewPage = 0;
+    transferredOsUncheckedIdxSet.clear();
     void renderRecruitTransferredOsTab(host, ctx);
   });
 
@@ -1558,12 +1611,7 @@ async function renderRecruitTransferredOsTab(host, ctx) {
       transferredOsDraftRawText = textNow;
     }
 
-    const pickedIndices = new Set(
-      $$('.os-row-check', host)
-        .filter(cb => cb.checked && !cb.disabled)
-        .map(cb => Number(cb.dataset.osIdx))
-    );
-    const chosen = previewRows.filter((_, idx) => pickedIndices.has(idx));
+    const chosen = previewRows.filter((r, idx) => (r.matched || transferredOsIncludeUnmatched) && !transferredOsUncheckedIdxSet.has(idx));
     if (!chosen.length) {
       ctx.say('Pilih minimal 1 kandidat yang cocok dengan list untuk disimpan.');
       return;
@@ -1598,6 +1646,8 @@ async function renderRecruitTransferredOsTab(host, ctx) {
       });
       transferredOsDraftRawText = '';
       transferredOsDraftParsedRows = [];
+      transferredOsPreviewPage = 0;
+      transferredOsUncheckedIdxSet.clear();
       await renderRecruitTransferredOsTab(host, ctx);
       ctx.say(`Berhasil menyimpan ${res?.savedCount || chosen.length} kandidat sebagai Transferred to OS (Interviewer: ${interviewer.name}).`);
     } catch (err) {

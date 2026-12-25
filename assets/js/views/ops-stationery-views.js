@@ -42,7 +42,9 @@ import {
   extractMaterialMetaMap,
   toSqlStationeryItemRow,
   buildOpsPaginationHtml,
-  bindOpsPagination,
+  renderOpsPager,
+  bindDebouncedInput,
+  mountOpsModal,
   esc,
   showInlineBanner,
   openPrintHtml,
@@ -339,17 +341,13 @@ export async function renderStationeryInputView(host, ctx) {
   });
   if (mvTbody) paintOrdersBody(filteredOrders);
 
-  let mvSearchTimer = null;
-  host.querySelector('#ops-atk-mv-search')?.addEventListener('input', e => {
+  bindDebouncedInput(host.querySelector('#ops-atk-mv-search'), e => {
     mvSearchQuery = e.target.value || '';
     host.dataset.atkMvSearch = mvSearchQuery;
-    clearTimeout(mvSearchTimer);
-    mvSearchTimer = setTimeout(() => {
-      const nextFiltered = filterStationeryOrders(allOrders, mvSearchQuery);
-      paintOrdersBody(nextFiltered);
-      if (mvCountEl) mvCountEl.textContent = String(nextFiltered.length);
-    }, 120);
-  });
+    const nextFiltered = filterStationeryOrders(allOrders, mvSearchQuery);
+    paintOrdersBody(nextFiltered);
+    if (mvCountEl) mvCountEl.textContent = String(nextFiltered.length);
+  }, 120);
 
   const linesTbody = host.querySelector('#ops-atk-lines-tbody');
   const linesCountEl = host.querySelector('#ops-atk-lines-count');
@@ -360,26 +358,21 @@ export async function renderStationeryInputView(host, ctx) {
   });
   if (linesTbody) paintLinesBody(filteredLines);
 
-  let linesSearchTimer = null;
-  host.querySelector('#ops-atk-lines-search')?.addEventListener('input', e => {
+  bindDebouncedInput(host.querySelector('#ops-atk-lines-search'), e => {
     linesSearchQuery = e.target.value || '';
     host.dataset.atkLinesSearch = linesSearchQuery;
-    clearTimeout(linesSearchTimer);
-    linesSearchTimer = setTimeout(() => {
-      const nextLines = filterStationeryOrderLines(allOrderLines || [], linesSearchQuery);
-      paintLinesBody(nextLines);
-      if (linesCountEl) linesCountEl.textContent = String(nextLines.length);
-    }, 120);
-  });
+    const nextLines = filterStationeryOrderLines(allOrderLines || [], linesSearchQuery);
+    paintLinesBody(nextLines);
+    if (linesCountEl) linesCountEl.textContent = String(nextLines.length);
+  }, 120);
 
   const openOrderDetailModal = ord => {
     if (!ord) return;
-    document.getElementById('ops-atk-detail-modal')?.remove();
     const isDraft = ord.status === 'draft';
-    const modal = document.createElement('div');
-    modal.id = 'ops-atk-detail-modal';
-    modal.className = 'modal-backdrop';
-    modal.innerHTML = `
+    const { modal, close: closeDetail } = mountOpsModal({
+      id: 'ops-atk-detail-modal',
+      closeSelectors: ['#ops-atk-detail-close', '#ops-atk-detail-ok'],
+      html: `
       <section class="employee-modal-card ops-modal-wide" role="dialog" aria-modal="true" aria-labelledby="ops-atk-detail-title">
         <div class="employee-modal-head">
           <div>
@@ -428,17 +421,8 @@ export async function renderStationeryInputView(host, ctx) {
           <button type="button" class="btn btn-secondary" id="ops-atk-detail-ok">Tutup</button>
         </div>
       </section>
-    `;
-    document.body.appendChild(modal);
-    const closeDetail = () => {
-      document.removeEventListener('keydown', onEscDetail);
-      modal.remove();
-    };
-    const onEscDetail = e => { if (e.key === 'Escape') closeDetail(); };
-    document.addEventListener('keydown', onEscDetail);
-    modal.addEventListener('click', e => { if (e.target === modal) closeDetail(); });
-    modal.querySelector('#ops-atk-detail-close')?.addEventListener('click', closeDetail);
-    modal.querySelector('#ops-atk-detail-ok')?.addEventListener('click', closeDetail);
+    `
+    });
     modal.querySelector('#ops-atk-detail-delete')?.addEventListener('click', async () => {
       closeDetail();
       await triggerOrderDelete(ord);
@@ -670,10 +654,25 @@ export async function renderStationeryInputView(host, ctx) {
     const totalRowCount = Math.max(10, initialLines.length + 2);
     const initialRowsHtml = Array.from({ length: totalRowCount }, (_, idx) => buildBatchRowHtml(idx, initialLines[idx] || null)).join('');
 
-    const modal = document.createElement('div');
-    modal.id = 'ops-atk-modal';
-    modal.className = 'modal-backdrop';
-    modal.innerHTML = `
+    let closeComboMenu = () => {};
+    let comboMenu = null;
+    const { modal, close: closeModal } = mountOpsModal({
+      id: 'ops-atk-modal',
+      closeSelectors: ['#ops-atk-modal-close', '#ops-atk-modal-cancel'],
+      onEsc: e => {
+        if (comboMenu && !comboMenu.classList.contains('hidden')) {
+          e.stopPropagation();
+          closeComboMenu();
+          return false;
+        }
+      },
+      onBackdropClick: e => {
+        if (!e.target.closest('.atk-combo-wrap') && !e.target.closest('#ops-atk-combo-menu')) {
+          closeComboMenu();
+        }
+      },
+      onClose: () => closeComboMenu(),
+      html: `
       <section class="employee-modal-card ops-modal-wide" role="dialog" aria-modal="true" aria-labelledby="ops-atk-modal-title">
         <div class="employee-modal-head">
           <div>
@@ -733,12 +732,12 @@ export async function renderStationeryInputView(host, ctx) {
           <button type="button" class="btn btn-primary" id="ops-atk-submit">Post</button>
         </div>
       </section>
-    `;
-    document.body.appendChild(modal);
+    `
+    });
 
     const batchBody = modal.querySelector('#ops-atk-batch-body');
     const errBox = modal.querySelector('#ops-atk-modal-err');
-    const comboMenu = modal.querySelector('#ops-atk-combo-menu');
+    comboMenu = modal.querySelector('#ops-atk-combo-menu');
     const dateInput = modal.querySelector('#ops-atk-date');
     const orderBadge = modal.querySelector('#ops-atk-order-badge');
     let activeSearchInp = null;
@@ -751,7 +750,7 @@ export async function renderStationeryInputView(host, ctx) {
       });
     }
 
-    const closeComboMenu = () => {
+    closeComboMenu = () => {
       if (activeSearchInp) activeSearchInp.setAttribute('aria-expanded', 'false');
       activeSearchInp = null;
       currentMatches = [];
@@ -761,31 +760,6 @@ export async function renderStationeryInputView(host, ctx) {
         comboMenu.innerHTML = '';
       }
     };
-
-    const closeModal = () => {
-      closeComboMenu();
-      document.removeEventListener('keydown', onEsc);
-      modal.remove();
-    };
-    const onEsc = e => {
-      if (e.key === 'Escape') {
-        if (comboMenu && !comboMenu.classList.contains('hidden')) {
-          e.stopPropagation();
-          closeComboMenu();
-          return;
-        }
-        closeModal();
-      }
-    };
-    document.addEventListener('keydown', onEsc);
-    modal.addEventListener('click', e => {
-      if (e.target === modal) closeModal();
-      else if (!e.target.closest('.atk-combo-wrap') && !e.target.closest('#ops-atk-combo-menu')) {
-        closeComboMenu();
-      }
-    });
-    modal.querySelector('#ops-atk-modal-close')?.addEventListener('click', closeModal);
-    modal.querySelector('#ops-atk-modal-cancel')?.addEventListener('click', closeModal);
 
     const renumberRows = () => {
       batchBody?.querySelectorAll('.atk-batch-row').forEach((tr, i) => {
@@ -1179,7 +1153,19 @@ export async function renderStationeryInputView(host, ctx) {
               .upsert(missingItems, { onConflict: 'id' });
             if (seedErr) throw seedErr;
           }
+          const itemGroups = [];
+          const groupByItemId = new Map();
           for (const entry of res.entries) {
+            const key = String(entry.item_id || '');
+            let bucket = groupByItemId.get(key);
+            if (!bucket) {
+              bucket = [];
+              groupByItemId.set(key, bucket);
+              itemGroups.push(bucket);
+            }
+            bucket.push(entry);
+          }
+          const runEntry = async entry => {
             let { error } = await ctx.supabase.rpc('record_stationery_transaction', {
               p_item_id: entry.item_id,
               p_tx_type: entry.tx_type,
@@ -1225,7 +1211,18 @@ export async function renderStationeryInputView(host, ctx) {
               }
             }
             if (error) throw error;
-          }
+          };
+          const workerLimit = Math.min(4, itemGroups.length);
+          let cursor = 0;
+          await Promise.all(Array.from({ length: workerLimit }, async () => {
+            while (cursor < itemGroups.length) {
+              const group = itemGroups[cursor];
+              cursor += 1;
+              for (const entry of group) {
+                await runEntry(entry);
+              }
+            }
+          }));
           await persistStockDrafts(nextDrafts);
           clearStationeryMemos();
           invalidateOpsDomain('stationery');
@@ -1748,15 +1745,11 @@ export async function renderStationeryStockView(host, ctx) {
           emptyHtml: '<tr><td colspan="7" class="empty">Tidak ada data item ATK.</td></tr>'
         });
       }
-      const pagerEl = host.querySelector('#ops-stk-pager');
-      if (pagerEl) {
-        pagerEl.innerHTML = buildOpsPaginationHtml(nextPaged);
-        bindOpsPagination(pagerEl, nextPaged, (nextPage, nextSize) => {
-          host.dataset.atkPage = String(nextPage);
-          host.dataset.atkPageSize = String(nextSize);
-          paintAtkSearchBody();
-        });
-      }
+      renderOpsPager(host.querySelector('#ops-stk-pager'), nextPaged, (nextPage, nextSize) => {
+        host.dataset.atkPage = String(nextPage);
+        host.dataset.atkPageSize = String(nextSize);
+        paintAtkSearchBody();
+      });
     } else if (activeTab === 'dept_out') {
       const filtered = report.deptOutReport.rows.filter(r =>
         !q || r.item_name.toLowerCase().includes(q) || r.item_code.toLowerCase().includes(q)
@@ -1772,16 +1765,14 @@ export async function renderStationeryStockView(host, ctx) {
     }
   };
 
-  let atkTimer = null;
-  host.querySelector('#ops-atk-search')?.addEventListener('input', e => {
+  bindDebouncedInput(host.querySelector('#ops-atk-search'), e => {
     host.dataset.atkSearch = e.target.value || '';
     host.dataset.atkPage = '1';
-    clearTimeout(atkTimer);
-    atkTimer = setTimeout(() => paintAtkSearchBody(), 120);
-  });
+    paintAtkSearchBody();
+  }, 120);
 
   if (periodikPaged) {
-    bindOpsPagination(host.querySelector('#ops-stk-pager'), periodikPaged, (nextPage, nextSize) => {
+    renderOpsPager(host.querySelector('#ops-stk-pager'), periodikPaged, (nextPage, nextSize) => {
       host.dataset.atkPage = String(nextPage);
       host.dataset.atkPageSize = String(nextSize);
       paintAtkSearchBody();
@@ -2487,12 +2478,10 @@ export async function renderStationeryReportsView(host, ctx) {
   };
   if (planTbody) paintPlanSearchBody();
 
-  let planSearchTimer = null;
-  host.querySelector('#ops-plan-search')?.addEventListener('input', e => {
+  bindDebouncedInput(host.querySelector('#ops-plan-search'), e => {
     host.dataset.atkPlanSearch = e.target.value || '';
-    clearTimeout(planSearchTimer);
-    planSearchTimer = setTimeout(() => paintPlanSearchBody(), 120);
-  });
+    paintPlanSearchBody();
+  }, 120);
 
   const prHistoryTbody = host.querySelector('#ops-pr-history-tbody');
   const prHistoryCountEl = host.querySelector('#ops-pr-history-count');
@@ -2503,17 +2492,13 @@ export async function renderStationeryReportsView(host, ctx) {
   });
   if (prHistoryTbody) paintPrHistoryBody(filteredPrRecords);
 
-  let prSearchTimer = null;
-  host.querySelector('#ops-pr-history-search')?.addEventListener('input', e => {
+  bindDebouncedInput(host.querySelector('#ops-pr-history-search'), e => {
     prSearchQuery = e.target.value || '';
     host.dataset.atkPrSearch = prSearchQuery;
-    clearTimeout(prSearchTimer);
-    prSearchTimer = setTimeout(() => {
-      const nextFiltered = filterStationeryPrRecords(prRecords, prSearchQuery);
-      paintPrHistoryBody(nextFiltered);
-      if (prHistoryCountEl) prHistoryCountEl.textContent = String(nextFiltered.length);
-    }, 120);
-  });
+    const nextFiltered = filterStationeryPrRecords(prRecords, prSearchQuery);
+    paintPrHistoryBody(nextFiltered);
+    if (prHistoryCountEl) prHistoryCountEl.textContent = String(nextFiltered.length);
+  }, 120);
 
   host.querySelector('#ops-pr-create-btn')?.addEventListener('click', () => {
     const prepDef = resolveEmpDefault(prCfg.defaultPreparedNik, prCfg.defaultPreparedName, prCfg.defaultPreparedTitle);
@@ -3389,18 +3374,14 @@ export async function renderStationeryMaterialsView(host, ctx) {
         emptyHtml: '<tr><td colspan="8" class="empty">Tidak ada material yang cocok dengan pencarian.</td></tr>'
       });
     }
-    const pagerEl = host.querySelector('#mat-pagination-slot');
-    if (pagerEl) {
-      pagerEl.innerHTML = buildOpsPaginationHtml(nextPaged);
-      bindOpsPagination(pagerEl, nextPaged, (nextPage, nextSize) => {
-        host.dataset.matPage = String(nextPage);
-        host.dataset.matPageSize = String(nextSize);
-        paintMaterialRowsOnly();
-      });
-    }
+    renderOpsPager(host.querySelector('#mat-pagination-slot'), nextPaged, (nextPage, nextSize) => {
+      host.dataset.matPage = String(nextPage);
+      host.dataset.matPageSize = String(nextSize);
+      paintMaterialRowsOnly();
+    });
   };
 
-  bindOpsPagination(host.querySelector('#mat-pagination-slot'), pagedItems, (nextPage, nextSize) => {
+  renderOpsPager(host.querySelector('#mat-pagination-slot'), pagedItems, (nextPage, nextSize) => {
     host.dataset.matPage = String(nextPage);
     host.dataset.matPageSize = String(nextSize);
     paintMaterialRowsOnly();
@@ -3468,13 +3449,11 @@ export async function renderStationeryMaterialsView(host, ctx) {
     });
   });
 
-  let matSearchTimer = null;
-  host.querySelector('#mat-search')?.addEventListener('input', e => {
+  bindDebouncedInput(host.querySelector('#mat-search'), e => {
     host.dataset.matSearch = e.target.value || '';
     host.dataset.matPage = '1';
-    clearTimeout(matSearchTimer);
-    matSearchTimer = setTimeout(() => paintMaterialRowsOnly(), 120);
-  });
+    paintMaterialRowsOnly();
+  }, 120);
 
   host.querySelector('#mat-export-xlsx')?.addEventListener('click', async () => {
     const rows = buildStationeryMasterExportRows(items);
@@ -3566,11 +3545,11 @@ export async function renderStationeryMaterialsView(host, ctx) {
   });
 
   const openEditMaterialModal = item => {
-    document.getElementById('ops-mat-edit-modal')?.remove();
-    const modal = document.createElement('div');
-    modal.id = 'ops-mat-edit-modal';
-    modal.className = 'modal-backdrop';
-    modal.innerHTML = `
+    const { modal, close: closeModal } = mountOpsModal({
+      id: 'ops-mat-edit-modal',
+      closeSelectors: ['#ops-mat-edit-close', '#ops-mat-edit-cancel'],
+      focusSelector: '#mat-edit-name',
+      html: `
       <section class="employee-modal-card" role="dialog" aria-modal="true" aria-labelledby="ops-mat-edit-title">
         <div class="employee-modal-head">
           <div>
@@ -3618,18 +3597,8 @@ export async function renderStationeryMaterialsView(host, ctx) {
           <button type="button" class="btn btn-primary" id="ops-mat-edit-save">Simpan Perubahan</button>
         </div>
       </section>
-    `;
-    document.body.appendChild(modal);
-
-    const closeModal = () => {
-      document.removeEventListener('keydown', onEsc);
-      modal.remove();
-    };
-    const onEsc = e => { if (e.key === 'Escape') closeModal(); };
-    document.addEventListener('keydown', onEsc);
-    modal.addEventListener('click', e => { if (e.target === modal) closeModal(); });
-    modal.querySelector('#ops-mat-edit-close')?.addEventListener('click', closeModal);
-    modal.querySelector('#ops-mat-edit-cancel')?.addEventListener('click', closeModal);
+    `
+    });
     modal.querySelector('#mat-edit-unit')?.addEventListener('change', e => {
       const lbl = modal.querySelector('#mat-edit-conv-unit');
       if (lbl) lbl.textContent = e.target.value || 'PCS';
@@ -3706,16 +3675,14 @@ export async function renderStationeryMaterialsView(host, ctx) {
         saveBtn.textContent = 'Simpan Perubahan';
       }
     });
-
-    setTimeout(() => modal.querySelector('#mat-edit-name')?.focus(), 25);
   };
 
   const openEditDeptModal = dept => {
-    document.getElementById('ops-dept-edit-modal')?.remove();
-    const modal = document.createElement('div');
-    modal.id = 'ops-dept-edit-modal';
-    modal.className = 'modal-backdrop';
-    modal.innerHTML = `
+    const { modal, close: closeModal } = mountOpsModal({
+      id: 'ops-dept-edit-modal',
+      closeSelectors: ['#ops-dept-edit-close', '#ops-dept-edit-cancel'],
+      focusSelector: '#dept-edit-name',
+      html: `
       <section class="employee-modal-card" role="dialog" aria-modal="true" aria-labelledby="ops-dept-edit-title">
         <div class="employee-modal-head">
           <div>
@@ -3743,18 +3710,8 @@ export async function renderStationeryMaterialsView(host, ctx) {
           <button type="button" class="btn btn-primary" id="ops-dept-edit-save">Simpan Perubahan</button>
         </div>
       </section>
-    `;
-    document.body.appendChild(modal);
-
-    const closeModal = () => {
-      document.removeEventListener('keydown', onEsc);
-      modal.remove();
-    };
-    const onEsc = e => { if (e.key === 'Escape') closeModal(); };
-    document.addEventListener('keydown', onEsc);
-    modal.addEventListener('click', e => { if (e.target === modal) closeModal(); });
-    modal.querySelector('#ops-dept-edit-close')?.addEventListener('click', closeModal);
-    modal.querySelector('#ops-dept-edit-cancel')?.addEventListener('click', closeModal);
+    `
+    });
 
     const saveBtn = modal.querySelector('#ops-dept-edit-save');
     const errBox = modal.querySelector('#ops-dept-edit-err');
@@ -3803,7 +3760,6 @@ export async function renderStationeryMaterialsView(host, ctx) {
       }
     });
 
-    setTimeout(() => modal.querySelector('#dept-edit-name')?.focus(), 25);
   };
 
   const openDeleteMaterialModal = item => {
@@ -3812,11 +3768,11 @@ export async function renderStationeryMaterialsView(host, ctx) {
       return;
     }
     const linkedMovements = (state.stationeryMovements || []).filter(mv => String(mv.item_id || '') === String(item.id || ''));
-    document.getElementById('ops-mat-del-modal')?.remove();
-    const modal = document.createElement('div');
-    modal.id = 'ops-mat-del-modal';
-    modal.className = 'modal-backdrop';
-    modal.innerHTML = `
+    const { modal, close: closeModal } = mountOpsModal({
+      id: 'ops-mat-del-modal',
+      closeSelectors: ['#ops-mat-del-close', '#ops-mat-del-cancel'],
+      focusSelector: '#ops-mat-del-cancel',
+      html: `
       <section class="employee-modal-card" role="dialog" aria-modal="true" aria-labelledby="ops-mat-del-title">
         <div class="employee-modal-head">
           <div>
@@ -3844,18 +3800,8 @@ export async function renderStationeryMaterialsView(host, ctx) {
           <button type="button" class="btn btn-danger" id="ops-mat-del-confirm">Hapus Material</button>
         </div>
       </section>
-    `;
-    document.body.appendChild(modal);
-
-    const closeModal = () => {
-      document.removeEventListener('keydown', onEsc);
-      modal.remove();
-    };
-    const onEsc = e => { if (e.key === 'Escape') closeModal(); };
-    document.addEventListener('keydown', onEsc);
-    modal.addEventListener('click', e => { if (e.target === modal) closeModal(); });
-    modal.querySelector('#ops-mat-del-close')?.addEventListener('click', closeModal);
-    modal.querySelector('#ops-mat-del-cancel')?.addEventListener('click', closeModal);
+    `
+    });
 
     const delConfirmBtn = modal.querySelector('#ops-mat-del-confirm');
     const errBox = modal.querySelector('#ops-mat-del-err');
@@ -3946,8 +3892,6 @@ export async function renderStationeryMaterialsView(host, ctx) {
         delConfirmBtn.textContent = 'Hapus Material';
       }
     });
-
-    setTimeout(() => modal.querySelector('#ops-mat-del-cancel')?.focus(), 25);
   };
 
   host.querySelector('#mat-tbody')?.addEventListener('click', e => {

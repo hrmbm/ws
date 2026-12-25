@@ -8,11 +8,11 @@ import {
   isQuestionVisible,
   shuffleQuestionOptions,
   buildStage1WhatsAppUrl
-} from './vacancy-logic.js?v=20261221-53';
+} from './vacancy-logic.js?v=20261124-hrga-workspace-22';
 import {
   DEFAULT_APPLY_SCHEMA,
   normalizeApplySchema
-} from './form-schema.js?v=20261221-53';
+} from './form-schema.js?v=20261124-hrga-workspace-22';
 import {
   safeUuidV4,
   inferStage1CvFileMetaAsync,
@@ -21,18 +21,16 @@ import {
   uploadCandidateFileWithResilience,
   reportCandidatePortalEvent,
   flushPendingCandidatePortalLogs
-} from './common.js?v=20261221-53';
+} from './common.js?v=20261124-hrga-workspace-22';
+import { DEMO_KEYS, detectDemoMode, readDemoJson, writeDemoJson } from './demo-adapter.js?v=20261124-hrga-workspace-22';
 
-const BUILD = '20261221-53';
+const BUILD = '20261124-hrga-workspace-22';
 const UPLOAD_RELAY_URL = new URL('../../api/public/candidate-upload', import.meta.url).href;
 const LOG_RELAY_URL = new URL('../../api/public/candidate-log', import.meta.url).href;
-const DEMO_RECRUITMENT_KEY = 'hrga_demo_recruitment_v1';
-const DEMO_STAGE1_LEADS_KEY = 'hrga_demo_stage1_leads_v1';
+const DEMO_RECRUITMENT_KEY = DEMO_KEYS.recruitmentSettings;
+const DEMO_STAGE1_LEADS_KEY = DEMO_KEYS.stage1Leads;
 
-const isDemoMode = (() => {
-  try { return new URLSearchParams(location.search).get('demo') === '1'; }
-  catch { return false; }
-})();
+const isDemoMode = detectDemoMode();
 
 const activeBrand = (() => {
   const fromBody = String(document.body?.dataset?.brand || '').trim().toLowerCase();
@@ -97,20 +95,13 @@ function escHtml(v) {
 }
 
 function readDemoRecruitmentConfig() {
-  try {
-    const parsed = JSON.parse(localStorage.getItem(DEMO_RECRUITMENT_KEY) || 'null');
-    return parsed && typeof parsed === 'object' ? parsed : null;
-  } catch {
-    return null;
-  }
+  const parsed = readDemoJson(DEMO_RECRUITMENT_KEY, null);
+  return parsed && typeof parsed === 'object' ? parsed : null;
 }
 
 function saveDemoStage1Lead(record) {
-  try {
-    const existing = JSON.parse(localStorage.getItem(DEMO_STAGE1_LEADS_KEY) || '[]');
-    const next = [record, ...(Array.isArray(existing) ? existing : [])];
-    localStorage.setItem(DEMO_STAGE1_LEADS_KEY, JSON.stringify(next));
-  } catch {}
+  const existing = readDemoJson(DEMO_STAGE1_LEADS_KEY, []);
+  writeDemoJson(DEMO_STAGE1_LEADS_KEY, [record, ...(Array.isArray(existing) ? existing : [])]);
 }
 
 async function loadRecruitmentConfig() {

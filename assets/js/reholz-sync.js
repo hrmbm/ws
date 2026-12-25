@@ -4,9 +4,10 @@
 import { callReholzReadRpc, isReholzConfigured } from './supabase.js?v=20261124-hrga-workspace-22';
 import { compactNik, normKey, normalizeTimeString, parseExcelOrTextDate, scoreAttendanceRecordCompleteness } from './attendance-logic.js?v=20261124-hrga-workspace-22';
 
-const REHOLZ_CACHE_TTL_MS = 2 * 60 * 1000;
+const REHOLZ_CACHE_TTL_MS = 4 * 60 * 1000;
 const REHOLZ_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const reholzWindowCache = new Map();
+const reholzWindowInflight = new Map();
 let reholzSessionToken = '';
 let reholzSessionCredKey = '';
 let reholzSessionExpiresAt = 0;
@@ -406,8 +407,12 @@ export async function fetchReholzLiveAttendanceBundle({
   if (!force && cached && (Date.now() - cached.savedAt) < REHOLZ_CACHE_TTL_MS) {
     return { ...cached.value, fromCache: true };
   }
+  if (!force && reholzWindowInflight.has(cacheKey)) {
+    return reholzWindowInflight.get(cacheKey);
+  }
 
-  const authState = await ensureReholzPinSession(reholzSettings, { force });
+  const runBundleFetch = async () => {
+    const authState = await ensureReholzPinSession(reholzSettings, { force });
   if (!authState.authenticated || !authState.token) {
     return {
       ok: false,
@@ -507,10 +512,19 @@ export async function fetchReholzLiveAttendanceBundle({
     fromCache: false,
     ...(queryErrors.length ? { queryErrors, error: queryErrors.join('; ') } : {})
   };
-  if (!queryErrors.length) {
-    reholzWindowCache.set(cacheKey, { savedAt: Date.now(), value });
-  }
-  return value;
+    if (!queryErrors.length) {
+      reholzWindowCache.set(cacheKey, { savedAt: Date.now(), value });
+    }
+    return value;
+  };
+
+  const promise = runBundleFetch().finally(() => {
+    if (reholzWindowInflight.get(cacheKey) === promise) {
+      reholzWindowInflight.delete(cacheKey);
+    }
+  });
+  reholzWindowInflight.set(cacheKey, promise);
+  return promise;
 }
 
 export function mergeAttendanceEventLists(primaryEvents = [], secondaryEvents = []) {
@@ -546,6 +560,7 @@ export function mergeAttendanceEventLists(primaryEvents = [], secondaryEvents = 
 
 export function invalidateReholzSyncCache() {
   reholzWindowCache.clear();
+  reholzWindowInflight.clear();
   reholzSessionToken = '';
   reholzSessionCredKey = '';
   reholzSessionExpiresAt = 0;

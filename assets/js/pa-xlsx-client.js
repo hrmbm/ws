@@ -167,12 +167,20 @@ export async function parseZipBytes(zipBytes) {
   return entries;
 }
 
+function yieldMainThread() {
+  return typeof setTimeout === 'function'
+    ? new Promise(resolve => setTimeout(resolve, 0))
+    : Promise.resolve();
+}
+
 export async function buildZipBytes(entries = []) {
   const localParts = [];
   const cdParts = [];
   let offset = 0;
 
-  for (const entry of entries) {
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    if (i > 0 && i % 8 === 0) await yieldMainThread();
     const nameBytes = textEncoder.encode(String(entry.name || ''));
     const raw = entry.data instanceof Uint8Array
       ? entry.data
@@ -735,7 +743,9 @@ export async function buildPaWorkbookBytesFromTemplate(templateZipBytes, records
 
   const usedNames = new Set();
   const sheetMetaList = [];
-  records.forEach((rec, idx) => {
+  for (let idx = 0; idx < records.length; idx += 1) {
+    if (idx > 0 && idx % 4 === 0) await yieldMainThread();
+    const rec = records[idx];
     const sheetIndex = idx + 1;
     const sheetName = makeUniqueSheetName(rec, idx, usedNames);
     const sheetXml = populatePaSheetXml(templateSheetXml, rec, styleCtx);
@@ -765,7 +775,7 @@ export async function buildPaWorkbookBytesFromTemplate(templateZipBytes, records
       });
     }
     sheetMetaList.push({ sheetIndex, sheetName, rId: `rIdSheet${sheetIndex}`, target: `worksheets/sheet${sheetIndex}.xml` });
-  });
+  }
 
   // Update xl/styles.xml with any cloned centered style variants
   const stylesBaseEntry = baseEntries.find(e => e.name === 'xl/styles.xml');

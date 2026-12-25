@@ -625,3 +625,347 @@ export const SEED_DRIVER_ADJUSTMENTS = {
 export const SEED_STAFF_REVIEWS = [];
 
 export const SEED_STAFF_MEAL_OVERRIDES = [];
+
+export function buildRecruitDemoWorkspaceSeed({
+  storedLeads = [],
+  dismissedDemoStage1Ids = []
+} = {}) {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = now.getMonth() + 1;
+  const pad = n => String(n).padStart(2, '0');
+  const isoDay = (yr, mo, dy) => `${yr}-${pad(mo)}-${pad(dy)}`;
+  const nextMDate = new Date(Date.UTC(y, m, 1));
+  const ny = nextMDate.getUTCFullYear();
+  const nm = nextMDate.getUTCMonth() + 1;
+  const laterMDate = new Date(Date.UTC(y, m + 5, 1));
+  const ly = laterMDate.getUTCFullYear();
+  const lm = laterMDate.getUTCMonth() + 1;
+
+  const defaultDemoLeads = [
+    {
+      id: 'lead-demo-1',
+      full_name: 'Rizky Pratama',
+      position: 'CNC',
+      source: 'Jobstreet',
+      whatsapp: '081234560011',
+      city: 'Pasuruan',
+      district: 'Bangil',
+      recommendation: 'Recommended',
+      experience_details: {
+        cncMachine: 'CNC Router 3-Axis & Milling',
+        company: 'PT Karya Wood Pasuruan',
+        duration: 'Lebih dari 6 bulan',
+        explanation: 'Mengoperasikan mesin CNC router kayu, setting titik nol, dan membaca program G-code.',
+        _scoring: {
+          locationType: 'Lokasi Lain',
+          locationScore: 10,
+          maxLocationScore: 20,
+          questionScore: 80,
+          totalScore: 90,
+          maxScore: 100,
+          percentageScore: 90,
+          threshold: 60,
+          scoringMode: 'percentage',
+          recommended: true,
+          questionBreakdown: [
+            { id: 'cncMachine', label: 'Pernah mengoperasikan mesin CNC apa?', answer: 'CNC Router 3-Axis & Milling', score: 25, points: 25, maxPoints: 25 },
+            { id: 'company', label: 'Pengalamannya di mana?', answer: 'PT Karya Wood Pasuruan', score: 0, points: 0, maxPoints: 0 },
+            { id: 'duration', label: 'Berapa lama pengalaman?', answer: 'Lebih dari 6 bulan', score: 45, points: 45, maxPoints: 45 },
+            { id: 'explanation', label: 'Jelaskan pekerjaan CNC yang dikuasai', answer: 'Mengoperasikan mesin CNC router kayu, setting titik nol, dan membaca program G-code.', score: 10, points: 10, maxPoints: 10 }
+          ]
+        }
+      },
+      created_at: new Date().toISOString()
+    },
+    {
+      id: 'lead-demo-2',
+      full_name: 'Ahmad Fauzi',
+      position: 'Spray',
+      source: 'Instagram',
+      whatsapp: '081345670022',
+      city: 'Pasuruan',
+      district: 'Bangil',
+      recommendation: 'Recommended',
+      experience_details: {
+        sprayType: 'Kayu',
+        company: 'CV Mandiri Furniture',
+        duration: 'Lebih dari 6 bulan',
+        explanation: 'Finishing melamine dan PU pada komponen pintu dan kusen kayu.'
+      },
+      created_at: new Date(Date.now() - 3600 * 1000).toISOString()
+    },
+    {
+      id: 'lead-demo-3',
+      full_name: 'Dedi Kurniawan',
+      position: 'Las',
+      source: 'Facebook',
+      whatsapp: '081356780033',
+      city: 'Pasuruan',
+      district: 'Bangil',
+      recommendation: 'Pending',
+      experience_details: {
+        weldingType: 'SMAW',
+        company: 'Bengkel Jaya Abadi',
+        duration: 'Kurang dari 6 bulan',
+        explanation: 'Pengelasan rangka besi ringan dan pagar.'
+      },
+      created_at: new Date(Date.now() - 7200 * 1000).toISOString()
+    },
+    {
+      id: 'lead-demo-4',
+      full_name: 'Hendra Kusuma',
+      position: 'Maintenance',
+      source: 'Threads',
+      whatsapp: '081367890044',
+      city: 'Pasuruan',
+      district: 'Bangil',
+      recommendation: 'Not Recommended',
+      experience_details: {
+        company: 'UD Sumber Teknik',
+        duration: 'Kurang dari 6 bulan'
+      },
+      created_at: new Date(Date.now() - 10800 * 1000).toISOString()
+    },
+    {
+      id: 'lead-demo-5',
+      full_name: 'Siti Nurhaliza',
+      position: 'QC Inspektur',
+      source: 'Jobstreet',
+      whatsapp: '081278900055',
+      city: 'Pasuruan',
+      district: 'Pandaan',
+      recommendation: 'Recommended',
+      experience_details: {
+        company: 'PT Mitra Kayu Sejahtera',
+        duration: 'Lebih dari 6 bulan',
+        explanation: 'Inspeksi dimensi, kelembapan kayu (MC), dan kualitas hasil spray.'
+      },
+      created_at: new Date(Date.now() - 14400 * 1000).toISOString()
+    },
+    {
+      id: 'lead-demo-6',
+      full_name: 'Wahyu Setiawan',
+      position: 'OP. Produksi',
+      source: 'Saluran Whatsapp',
+      whatsapp: '081289010066',
+      city: 'Pasuruan',
+      district: 'Pandaan',
+      recommendation: 'Recommended',
+      experience_details: {
+        company: 'PT Prima Timber',
+        duration: 'Lebih dari 6 bulan'
+      },
+      created_at: new Date(Date.now() - 18000 * 1000).toISOString()
+    },
+    {
+      id: 'lead-demo-7',
+      full_name: 'Bagus Saputra',
+      position: 'CNC',
+      source: 'Instagram',
+      whatsapp: '081290120077',
+      city: 'Sidoarjo',
+      district: 'Waru',
+      recommendation: 'Recommended',
+      experience_details: {
+        cncMachine: 'CNC 5-Axis',
+        company: 'PT Indowood Sidoarjo',
+        duration: 'Lebih dari 6 bulan',
+        explanation: 'Setup fixture dan operasi mesin CNC 5-axis untuk komponen furniture ekspor.'
+      },
+      created_at: new Date(Date.now() - 21600 * 1000).toISOString()
+    },
+    {
+      id: 'lead-demo-8',
+      full_name: 'Eko Prasetyo',
+      position: 'Las',
+      source: 'Facebook',
+      whatsapp: '081301230088',
+      city: 'Malang',
+      district: 'Singosari',
+      recommendation: 'Pending',
+      experience_details: {
+        weldingType: 'GMAW',
+        company: 'PT Baja Nusantara',
+        duration: 'Lebih dari 6 bulan'
+      },
+      created_at: new Date(Date.now() - 25200 * 1000).toISOString()
+    }
+  ].filter(item => !dismissedDemoStage1Ids.includes(item.id));
+
+  const applicants = [
+    {
+      id: 'app-demo-1',
+      full_name: 'Agus Nur Wahid',
+      nik: '3514000000000184',
+      position: 'Foreman Packing',
+      stage: 'hired',
+      created_at: new Date().toISOString(),
+      application_data: {
+        alamat_asal: 'Dusun III Sukajai, Kec. Bumi Ratu Nuban Lampung Tengah',
+        telepon: '081290001184',
+        tempat_lahir: 'Lampung Tengah',
+        tanggal_lahir: '1994-05-12',
+        pendidikan_terakhir: 'SMA',
+        gender: 'L',
+        agama: 'Islam'
+      }
+    },
+    {
+      id: 'app-demo-2',
+      full_name: 'Budi Santoso',
+      nik: '3514000000000299',
+      position: 'Spray',
+      stage: 'hired',
+      created_at: new Date().toISOString(),
+      application_data: {
+        alamat_asal: 'Ds. Randupitu RT 02 RW 05, Kec. Gempol, Kab. Pasuruan',
+        telepon: '081355667788',
+        tempat_lahir: 'Pasuruan',
+        tanggal_lahir: '1996-08-19',
+        pendidikan_terakhir: 'SMK',
+        gender: 'L',
+        agama: 'Islam'
+      }
+    },
+    {
+      id: 'app-demo-3',
+      full_name: 'Siti Aminah',
+      nik: '3514000000000311',
+      position: 'QC Finishing',
+      stage: 'application_submitted',
+      created_at: new Date().toISOString(),
+      application_data: {
+        alamat_asal: 'Kec. Pandaan, Kab. Pasuruan',
+        telepon: '081233445566',
+        gender: 'P'
+      }
+    }
+  ];
+
+  const demoContractSamples = [
+    {
+      id: 'emp-demo-exp-1',
+      applicant_id: null,
+      employee_no: 'ST 259901',
+      full_name: 'Hendra Wijaya',
+      department: 'Produksi / CNC',
+      position: 'Operator CNC',
+      employment_status: 'KONTRAK',
+      home_base: 'PASURUAN',
+      company_entity: 'MITRA',
+      join_date: isoDay(y - 1, m, 28),
+      contract_start_date: isoDay(y - 1, m, 28),
+      contract_end_date: isoDay(y, m, 27),
+      address: 'Jl. Raya Pandaan No. 42, Kec. Pandaan, Kab. Pasuruan',
+      ktp_nik: '3514122711950002',
+      phone: '081330112233',
+      salary: 4400000,
+      notes: 'Contract No. 088/PKWT/XI/2025'
+    },
+    {
+      id: 'emp-demo-exp-2',
+      applicant_id: null,
+      employee_no: 'ST 259902',
+      full_name: 'Dewi Kartika',
+      department: 'MARKETING & OPERATION',
+      position: 'Staff Purchasing',
+      employment_status: 'KONTRAK',
+      home_base: 'SURABAYA',
+      company_entity: 'REHOLZ',
+      join_date: isoDay(y - 1, nm, 15),
+      contract_start_date: isoDay(y - 1, nm, 15),
+      contract_end_date: isoDay(ny, nm, 14),
+      address: 'Perum Pondok Sejahtera Blok C-9, Sidoarjo',
+      ktp_nik: '3515085412970001',
+      phone: '081222334455',
+      salary: 5500000,
+      notes: 'Contract No. 112/PKWT/XII/2025'
+    },
+    {
+      id: 'emp-demo-later',
+      applicant_id: null,
+      employee_no: 'ST 269903',
+      full_name: 'Ahmad Fauzi',
+      department: 'Maintenance',
+      position: 'Teknisi Listrik',
+      employment_status: 'KONTRAK',
+      home_base: 'PASURUAN',
+      company_entity: 'MITRA',
+      join_date: isoDay(y, m, 1),
+      contract_start_date: isoDay(y, m, 1),
+      contract_end_date: isoDay(ly, lm, 15),
+      address: 'Kec. Bangil, Kab. Pasuruan',
+      ktp_nik: '3514090101930005',
+      phone: '081777889900',
+      salary: 5300000,
+      notes: ''
+    }
+  ];
+
+  const seenEmpNos = new Set();
+  const employees = [...demoContractSamples, ...SEED_EMPLOYEES].filter(emp => {
+    const key = String(emp.employee_no || '').trim().toUpperCase();
+    if (!key || seenEmpNos.has(key)) return false;
+    seenEmpNos.add(key);
+    return true;
+  }).map(emp => ({ ...emp }));
+
+  const interviews = [
+    {
+      id: 'intv-demo-1',
+      source_type: 'applicant',
+      applicant_id: 'app-demo-1',
+      candidate_name: 'Agus Nur Wahid',
+      candidate_nik: '3514000000000184',
+      candidate_whatsapp: '081290001184',
+      applied_position: 'Foreman Packing',
+      interview_stage: 'Final Interview',
+      interview_date: isoDay(y, m, 2),
+      pic_name: 'Diana Anita Sari',
+      decision: 'Accepted',
+      work_start_date: isoDay(y, m, 2),
+      salary: 4400000,
+      contract_duration_months: 12,
+      contract_start_date: isoDay(y, m, 2),
+      contract_end_date: isoDay(y + 1, m, 1),
+      official_position: 'Foreman Packing',
+      official_department: 'PACKING',
+      assigned_nik: 'MBM-2026-0184',
+      salary_tier: 'below_umk',
+      contract_number: '184/PKWT/XI/2026',
+      notes: 'Below UMK sample case'
+    },
+    {
+      id: 'intv-demo-2',
+      source_type: 'applicant',
+      applicant_id: 'app-demo-2',
+      candidate_name: 'Budi Santoso',
+      candidate_nik: '3514000000000299',
+      candidate_whatsapp: '081355667788',
+      applied_position: 'Spray',
+      interview_stage: 'Final Interview',
+      interview_date: isoDay(y, m, 10),
+      pic_name: 'Diana Anita Sari',
+      decision: 'Accepted',
+      work_start_date: isoDay(y, m, 15),
+      salary: 5187681,
+      salary_tier: 'umk_or_above',
+      contract_duration_months: 12,
+      contract_start_date: isoDay(y, m, 15),
+      contract_end_date: isoDay(y + 1, m, 14),
+      official_position: 'Senior Spray Finishing',
+      official_department: 'FINISHING',
+      assigned_nik: 'MBM-2026-0201',
+      contract_number: '201/PKWT/XI/2026',
+      notes: 'Above UMK sample case'
+    }
+  ];
+
+  return {
+    stage1Leads: [...storedLeads, ...defaultDemoLeads],
+    applicants,
+    employees,
+    interviews
+  };
+}

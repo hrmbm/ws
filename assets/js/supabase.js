@@ -1,10 +1,10 @@
-import { createClient } from '../vendor/supabase-js.esm.js?v=20261221-53';
+import { createClient } from '../vendor/supabase-js.esm.js?v=20261124-hrga-workspace-22';
 import {
   SUPABASE_URL,
   SUPABASE_PUBLISHABLE_KEY,
   REHOLZ_SUPABASE_URL,
   REHOLZ_SUPABASE_ANON_KEY
-} from './config.js?v=20261221-53';
+} from './config.js?v=20261124-hrga-workspace-22';
 
 const configured = SUPABASE_URL.startsWith('https://') &&
   !SUPABASE_URL.includes('YOUR-PROJECT') &&

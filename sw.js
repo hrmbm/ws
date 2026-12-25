@@ -1,7 +1,7 @@
 /* HR&GA Workspace app cache worker — version 20261124-hrga-workspace-22. */
-/* pk-asset-version: 20261124-hrga-workspace-22-bece0ce1ce */
+/* pk-asset-version: 20261124-hrga-workspace-22-2c3c6fbdf4 */
 const BUILD = '20261124-hrga-workspace-22';
-const ASSET_VERSION = '20261124-hrga-workspace-22-bece0ce1ce';
+const ASSET_VERSION = '20261124-hrga-workspace-22-2c3c6fbdf4';
 const APP_ASSET_CACHE = `hrga-workspace-app-assets-${ASSET_VERSION}`;
 const APP_CACHE_PREFIXES = ['hrga-workspace-app-assets-', 'hrga-workspace-app-shell-', 'portal-karir-app-assets-', 'portal-karir-app-shell-'];
 
@@ -59,31 +59,12 @@ self.addEventListener('fetch', event => {
     return;
   }
 
-  const isStaticMediaOrVendor = url.pathname.includes('/vendor/') ||
+  const isContractAsset = url.pathname.includes('/assets/contracts/') && /\.(?:html|json)$/i.test(url.pathname);
+  const isImmutableMediaOrVendor = url.pathname.includes('/vendor/') ||
     url.pathname.includes('/assets/vendor/') ||
-    (url.pathname.includes('/assets/img/') && /\.(?:png|jpe?g|webp|svg|ico)$/i.test(url.pathname)) ||
-    (url.pathname.includes('/assets/contracts/') && /\.(?:html|json)$/i.test(url.pathname));
+    (url.pathname.includes('/assets/img/') && /\.(?:png|jpe?g|webp|svg|ico)$/i.test(url.pathname));
 
-  if (isStaticMediaOrVendor) {
-    event.respondWith((async () => {
-      const cache = await caches.open(APP_ASSET_CACHE);
-      const cached = await cache.match(request);
-      if (cached) return cached;
-      const response = await fetch(request);
-      const ctype = (response.headers.get('content-type') || '').toLowerCase();
-      const expectsHtml = /\.(?:html)$/i.test(url.pathname);
-      if (response.ok && response.type !== 'opaque' && (expectsHtml || !ctype.includes('text/html'))) {
-        await cache.put(request, response.clone());
-      }
-      return response;
-    })());
-    return;
-  }
-
-  if (!url.pathname.includes('/assets/') || !/\.(?:js|mjs|css)$/i.test(url.pathname)) return;
-  const isStaticPagesHost = /\.github\.io$/i.test(self.location.hostname || '');
-  if (isStaticPagesHost) {
-    // On static GitHub Pages hosts, always fetch latest network copy first and only fall back to cache offline.
+  if (isContractAsset) {
     event.respondWith((async () => {
       const cache = await caches.open(APP_ASSET_CACHE);
       try {
@@ -101,12 +82,51 @@ self.addEventListener('fetch', event => {
     return;
   }
 
-  // Network-only with no-store when online on local Express dev; never let SW CacheStorage serve stale JS/CSS.
-  event.respondWith(
-    fetch(new Request(request, { cache: 'no-store' })).catch(async () => {
-      const cached = await caches.match(request);
+  if (isImmutableMediaOrVendor) {
+    event.respondWith((async () => {
+      const cache = await caches.open(APP_ASSET_CACHE);
+      const cached = await cache.match(request);
+      const networkFetch = fetch(request).then(response => {
+        const ctype = (response.headers.get('content-type') || '').toLowerCase();
+        if (response.ok && response.type !== 'opaque' && !ctype.includes('text/html')) {
+          cache.put(request, response.clone()).catch(() => {});
+        }
+        return response;
+      });
+      if (cached) {
+        event.waitUntil(networkFetch.catch(() => {}));
+        return cached;
+      }
+      return networkFetch;
+    })());
+    return;
+  }
+
+  if (!url.pathname.includes('/assets/') || !/\.(?:js|mjs|css)$/i.test(url.pathname)) return;
+  const isLocalDev = /^(localhost|127\.0\.0\.1)$/i.test(self.location.hostname || '');
+  if (isLocalDev) {
+    event.respondWith(
+      fetch(new Request(request, { cache: 'no-store' })).catch(async () => {
+        const cached = await caches.match(request);
+        if (cached) return cached;
+        throw new Error('Asset unavailable offline');
+      })
+    );
+    return;
+  }
+
+  event.respondWith((async () => {
+    const cache = await caches.open(APP_ASSET_CACHE);
+    try {
+      const response = await fetch(new Request(request, { cache: 'no-cache' }));
+      if (response.ok && response.type !== 'opaque') {
+        cache.put(request, response.clone()).catch(() => {});
+      }
+      return response;
+    } catch (err) {
+      const cached = await cache.match(request);
       if (cached) return cached;
-      throw new Error('Asset unavailable offline');
-    })
-  );
+      throw err;
+    }
+  })());
 });

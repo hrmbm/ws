@@ -35,7 +35,7 @@ export async function cacheGet(key, { maxAgeMs = 15 * 60 * 1000 } = {}) {
       const req = tx.objectStore(STORE_NAME).get(key);
       req.onsuccess = () => {
         const entry = req.result;
-        if (!entry || (entry.build !== APP_BUILD && entry.schema !== CACHE_SCHEMA_VERSION)) {
+        if (!entry || entry.build !== APP_BUILD || entry.schema !== CACHE_SCHEMA_VERSION) {
           resolve(null);
           return;
         }
@@ -97,7 +97,7 @@ export async function cacheGetMany(keys = [], { maxAgeMs = 30 * 60 * 1000 } = {}
         const req = store.get(key);
         req.onsuccess = () => {
           const entry = req.result;
-          if (!entry || (entry.build !== APP_BUILD && entry.schema !== CACHE_SCHEMA_VERSION)) {
+          if (!entry || entry.build !== APP_BUILD || entry.schema !== CACHE_SCHEMA_VERSION) {
             out[key] = null;
             return;
           }

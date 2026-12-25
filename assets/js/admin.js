@@ -1,6 +1,8 @@
 import { supabase, isConfigured } from './supabase.js?v=20261124-hrga-workspace-22';
 import { SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY } from './config.js?v=20261124-hrga-workspace-22';
-import { $, $$, esc, idDate, formatAppError, savePortalSettingsBatch, parseSortableDateMs, renderChunkedRows } from './common.js?v=20261124-hrga-workspace-22';
+import { $, $$, esc, idDate, formatAppError, savePortalSettingsBatch, renderChunkedRows } from './common.js?v=20261124-hrga-workspace-22';
+import { DEMO_KEYS, DEMO_STAGE1_SEED_IDS, detectDemoMode, readDemoJson } from './demo-adapter.js?v=20261124-hrga-workspace-22';
+import { createRealtimeInvalidator } from './realtime.js?v=20261124-hrga-workspace-22';
 import {
   cacheGet,
   cacheSet,
@@ -8,7 +10,9 @@ import {
   cacheGetMany,
   cacheSetMany,
   cacheDeleteMany,
-  clearAllWorkspaceCache,
+  clearAllWorkspaceCache
+} from './data-store.js?v=20261124-hrga-workspace-22';
+import {
   buildFreshReloadUrl,
   resetAllBrowserCachesAndStorage,
   fetchServerAssetVersion,
@@ -17,36 +21,19 @@ import {
   performLoopSafeReload
 } from './cache.js?v=20261124-hrga-workspace-22';
 import {
-  EMPLOYEE_TABLE_HEADERS,
-  EMPLOYEE_UI_HEADERS,
-  INTERVIEW_STAGES,
-  INTERVIEW_STAGE_LABELS,
   normalizeInterviewDecision,
   normalizeLeadRecommendation,
   normalizeLoginIdentifier,
   validateLoginIdentifier,
   validatePin,
-  buildDuplicateCandidatePayload,
-  buildDuplicatedDiscPayload,
-  buildDuplicatedInterviewPayloads,
-  buildDuplicatedInvitePayload,
   deriveCandidateProgress,
   resolveLeadUnifiedStatus,
   buildInvitedCandidatesViewRows,
   aggregateCvScreeningBySource,
-  mergeCvScreeningsWithAuto,
-  resolveCvScreeningDate,
-  filterTrackingRowsByDateRange,
-  formatDateRangeLabel,
   buildUnifiedTrackingRows,
-  buildRecruitmentConclusionSummary,
-  buildConclusionSummaryFromTrackingRows,
   resolveSharedDiscForApplicant,
   resolveSharedInterviewsForApplicant,
-  formatEmployeeExportRow,
-  formatCompanyEntityName,
   normalizeCompanyEntity,
-  normalizeEmployeeRecordUppercase,
   isEmployeeActive,
   formatDmyDash,
   isRootAdminAccount,
@@ -57,19 +44,10 @@ import {
   buildWorkspaceIndexes,
   getMemoizedDiscResult,
   paginateRows,
-  stripAddressTypePrefix,
-  findStage1LeadById,
-  deleteStage1LeadRemote,
   getLocalTodayIso,
   getLocalCurrentMonthKey,
-  getMonthDateBounds,
   formatMonthPeriodOptionLabel,
   collectAvailableMonthKeys,
-  detectMonthKeyFromDateRange,
-  filterRecordsByMonthPeriod,
-  buildCandidateWhatsAppHref,
-  buildStage1WhatsAppFinalInterviewPayload,
-  extractLeadQaAnswers,
   normalizeUserMenuPermissions,
   resolveAllowedViewsForProfile,
   isViewAllowedForProfile,
@@ -101,19 +79,12 @@ function bindSafeModalClose(modal, onClose, { closeOnBackdrop = false } = {}) {
 }
 import {
   DEFAULT_CONTRACT_SETTINGS,
-  PKWT_TYPE_SETTINGS_KEY,
   DEMO_PKWT_TYPE_SETTINGS_KEY,
   buildContractWorkspaceQueue,
   buildDashboardAttentionItems,
-  normalizeContractTemplateOverrides,
   normalizePkwtType,
-  normalizeSalaryTier,
   parseNumericCurrency,
-  computeNextPostedDocSequence,
-  buildDirectContractSyncPayloads,
-  applyContractCancellationRollback,
-  resolveStoredPkwtType,
-  applyPkwtTypeToMap
+  resolveStoredPkwtType
 } from './contract-logic.js?v=20261124-hrga-workspace-22';
 import {
   APPLY_INFO_SOURCES,
@@ -124,8 +95,7 @@ import {
   normalizeRecruitmentScoringConfig,
   extractActivePositionNames,
   extractAllPositionNames,
-  normalizeDistrictToken,
-  recalculateLeadScore
+  normalizeDistrictToken
 } from './vacancy-logic.js?v=20261124-hrga-workspace-22';
 import {
   DEFAULT_APPLY_SCHEMA,
@@ -245,6 +215,16 @@ const loadAdminPrintModule = () => (adminPrintPromise ??= import('./views/admin-
 
 let adminUsersPromise = null;
 const loadAdminUsersModule = () => (adminUsersPromise ??= import('./views/admin-users.js?v=20261124-hrga-workspace-22'));
+
+let adminRecruitStagesPromise = null;
+let adminRecruitStagesRef = null;
+const loadAdminRecruitStagesModule = () => (adminRecruitStagesPromise ??= import('./views/admin-recruit-stages.js?v=20261124-hrga-workspace-22').then(mod => {
+  adminRecruitStagesRef = mod;
+  return mod;
+}));
+
+let adminEmployeesPromise = null;
+const loadAdminEmployeesModule = () => (adminEmployeesPromise ??= import('./views/admin-employees.js?v=20261124-hrga-workspace-22'));
 
 let hrmsSyncLogicPromise = null;
 const loadHrmsSyncLogicModule = () => (hrmsSyncLogicPromise ??= import('./hrms-sync-logic.js?v=20261124-hrga-workspace-22'));
@@ -368,15 +348,6 @@ let contractTablesMissing = false;
 let interviewsTableMissing = false;
 let invitedTableMissing = false;
 let cvScreeningsTableMissing = false;
-let interviewDateColMissing = false;
-let interviewContractNoColMissing = false;
-let interviewOfficialDeptColMissing = false;
-let interviewSalaryTierColMissing = false;
-let stage1HasRecommendationCol = true;
-let stage1HasSourceCol = true;
-let employeesExtendedMissing = false;
-let employeesV8Missing = false;
-let employeesSalaryTierMissing = false;
 let lastDataFetchedAt = 0;
 let dataRevision = 0;
 let recruitConfigRevision = 0;
@@ -391,17 +362,6 @@ let bgRevalidatePromise = null;
 
 const INITIAL_PERIOD_MONTH = getLocalCurrentMonthKey();
 let activeView = 'dashboard';
-let invitedPeriodMonth = INITIAL_PERIOD_MONTH;
-let invitedActiveCard = 'invited';
-let stage1PeriodMonth = INITIAL_PERIOD_MONTH;
-let stage2PeriodMonth = INITIAL_PERIOD_MONTH;
-let stage3PeriodMonth = INITIAL_PERIOD_MONTH;
-let interviewPeriodMonth = INITIAL_PERIOD_MONTH;
-let interviewActiveStage = INTERVIEW_STAGES[0];
-let interviewSearchQuery = '';
-let trackingPeriodMonth = INITIAL_PERIOD_MONTH;
-let cvScreeningDateRange = getMonthDateBounds(INITIAL_PERIOD_MONTH);
-let trackingDateRange = getMonthDateBounds(INITIAL_PERIOD_MONTH);
 let adminDisplayName = 'HR Admin';
 let currentUserId = null;
 let currentAdminProfile = {
@@ -412,30 +372,21 @@ let currentAdminProfile = {
   role: 'Superadmin',
   isRootAdmin: false
 };
-let editingApplicantId = null;
 let stage2PositionsCache = [];
-let adminEditorBinding = null;
 
 const DATA_CACHE_TTL_MS = 5 * 60 * 1000;
 const SNAPSHOT_MAX_AGE_MS = 30 * 60 * 1000;
 const SIDEBAR_STATE_KEY = 'hrga_sidebar_collapse_v1';
 const SESSION_PROFILE_KEY = 'hrga_session_profile_v1';
 const PRINTED_CONTRACTS_KEY = 'hrga_printed_contracts_v1';
-const DEMO_CONTRACT_HISTORY_KEY = 'hrga_contract_history_demo_v1';
-const DEMO_RECRUITMENT_SETTINGS_KEY = 'hrga_demo_recruitment_v1';
-const DEMO_STAGE1_LEADS_KEY = 'hrga_demo_stage1_leads_v1';
-const DEMO_DISMISSED_STAGE1_KEY = 'hrga_demo_dismissed_stage1_v1';
-const DEMO_DISMISSED_INVITED_KEY = 'hrga_dismissed_invited_v1';
-const STAGE1_GEOCODE_CACHE_KEY = 'hrga_stage1_geocode_cache_v1';
+const DEMO_CONTRACT_HISTORY_KEY = DEMO_KEYS.contractHistory;
+const DEMO_RECRUITMENT_SETTINGS_KEY = DEMO_KEYS.recruitmentSettings;
+const DEMO_DISMISSED_INVITED_KEY = DEMO_KEYS.dismissedInvited;
 const USER_MENU_PERMISSIONS_KEY = 'user_menu_permissions_v1';
-const DEMO_USER_MENU_PERMISSIONS_KEY = 'hrga_demo_user_menu_perms_v1';
+const DEMO_USER_MENU_PERMISSIONS_KEY = DEMO_KEYS.userMenuPermissions;
 const USER_PA_SCOPES_KEY = 'user_pa_scopes_v1';
-const DEMO_USER_PA_SCOPES_KEY = 'hrga_demo_user_pa_scopes_v1';
-const DEMO_PORTAL_USERS_KEY = 'hrga_demo_portal_users_v1';
-const DEMO_STAGE1_SEED_IDS = new Set([
-  'lead-demo-1', 'lead-demo-2', 'lead-demo-3', 'lead-demo-4',
-  'lead-demo-5', 'lead-demo-6', 'lead-demo-7', 'lead-demo-8'
-]);
+const DEMO_USER_PA_SCOPES_KEY = DEMO_KEYS.userPaScopes;
+const DEMO_PORTAL_USERS_KEY = DEMO_KEYS.portalUsers;
 const ROOT_ADMIN_VIEWS = new Set(['userManagement']);
 let userMenuPermissions = {};
 let userMenuPermissionsLoaded = false;
@@ -443,10 +394,6 @@ let userPaScopes = {};
 let userPaScopesLoaded = false;
 let employeeSubTab = 'directory';
 let lastEmployeeDelta = null;
-let stage1ActiveCard = 'record';
-let stage1MapFilters = { query: '', position: '', city: '', tone: '' };
-let stage1MapInstance = null;
-let leafletModulePromise = null;
 
 function loadPrintedContractsMap() {
   try {
@@ -507,382 +454,32 @@ const TITLES = {
   vehicleReports: 'Vehicle Reports'
 };
 
-const isDemoMode = (() => {
-  try {
-    const q = new URLSearchParams(location.search);
-    return q.get('demo') === '1' || q.get('autostart') === '1';
-  } catch {
-    return false;
-  }
-})();
+const isDemoMode = detectDemoMode();
 
 async function seedDemoWorkspaceData() {
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = now.getMonth() + 1;
-  const pad = n => String(n).padStart(2, '0');
-  const isoDay = (yr, mo, dy) => `${yr}-${pad(mo)}-${pad(dy)}`;
-  const nextMDate = new Date(Date.UTC(y, m, 1));
-  const ny = nextMDate.getUTCFullYear();
-  const nm = nextMDate.getUTCMonth() + 1;
-  const laterMDate = new Date(Date.UTC(y, m + 5, 1));
-  const ly = laterMDate.getUTCFullYear();
-  const lm = laterMDate.getUTCMonth() + 1;
+  const storedLeads = readDemoJson(DEMO_STAGE1_LEADS_KEY, []);
+  const storedDismissed = readDemoJson(DEMO_DISMISSED_INVITED_KEY, []);
+  dismissedInvitedKeys = (Array.isArray(storedDismissed) ? storedDismissed : []).map(k => String(k || '').trim()).filter(Boolean);
 
-  let storedLeads = [];
-  try {
-    const parsed = JSON.parse(localStorage.getItem(DEMO_STAGE1_LEADS_KEY) || '[]');
-    if (Array.isArray(parsed)) storedLeads = parsed;
-  } catch {}
-  let storedDismissed = [];
-  try {
-    const parsedDismissed = JSON.parse(localStorage.getItem(DEMO_DISMISSED_INVITED_KEY) || '[]');
-    if (Array.isArray(parsedDismissed)) storedDismissed = parsedDismissed;
-  } catch {}
-  dismissedInvitedKeys = storedDismissed.map(k => String(k || '').trim()).filter(Boolean);
+  const rawDismissedStage1 = readDemoJson(DEMO_KEYS.dismissedStage1, []);
+  const dismissedDemoStage1Ids = (Array.isArray(rawDismissedStage1) ? rawDismissedStage1 : []).map(id => String(id || '').trim()).filter(Boolean);
 
-  let dismissedDemoStage1Ids = [];
-  try {
-    const parsedDismissedStage1 = JSON.parse(localStorage.getItem(DEMO_DISMISSED_STAGE1_KEY) || '[]');
-    if (Array.isArray(parsedDismissedStage1)) {
-      dismissedDemoStage1Ids = parsedDismissedStage1.map(id => String(id || '').trim()).filter(Boolean);
-    }
-  } catch {}
-
-  const defaultDemoLeads = [
-    {
-      id: 'lead-demo-1',
-      full_name: 'Rizky Pratama',
-      position: 'CNC',
-      source: 'Jobstreet',
-      whatsapp: '081234560011',
-      city: 'Pasuruan',
-      district: 'Bangil',
-      recommendation: 'Recommended',
-      experience_details: {
-        cncMachine: 'CNC Router 3-Axis & Milling',
-        company: 'PT Karya Wood Pasuruan',
-        duration: 'Lebih dari 6 bulan',
-        explanation: 'Mengoperasikan mesin CNC router kayu, setting titik nol, dan membaca program G-code.',
-        _scoring: {
-          locationType: 'Lokasi Lain',
-          locationScore: 10,
-          maxLocationScore: 20,
-          questionScore: 80,
-          totalScore: 90,
-          maxScore: 100,
-          percentageScore: 90,
-          threshold: 60,
-          scoringMode: 'percentage',
-          recommended: true,
-          questionBreakdown: [
-            { id: 'cncMachine', label: 'Pernah mengoperasikan mesin CNC apa?', answer: 'CNC Router 3-Axis & Milling', score: 25, points: 25, maxPoints: 25 },
-            { id: 'company', label: 'Pengalamannya di mana?', answer: 'PT Karya Wood Pasuruan', score: 0, points: 0, maxPoints: 0 },
-            { id: 'duration', label: 'Berapa lama pengalaman?', answer: 'Lebih dari 6 bulan', score: 45, points: 45, maxPoints: 45 },
-            { id: 'explanation', label: 'Jelaskan pekerjaan CNC yang dikuasai', answer: 'Mengoperasikan mesin CNC router kayu, setting titik nol, dan membaca program G-code.', score: 10, points: 10, maxPoints: 10 }
-          ]
-        }
-      },
-      created_at: new Date().toISOString()
-    },
-    {
-      id: 'lead-demo-2',
-      full_name: 'Ahmad Fauzi',
-      position: 'Spray',
-      source: 'Instagram',
-      whatsapp: '081345670022',
-      city: 'Pasuruan',
-      district: 'Bangil',
-      recommendation: 'Recommended',
-      experience_details: {
-        sprayType: 'Kayu',
-        company: 'CV Mandiri Furniture',
-        duration: 'Lebih dari 6 bulan',
-        explanation: 'Finishing melamine dan PU pada komponen pintu dan kusen kayu.'
-      },
-      created_at: new Date(Date.now() - 3600 * 1000).toISOString()
-    },
-    {
-      id: 'lead-demo-3',
-      full_name: 'Dedi Kurniawan',
-      position: 'Las',
-      source: 'Facebook',
-      whatsapp: '081356780033',
-      city: 'Pasuruan',
-      district: 'Bangil',
-      recommendation: 'Pending',
-      experience_details: {
-        weldingType: 'SMAW',
-        company: 'Bengkel Jaya Abadi',
-        duration: 'Kurang dari 6 bulan',
-        explanation: 'Pengelasan rangka besi ringan dan pagar.'
-      },
-      created_at: new Date(Date.now() - 7200 * 1000).toISOString()
-    },
-    {
-      id: 'lead-demo-4',
-      full_name: 'Hendra Kusuma',
-      position: 'Maintenance',
-      source: 'Threads',
-      whatsapp: '081367890044',
-      city: 'Pasuruan',
-      district: 'Bangil',
-      recommendation: 'Not Recommended',
-      experience_details: {
-        company: 'UD Sumber Teknik',
-        duration: 'Kurang dari 6 bulan'
-      },
-      created_at: new Date(Date.now() - 10800 * 1000).toISOString()
-    },
-    {
-      id: 'lead-demo-5',
-      full_name: 'Siti Nurhaliza',
-      position: 'QC Inspektur',
-      source: 'Jobstreet',
-      whatsapp: '081278900055',
-      city: 'Pasuruan',
-      district: 'Pandaan',
-      recommendation: 'Recommended',
-      experience_details: {
-        company: 'PT Mitra Kayu Sejahtera',
-        duration: 'Lebih dari 6 bulan',
-        explanation: 'Inspeksi dimensi, kelembapan kayu (MC), dan kualitas hasil spray.'
-      },
-      created_at: new Date(Date.now() - 14400 * 1000).toISOString()
-    },
-    {
-      id: 'lead-demo-6',
-      full_name: 'Wahyu Setiawan',
-      position: 'OP. Produksi',
-      source: 'Saluran Whatsapp',
-      whatsapp: '081289010066',
-      city: 'Pasuruan',
-      district: 'Pandaan',
-      recommendation: 'Recommended',
-      experience_details: {
-        company: 'PT Prima Timber',
-        duration: 'Lebih dari 6 bulan'
-      },
-      created_at: new Date(Date.now() - 18000 * 1000).toISOString()
-    },
-    {
-      id: 'lead-demo-7',
-      full_name: 'Bagus Saputra',
-      position: 'CNC',
-      source: 'Instagram',
-      whatsapp: '081290120077',
-      city: 'Sidoarjo',
-      district: 'Waru',
-      recommendation: 'Recommended',
-      experience_details: {
-        cncMachine: 'CNC 5-Axis',
-        company: 'PT Indowood Sidoarjo',
-        duration: 'Lebih dari 6 bulan',
-        explanation: 'Setup fixture dan operasi mesin CNC 5-axis untuk komponen furniture ekspor.'
-      },
-      created_at: new Date(Date.now() - 21600 * 1000).toISOString()
-    },
-    {
-      id: 'lead-demo-8',
-      full_name: 'Eko Prasetyo',
-      position: 'Las',
-      source: 'Facebook',
-      whatsapp: '081301230088',
-      city: 'Malang',
-      district: 'Singosari',
-      recommendation: 'Pending',
-      experience_details: {
-        weldingType: 'GMAW',
-        company: 'PT Baja Nusantara',
-        duration: 'Lebih dari 6 bulan'
-      },
-      created_at: new Date(Date.now() - 25200 * 1000).toISOString()
-    }
-  ].filter(item => !dismissedDemoStage1Ids.includes(item.id));
-
-  stage1Leads = [
-    ...storedLeads,
-    ...defaultDemoLeads
-  ];
+  const { buildRecruitDemoWorkspaceSeed } = await loadOpsSeedDataModule();
+  const seeded = buildRecruitDemoWorkspaceSeed({
+    storedLeads: Array.isArray(storedLeads) ? storedLeads : [],
+    dismissedDemoStage1Ids
+  });
+  stage1Leads = seeded.stage1Leads;
   invitedCandidates = [];
-  applicants = [
-    {
-      id: 'app-demo-1',
-      full_name: 'Agus Nur Wahid',
-      nik: '3514000000000184',
-      position: 'Foreman Packing',
-      stage: 'hired',
-      created_at: new Date().toISOString(),
-      application_data: {
-        alamat_asal: 'Dusun III Sukajai, Kec. Bumi Ratu Nuban Lampung Tengah',
-        telepon: '081290001184',
-        tempat_lahir: 'Lampung Tengah',
-        tanggal_lahir: '1994-05-12',
-        pendidikan_terakhir: 'SMA',
-        gender: 'L',
-        agama: 'Islam'
-      }
-    },
-    {
-      id: 'app-demo-2',
-      full_name: 'Budi Santoso',
-      nik: '3514000000000299',
-      position: 'Spray',
-      stage: 'hired',
-      created_at: new Date().toISOString(),
-      application_data: {
-        alamat_asal: 'Ds. Randupitu RT 02 RW 05, Kec. Gempol, Kab. Pasuruan',
-        telepon: '081355667788',
-        tempat_lahir: 'Pasuruan',
-        tanggal_lahir: '1996-08-19',
-        pendidikan_terakhir: 'SMK',
-        gender: 'L',
-        agama: 'Islam'
-      }
-    },
-    {
-      id: 'app-demo-3',
-      full_name: 'Siti Aminah',
-      nik: '3514000000000311',
-      position: 'QC Finishing',
-      stage: 'application_submitted',
-      created_at: new Date().toISOString(),
-      application_data: {
-        alamat_asal: 'Kec. Pandaan, Kab. Pasuruan',
-        telepon: '081233445566',
-        gender: 'P'
-      }
-    }
-  ];
-  const demoContractSamples = [
-    {
-      id: 'emp-demo-exp-1',
-      applicant_id: null,
-      employee_no: 'ST 259901',
-      full_name: 'Hendra Wijaya',
-      department: 'Produksi / CNC',
-      position: 'Operator CNC',
-      employment_status: 'KONTRAK',
-      home_base: 'PASURUAN',
-      company_entity: 'MITRA',
-      join_date: isoDay(y - 1, m, 28),
-      contract_start_date: isoDay(y - 1, m, 28),
-      contract_end_date: isoDay(y, m, 27),
-      address: 'Jl. Raya Pandaan No. 42, Kec. Pandaan, Kab. Pasuruan',
-      ktp_nik: '3514122711950002',
-      phone: '081330112233',
-      salary: 4400000,
-      notes: 'Contract No. 088/PKWT/XI/2025'
-    },
-    {
-      id: 'emp-demo-exp-2',
-      applicant_id: null,
-      employee_no: 'ST 259902',
-      full_name: 'Dewi Kartika',
-      department: 'MARKETING & OPERATION',
-      position: 'Staff Purchasing',
-      employment_status: 'KONTRAK',
-      home_base: 'SURABAYA',
-      company_entity: 'REHOLZ',
-      join_date: isoDay(y - 1, nm, 15),
-      contract_start_date: isoDay(y - 1, nm, 15),
-      contract_end_date: isoDay(ny, nm, 14),
-      address: 'Perum Pondok Sejahtera Blok C-9, Sidoarjo',
-      ktp_nik: '3515085412970001',
-      phone: '081222334455',
-      salary: 5500000,
-      notes: 'Contract No. 112/PKWT/XII/2025'
-    },
-    {
-      id: 'emp-demo-later',
-      applicant_id: null,
-      employee_no: 'ST 269903',
-      full_name: 'Ahmad Fauzi',
-      department: 'Maintenance',
-      position: 'Teknisi Listrik',
-      employment_status: 'KONTRAK',
-      home_base: 'PASURUAN',
-      company_entity: 'MITRA',
-      join_date: isoDay(y, m, 1),
-      contract_start_date: isoDay(y, m, 1),
-      contract_end_date: isoDay(ly, lm, 15),
-      address: 'Kec. Bangil, Kab. Pasuruan',
-      ktp_nik: '3514090101930005',
-      phone: '081777889900',
-      salary: 5300000,
-      notes: ''
-    }
-  ];
-  const { SEED_EMPLOYEES } = await loadOpsSeedDataModule();
-  const seenEmpNos = new Set();
-  employees = [...demoContractSamples, ...SEED_EMPLOYEES].filter(emp => {
-    const key = String(emp.employee_no || '').trim().toUpperCase();
-    if (!key || seenEmpNos.has(key)) return false;
-    seenEmpNos.add(key);
-    return true;
-  }).map(emp => ({ ...emp }));
-  interviews = [
-    {
-      id: 'intv-demo-1',
-      source_type: 'applicant',
-      applicant_id: 'app-demo-1',
-      candidate_name: 'Agus Nur Wahid',
-      candidate_nik: '3514000000000184',
-      candidate_whatsapp: '081290001184',
-      applied_position: 'Foreman Packing',
-      interview_stage: 'Final Interview',
-      interview_date: isoDay(y, m, 2),
-      pic_name: 'Diana Anita Sari',
-      decision: 'Accepted',
-      work_start_date: isoDay(y, m, 2),
-      salary: 4400000,
-      contract_duration_months: 12,
-      contract_start_date: isoDay(y, m, 2),
-      contract_end_date: isoDay(y + 1, m, 1),
-      official_position: 'Foreman Packing',
-      official_department: 'PACKING',
-      assigned_nik: 'MBM-2026-0184',
-      salary_tier: 'below_umk',
-      contract_number: '184/PKWT/XI/2026',
-      notes: 'Below UMK sample case'
-    },
-    {
-      id: 'intv-demo-2',
-      source_type: 'applicant',
-      applicant_id: 'app-demo-2',
-      candidate_name: 'Budi Santoso',
-      candidate_nik: '3514000000000299',
-      candidate_whatsapp: '081355667788',
-      applied_position: 'Spray',
-      interview_stage: 'Final Interview',
-      interview_date: isoDay(y, m, 10),
-      pic_name: 'Diana Anita Sari',
-      decision: 'Accepted',
-      work_start_date: isoDay(y, m, 15),
-      salary: 5187681,
-      salary_tier: 'umk_or_above',
-      contract_duration_months: 12,
-      contract_start_date: isoDay(y, m, 15),
-      contract_end_date: isoDay(y + 1, m, 14),
-      official_position: 'Senior Spray Finishing',
-      official_department: 'FINISHING',
-      assigned_nik: 'MBM-2026-0201',
-      contract_number: '201/PKWT/XI/2026',
-      notes: 'Above UMK sample case'
-    }
-  ];
+  applicants = seeded.applicants;
+  employees = seeded.employees;
+  interviews = seeded.interviews;
   contractSettings = readSavedContractSettings();
-  try {
-    const histRaw = JSON.parse(localStorage.getItem(DEMO_CONTRACT_HISTORY_KEY) || '[]');
-    contractHistory = Array.isArray(histRaw) ? histRaw : [];
-  } catch { contractHistory = []; }
-  contractPkwtTypes = readLocalJson(DEMO_PKWT_TYPE_SETTINGS_KEY, {});
+  const histRaw = readDemoJson(DEMO_CONTRACT_HISTORY_KEY, []);
+  contractHistory = Array.isArray(histRaw) ? histRaw : [];
+  contractPkwtTypes = readDemoJson(DEMO_PKWT_TYPE_SETTINGS_KEY, {});
   contractWorkflowMap = new Map();
-  workspaceIndexesCache = null;
-  dataRevision += 1;
-  invitedRowsMemo = null;
-  trackingRowsMemo = null;
-  stage2FieldKeysMemo = null;
+  bumpDataRevision();
   lastDataFetchedAt = Date.now();
 }
 
@@ -999,9 +596,7 @@ function getSliceStateMap() {
     dismissedInvitedKeys,
     interviewsTableMissing,
     invitedTableMissing,
-    cvScreeningsTableMissing,
-    stage1HasRecommendationCol,
-    employeesExtendedMissing
+    cvScreeningsTableMissing
   };
   const metaSig = [
     WORKSPACE_CACHE_SCHEMA_REV,
@@ -1011,9 +606,7 @@ function getSliceStateMap() {
     dismissedInvitedKeys[0] || '',
     interviewsTableMissing ? 1 : 0,
     invitedTableMissing ? 1 : 0,
-    cvScreeningsTableMissing ? 1 : 0,
-    stage1HasRecommendationCol ? 1 : 0,
-    employeesExtendedMissing ? 1 : 0
+    cvScreeningsTableMissing ? 1 : 0
   ].join(':');
   return {
     meta: { value: metaValue, sig: metaSig },
@@ -1031,9 +624,6 @@ function bumpDataRevision() {
   workspaceIndexesCache = null;
   invitedRowsMemo = null;
   trackingRowsMemo = null;
-  stage2FieldKeysMemo = null;
-  unifiedInterviewCandidatesMemo = null;
-  interviewByIdMapMemo = null;
 }
 
 async function syncWorkspaceSliceCache(targetSlices = null) {
@@ -1059,9 +649,20 @@ async function syncWorkspaceSliceCache(targetSlices = null) {
   return ok;
 }
 
+const sliceFetchEpoch = new Map();
+let dashboardBundleEpoch = 0;
+
+function bumpSliceFetchEpoch(sliceNames = []) {
+  const list = Array.isArray(sliceNames) && sliceNames.length ? sliceNames : ALL_RECRUIT_SLICES;
+  for (const name of list) {
+    sliceFetchEpoch.set(name, (sliceFetchEpoch.get(name) || 0) + 1);
+  }
+}
+
 function invalidateWorkspaceSlices(sliceNames = [], { invalidateContractWorkspace = false } = {}) {
   const targets = Array.isArray(sliceNames) && sliceNames.length ? sliceNames : [];
   if (!targets.length) return Promise.resolve(false);
+  bumpSliceFetchEpoch(targets);
   const deleteKeys = [WORKSPACE_SLICE_KEYS.meta];
   for (const name of targets) {
     loadedSlices.delete(name);
@@ -1077,6 +678,7 @@ function invalidateWorkspaceSlices(sliceNames = [], { invalidateContractWorkspac
   lastWatermarks = null;
   dashboardBundleSnapshot = null;
   dashboardBundleFetchedAt = 0;
+  dashboardBundleEpoch += 1;
   bumpDataRevision();
   if (invalidateContractWorkspace) {
     contractWorkspaceLoaded = false;
@@ -1085,6 +687,8 @@ function invalidateWorkspaceSlices(sliceNames = [], { invalidateContractWorkspac
 }
 
 function invalidateDataCache() {
+  bumpSliceFetchEpoch(ALL_RECRUIT_SLICES);
+  dashboardBundleEpoch += 1;
   lastDataFetchedAt = 0;
   lastSavedSliceSigs = {};
   loadedSlices = new Set();
@@ -1141,9 +745,6 @@ function emptyRow(columns, message = 'No data available') {
 let workspaceIndexesCache = null;
 let invitedRowsMemo = null;
 let trackingRowsMemo = null;
-let stage2FieldKeysMemo = null;
-let unifiedInterviewCandidatesMemo = null;
-let interviewByIdMapMemo = null;
 
 function getWorkspaceIndexes() {
   if (!workspaceIndexesCache) {
@@ -1193,19 +794,6 @@ function getMemoizedTrackingRows() {
   });
   trackingRowsMemo = { rev: revKey, rows };
   return rows;
-}
-
-function getMemoizedStage2FieldKeys(rows, monthKey = 'all') {
-  if (
-    stage2FieldKeysMemo &&
-    stage2FieldKeysMemo.rev === dataRevision &&
-    stage2FieldKeysMemo.monthKey === monthKey
-  ) {
-    return stage2FieldKeysMemo.keys;
-  }
-  const keys = stage2FieldKeys(rows);
-  stage2FieldKeysMemo = { rev: dataRevision, monthKey, keys };
-  return keys;
 }
 
 function debounce(fn, delay = 180) {
@@ -1401,62 +989,31 @@ async function fetchAllPagedRows(buildPageQuery, pageSize = 1000, maxPages = 25)
     const batch = Array.isArray(res.data) ? res.data : [];
     allRows.push(...batch);
     if (batch.length < pageSize) {
-      return { data: allRows, error: null };
+      return { data: allRows, error: null, truncated: false };
     }
   }
-  return { data: allRows, error: null };
+  console.warn(`fetchAllPagedRows reached cap (${maxPages} pages x ${pageSize} rows); dataset may be truncated.`);
+  return { data: allRows, error: null, truncated: true };
 }
 
-async function fetchEmployeesSafe() {
-  const fullV10Cols = 'id,applicant_id,employee_no,full_name,department,position,employment_status,join_date,contract_start_date,contract_end_date,address,ktp_nik,birth_place,birth_date,phone,education,gender,religion,home_base,company_entity,salary,salary_tier,notes,created_at,updated_at';
-  const fullCols = 'id,applicant_id,employee_no,full_name,department,position,employment_status,join_date,contract_start_date,contract_end_date,address,ktp_nik,birth_place,birth_date,phone,education,gender,religion,home_base,company_entity,salary,notes,created_at,updated_at';
-  employeesV8Missing = false;
-  employeesSalaryTierMissing = false;
-  const runEmp = cols => fetchAllPagedRows((from, to) =>
+async function fetchEmployees() {
+  const cols = 'id,applicant_id,employee_no,full_name,department,position,employment_status,join_date,contract_start_date,contract_end_date,address,ktp_nik,birth_place,birth_date,phone,education,gender,religion,home_base,company_entity,salary,salary_tier,notes,created_at,updated_at';
+  const res = await fetchAllPagedRows((from, to) =>
     supabase.from('employees').select(cols).order('created_at', { ascending: false }).order('id', { ascending: true }).range(from, to)
   );
-  let res = await runEmp(fullV10Cols);
-  if (res.error && isMissingSchemaError(res.error) && String(res.error.message || '').toLowerCase().includes('salary_tier')) {
-    employeesSalaryTierMissing = true;
-    res = await runEmp(fullCols);
-  }
-  if (res.error && isMissingSchemaError(res.error)) {
-    employeesV8Missing = true;
-    employeesSalaryTierMissing = true;
-    const legacyV3Cols = 'id,applicant_id,employee_no,full_name,department,position,employment_status,join_date,contract_start_date,contract_end_date,address,ktp_nik,birth_place,birth_date,phone,education,gender,religion,salary,notes,created_at,updated_at';
-    res = await runEmp(legacyV3Cols);
-    if (res.error && isMissingSchemaError(res.error)) {
-      employeesExtendedMissing = true;
-      res = await runEmp('id,applicant_id,employee_no,department,position,employment_status,join_date,notes,created_at,updated_at');
-    } else {
-      employeesExtendedMissing = false;
-    }
-  } else {
-    employeesExtendedMissing = false;
-  }
   if (res.error) throw res.error;
   return res.data || [];
 }
 
-async function fetchStage1Safe() {
-  stage1HasSourceCol = true;
-  stage1HasRecommendationCol = true;
-  const runStage1 = cols => fetchAllPagedRows((from, to) =>
+async function fetchStage1Applications() {
+  const cols = 'id,full_name,position,source,city,district,whatsapp,experience_details,cv_path,cv_filename,recommendation,recommendation_notes,status,created_at';
+  const res = await fetchAllPagedRows((from, to) =>
     supabase.from('candidate_stage1_applications')
       .select(cols)
       .order('created_at', { ascending: false })
       .order('id', { ascending: true })
       .range(from, to)
   );
-  let res = await runStage1('id,full_name,position,source,city,district,whatsapp,experience_details,cv_path,cv_filename,recommendation,recommendation_notes,status,created_at');
-  if (res.error && isMissingSchemaError(res.error)) {
-    stage1HasSourceCol = false;
-    res = await runStage1('id,full_name,position,whatsapp,experience_details,cv_path,cv_filename,recommendation,recommendation_notes,status,created_at');
-    if (res.error && isMissingSchemaError(res.error)) {
-      stage1HasRecommendationCol = false;
-      res = await runStage1('id,full_name,position,whatsapp,experience_details,cv_path,cv_filename,status,created_at');
-    }
-  }
   if (res.error) throw res.error;
   return (res.data || []).map(item => ({
     ...item,
@@ -1596,26 +1153,35 @@ function isMissingRpcFunctionError(err) {
 
 async function fetchApplicantsLean({ includeAnswers = false, includeFullForm = false } = {}) {
   try {
-    let rpcRes = await supabase.rpc('list_applicants_lean', {
-      p_include_answers: Boolean(includeAnswers),
-      p_include_full_form: Boolean(includeFullForm),
-      p_limit: 2000,
-      p_offset: 0
-    });
-    if (rpcRes?.error && isMissingRpcFunctionError(rpcRes.error)) {
-      rpcRes = await supabase.rpc('list_applicants_lean');
-    }
-    const { data, error } = rpcRes || {};
-    if (!error && Array.isArray(data) && data.length < 2000) {
-      applicantsHydrationLevel = mergeHydrationLevel(applicantsHydrationLevel, includeAnswers, includeFullForm);
-      return stripEmbeddedKtpPhoto(data).map(row => (
-        includeFullForm && row?.application_data
-          ? { ...row, application_data: { ...row.application_data, _fullFormHydrated: true } }
-          : row
-      ));
-    }
-    if (error && !isMissingSchemaError(error) && !isMissingRpcFunctionError(error)) {
-      throw error;
+    const pageLimit = 2000;
+    const rpcAll = [];
+    for (let page = 0; page < 15; page += 1) {
+      let rpcRes = await supabase.rpc('list_applicants_lean', {
+        p_include_answers: Boolean(includeAnswers),
+        p_include_full_form: Boolean(includeFullForm),
+        p_limit: pageLimit,
+        p_offset: page * pageLimit
+      });
+      if (page === 0 && rpcRes?.error && isMissingRpcFunctionError(rpcRes.error)) {
+        rpcRes = await supabase.rpc('list_applicants_lean');
+      }
+      const { data, error } = rpcRes || {};
+      if (!error && Array.isArray(data)) {
+        rpcAll.push(...data);
+        if (data.length < pageLimit) {
+          applicantsHydrationLevel = mergeHydrationLevel(applicantsHydrationLevel, includeAnswers, includeFullForm);
+          return stripEmbeddedKtpPhoto(rpcAll).map(row => (
+            includeFullForm && row?.application_data
+              ? { ...row, application_data: { ...row.application_data, _fullFormHydrated: true } }
+              : row
+          ));
+        }
+        continue;
+      }
+      if (error && !isMissingSchemaError(error) && !isMissingRpcFunctionError(error)) {
+        throw error;
+      }
+      break;
     }
   } catch (err) {
     if (!isMissingSchemaError(err) && !isMissingRpcFunctionError(err)) {
@@ -1625,7 +1191,9 @@ async function fetchApplicantsLean({ includeAnswers = false, includeFullForm = f
   const discSelect = includeAnswers
     ? 'disc_submissions(id,answers,completed_at)'
     : 'disc_submissions(id,completed_at)';
-  const selectCols = `id,full_name,nik,position,stage,application_data,cv_path,ktp_path,created_at,updated_at,${discSelect},employees(id)`;
+  const selectCols = includeFullForm
+    ? `id,full_name,nik,position,stage,application_data,cv_path,ktp_path,created_at,updated_at,${discSelect},employees(id)`
+    : `id,full_name,nik,position,stage,application_data,cv_path,ktp_path,created_at,updated_at,${discSelect},employees(id)`;
   const candidateResult = await fetchAllPagedRows((from, to) =>
     supabase.from('applicants')
       .select(selectCols)
@@ -1634,9 +1202,9 @@ async function fetchApplicantsLean({ includeAnswers = false, includeFullForm = f
       .range(from, to)
   );
   if (candidateResult.error) throw candidateResult.error;
-  applicantsHydrationLevel = mergeHydrationLevel(applicantsHydrationLevel, includeAnswers, true);
+  applicantsHydrationLevel = mergeHydrationLevel(applicantsHydrationLevel, includeAnswers, Boolean(includeFullForm));
   return stripEmbeddedKtpPhoto(candidateResult.data || []).map(row => (
-    row?.application_data
+    includeFullForm && row?.application_data
       ? { ...row, application_data: { ...row.application_data, _fullFormHydrated: true } }
       : row
   ));
@@ -1714,8 +1282,6 @@ function hydrateSnapshotIntoMemory(snapshot, savedAt) {
   if (snapSlices.has('interviews')) interviewsTableMissing = Boolean(snapshot.interviewsTableMissing);
   if (snapSlices.has('invited')) invitedTableMissing = Boolean(snapshot.invitedTableMissing);
   if (snapSlices.has('screenings')) cvScreeningsTableMissing = Boolean(snapshot.cvScreeningsTableMissing);
-  if (snapSlices.has('stage1')) stage1HasRecommendationCol = snapshot.stage1HasRecommendationCol !== false;
-  if (snapSlices.has('employees')) employeesExtendedMissing = Boolean(snapshot.employeesExtendedMissing);
   for (const s of snapSlices) loadedSlices.add(s);
   if (didHydrateApplicants) {
     if (snapshot.applicantsHydrationLevel) {
@@ -1783,9 +1349,7 @@ async function loadCachedWorkspaceSnapshot(targetView = null) {
       dismissedInvitedKeys: meta.dismissedInvitedKeys || [],
       interviewsTableMissing: meta.interviewsTableMissing,
       invitedTableMissing: meta.invitedTableMissing,
-      cvScreeningsTableMissing: meta.cvScreeningsTableMissing,
-      stage1HasRecommendationCol: meta.stage1HasRecommendationCol,
-      employeesExtendedMissing: meta.employeesExtendedMissing
+      cvScreeningsTableMissing: meta.cvScreeningsTableMissing
     };
     const entriesList = Object.values(WORKSPACE_SLICE_KEYS).map(k => sliceEntries[k]).filter(Boolean);
     const savedAt = entriesList.reduce((min, e) => Math.min(min, e.savedAt || Date.now()), Date.now());
@@ -1820,84 +1384,107 @@ async function refreshWorkspaceSlices(sliceNames = [], options = {}) {
   }
   const targets = new Set(Array.isArray(sliceNames) && sliceNames.length ? sliceNames : []);
   if (!targets.size) return { changed: false };
+  const myEpochs = new Map();
+  for (const s of targets) {
+    const next = (sliceFetchEpoch.get(s) || 0) + 1;
+    sliceFetchEpoch.set(s, next);
+    myEpochs.set(s, next);
+  }
+  const isSliceCurrent = s => sliceFetchEpoch.get(s) === myEpochs.get(s);
+  const reqNavSeq = options?.navSeq;
+  const isNavCurrent = () => reqNavSeq === undefined || reqNavSeq === activeNavSeq;
+
   const prevSig = computeSnapshotSignature();
   const tasks = [];
-  const sliceMapForCache = ['meta'];
+  const committedSlices = [];
   if (targets.has('applicants')) {
-    sliceMapForCache.push('applicants');
     tasks.push(fetchApplicantsLean(options).then(rows => {
+      if (!isSliceCurrent('applicants')) return;
       applicants = rows;
       loadedSlices.add('applicants');
+      committedSlices.push('applicants');
     }));
   }
   if (targets.has('employees')) {
-    sliceMapForCache.push('employees');
-    tasks.push(fetchEmployeesSafe().then(rows => {
+    tasks.push(fetchEmployees().then(rows => {
+      if (!isSliceCurrent('employees')) return;
       employees = rows;
       loadedSlices.add('employees');
+      committedSlices.push('employees');
     }));
   }
   if (targets.has('stage1')) {
-    sliceMapForCache.push('stage1');
-    tasks.push(fetchStage1Safe().then(rows => {
+    tasks.push(fetchStage1Applications().then(rows => {
+      if (!isSliceCurrent('stage1')) return;
       stage1Leads = rows;
       loadedSlices.add('stage1');
+      committedSlices.push('stage1');
     }));
   }
   if (targets.has('interviews')) {
-    sliceMapForCache.push('interviews');
     tasks.push(fetchInterviewsSafe().then(rows => {
+      if (!isSliceCurrent('interviews')) return;
       interviews = rows;
       loadedSlices.add('interviews');
+      committedSlices.push('interviews');
     }));
   }
   if (targets.has('invited')) {
-    sliceMapForCache.push('invited', 'dismissed');
     tasks.push(fetchInvitedSafe().then(rows => {
+      if (!isSliceCurrent('invited')) return;
       invitedCandidates = rows;
       loadedSlices.add('invited');
+      committedSlices.push('invited');
     }));
     tasks.push(fetchDismissedInvitedSafe().then(keys => {
+      if (!isSliceCurrent('invited')) return;
       dismissedInvitedKeys = keys;
       loadedSlices.add('dismissed');
+      committedSlices.push('dismissed');
     }));
   }
   if (targets.has('screenings')) {
-    sliceMapForCache.push('screenings');
     tasks.push(fetchCvScreeningsSafe().then(rows => {
+      if (!isSliceCurrent('screenings')) return;
       cvScreenings = rows;
       loadedSlices.add('screenings');
+      committedSlices.push('screenings');
     }));
   }
   if (targets.has('dismissed') && !targets.has('invited')) {
     tasks.push(fetchDismissedInvitedSafe().then(keys => {
+      if (!isSliceCurrent('dismissed')) return;
       dismissedInvitedKeys = keys;
       loadedSlices.add('dismissed');
+      committedSlices.push('dismissed');
     }));
   }
   const totalTasks = Math.max(1, tasks.length);
   let completedTasks = 0;
   const trackedTasks = tasks.map(t => Promise.resolve(t).finally(() => {
     completedTasks += 1;
-    options?.onProgress?.(completedTasks, totalTasks);
+    if (isNavCurrent()) options?.onProgress?.(completedTasks, totalTasks);
   }));
   await Promise.all(trackedTasks);
+  if (!committedSlices.length) return { changed: false, stale: true };
   bumpDataRevision();
   lastDataFetchedAt = Date.now();
   const changed = computeSnapshotSignature() !== prevSig;
   if (changed) {
-    void syncWorkspaceSliceCache([...new Set(sliceMapForCache)]);
+    void syncWorkspaceSliceCache(['meta', ...new Set(committedSlices)]);
   }
   return { changed };
 }
 
 async function fetchDashboardBundleRpc() {
   if (isDemoMode || !supabase || typeof supabase.rpc !== 'function') return null;
+  const myEpoch = ++dashboardBundleEpoch;
   try {
     const { data, error } = await supabase.rpc('get_workspace_dashboard_bundle', {
       p_month: getLocalCurrentMonthKey()
     });
     if (error || !data || typeof data !== 'object') return null;
+    if (myEpoch !== dashboardBundleEpoch) return null;
     dashboardBundleSnapshot = data;
     dashboardBundleFetchedAt = Date.now();
     if (data.opsSummary && typeof data.opsSummary === 'object') {
@@ -1914,24 +1501,48 @@ async function fetchDashboardBundleRpc() {
 async function fetchAndCacheFreshSnapshot(options = {}) {
   if (inflightRefreshPromise) return inflightRefreshPromise;
   const prevSignature = computeSnapshotSignature();
+  const myEpochs = new Map();
+  for (const s of ALL_RECRUIT_SLICES) {
+    const next = (sliceFetchEpoch.get(s) || 0) + 1;
+    sliceFetchEpoch.set(s, next);
+    myEpochs.set(s, next);
+  }
   inflightRefreshPromise = (async () => {
     const [appRows, empRows, leadRows, intRows, invRows, scrRows, dismissedKeys] = await Promise.all([
-      fetchApplicantsLean({ includeAnswers: Boolean(options.includeAnswers), includeFullForm: true }),
-      fetchEmployeesSafe(),
-      fetchStage1Safe(),
+      fetchApplicantsLean({ includeAnswers: Boolean(options.includeAnswers), includeFullForm: Boolean(options.includeFullForm) }),
+      fetchEmployees(),
+      fetchStage1Applications(),
       fetchInterviewsSafe(),
       fetchInvitedSafe(),
       fetchCvScreeningsSafe(),
       fetchDismissedInvitedSafe()
     ]);
-    applicants = appRows;
-    employees = empRows;
-    stage1Leads = leadRows;
-    interviews = intRows;
-    invitedCandidates = invRows;
-    dismissedInvitedKeys = dismissedKeys;
-    cvScreenings = scrRows;
-    loadedSlices = new Set(ALL_RECRUIT_SLICES);
+    if (sliceFetchEpoch.get('applicants') === myEpochs.get('applicants')) {
+      applicants = appRows;
+      loadedSlices.add('applicants');
+    }
+    if (sliceFetchEpoch.get('employees') === myEpochs.get('employees')) {
+      employees = empRows;
+      loadedSlices.add('employees');
+    }
+    if (sliceFetchEpoch.get('stage1') === myEpochs.get('stage1')) {
+      stage1Leads = leadRows;
+      loadedSlices.add('stage1');
+    }
+    if (sliceFetchEpoch.get('interviews') === myEpochs.get('interviews')) {
+      interviews = intRows;
+      loadedSlices.add('interviews');
+    }
+    if (sliceFetchEpoch.get('invited') === myEpochs.get('invited')) {
+      invitedCandidates = invRows;
+      dismissedInvitedKeys = dismissedKeys;
+      loadedSlices.add('invited');
+      loadedSlices.add('dismissed');
+    }
+    if (sliceFetchEpoch.get('screenings') === myEpochs.get('screenings')) {
+      cvScreenings = scrRows;
+      loadedSlices.add('screenings');
+    }
     bumpDataRevision();
     lastDataFetchedAt = Date.now();
     const changed = computeSnapshotSignature() !== prevSignature;
@@ -2014,14 +1625,14 @@ function triggerBackgroundRevalidate() {
             setLastDelta: d => { lastEmployeeDelta = d; }
           });
         }
-        else if (activeView === 'invited') renderInvitedView();
-        else if (activeView === 'stage1') renderStage1();
-        else if (activeView === 'stage2') renderStage2();
-        else if (activeView === 'stage3') renderStage3();
-        else if (activeView === 'interview') renderInterviewView();
-        else if (activeView === 'tracking') renderTrackingView();
-        else if (activeView === 'employees') renderEmployees();
-        else if (activeView === 'contracts') renderContractsView();
+        else if (activeView === 'invited') await renderInvitedView();
+        else if (activeView === 'stage1') await renderStage1();
+        else if (activeView === 'stage2') await renderStage2();
+        else if (activeView === 'stage3') await renderStage3();
+        else if (activeView === 'interview') await renderInterviewView();
+        else if (activeView === 'tracking') await renderTrackingView();
+        else if (activeView === 'employees') await renderEmployees();
+        else if (activeView === 'contracts') await renderContractsView();
         else if (activeView === 'print' && !adminPrintModRef?.hasSelectedPrintIds?.()) await renderPrint();
       }
     })
@@ -2031,7 +1642,11 @@ function triggerBackgroundRevalidate() {
 
 async function refreshData(force = false, options = {}) {
   const targetView = options?.view || activeView || 'dashboard';
-  const reportPct = pct => options?.onProgress?.(pct);
+  const reqNavSeq = options?.navSeq ?? activeNavSeq;
+  const isNavCurrent = () => reqNavSeq === activeNavSeq;
+  const reportPct = pct => {
+    if (isNavCurrent()) options?.onProgress?.(pct);
+  };
   if (isDemoMode) {
     if (!lastDataFetchedAt || force) await seedDemoWorkspaceData();
     loadedSlices = new Set(ALL_RECRUIT_SLICES);
@@ -2045,6 +1660,7 @@ async function refreshData(force = false, options = {}) {
 
   if (!force && !lastDataFetchedAt) {
     const cached = await loadCachedWorkspaceSnapshot(targetView);
+    if (!isNavCurrent()) return { changed: false, aborted: true };
     if (cached.hit) {
       reportPct(85);
       if (cached.stale || (Date.now() - cached.savedAt) >= DATA_CACHE_TTL_MS) {
@@ -2061,6 +1677,7 @@ async function refreshData(force = false, options = {}) {
       return { changed: false };
     }
     const bundle = await fetchDashboardBundleRpc();
+    if (!isNavCurrent()) return { changed: false, aborted: true };
     if (bundle) {
       reportPct(95);
       return { changed: true };
@@ -2078,15 +1695,16 @@ async function refreshData(force = false, options = {}) {
   if (missingSlices.length) {
     await refreshWorkspaceSlices(missingSlices, {
       ...hydration,
+      navSeq: reqNavSeq,
       onProgress: (done, total) => {
         const pct = Math.min(92, Math.round(32 + (done / Math.max(1, total)) * 58));
         reportPct(pct);
       }
     });
-    return { changed: true };
+    return { changed: isNavCurrent() };
   }
 
-  if ((Date.now() - lastDataFetchedAt) >= DATA_CACHE_TTL_MS) {
+  if (isNavCurrent() && (Date.now() - lastDataFetchedAt) >= DATA_CACHE_TTL_MS) {
     triggerBackgroundRevalidate();
   }
   reportPct(92);
@@ -2474,1308 +2092,6 @@ async function renderDashboard(opsCtx = null) {
 /* ============================================================================
  * LEAD REGISTER (stage1) — Connected live status synced with Candidate List
  * ============================================================================ */
-const leadScoreMemo = new WeakMap();
-
-function getLeadScoreDisplay(row) {
-  if (row && typeof row === 'object') {
-    const memo = leadScoreMemo.get(row);
-    if (
-      memo &&
-      memo.rev === recruitConfigRevision &&
-      memo.pos === row.position &&
-      memo.rec === row.recommendation &&
-      memo.exp === row.experience_details
-    ) {
-      return memo.display;
-    }
-  }
-  const activeVacancies = Array.isArray(recruitVacancies) && recruitVacancies.length
-    ? recruitVacancies
-    : DEFAULT_VACANCIES;
-  const sc = recalculateLeadScore(row, activeVacancies, recruitScoringConfig);
-  const display = (!sc || typeof sc !== 'object' || sc.totalScore === undefined)
-    ? {
-        html: '<span class="status-pill muted">—</span>',
-        searchText: '',
-        scoring: null
-      }
-    : (() => {
-        const pts = Number(sc.totalScore || 0);
-        const maxPts = Number(sc.maxScore || 0);
-        const pct = Number(sc.percentageScore ?? (maxPts > 0 ? Math.round((pts / maxPts) * 100) : 0));
-        const qualified = Boolean(sc.recommended);
-        const disqualified = Boolean(sc.disqualified);
-        const badgeTone = disqualified ? 'gray' : (qualified ? (sc.needsReview ? 'blue' : 'green') : 'gold');
-        const badgeLabel = disqualified ? 'Disqualified' : (qualified ? (sc.needsReview ? 'Lulus · Review' : 'Qualified') : 'Below Min');
-        return {
-          html: `<div class="score-cell-stack"><span><b>${esc(pts)}</b>/${esc(maxPts)} (${esc(pct)}%)</span><span class="status-pill ${badgeTone}">${badgeLabel}</span></div>`,
-          searchText: `${pts} ${maxPts} ${pct}% ${badgeLabel}`,
-          scoring: sc
-        };
-      })();
-  if (row && typeof row === 'object') {
-    leadScoreMemo.set(row, {
-      rev: recruitConfigRevision,
-      pos: row.position,
-      rec: row.recommendation,
-      exp: row.experience_details,
-      display
-    });
-  }
-  return display;
-}
-
-function readStage1GeocodeCache() {
-  try {
-    const raw = JSON.parse(localStorage.getItem(STAGE1_GEOCODE_CACHE_KEY) || '{}');
-    return raw && typeof raw === 'object' ? raw : {};
-  } catch {
-    return {};
-  }
-}
-
-function writeStage1GeocodeCache(cache) {
-  try {
-    localStorage.setItem(STAGE1_GEOCODE_CACHE_KEY, JSON.stringify(cache || {}));
-  } catch {}
-}
-
-function injectStylesheetOnce(href, selectorMatch) {
-  if (typeof document === 'undefined') return Promise.resolve();
-  if (document.querySelector(selectorMatch)) return Promise.resolve();
-  return new Promise((resolve, reject) => {
-    const link = document.createElement('link');
-    link.rel = 'stylesheet';
-    link.href = href;
-    link.onload = () => resolve();
-    link.onerror = () => {
-      link.remove();
-      reject(new Error(`Failed to load CSS: ${href}`));
-    };
-    document.head.append(link);
-  });
-}
-
-function loadClassicScript(src) {
-  if (typeof document === 'undefined') return Promise.reject(new Error('Document unavailable'));
-  return new Promise((resolve, reject) => {
-    const existing = document.querySelector(`script[src="${src}"]`);
-    if (existing) {
-      if (window.L?.map) { resolve(window.L); return; }
-    }
-    const script = document.createElement('script');
-    script.src = src;
-    script.async = true;
-    script.onload = () => {
-      if (window.L?.map) resolve(window.L);
-      else reject(new Error(`Leaflet global missing after loading ${src}`));
-    };
-    script.onerror = () => {
-      script.remove();
-      reject(new Error(`Failed to load script: ${src}`));
-    };
-    document.head.append(script);
-  });
-}
-
-async function loadLeafletLib() {
-  if (typeof window !== 'undefined' && window.L?.map) {
-    return window.L;
-  }
-  const baseHref = typeof document !== 'undefined' ? document.baseURI : location.href;
-  const localCssHref = new URL('./assets/vendor/leaflet/leaflet.css?v=1.9.4', baseHref).href;
-  const localJsHref = new URL('./assets/vendor/leaflet/leaflet.js?v=1.9.4', baseHref).href;
-  const cdnCssHref = 'https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css';
-  const cdnJsHref = 'https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js';
-
-  const boot = async () => {
-    try {
-      await Promise.all([
-        injectStylesheetOnce(localCssHref, 'link[href*="assets/vendor/leaflet/leaflet.css"]'),
-        loadClassicScript(localJsHref)
-      ]);
-      if (window.L?.map) return window.L;
-      throw new Error('Local Leaflet initialized without window.L');
-    } catch {
-      await Promise.all([
-        injectStylesheetOnce(cdnCssHref, 'link[href*="leaflet@1.9.4/dist/leaflet.css"]'),
-        loadClassicScript(cdnJsHref)
-      ]);
-      if (window.L?.map) return window.L;
-      throw new Error('Gagal memuat Leaflet lokal maupun CDN');
-    }
-  };
-
-  leafletModulePromise = (leafletModulePromise ?? boot()).catch(err => {
-    leafletModulePromise = null;
-    throw err;
-  });
-  return leafletModulePromise;
-}
-
-function destroyStage1Map() {
-  if (stage1MapInstance) {
-    try { stage1MapInstance.remove(); } catch {}
-    stage1MapInstance = null;
-  }
-}
-
-let stage1GeocodeInFlight = false;
-async function resolveUnresolvedLeadDistricts(unresolvedQueries = [], onResolved = null) {
-  if (stage1GeocodeInFlight || !Array.isArray(unresolvedQueries) || !unresolvedQueries.length) return;
-  const cache = readStage1GeocodeCache();
-  const pending = unresolvedQueries.filter(item => item?.districtKey && item?.query && !Object.prototype.hasOwnProperty.call(cache, item.districtKey));
-  if (!pending.length) return;
-
-  stage1GeocodeInFlight = true;
-  let updated = false;
-  try {
-    for (const item of pending.slice(0, 5)) {
-      try {
-        const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&countrycodes=id&q=${encodeURIComponent(item.query)}`;
-        const resp = await fetch(url, { headers: { Accept: 'application/json' } });
-        if (resp.ok) {
-          const hits = await resp.json();
-          if (Array.isArray(hits) && hits[0]?.lat && hits[0]?.lon) {
-            cache[item.districtKey] = {
-              lat: Number(hits[0].lat),
-              lng: Number(hits[0].lon),
-              precision: 'nominatim'
-            };
-            updated = true;
-          } else {
-            cache[item.districtKey] = null;
-          }
-        }
-      } catch {
-        break;
-      }
-    }
-    writeStage1GeocodeCache(cache);
-    if (updated && typeof onResolved === 'function' && activeView === 'stage1' && stage1ActiveCard === 'map') {
-      onResolved();
-    }
-  } finally {
-    stage1GeocodeInFlight = false;
-  }
-}
-
-function parseQuickLeadLoc(row = {}) {
-  const rawCity = String(row.city || '').trim();
-  const rawDistrict = String(row.district || '').trim();
-  if (/^area\s*lain$/i.test(rawCity) && rawDistrict.includes(',')) {
-    const parts = rawDistrict.split(',').map(p => p.trim()).filter(Boolean);
-    return { city: parts[1] || rawCity, district: parts[0] || rawDistrict };
-  }
-  return { city: rawCity, district: rawDistrict };
-}
-
-function renderStage1() {
-  destroyStage1Map();
-  const idx = getWorkspaceIndexes();
-  const activeVacancies = Array.isArray(recruitVacancies) && recruitVacancies.length
-    ? recruitVacancies
-    : DEFAULT_VACANCIES;
-  const availableMonths = collectAvailableMonthKeys(stage1Leads.map(r => r.created_at));
-  const filteredLeads = filterRecordsByMonthPeriod(stage1Leads, stage1PeriodMonth, r => r.created_at);
-  const quickDistrictKeys = new Set();
-  const entries = filteredLeads.map(row => {
-    const scoreDisplay = getLeadScoreDisplay(row);
-    const manualRec = normalizeLeadRecommendation(row.recommendation);
-    const effectiveLead = scoreDisplay.scoring
-      ? {
-          ...row,
-          recommendation: scoreDisplay.scoring.recommended
-            ? (manualRec === 'Not Recommended' ? 'Not Recommended' : 'Recommended')
-            : 'Not Recommended'
-        }
-      : row;
-    const unified = resolveLeadUnifiedStatus(effectiveLead, {
-      applicants,
-      interviews,
-      employees,
-      invitedCandidates,
-      indexes: idx
-    });
-    const quickLoc = parseQuickLeadLoc(row);
-    const dNorm = normalizeDistrictToken(quickLoc.district);
-    const cNorm = normalizeDistrictToken(quickLoc.city);
-    if (dNorm || cNorm) quickDistrictKeys.add(`${cNorm}|${dNorm}`);
-    const tempatTinggal = [quickLoc.city, quickLoc.district].filter(Boolean).join(' — ');
-    const qaAnswers = extractLeadQaAnswers(row, {
-      vacancies: activeVacancies,
-      applySchema: recruitApplySchema,
-      scoringConfig: recruitScoringConfig,
-      scoring: scoreDisplay.scoring
-    });
-    return {
-      row,
-      unified,
-      scoreDisplay,
-      location: quickLoc,
-      tempatTinggal,
-      qaAnswers,
-      _search: null
-    };
-  });
-
-  const recordCountLabel = `${entries.length} lead${entries.length === 1 ? '' : 's'}`;
-  const mapCountLabel = `${quickDistrictKeys.size} kecamatan`;
-
-  content.innerHTML =
-    header('Lead Register', '',
-      buildMonthPeriodSelectHtml('stage1-month-filter', stage1PeriodMonth, availableMonths, 'Periode Lead Register') +
-      '<button class="btn btn-secondary" id="refresh-stage1">Refresh ↻</button>'
-    ) +
-    `<section class="stage1-card-switch" role="tablist" aria-label="Lead Register Views">
-      <button type="button" class="stage1-switch-card ${stage1ActiveCard === 'record' ? 'is-active' : ''}" data-stage1-card="record" role="tab" aria-selected="${stage1ActiveCard === 'record'}">
-        <span class="stage1-switch-icon" aria-hidden="true">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
-        </span>
-        <span class="stage1-switch-copy">
-          <span class="stage1-switch-head">
-            <strong>Leads Record</strong>
-            <span class="stage1-switch-badge">${esc(recordCountLabel)}</span>
-          </span>
-        </span>
-      </button>
-      <button type="button" class="stage1-switch-card ${stage1ActiveCard === 'map' ? 'is-active' : ''}" data-stage1-card="map" role="tab" aria-selected="${stage1ActiveCard === 'map'}">
-        <span class="stage1-switch-icon" aria-hidden="true">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="1 6 1 22 8 18 16 22 23 18 23 2 16 6 8 2 1 6"/><line x1="8" y1="2" x2="8" y2="18"/><line x1="16" y1="6" x2="16" y2="22"/></svg>
-        </span>
-        <span class="stage1-switch-copy">
-          <span class="stage1-switch-head">
-            <strong>Leads Map</strong>
-            <span class="stage1-switch-badge" id="stage1-map-tab-badge">${esc(mapCountLabel)}</span>
-          </span>
-        </span>
-      </button>
-    </section>
-    <div id="stage1-card-host"></div>`;
-
-  $('#stage1-month-filter')?.addEventListener('change', e => {
-    stage1PeriodMonth = e.target.value || 'all';
-    renderStage1();
-  });
-  $('#refresh-stage1')?.addEventListener('click', () => loadView('stage1', true));
-
-  const renderActiveCard = () => {
-    const host = $('#stage1-card-host');
-    if (!host) return;
-    $$('[data-stage1-card]').forEach(btn => {
-      const isAct = btn.dataset.stage1Card === stage1ActiveCard;
-      btn.classList.toggle('is-active', isAct);
-      btn.setAttribute('aria-selected', String(isAct));
-    });
-    if (stage1ActiveCard === 'map') {
-      void renderStage1MapCard(host, entries, activeVacancies);
-    } else {
-      destroyStage1Map();
-      renderStage1RecordCard(host, entries, activeVacancies);
-    }
-  };
-
-  $$('[data-stage1-card]').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const nextCard = btn.dataset.stage1Card === 'map' ? 'map' : 'record';
-      if (stage1ActiveCard === nextCard) return;
-      stage1ActiveCard = nextCard;
-      renderActiveCard();
-    });
-  });
-
-  renderActiveCard();
-}
-
-function getStage1EntrySearchText(entry) {
-  if (entry._search !== null) return entry._search;
-  const { row, scoreDisplay, tempatTinggal, unified, qaAnswers } = entry;
-  const qaSearchText = (qaAnswers || []).map(q => `${q.question} ${q.answer}`).join(' ');
-  entry._search = `${row.full_name} ${row.position} ${row.source || ''} ${row.whatsapp} ${tempatTinggal} ${scoreDisplay.searchText} ${unified.label} ${resolveCandidateBrandKey(row)} ${qaSearchText}`.toLowerCase();
-  return entry._search;
-}
-
-function renderStage1RecordCard(host, entries, activeVacancies) {
-  let maxQaFound = 3;
-  for (let i = 0; i < entries.length; i++) {
-    const len = Array.isArray(entries[i].qaAnswers) ? entries[i].qaAnswers.length : 0;
-    if (len > maxQaFound) maxQaFound = len;
-  }
-  const maxQCount = Math.min(15, maxQaFound);
-  const totalCols = 8 + maxQCount;
-
-  const renderLeadRow = ({ row, unified, scoreDisplay, tempatTinggal, qaAnswers }) => {
-    const waHref = buildCandidateWhatsAppHref(row.whatsapp);
-    let qCells = '';
-    for (let idx = 0; idx < maxQCount; idx++) {
-      const qa = qaAnswers?.[idx];
-      if (!qa) {
-        qCells += '<td>—</td>';
-      } else {
-        qCells += `<td class="col-wide-cell col-qa-cell" title="${esc(`${qa.question}: ${qa.answer}`)}"><small class="table-subline qa-question-line">${esc(qa.question)}</small><div class="qa-answer-line">${esc(qa.answer)}</div></td>`;
-      }
-    }
-    const locVal = tempatTinggal || '-';
-    const locHtml = locVal !== '-' && (locVal.length > 36 || locVal.includes('\n'))
-      ? `<div class="cell-clamp-2" title="${esc(locVal)}">${esc(locVal)}</div>`
-      : esc(locVal);
-    return `<tr data-stage1-row="${esc(row.id)}" class="emp-row-clickable">
-      <td><b>${esc(row.full_name)}</b>${candidateBrandBadgeHtml(row)}${row.whatsapp ? `<small class="table-subline">${esc(row.whatsapp)}</small>` : ''}</td>
-      <td>${esc(row.position || '-')}</td>
-      <td>${esc(row.source || '-')}</td>
-      <td data-stage1-score="${esc(row.id)}">${scoreDisplay.html}</td>
-      <td><div class="row-actions">
-        ${waHref
-          ? `<a href="${esc(waHref)}" target="_blank" rel="noopener noreferrer" class="icon-btn" data-stage1-wa="${esc(row.id)}">WhatsApp</a>`
-          : `<button type="button" class="icon-btn" data-stage1-wa="${esc(row.id)}" disabled>WhatsApp</button>`}
-        <button type="button" class="icon-btn" data-stage1-edit="${esc(row.id)}">Edit</button>
-        <button type="button" class="icon-btn danger" data-stage1-delete="${esc(row.id)}">Delete</button>
-      </div></td>
-      <td>${row.cv_path ? `<button class="icon-btn" data-stage1-cv="${esc(row.id)}">Open CV</button>` : '-'}</td>
-      <td data-stage1-status="${esc(row.id)}"><span class="status-pill ${unified.tone}">${esc(unified.label)}</span></td>
-      <td>${locHtml}</td>
-      ${qCells}
-    </tr>`;
-  };
-
-  let currentQuery = '';
-  let currentPage = 1;
-  let currentPageSize = 'all';
-
-  let qHeadersHtml = '';
-  for (let i = 0; i < maxQCount; i++) qHeadersHtml += `<th>Q${i + 1}</th>`;
-  host.innerHTML = `<section class="panel table-panel">${tableToolbar('Search name / position / source / tempat tinggal / status…', 'Lead Register')}
-    <div class="table-wrap recruitment-data-scroll"><table class="data-table recruitment-wide-table">
-      <thead><tr><th>APPLICANT NAME</th><th>POSITION</th><th>SOURCE</th><th>SCORE</th><th>ACTION</th><th>CV</th><th>STATUS</th><th>TEMPAT TINGGAL</th>${qHeadersHtml}</tr></thead>
-      <tbody id="stage1-rows"></tbody>
-    </table></div><div id="stage1-pager"></div></section>`;
-
-  const paint = () => {
-    const filtered = currentQuery ? entries.filter(e => getStage1EntrySearchText(e).includes(currentQuery)) : entries;
-    const paged = paginateRows(filtered, currentPage, currentPageSize);
-    currentPage = paged.page;
-    renderChunkedRows($('#stage1-rows'), paged.items, renderLeadRow, {
-      initialCount: 22,
-      chunkSize: 28,
-      emptyHtml: emptyRow(totalCols, 'No lead records yet')
-    });
-    renderPaginationFooter($('#stage1-pager'), paged, (nextPage, nextSize) => {
-      currentPage = nextPage;
-      currentPageSize = nextSize;
-      paint();
-    });
-    bindStage1Actions(stage1Leads);
-  };
-
-  $('#stage1-rows')?.addEventListener('click', async event => {
-    if (event.target.closest('button, a, input, select, .row-actions')) return;
-    const tr = event.target.closest('tr[data-stage1-row]');
-    if (!tr) return;
-    await openStage1LeadDetailById(tr.dataset.stage1Row, entries, activeVacancies);
-  });
-
-  paint();
-  bindSearch('#table-search', query => {
-    currentQuery = query;
-    currentPage = 1;
-    paint();
-  });
-}
-
-async function openStage1LeadDetailById(leadId, entries, activeVacancies) {
-  const matched = entries.find(e => String(e.row.id) === String(leadId));
-  if (!matched) return;
-  const [{ openStage1LeadDetailModal }] = await Promise.all([
-    loadAdminModalsModule(),
-    recruitConfigLoaded ? Promise.resolve() : loadRecruitmentConfig().catch(() => {})
-  ]);
-  openStage1LeadDetailModal({
-    lead: matched.row,
-    vacancies: Array.isArray(recruitVacancies) && recruitVacancies.length ? recruitVacancies : activeVacancies,
-    applySchema: recruitApplySchema,
-    scoringConfig: recruitScoringConfig,
-    statusLabel: matched.unified.label,
-    statusTone: matched.unified.tone,
-    onEdit: () => triggerStage1EditById(matched.row.id)
-  });
-}
-
-async function triggerStage1EditById(leadId) {
-  const record = findStage1LeadById(stage1Leads, leadId);
-  if (!record) return;
-  const [{ openStage1LeadModal }, positions] = await Promise.all([
-    loadAdminModalsModule(),
-    loadPositionList().catch(() => stage2PositionsCache)
-  ]);
-  openStage1LeadModal({
-    lead: record,
-    positions,
-    onSave: async payload => {
-      if (isDemoMode || !supabase) {
-        stage1Leads = stage1Leads.map(item => (String(item.id) === String(record.id)
-          ? {
-              ...item,
-              full_name: payload.full_name,
-              position: payload.position,
-              source: payload.source,
-              whatsapp: payload.whatsapp,
-              recommendation: payload.recommendation
-            }
-          : item));
-        syncDemoStage1LeadStorage();
-        bumpDataRevision();
-        say(`Updated lead record for ${payload.full_name}.`);
-        renderStage1();
-        return;
-      }
-      const updatePayload = {
-        full_name: payload.full_name,
-        position: payload.position,
-        whatsapp: payload.whatsapp,
-        ...(stage1HasSourceCol ? { source: payload.source } : {}),
-        ...(stage1HasRecommendationCol ? { recommendation: payload.recommendation } : {})
-      };
-      let { data: updatedRows, error } = await supabase
-        .from('candidate_stage1_applications')
-        .update(updatePayload)
-        .eq('id', record.id)
-        .select('id');
-      if (error && isMissingSchemaError(error)) {
-        const msg = String(error.message || '').toLowerCase();
-        if (msg.includes('source')) stage1HasSourceCol = false;
-        if (msg.includes('recommendation')) stage1HasRecommendationCol = false;
-        const fallbackPayload = {
-          full_name: payload.full_name,
-          position: payload.position,
-          whatsapp: payload.whatsapp,
-          ...(stage1HasSourceCol ? { source: payload.source } : {}),
-          ...(stage1HasRecommendationCol ? { recommendation: payload.recommendation } : {})
-        };
-        ({ data: updatedRows, error } = await supabase
-          .from('candidate_stage1_applications')
-          .update(fallbackPayload)
-          .eq('id', record.id)
-          .select('id'));
-      }
-      if (error) throw error;
-      if (!Array.isArray(updatedRows) || updatedRows.length === 0) {
-        throw new Error('Perubahan Lead Register tidak tersimpan di database (0 baris diperbarui). Jalankan database/migrations/20261126_hrga_v11_stage1_delete_rls.sql di Supabase SQL Editor.');
-      }
-      await refreshWorkspaceSlices(['stage1']);
-      say(`Updated lead record for ${payload.full_name}.`);
-      renderStage1();
-    }
-  });
-}
-
-async function renderStage1MapCard(host, entries, activeVacancies) {
-  destroyStage1Map();
-
-  const leadMapMod = await loadLeadMapModule();
-  if (!document.body.contains(host) || activeView !== 'stage1' || stage1ActiveCard !== 'map') return;
-
-  const {
-    DEFAULT_PERMANENT_MAP_PINS,
-    resolvePermanentMapPins,
-    resolveLeadDistrictLocation,
-    buildLeadMapDataset,
-    filterLeadMapEntries
-  } = leadMapMod;
-
-  const resolvedEntries = entries.map(entry => ({
-    ...entry,
-    location: resolveLeadDistrictLocation(entry.row)
-  }));
-
-  const positionOptions = [...new Set(resolvedEntries.map(e => String(e.row.position || '').trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'id'));
-  const cityOptions = [...new Set(resolvedEntries.map(e => String(e.location?.city || e.location?.rawCity || '').trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'id'));
-
-  if (!['', 'green', 'gold'].includes(stage1MapFilters.tone)) {
-    stage1MapFilters.tone = '';
-  }
-  const filteredEntries = filterLeadMapEntries(resolvedEntries, stage1MapFilters);
-  const dataset = buildLeadMapDataset(filteredEntries, readStage1GeocodeCache());
-  const activeOfficePins = resolvePermanentMapPins(
-    Array.isArray(recruitPermanentMapPins) ? recruitPermanentMapPins : DEFAULT_PERMANENT_MAP_PINS
-  ).filter(pin => pin && pin.active !== false && Number.isFinite(Number(pin.lat)) && Number.isFinite(Number(pin.lng)));
-
-  const buildSidebarHtml = dataset => {
-    const officePinsHtml = activeOfficePins.length
-      ? `<div class="leads-map-office-section">
-          <div class="leads-map-side-subhead">
-            <span>Pin Lokasi Kantor (Permanen)</span>
-            <span>${activeOfficePins.length}</span>
-          </div>
-          <div class="leads-map-office-list">
-            ${activeOfficePins.map(pin => `
-              <button type="button" class="leads-map-office-item" data-map-office="${esc(pin.id)}">
-                <span class="leads-map-office-dot" aria-hidden="true"></span>
-                <span class="leads-map-office-copy">
-                  <strong>${esc(pin.name)}</strong>
-                  <small>${esc(Number(pin.lat).toFixed(6))}, ${esc(Number(pin.lng).toFixed(6))}</small>
-                </span>
-              </button>
-            `).join('')}
-          </div>
-        </div>`
-      : '';
-
-    const clusterRowsHtml = dataset.districtClusters.length
-      ? dataset.districtClusters.map(cluster => `
-          <button type="button" class="leads-map-cluster-item" data-map-cluster="${esc(cluster.districtKey)}">
-            <div class="leads-map-cluster-main">
-              <strong>${esc(cluster.district !== '-' ? cluster.district : cluster.label)}</strong>
-              <small>${esc(cluster.city !== '-' ? cluster.city : 'Area lain')}${cluster.precision === 'city_fallback' ? ' · pusat kota' : ''}</small>
-            </div>
-            <div class="leads-map-cluster-metrics">
-              <span class="leads-map-count-pill">${cluster.count} lead${cluster.count > 1 ? 's' : ''}</span>
-            </div>
-          </button>
-        `).join('')
-      : '<div class="leads-map-empty-side">Tidak ada titik kecamatan yang cocok dengan filter saat ini.</div>';
-
-    const unmappedHtml = dataset.unmappedLeads.length
-      ? `<div class="leads-map-unmapped">
-          <div class="leads-map-unmapped-title">Lokasi Belum Terpetakan (${dataset.unmappedLeads.length})</div>
-          <div class="leads-map-unmapped-list">
-            ${dataset.unmappedLeads.slice(0, 12).map(({ entry, location }) => `
-              <button type="button" class="leads-map-unmapped-row" data-map-detail="${esc(entry.row.id)}">
-                <span><b>${esc(entry.row.full_name)}</b> · ${esc(entry.row.position || '-')}</span>
-                <small>${esc(location.displayLabel)}</small>
-              </button>
-            `).join('')}
-          </div>
-        </div>`
-      : '';
-
-    return `${officePinsHtml}
-      <div class="leads-map-side-head">
-        <h3>Sebaran Kecamatan</h3>
-        <span>${dataset.districtClusters.length} titik</span>
-      </div>
-      <div class="leads-map-cluster-list">${clusterRowsHtml}</div>
-      ${unmappedHtml}`;
-  };
-
-  const computeCurrentDataset = () => {
-    const filteredEntries = filterLeadMapEntries(resolvedEntries, stage1MapFilters);
-    return buildLeadMapDataset(filteredEntries, readStage1GeocodeCache());
-  };
-
-  let currentDataset = computeCurrentDataset();
-  const badgeEl = $('#stage1-map-tab-badge');
-  if (badgeEl) badgeEl.textContent = `${currentDataset.districtClusters.length} kecamatan`;
-
-  host.innerHTML = `
-    <section class="panel leads-map-panel">
-      <div class="leads-map-toolbar">
-        <div class="leads-map-filters">
-          <input id="stage1-map-search" class="input" type="search" placeholder="Cari nama, kecamatan, kota, posisi…" value="${esc(stage1MapFilters.query)}">
-          <select id="stage1-map-pos" class="select" aria-label="Filter posisi">
-            <option value="">Semua Posisi</option>
-            ${positionOptions.map(pos => `<option value="${esc(pos)}" ${stage1MapFilters.position === pos ? 'selected' : ''}>${esc(pos)}</option>`).join('')}
-          </select>
-          <select id="stage1-map-city" class="select" aria-label="Filter kota atau kabupaten">
-            <option value="">Semua Kota / Kab</option>
-            ${cityOptions.map(city => `<option value="${esc(city)}" ${stage1MapFilters.city === city ? 'selected' : ''}>${esc(city)}</option>`).join('')}
-          </select>
-          <select id="stage1-map-tone" class="select" aria-label="Filter status kelayakan">
-            <option value="">Semua Status</option>
-            <option value="green" ${stage1MapFilters.tone === 'green' ? 'selected' : ''}>Qualified</option>
-            <option value="gold" ${stage1MapFilters.tone === 'gold' ? 'selected' : ''}>Below Min</option>
-          </select>
-        </div>
-        <div class="leads-map-actions">
-          <span class="leads-map-summary-pill">${currentDataset.mappedLeads.length} terpetakan · ${currentDataset.districtClusters.length} kecamatan${activeOfficePins.length ? ` · ${activeOfficePins.length} kantor` : ''}</span>
-          <button type="button" class="btn btn-secondary btn-xs" id="stage1-map-fit">Reset Zoom</button>
-        </div>
-      </div>
-
-      <div class="leads-map-legend" aria-label="Legenda warna pin">
-        <span class="leads-legend-item"><i class="lead-dot office"></i>Pin Kantor Permanen</span>
-        <span class="leads-legend-item"><i class="lead-dot green"></i>Qualified</span>
-        <span class="leads-legend-item"><i class="lead-dot gold"></i>Below Min</span>
-      </div>
-
-      <div class="leads-map-layout">
-        <div class="leads-map-canvas-wrap">
-          <div id="stage1-leads-map" class="leads-map-canvas" data-testid="stage1-leads-map" aria-label="Peta persebaran leads per kecamatan"></div>
-          <div id="stage1-map-tile-note" class="leads-map-tile-note hidden">Peta dasar OpenStreetMap tidak terjangkau — pin kecamatan tetap ditampilkan pada koordinat geografis.</div>
-        </div>
-        <aside class="leads-map-sidebar" aria-label="Daftar Kecamatan & Kantor">${buildSidebarHtml(currentDataset)}</aside>
-      </div>
-    </section>
-  `;
-
-  let mapController = null;
-  const applyFilterChange = () => {
-    currentDataset = computeCurrentDataset();
-    const tabBadge = $('#stage1-map-tab-badge');
-    if (tabBadge) tabBadge.textContent = `${currentDataset.districtClusters.length} kecamatan`;
-    const summaryPill = $('.leads-map-summary-pill', host);
-    if (summaryPill) {
-      summaryPill.textContent = `${currentDataset.mappedLeads.length} terpetakan · ${currentDataset.districtClusters.length} kecamatan${activeOfficePins.length ? ` · ${activeOfficePins.length} kantor` : ''}`;
-    }
-    const sidebarEl = $('.leads-map-sidebar', host);
-    if (sidebarEl) {
-      sidebarEl.innerHTML = buildSidebarHtml(currentDataset);
-    }
-    mapController?.updateDataset(currentDataset);
-  };
-
-  $('.leads-map-sidebar', host)?.addEventListener('click', event => {
-    const detailBtn = event.target.closest('[data-map-detail]');
-    if (detailBtn) {
-      openStage1LeadDetailById(detailBtn.dataset.mapDetail, entries, activeVacancies);
-      return;
-    }
-    const officeBtn = event.target.closest('[data-map-office]');
-    if (officeBtn) {
-      mapController?.focusOffice(officeBtn.dataset.mapOffice, officeBtn);
-      return;
-    }
-    const clusterBtn = event.target.closest('[data-map-cluster]');
-    if (clusterBtn) {
-      mapController?.focusCluster(clusterBtn.dataset.mapCluster, clusterBtn);
-    }
-  });
-
-  const debouncedMapSearch = debounce(() => applyFilterChange(), 140);
-  $('#stage1-map-search', host)?.addEventListener('input', event => {
-    stage1MapFilters.query = event.target.value;
-    debouncedMapSearch();
-  });
-  $('#stage1-map-pos', host)?.addEventListener('change', event => {
-    stage1MapFilters.position = event.target.value;
-    applyFilterChange();
-  });
-  $('#stage1-map-city', host)?.addEventListener('change', event => {
-    stage1MapFilters.city = event.target.value;
-    applyFilterChange();
-  });
-  $('#stage1-map-tone', host)?.addEventListener('change', event => {
-    stage1MapFilters.tone = event.target.value;
-    applyFilterChange();
-  });
-
-  mountStage1LeafletMap({
-    host,
-    dataset: currentDataset,
-    officePins: activeOfficePins,
-    entries: resolvedEntries,
-    activeVacancies,
-    leadMapMod
-  }).then(ctrl => {
-    mapController = ctrl || null;
-  }).catch(err => {
-    console.error('Failed to mount Leaflet map:', err);
-    const mapEl = $('#stage1-leads-map', host);
-    if (mapEl) {
-      mapEl.innerHTML = `<div class="leads-map-empty-side" style="padding:32px">Gagal memuat peta Leaflet: ${esc(err?.message || 'Unknown error')}</div>`;
-    }
-  });
-
-  if (currentDataset.unresolvedQueries.length) {
-    resolveUnresolvedLeadDistricts(currentDataset.unresolvedQueries, () => {
-      if (document.body.contains(host) && activeView === 'stage1' && stage1ActiveCard === 'map') {
-        applyFilterChange();
-      }
-    }).catch(() => {});
-  }
-}
-
-async function mountStage1LeafletMap({ host, dataset, officePins = [], entries, activeVacancies, leadMapMod = null }) {
-  const mapEl = $('#stage1-leads-map', host);
-  if (!mapEl) return null;
-  const [L, resolvedMapMod] = await Promise.all([
-    loadLeafletLib(),
-    leadMapMod ? Promise.resolve(leadMapMod) : loadLeadMapModule()
-  ]);
-  const { formatLeadPinName, resolveLeadClusterScreenPlacements } = resolvedMapMod;
-  if (!document.body.contains(mapEl)) return null;
-
-  destroyStage1Map();
-  const map = L.map(mapEl, {
-    zoomControl: true,
-    attributionControl: true
-  });
-  stage1MapInstance = map;
-
-  const tileLayer = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
-    maxZoom: 19,
-    attribution: '&copy; OpenStreetMap contributors'
-  });
-  let tileErrorShown = false;
-  tileLayer.on('tileerror', () => {
-    if (tileErrorShown) return;
-    tileErrorShown = true;
-    $('#stage1-map-tile-note', host)?.classList.remove('hidden');
-  });
-  tileLayer.addTo(map);
-
-  const markerLayer = L.layerGroup().addTo(map);
-  const canEditMapPins = isRootAdminAccount(currentAdminProfile);
-  let activeDataset = dataset;
-  let allFitLatLngs = [];
-  let fixedOfficeMeta = [];
-  let clusterMarkersMeta = [];
-
-  const repositionJejerMarkers = () => {
-    const zoom = map.getZoom();
-    const fixedPinsPx = fixedOfficeMeta.map(pin => {
-      const pt = map.latLngToLayerPoint([pin.lat, pin.lng]);
-      return { id: pin.id, name: pin.name, x: pt.x, y: pt.y };
-    });
-    const clustersPx = clusterMarkersMeta.map(cluster => {
-      const pt = map.latLngToLayerPoint([cluster.lat, cluster.lng]);
-      return {
-        districtKey: cluster.districtKey,
-        x: pt.x,
-        y: pt.y,
-        items: cluster.items
-      };
-    });
-
-    const { placementsByClusterKey } = resolveLeadClusterScreenPlacements({
-      fixedPins: fixedPinsPx,
-      clusters: clustersPx,
-      zoom
-    });
-
-    for (const cluster of clusterMarkersMeta) {
-      const centerPt = map.latLngToLayerPoint([cluster.lat, cluster.lng]);
-      const offsets = placementsByClusterKey[cluster.districtKey] || [];
-      cluster.items.forEach((item, idx) => {
-        const off = offsets[idx] || { dx: 0, dy: 0 };
-        item.marker.setLatLng(map.layerPointToLatLng([centerPt.x + off.dx, centerPt.y + off.dy]));
-      });
-    }
-  };
-
-  const fitAll = () => {
-    if (!allFitLatLngs.length) {
-      map.setView([-7.55, 112.72], 9);
-    } else if (allFitLatLngs.length === 1) {
-      map.setView(allFitLatLngs[0], 13);
-    } else {
-      const bounds = L.latLngBounds(allFitLatLngs);
-      map.fitBounds(bounds, { padding: [58, 58], maxZoom: 13 });
-    }
-    repositionJejerMarkers();
-  };
-
-  const drawMarkers = nextDataset => {
-    activeDataset = nextDataset;
-    markerLayer.clearLayers();
-    allFitLatLngs = [];
-    fixedOfficeMeta = [];
-    clusterMarkersMeta = [];
-
-    for (const pin of (officePins || [])) {
-      const lat = Number(pin.lat);
-      const lng = Number(pin.lng);
-      if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
-      allFitLatLngs.push([lat, lng]);
-      fixedOfficeMeta.push({ id: pin.id, name: pin.name, lat, lng });
-
-      const officeIcon = L.divIcon({
-        className: 'lead-pin-wrap lead-office-pin-wrap',
-        iconSize: [0, 0],
-        iconAnchor: [0, 0],
-        popupAnchor: [0, -34],
-        html: `<div class="lead-office-pin" data-permanent-pin="${esc(pin.id)}" title="${esc(pin.name)}"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 21h18"/><path d="M5 21V7l8-4v18"/><path d="M19 21V11l-6-4"/><path d="M9 9v.01"/><path d="M9 12v.01"/><path d="M9 15v.01"/></svg><span>${esc(pin.name)}</span></div>`
-      });
-
-      const officeMarker = L.marker([lat, lng], {
-        icon: officeIcon,
-        zIndexOffset: 900,
-        title: `${pin.name} (${lat}, ${lng})`
-      }).addTo(markerLayer);
-
-      const officePopupHtml = `
-        <div class="lead-map-popup">
-          <div class="lead-map-popup-head">
-            <strong>${esc(pin.name)}</strong>
-            <span class="status-pill blue">Pin Permanen</span>
-          </div>
-          <div class="lead-map-popup-meta">
-            <div><b>Lintang:</b> ${esc(String(lat))}</div>
-            <div><b>Bujur:</b> ${esc(String(lng))}</div>
-          </div>
-          ${canEditMapPins ? `<div class="lead-map-popup-actions"><button type="button" class="btn btn-secondary btn-xs" data-popup-edit-pins="1">Ubah di Recruitment Settings</button></div>` : ''}
-        </div>
-      `;
-      officeMarker.bindPopup(officePopupHtml, { maxWidth: 290, minWidth: 220 });
-    }
-
-    for (const cluster of activeDataset.districtClusters) {
-      allFitLatLngs.push([cluster.lat, cluster.lng]);
-      if (cluster.count > 1) {
-        L.circleMarker([cluster.lat, cluster.lng], {
-          radius: Math.min(72, 22 + Math.min(cluster.count, 5) * 9),
-          color: '#0d5c6b',
-          weight: 1.5,
-          dashArray: '4 4',
-          opacity: 0.45,
-          fillColor: '#0d5c6b',
-          fillOpacity: 0.06,
-          interactive: false
-        }).addTo(markerLayer);
-      }
-
-      const clusterEntry = {
-        districtKey: cluster.districtKey,
-        lat: cluster.lat,
-        lng: cluster.lng,
-        items: []
-      };
-
-      for (const item of cluster.items) {
-        const { entry, location, pinTone, lat, lng, districtIndex, districtTotal } = item;
-        const lead = entry.row;
-        const pinName = formatLeadPinName(lead.full_name, 16);
-
-        const icon = L.divIcon({
-          className: 'lead-pin-wrap lead-pin-named-wrap',
-          iconSize: [0, 0],
-          iconAnchor: [0, 0],
-          popupAnchor: [0, -32],
-          html: `<div class="lead-pin-marker lead-pin-named tone-${esc(pinTone.tone)}" title="${esc(lead.full_name)}"><span>${esc(pinName)}</span></div>`
-        });
-
-        const marker = L.marker([lat, lng], {
-          icon,
-          title: `${lead.full_name || 'Kandidat'} (${location.displayLabel})`
-        }).addTo(markerLayer);
-
-        clusterEntry.items.push({
-          marker,
-          name: pinName,
-          label: pinName,
-          districtIndex,
-          districtTotal
-        });
-
-        const scoreText = entry.scoreDisplay?.scoring
-          ? `${entry.scoreDisplay.scoring.totalScore}/${entry.scoreDisplay.scoring.maxScore} (${entry.scoreDisplay.scoring.percentageScore}%)`
-          : '—';
-        const jejerInfo = districtTotal > 1
-          ? `<div class="lead-map-popup-jejer">Kandidat #${districtIndex + 1} dari ${districtTotal} di kecamatan ini</div>`
-          : '';
-
-        const popupHtml = `
-          <div class="lead-map-popup">
-            <div class="lead-map-popup-head">
-              <strong>${esc(lead.full_name || 'Kandidat')}</strong>
-              <span class="status-pill ${esc(pinTone.tone)}">${esc(pinTone.label)}</span>
-            </div>
-            <div class="lead-map-popup-meta">
-              <div><b>Posisi:</b> ${esc(lead.position || '-')}</div>
-              <div><b>Kecamatan:</b> ${esc(location.displayLabel)}</div>
-              <div><b>Skor:</b> ${esc(scoreText)} · <b>Sumber:</b> ${esc(lead.source || '-')}</div>
-              ${lead.whatsapp ? `<div><b>WhatsApp:</b> ${esc(lead.whatsapp)}</div>` : ''}
-            </div>
-            ${jejerInfo}
-            <div class="lead-map-popup-actions">
-              <button type="button" class="btn btn-primary btn-xs" data-popup-qa="${esc(lead.id)}">Detail Q&amp;A</button>
-              <button type="button" class="btn btn-secondary btn-xs" data-popup-edit="${esc(lead.id)}">Edit</button>
-              ${lead.cv_path ? `<button type="button" class="btn btn-secondary btn-xs" data-popup-cv="${esc(lead.id)}">Open CV</button>` : ''}
-            </div>
-          </div>
-        `;
-
-        marker.bindTooltip(`${esc(lead.full_name)} · ${esc(lead.position || '-')} (${esc(location.district || location.displayLabel)})`, {
-          direction: 'top',
-          offset: [0, -30]
-        });
-        marker.bindPopup(popupHtml, { maxWidth: 310, minWidth: 240 });
-      }
-
-      clusterMarkersMeta.push(clusterEntry);
-    }
-    fitAll();
-  };
-
-  map.on('zoomend viewreset', repositionJejerMarkers);
-
-  map.on('popupopen', event => {
-    const popupEl = event.popup?.getElement?.();
-    if (!popupEl) return;
-    popupEl.querySelector('[data-popup-qa]')?.addEventListener('click', ev => {
-      const id = ev.currentTarget.dataset.popupQa;
-      openStage1LeadDetailById(id, entries, activeVacancies);
-    });
-    popupEl.querySelector('[data-popup-edit]')?.addEventListener('click', ev => {
-      const id = ev.currentTarget.dataset.popupEdit;
-      map.closePopup();
-      triggerStage1EditById(id);
-    });
-    popupEl.querySelector('[data-popup-cv]')?.addEventListener('click', ev => {
-      const id = ev.currentTarget.dataset.popupCv;
-      const record = findStage1LeadById(stage1Leads, id);
-      if (!record?.cv_path) { say('CV file path not found.'); return; }
-      openSignedDocumentInNewTab('candidate-stage1-cv', record.cv_path, 'CV', ev.currentTarget);
-    });
-    popupEl.querySelector('[data-popup-edit-pins]')?.addEventListener('click', () => {
-      map.closePopup();
-      recruitActiveTab = 'map-pins';
-      loadView('recruitmentSettings');
-    });
-  });
-
-  drawMarkers(activeDataset);
-  setTimeout(() => {
-    try {
-      map.invalidateSize();
-      repositionJejerMarkers();
-    } catch {}
-  }, 80);
-
-  $('#stage1-map-fit', host)?.addEventListener('click', () => {
-    $$('[data-map-cluster], [data-map-office]', host).forEach(el => el.classList.remove('is-selected'));
-    fitAll();
-  });
-
-  return {
-    updateDataset: drawMarkers,
-    focusOffice: (officeId, btn) => {
-      const pin = fixedOfficeMeta.find(p => p.id === officeId);
-      if (!pin) return;
-      $$('[data-map-cluster], [data-map-office]', host).forEach(el => el.classList.toggle('is-selected', el === btn));
-      map.setView([pin.lat, pin.lng], 13, { animate: true });
-      repositionJejerMarkers();
-    },
-    focusCluster: (districtKey, btn) => {
-      const cluster = activeDataset.districtClusters.find(c => c.districtKey === districtKey);
-      if (!cluster) return;
-      $$('[data-map-cluster], [data-map-office]', host).forEach(el => el.classList.toggle('is-selected', el === btn));
-      map.setView([cluster.lat, cluster.lng], 13, { animate: true });
-      repositionJejerMarkers();
-    }
-  };
-}
-
-function syncDemoStage1LeadStorage() {
-  if (!isDemoMode) return;
-  try {
-    const customOnly = stage1Leads.filter(item => !DEMO_STAGE1_SEED_IDS.has(String(item.id)));
-    localStorage.setItem(DEMO_STAGE1_LEADS_KEY, JSON.stringify(customOnly));
-    const presentIds = new Set(stage1Leads.map(item => String(item.id)));
-    const dismissed = [...DEMO_STAGE1_SEED_IDS].filter(id => !presentIds.has(id));
-    localStorage.setItem(DEMO_DISMISSED_STAGE1_KEY, JSON.stringify(dismissed));
-  } catch {}
-}
-
-async function triggerStage1WhatsAppFinalInterview(record) {
-  if (!record?.id) return;
-  const idx = getWorkspaceIndexes();
-  const linkedApplicant = findMatchingApplicantForLead(record, {
-    applicants,
-    interviews,
-    invitedCandidates,
-    indexes: idx
-  });
-  const existingFinal = interviews.find(i =>
-    i.interview_stage === 'Final Interview' && (
-      String(i.stage1_id || '') === String(record.id) ||
-      (linkedApplicant?.id && String(i.applicant_id || '') === String(linkedApplicant.id))
-    )
-  ) || null;
-  const payload = buildStage1WhatsAppFinalInterviewPayload(
-    record,
-    employees,
-    getLocalTodayIso(),
-    linkedApplicant,
-    existingFinal
-  );
-  const nowIso = new Date().toISOString();
-
-  const applyLocalState = savedRow => {
-    const existingIdx = interviews.findIndex(i => String(i.id) === String(savedRow.id));
-    if (existingIdx >= 0) interviews[existingIdx] = savedRow;
-    else interviews.unshift(savedRow);
-    if (linkedApplicant?.id && linkedApplicant.stage !== 'hired') {
-      const appIdx = applicants.findIndex(a => String(a.id) === String(linkedApplicant.id));
-      if (appIdx >= 0) applicants[appIdx] = { ...applicants[appIdx], stage: 'os_sent', updated_at: nowIso };
-    }
-    workspaceIndexesCache = null;
-    const statusCell = document.querySelector(`[data-stage1-status="${record.id}"]`);
-    if (statusCell) {
-      statusCell.innerHTML = `<span class="status-pill gold">Final Interview · Transferred to OS</span>`;
-    }
-  };
-
-  try {
-    if (isDemoMode || !supabase) {
-      const demoRow = {
-        ...payload,
-        id: payload.id || `intv-wa-${Date.now()}`,
-        updated_at: nowIso,
-        created_at: existingFinal?.created_at || nowIso
-      };
-      applyLocalState(demoRow);
-      say(`Status ${record.full_name} diperbarui ke Final Interview (Transferred to OS) · PIC ${payload.pic_name}.`);
-      return;
-    }
-    if (interviewsTableMissing) {
-      say('Tabel candidate_interviews belum tersedia di database.');
-      return;
-    }
-
-    const { id: existingId, ...rawBody } = payload;
-    const buildRecordBody = () => {
-      const body = { ...rawBody, updated_at: nowIso };
-      if (interviewDateColMissing) delete body.interview_date;
-      if (interviewContractNoColMissing) delete body.contract_number;
-      if (interviewOfficialDeptColMissing) delete body.official_department;
-      if (interviewSalaryTierColMissing) delete body.salary_tier;
-      return body;
-    };
-    const persistRecord = body => (existingId
-      ? supabase.from('candidate_interviews').update(body).eq('id', existingId).select('*').single()
-      : supabase.from('candidate_interviews').insert({ ...body, created_by: currentUserId }).select('*').single());
-
-    let { data: savedRow, error } = await persistRecord(buildRecordBody());
-    if (error && isMissingSchemaError(error)) {
-      const msg = String(error.message || '').toLowerCase();
-      if (msg.includes('interview_date')) interviewDateColMissing = true;
-      if (msg.includes('contract_number')) interviewContractNoColMissing = true;
-      if (msg.includes('official_department')) interviewOfficialDeptColMissing = true;
-      if (msg.includes('salary_tier')) interviewSalaryTierColMissing = true;
-      ({ data: savedRow, error } = await persistRecord(buildRecordBody()));
-    }
-    if (error) throw error;
-
-    if (linkedApplicant?.id && linkedApplicant.stage !== 'hired') {
-      const { error: osErr } = await supabase.from('applicants')
-        .update({ stage: 'os_sent', updated_at: nowIso })
-        .eq('id', linkedApplicant.id);
-      if (osErr) {
-        await supabase.from('applicants')
-          .update({ stage: 'stage4_pending', updated_at: nowIso })
-          .eq('id', linkedApplicant.id);
-      }
-    }
-    applyLocalState(savedRow || { ...rawBody, id: existingId || `intv-wa-${Date.now()}`, updated_at: nowIso });
-    bumpDataRevision();
-    void syncWorkspaceSliceCache(['interviews', 'applicants', 'meta']);
-    say(`Status ${record.full_name} diperbarui ke Final Interview (Transferred to OS) · PIC ${payload.pic_name}.`);
-  } catch (err) {
-    say(formatAppError(err, 'Gagal memperbarui status ke Final Interview (Transferred to OS).'));
-  }
-}
-
-function bindStage1Actions() {
-  const tbody = $('#stage1-rows');
-  if (!tbody || tbody.dataset.stage1Bound === '1') return;
-  tbody.dataset.stage1Bound = '1';
-
-  tbody.addEventListener('click', async event => {
-    const waEl = event.target.closest('[data-stage1-wa]');
-    if (waEl) {
-      const record = findStage1LeadById(stage1Leads, waEl.dataset.stage1Wa);
-      if (record) void triggerStage1WhatsAppFinalInterview(record);
-      return;
-    }
-
-    const cvBtn = event.target.closest('[data-stage1-cv]');
-    if (cvBtn) {
-      const record = findStage1LeadById(stage1Leads, cvBtn.dataset.stage1Cv);
-      if (!record?.cv_path) { say('CV file path not found.'); return; }
-      openSignedDocumentInNewTab('candidate-stage1-cv', record.cv_path, 'CV', cvBtn);
-      return;
-    }
-
-    const editBtn = event.target.closest('[data-stage1-edit]');
-    if (editBtn) {
-      triggerStage1EditById(editBtn.dataset.stage1Edit);
-      return;
-    }
-
-    const delBtn = event.target.closest('[data-stage1-delete]');
-    if (delBtn) {
-      const record = findStage1LeadById(stage1Leads, delBtn.dataset.stage1Delete);
-      if (!record) return;
-      const { openConfirmDialog } = await loadAdminModalsModule();
-      const confirmed = await openConfirmDialog({
-        title: 'Delete Lead Record',
-        message: `Delete lead ${record.full_name}${record.position ? ` (${record.position})` : ''} from Lead Register?`,
-        confirmLabel: 'Delete',
-        danger: true
-      });
-      if (!confirmed) return;
-      delBtn.disabled = true;
-      delBtn.textContent = 'Deleting…';
-      try {
-        if (isDemoMode || !supabase) {
-          stage1Leads = stage1Leads.filter(item => String(item.id) !== String(record.id));
-          syncDemoStage1LeadStorage();
-          bumpDataRevision();
-          say(`Deleted lead ${record.full_name}.`);
-          renderStage1();
-          return;
-        }
-        await deleteStage1LeadRemote(supabase, record);
-        stage1Leads = stage1Leads.filter(item => String(item.id) !== String(record.id));
-        bumpDataRevision();
-        void syncWorkspaceSliceCache(['stage1', 'meta']);
-        say(`Deleted lead ${record.full_name}.`);
-        renderStage1();
-      } catch (error) {
-        delBtn.disabled = false;
-        delBtn.textContent = 'Delete';
-        say(formatAppError(error, 'Failed to delete lead record.'));
-      }
-    }
-  });
-}
-
-/* Legacy Recruitment >> Settings view merged into System Settings -> Recruitment Settings -> /form Fields & Sections */
-
-/* ============================================================================
- * CANDIDATE LIST (stage2) — Live unified STATUS, Actions: Edit, Delete, Duplicate
- * ============================================================================ */
-const STAGE2_FIELD_ORDER = [
-  'tempat_lahir', 'tanggal_lahir', 'gender', 'gol_darah', 'agama', 'warga_negara',
-  'alamat_provinsi', 'alamat_kota_nama', 'alamat_kecamatan', 'alamat_desa', 'alamat_jalan', 'alamat_rt', 'alamat_rw', 'alamat_kodepos', 'domisili_berbeda', 'domisili',
-  'telepon', 'email', 'tinggi', 'berat',
-  'ayah_nama', 'ayah_umur', 'ayah_pendidikan', 'ayah_pekerjaan', 'ibu_nama', 'ibu_umur', 'ibu_pendidikan', 'ibu_pekerjaan',
-  'saudara_count', 'saudara2_nama', 'saudara2_lp', 'saudara2_umur', 'saudara2_pendidikan', 'saudara2_pekerjaan',
-  'saudara3_nama', 'saudara3_lp', 'saudara3_umur', 'saudara3_pendidikan', 'saudara3_pekerjaan',
-  'saudara4_nama', 'saudara4_lp', 'saudara4_umur', 'saudara4_pendidikan', 'saudara4_pekerjaan',
-  'status_kawin', 'pasangan_nama', 'pasangan_lp', 'pasangan_umur', 'pasangan_pendidikan', 'pasangan_pekerjaan', 'anak_count',
-  'anak1_nama', 'anak1_lp', 'anak1_umur', 'anak1_pendidikan', 'anak1_pekerjaan',
-  'anak2_nama', 'anak2_lp', 'anak2_umur', 'anak2_pendidikan', 'anak2_pekerjaan',
-  'anak3_nama', 'anak3_lp', 'anak3_umur', 'anak3_pendidikan', 'anak3_pekerjaan',
-  'pendidikan_terakhir', 'sd_instansi', 'sd_kota', 'sd_lulus', 'smp_instansi', 'smp_kota', 'smp_lulus',
-  'sma_instansi', 'sma_kota', 'sma_jurusan', 'sma_lulus', 'diploma_instansi', 'diploma_kota', 'diploma_jurusan', 'diploma_lulus',
-  'universitas_instansi', 'universitas_kota', 'universitas_jurusan', 'universitas_lulus',
-  'bahasa_count', 'bahasa1', 'bahasa1_bicara', 'bahasa1_baca', 'bahasa1_tulis', 'bahasa1_lainnya',
-  'bahasa2', 'bahasa2_bicara', 'bahasa2_baca', 'bahasa2_tulis', 'bahasa2_lainnya',
-  'bahasa3', 'bahasa3_bicara', 'bahasa3_baca', 'bahasa3_tulis', 'bahasa3_lainnya',
-  'bahasa4', 'bahasa4_bicara', 'bahasa4_baca', 'bahasa4_tulis', 'bahasa4_lainnya', 'hobby', 'kerja_count',
-  ...[1, 2, 3].flatMap(i => ['perusahaan', 'periode_mulai', 'periode_selesai', 'jabatan', 'usaha', 'jumlah', 'atasan', 'gaji', 'alasan'].map(key => `kerja${i}_${key}`)),
-  'mulai_kerja', 'gaji_harapan', 'fasilitas_harapan',
-  'referensi1_nama', 'referensi1_alamat', 'referensi1_telepon', 'referensi1_pekerjaan', 'referensi1_hubungan',
-  'jawaban1', 'jawaban2', 'jawaban3', 'setuju'
-];
-const STAGE2_FIELD_RANK = new Map(STAGE2_FIELD_ORDER.map((key, index) => [key, index]));
-
-function stage2FieldKeys(rows) {
-  const excluded = new Set([
-    'nama', 'nik', 'posisi', 'ktp_foto', 'ktp_path', 'cv_path', 'alamat_asal', 'alamat_tipe',
-    'alamat_provinsi_id', 'alamat_kota_id', 'alamat_kecamatan_id', 'alamat_desa_id',
-    'alamat_kota_jenis', 'alamat_wilayah_type', 'umur', 'nama_terang',
-    'saudara1_nama', 'saudara1_lp', 'saudara1_umur', 'saudara1_pendidikan', 'saudara1_pekerjaan',
-    '__form_step', '__saved_at', '__cv_filename', '__cv_path', '__duplicated_from_id', '__duplicated_from_position'
-  ]);
-  const keys = new Set();
-  rows.forEach(row => Object.keys(row.application_data || {}).forEach(key => {
-    if (excluded.has(key) || key.startsWith('_') || key.endsWith('_id')) return;
-    keys.add(key);
-  }));
-  return [...keys].sort((a, b) => {
-    const ra = STAGE2_FIELD_RANK.get(a);
-    const rb = STAGE2_FIELD_RANK.get(b);
-    if (ra !== undefined || rb !== undefined) return (ra ?? Number.MAX_SAFE_INTEGER) - (rb ?? Number.MAX_SAFE_INTEGER);
-    const ma = a.match(/^(saudara|anak|bahasa|kerja)(\d+)_/);
-    const mb = b.match(/^(saudara|anak|bahasa|kerja)(\d+)_/);
-    if (ma && mb && ma[1] === mb[1] && Number(ma[2]) !== Number(mb[2])) return Number(ma[2]) - Number(mb[2]);
-    return applicationFieldLabel(a).localeCompare(applicationFieldLabel(b), 'en', { numeric: true, sensitivity: 'base' });
-  });
-}
-
-const STAGE2_COMPACT_FIELDS = new Set(['tanggal_lahir', 'gender', 'gol_darah', 'agama', 'warga_negara', 'tinggi', 'berat', 'alamat_rt', 'alamat_rw', 'alamat_kodepos', 'domisili_berbeda', 'saudara_count', 'anak_count', 'bahasa_count', 'kerja_count', 'setuju', 'mulai_kerja']);
-
-function stage2CellClass(key) {
-  if (STAGE2_COMPACT_FIELDS.has(key) || /^(saudara|anak)\d+_(lp|umur)$|_lulus$|_umur$|_periode_(mulai|selesai)$/.test(key)) return 'col-compact-cell';
-  if (/^(telepon|email|referensi\d+_telepon)$/.test(key)) return 'col-contact-cell';
-  if (/^(alamat_jalan|domisili|hobby|fasilitas_harapan|jawaban\d+|referensi\d+_alamat)$|^kerja\d+_(perusahaan|jabatan|usaha|alasan)$/.test(key)) return 'col-wide-cell';
-  return '';
-}
-
-function stage2RowHtml(row, keys, idx = getWorkspaceIndexes(), keyClasses = null) {
-  const data = row.application_data || {};
-  const pos = row.position || data.posisi || '—';
-  const progress = deriveCandidateProgress(row, getInterviewsForApplicant(row.id, row), getEmployeeForApplicant(row), null, { applicants, indexes: idx });
-  const fullName = row.full_name || '';
-  const nameHtml = fullName.length > 34
-    ? `<b class="cell-clamp-2" title="${esc(fullName)}">${esc(fullName)}</b>`
-    : `<b>${esc(fullName)}</b>`;
-  const posHtml = pos !== '—' && (pos.length > 34 || pos.includes('\n'))
-    ? `<div class="cell-clamp-2" title="${esc(pos)}">${esc(pos)}</div>`
-    : esc(pos);
-  let dynCells = '';
-  for (let i = 0; i < keys.length; i++) {
-    const key = keys[i];
-    const rawVal = key === 'alamat_jalan'
-      ? stripAddressTypePrefix(data.alamat_jalan, data.alamat_tipe)
-      : data[key];
-    const val = displayApplicationValue(rawVal);
-    const cls = keyClasses ? keyClasses[i] : stage2CellClass(key);
-    const clsAttr = cls ? ` class="${cls}"` : '';
-    if (val === '—' || (val.length <= 34 && !val.includes('\n'))) {
-      dynCells += `<td${clsAttr}>${esc(val)}</td>`;
-    } else {
-      dynCells += `<td${clsAttr}><div class="cell-clamp-2" title="${esc(val)}">${esc(val)}</div></td>`;
-    }
-  }
-  return `<tr><td>${nameHtml}<small class="table-subline">${esc(row.nik)}${candidateBrandBadgeHtml(row)}</small></td>
-    <td>${posHtml}</td>
-    ${dynCells}
-    <td>${row.ktp_path ? `<button class="icon-btn" data-stage2-ktp="${esc(row.id)}">Open ID Card</button>` : '—'}</td>
-    <td>${row.cv_path ? `<button class="icon-btn" data-stage2-cv="${esc(row.id)}">Open CV</button>` : '—'}</td>
-    <td><span class="status-pill ${progress.tone}">${esc(progress.label)}</span></td>
-    <td><div class="row-actions stage2-actions">
-      <button class="icon-btn" data-stage2-edit="${esc(row.id)}">Edit</button>
-      <button class="icon-btn" data-stage2-dup="${esc(row.id)}">Duplicate</button>
-      <button class="icon-btn danger" data-stage2-delete="${esc(row.id)}">Delete</button>
-    </div></td></tr>`;
-}
-
-function openSignedDocumentInNewTab(bucket, path, label, button) {
-  const tab = window.open('about:blank', '_blank');
-  if (!tab) { say('Document tab was blocked by your browser. Please allow pop-ups and retry.'); return; }
-  try {
-    tab.opener = null;
-    tab.document.title = `Preparing ${label}`;
-    tab.document.body.innerHTML = `<p style="font:14px Arial,sans-serif;padding:24px;color:#243238">Preparing document…</p>`;
-  } catch {}
-  const original = button?.textContent;
-  if (button) { button.disabled = true; button.textContent = 'Opening…'; }
-  supabase.storage.from(bucket).createSignedUrl(path, 300).then(({ data, error }) => {
-    if (error) throw error;
-    if (!data?.signedUrl) throw new Error(`Unable to generate link for ${label}.`);
-    tab.location.replace(data.signedUrl);
-  }).catch(error => {
-    try { tab.close(); } catch {}
-    say(formatAppError(error, `Unable to open ${label}.`));
-  }).finally(() => {
-    if (button) { button.disabled = false; button.textContent = original || `Open ${label}`; }
-  });
-}
-
-function bindStage2DocumentActions() {
-  const tbody = $('#candidate-rows');
-  if (!tbody || tbody.dataset.docBound === '1') return;
-  tbody.dataset.docBound = '1';
-  tbody.addEventListener('click', event => {
-    const ktpBtn = event.target.closest('[data-stage2-ktp]');
-    if (ktpBtn) {
-      const record = applicants.find(item => item.id === ktpBtn.dataset.stage2Ktp);
-      if (!record?.ktp_path) { say('ID Card file path not found.'); return; }
-      openSignedDocumentInNewTab('candidate-identity', record.ktp_path, 'ID Card', ktpBtn);
-      return;
-    }
-    const cvBtn = event.target.closest('[data-stage2-cv]');
-    if (cvBtn) {
-      const record = applicants.find(item => item.id === cvBtn.dataset.stage2Cv);
-      if (!record?.cv_path) { say('CV file path not found.'); return; }
-      openSignedDocumentInNewTab('candidate-files', record.cv_path, 'CV', cvBtn);
-    }
-  });
-}
-
 async function loadPositionList() {
   if (stage2PositionsCache.length) return stage2PositionsCache;
   if (recruitConfigLoaded && Array.isArray(recruitVacancies) && recruitVacancies.length) {
@@ -3803,3019 +2119,219 @@ async function loadPositionList() {
   return stage2PositionsCache;
 }
 
-function candidateEditModal() {
-  let modal = $('#candidate-edit-modal');
-  if (modal) return modal;
-  modal = document.createElement('div');
-  modal.id = 'candidate-edit-modal';
-  modal.className = 'modal-backdrop hidden';
-  modal.innerHTML = `<section class="employee-modal-card candidate-edit-card" role="dialog" aria-modal="true" aria-labelledby="candidate-edit-title">
-    <div class="employee-modal-head candidate-edit-head"><div><small>RECRUITMENT · CANDIDATE REVIEW</small><h2 id="candidate-edit-title">Edit Candidate</h2><p id="candidate-edit-summary"></p></div><button type="button" class="modal-close" id="candidate-edit-close" aria-label="Close">×</button></div>
-    <div id="candidate-edit-form-slot" class="candidate-edit-form-slot"></div>
-    <div id="candidate-edit-error" class="form-error candidate-edit-error" role="alert"></div>
-    <div class="employee-modal-actions candidate-edit-footer"><button type="button" class="btn btn-secondary" id="candidate-edit-cancel">Cancel</button><button type="button" class="btn btn-primary" id="candidate-edit-save">Save Changes</button></div>
-  </section>`;
-  document.body.append(modal);
-  const close = () => { modal.classList.add('hidden'); editingApplicantId = null; adminEditorBinding = null; };
-  $('#candidate-edit-close', modal).addEventListener('click', close);
-  $('#candidate-edit-cancel', modal).addEventListener('click', close);
-  bindSafeModalClose(modal, close, { closeOnBackdrop: false });
-  $('#candidate-edit-save', modal).addEventListener('click', saveStage2Candidate);
-  return modal;
-}
-
-async function openStage2CandidateEditor(applicant) {
-  const modal = candidateEditModal();
-  editingApplicantId = applicant.id;
-  adminEditorBinding = null;
-  const values = {
-    ...(applicant.application_data || {}),
-    nama: applicant.full_name || applicant.application_data?.nama || '',
-    nik: applicant.nik || applicant.application_data?.nik || '',
-    posisi: applicant.position || applicant.application_data?.posisi || '',
-    cv_path: applicant.cv_path || '',
-    ktp_path: applicant.ktp_path || ''
-  };
-  $('#candidate-edit-title', modal).textContent = `Edit · ${applicant.full_name || 'Unnamed'}`;
-  $('#candidate-edit-summary', modal).textContent = `${values.nik} · ${values.posisi} · Five sections matching the candidate application form`;
-  $('#candidate-edit-error', modal).textContent = '';
-  const { renderAdminEditorMarkup, bindAdminEditorForm } = await loadApplicantModule();
-  $('#candidate-edit-form-slot', modal).innerHTML = renderAdminEditorMarkup(values, stage2PositionsCache);
-  modal.classList.remove('hidden');
-
-  const form = $('#admin-candidate-form', modal);
-  $$('[data-admin-document]', modal).forEach(button => button.addEventListener('click', () => {
-    const current = applicants.find(item => item.id === editingApplicantId);
-    if (!current) return;
-    const isKtp = button.dataset.adminDocument === 'ktp';
-    const path = isKtp ? current.ktp_path : current.cv_path;
-    if (!path) { say(`${isKtp ? 'ID card photo' : 'CV'} is unavailable.`); return; }
-    openSignedDocumentInNewTab(isKtp ? 'candidate-identity' : 'candidate-files', path, isKtp ? 'ID Card' : 'CV', button);
-  }));
-  adminEditorBinding = await bindAdminEditorForm(form, values);
-}
-
-async function saveStage2Candidate() {
-  const modal = $('#candidate-edit-modal');
-  const errorBox = $('#candidate-edit-error', modal);
-  const save = $('#candidate-edit-save', modal);
-  const applicant = applicants.find(item => item.id === editingApplicantId);
-  const form = $('#admin-candidate-form', modal);
-  if (!applicant || !form || !adminEditorBinding) {
-    errorBox.textContent = 'Editor form is not ready. Close and reopen the candidate record.';
-    return;
-  }
-  const fullName = String(form.elements.namedItem('nama')?.value || '').trim();
-  const nik = String(form.elements.namedItem('nik')?.value || '').replace(/\D/g, '');
-  const position = String(form.elements.namedItem('posisi')?.value || '').trim();
-  if (fullName.length < 2) { errorBox.textContent = 'Full name must be at least 2 characters.'; adminEditorBinding.goToStep(0); form.elements.namedItem('nama')?.focus(); return; }
-  if (!/^\d{16}$/.test(nik)) { errorBox.textContent = 'ID Card NIK must be exactly 16 digits.'; adminEditorBinding.goToStep(0); form.elements.namedItem('nik')?.focus(); return; }
-  if (!position) { errorBox.textContent = 'Applied position is required.'; adminEditorBinding.goToStep(0); form.elements.namedItem('posisi')?.focus(); return; }
-  if (applicants.some(item => item.id !== applicant.id && item.nik === nik && String(item.position || '').toLowerCase() === position.toLowerCase())) {
-    errorBox.textContent = 'A candidate record with this NIK and position already exists.';
-    adminEditorBinding.goToStep(0);
-    form.elements.namedItem('nik')?.focus();
-    return;
-  }
-  let baseAppData = applicant.application_data || {};
-  try {
-    const { data: fullRow } = await supabase.from('applicants').select('application_data').eq('id', applicant.id).maybeSingle();
-    if (fullRow?.application_data) baseAppData = fullRow.application_data;
-  } catch {}
-  const { collectAdminEditorData } = await loadApplicantModule();
-  const nextData = collectAdminEditorData(form, baseAppData);
-  nextData.nama = fullName;
-  nextData.nik = nik;
-  nextData.posisi = position;
-  errorBox.textContent = '';
-  save.disabled = true;
-  save.textContent = 'Saving…';
-  try {
-    const { error } = await supabase.from('applicants').update({
-      full_name: fullName,
-      nik,
-      position,
-      application_data: nextData,
-      updated_at: new Date().toISOString()
-    }).eq('id', applicant.id);
-    if (error) throw error;
-    await refreshWorkspaceSlices(['applicants']);
-    say(`Updated record for ${fullName}.`);
-    modal.classList.add('hidden');
-    editingApplicantId = null;
-    adminEditorBinding = null;
-    renderStage2();
-  } catch (saveError) {
-    errorBox.textContent = formatAppError(saveError, 'Failed to save candidate record.');
-  } finally {
-    save.disabled = false;
-    save.textContent = 'Save Changes';
-  }
-}
-
-function bindStage2CandidateActions() {
-  const tbody = $('#candidate-rows');
-  if (!tbody || tbody.dataset.candBound === '1') return;
-  tbody.dataset.candBound = '1';
-  tbody.addEventListener('click', async event => {
-    const editBtn = event.target.closest('[data-stage2-edit]');
-    if (editBtn) {
-      const targetId = editBtn.dataset.stage2Edit;
-      let applicant = applicants.find(item => item.id === targetId);
-      if (!applicant) return;
-      try {
-        const [, hydrated] = await Promise.all([
-          loadPositionList(),
-          hydrateSingleApplicantDetail(targetId, { requireAnswers: false, requireFullForm: true })
-        ]);
-        if (hydrated) applicant = hydrated;
-        await openStage2CandidateEditor(applicant);
-      } catch (error) {
-        say(formatAppError(error, 'Unable to open candidate editor.'));
-      }
-      return;
-    }
-
-    const dupBtn = event.target.closest('[data-stage2-dup]');
-    if (dupBtn) {
-      const applicant = applicants.find(item => item.id === dupBtn.dataset.stage2Dup);
-      if (!applicant) return;
-      const [{ openDuplicateCandidateModal }, positions] = await Promise.all([
-        loadAdminModalsModule(),
-        loadPositionList().catch(() => stage2PositionsCache)
-      ]);
-      openDuplicateCandidateModal({
-        applicant,
-        positions,
-        onSave: async newPosition => {
-          const payload = buildDuplicateCandidatePayload(applicant, newPosition, applicants);
-          let insertRes = await supabase.from('applicants').insert(payload).select('*').single();
-          if (insertRes.error && isMissingSchemaError(insertRes.error)) {
-            const { duplicated_from: _drop, ...fallbackPayload } = payload;
-            insertRes = await supabase.from('applicants').insert(fallbackPayload).select('*').single();
-          }
-          if (insertRes.error) {
-            if (String(insertRes.error.message || '').includes('applicants_nik_unique')) {
-              throw new Error('Database still enforces unique NIK across positions. Run SQL migration v2/v3 in Supabase SQL Editor.');
-            }
-            throw insertRes.error;
-          }
-          const inserted = insertRes.data;
-          if (inserted?.id) {
-            const sourceDisc = getDiscForApplicant(applicant);
-            const discPayload = buildDuplicatedDiscPayload(sourceDisc, inserted.id);
-            if (discPayload) {
-              await supabase.from('disc_submissions').insert(discPayload).then(() => {}, () => {});
-            }
-
-            const intPayloads = buildDuplicatedInterviewPayloads(getInterviewsForApplicant(applicant.id, applicant), inserted, currentUserId);
-            if (intPayloads.length && !interviewsTableMissing) {
-              const prepared = intPayloads.map(({ interview_date: d, contract_number: c, ...rest }) => ({
-                ...rest,
-                ...(interviewDateColMissing ? {} : { interview_date: d }),
-                ...(interviewContractNoColMissing ? {} : { contract_number: c })
-              }));
-              let { error: intErr } = await supabase.from('candidate_interviews').insert(prepared);
-              if (intErr && isMissingSchemaError(intErr)) {
-                const msg = String(intErr.message || '').toLowerCase();
-                if (msg.includes('interview_date')) interviewDateColMissing = true;
-                if (msg.includes('contract_number')) interviewContractNoColMissing = true;
-                const stripped = intPayloads.map(({ interview_date: _d, contract_number: _c, ...rest }) => ({
-                  ...rest,
-                  ...(interviewDateColMissing ? {} : { interview_date: _d }),
-                  ...(interviewContractNoColMissing ? {} : { contract_number: _c })
-                }));
-                ({ error: intErr } = await supabase.from('candidate_interviews').insert(stripped));
-              }
-              if (intErr) console.warn('Partial interview clone skipped:', intErr);
-            }
-
-            const sourceInvite = invitedCandidates.find(inv => inv.linked_applicant_id === applicant.id);
-            const invitePayload = buildDuplicatedInvitePayload(sourceInvite, inserted, currentUserId);
-            if (invitePayload && !invitedTableMissing) {
-              await supabase.from('invited_candidates').insert(invitePayload).then(() => {}, () => {});
-            }
-          }
-          await refreshWorkspaceSlices(['applicants', 'interviews', 'invited']);
-          say(`${applicant.full_name} duplicated to ${newPosition} with existing progress carried over.`);
-          renderStage2();
-        }
-      });
-      return;
-    }
-
-    const delBtn = event.target.closest('[data-stage2-delete]');
-    if (delBtn) {
-      const applicant = applicants.find(item => item.id === delBtn.dataset.stage2Delete);
-      if (!applicant) return;
-      if (employees.some(employee => employee.applicant_id === applicant.id)) {
-        say('Candidate is already linked to Employee Directory. Remove or update the employee record first.');
-        return;
-      }
-      const { openConfirmDialog } = await loadAdminModalsModule();
-      const confirmed = await openConfirmDialog({
-        title: 'Delete Candidate',
-        message: `Delete candidate ${applicant.full_name} (NIK ${applicant.nik})?`,
-        confirmLabel: 'Delete',
-        danger: true
-      });
-      if (!confirmed) return;
-      delBtn.disabled = true;
-      delBtn.textContent = 'Deleting…';
-      try {
-        const { error } = await supabase.from('applicants').delete().eq('id', applicant.id);
-        if (error) throw error;
-        applicants = applicants.filter(item => item.id !== applicant.id);
-        bumpDataRevision();
-        void syncWorkspaceSliceCache(['applicants']);
-        say(`Deleted candidate ${applicant.full_name}.`);
-        renderStage2();
-      } catch (error) {
-        delBtn.disabled = false;
-        delBtn.textContent = 'Delete';
-        say(formatAppError(error, 'Failed to delete candidate.'));
-      }
-    }
-  });
-}
-
-function getStage2SearchText(item) {
-  if (item._search !== null) return item._search;
-  const row = item.row;
-  item._search = `${row.full_name || ''} ${row.nik || ''} ${row.position || ''} ${resolveCandidateBrandKey(row)} ${Object.entries(row.application_data || {}).filter(([k]) => k !== 'alamat_tipe').map(([k, v]) => (k === 'alamat_jalan' ? stripAddressTypePrefix(v, row.application_data?.alamat_tipe) : v)).join(' ')}`.toLowerCase();
-  return item._search;
-}
-
-function renderStage2() {
-  const idx = getWorkspaceIndexes();
-  const baseRows = applicants.filter(row => row.stage !== 'stage1_pending');
-  const availableMonths = collectAvailableMonthKeys(baseRows.map(r => r.created_at));
-  const allRows = filterRecordsByMonthPeriod(baseRows, stage2PeriodMonth, r => r.created_at);
-  const keys = getMemoizedStage2FieldKeys(allRows, stage2PeriodMonth);
-  const keyClasses = keys.map(stage2CellClass);
-  const indexedRows = allRows.map(row => ({ row, _search: null }));
-  const headerCells = [
-    '<th>APPLICANT</th>',
-    '<th>POSITION</th>',
-    ...keys.map((key, i) => {
-      const cls = keyClasses[i];
-      return `<th${cls ? ` class="${cls}"` : ''}>${esc(applicationFieldLabel(key).toUpperCase())}</th>`;
-    }),
-    '<th>ID CARD</th>', '<th>CV</th>', '<th>STATUS</th>', '<th>ACTIONS</th>'
-  ].join('');
-  const monthFilterHtml = buildMonthPeriodSelectHtml('stage2-month-filter', stage2PeriodMonth, availableMonths, 'Periode Candidate List');
-  content.innerHTML = header('Candidate List', '', '<button class="btn btn-secondary" id="refresh-stage2">Refresh ↻</button>') +
-    `<section class="panel table-panel stage2-candidate-panel">${tableToolbar('Search name / NIK / position…', 'Candidate List', monthFilterHtml)}
-      <div class="table-wrap recruitment-data-scroll"><table class="data-table recruitment-wide-table"><thead><tr>${headerCells}</tr></thead><tbody id="candidate-rows"></tbody></table></div><div id="stage2-pager"></div></section>`;
-  $('#refresh-stage2')?.addEventListener('click', () => loadView('stage2', true));
-  $('#stage2-month-filter')?.addEventListener('change', e => {
-    stage2PeriodMonth = e.target.value || 'all';
-    renderStage2();
-  });
-
-  let currentQuery = '';
-  let currentPage = 1;
-  let currentPageSize = 'all';
-
-  const paint = () => {
-    const filtered = currentQuery
-      ? indexedRows.filter(item => getStage2SearchText(item).includes(currentQuery)).map(item => item.row)
-      : allRows;
-    const paged = paginateRows(filtered, currentPage, currentPageSize);
-    currentPage = paged.page;
-    renderChunkedRows($('#candidate-rows'), paged.items, row => stage2RowHtml(row, keys, idx, keyClasses), {
-      initialCount: 16,
-      chunkSize: 16,
-      emptyHtml: emptyRow(6 + keys.length, stage2PeriodMonth === 'all' ? 'No candidate forms' : 'No candidate forms in this period')
-    });
-    renderPaginationFooter($('#stage2-pager'), paged, (nextPage, nextSize) => {
-      currentPage = nextPage;
-      currentPageSize = nextSize;
-      paint();
-    });
-    bindStage2DocumentActions();
-    bindStage2CandidateActions();
-  };
-  paint();
-  bindSearch('#table-search', query => {
-    currentQuery = query;
-    currentPage = 1;
-    paint();
-  });
-}
-
-function renderStage3() {
-  const idx = getWorkspaceIndexes();
-  const discDateOf = row => getDiscForApplicant(row)?.completed_at || row.created_at;
-  const baseRows = applicants.filter(row => getDiscForApplicant(row) || row.stage === 'disc_completed' || row.stage === 'hired');
-  const availableMonths = collectAvailableMonthKeys(baseRows.map(discDateOf));
-  const rows = filterRecordsByMonthPeriod(baseRows, stage3PeriodMonth, discDateOf);
-  const indexedRows = rows.map(row => ({ row, _search: null }));
-  const getStage3Search = item => {
-    if (item._search === null) {
-      const r = item.row;
-      item._search = `${r.full_name || ''} ${r.nik || ''} ${r.position || ''} ${resolveCandidateBrandKey(r)}`.toLowerCase();
-    }
-    return item._search;
-  };
-  const monthFilterHtml = buildMonthPeriodSelectHtml('stage3-month-filter', stage3PeriodMonth, availableMonths, 'Periode DISC Assessment');
-  content.innerHTML = header('DISC Assessment', '', '<button class="btn btn-secondary" id="refresh-stage3">Refresh &#8635;</button>') +
-    `<section class="panel table-panel">${tableToolbar('Search candidates…', 'DISC Assessment', monthFilterHtml)}<div class="table-wrap recruitment-data-scroll"><table class="data-table recruitment-wide-table disc-assessment-table">
-      <thead><tr><th>APPLICANT / NIK</th><th>POSITION</th><th>AGE</th><th>STATUS</th><th>DISC GRAPHS (G1 · G2 · G3)</th><th>PERSONALITY / NATURAL PATTERN</th><th>ACTIONS</th></tr></thead>
-      <tbody id="candidate-rows"></tbody></table></div><div id="stage3-pager"></div></section>`;
-
-  $('#refresh-stage3')?.addEventListener('click', () => loadView('stage3', true));
-  $('#stage3-month-filter')?.addEventListener('change', e => {
-    stage3PeriodMonth = e.target.value || 'all';
-    renderStage3();
-  });
-
-  let currentQuery = '';
-  let currentPage = 1;
-  let currentPageSize = 'all';
-
-  const paint = () => {
-    const filtered = currentQuery
-      ? indexedRows.filter(item => getStage3Search(item).includes(currentQuery)).map(item => item.row)
-      : rows;
-    const paged = paginateRows(filtered, currentPage, currentPageSize);
-    currentPage = paged.page;
-    renderChunkedRows($('#candidate-rows'), paged.items, row => applicantRowHtml(row, 'both', idx), {
-      initialCount: 16,
-      chunkSize: 16,
-      emptyHtml: emptyRow(7, stage3PeriodMonth === 'all' ? 'No data available' : 'No DISC assessments in this period')
-    });
-    renderPaginationFooter($('#stage3-pager'), paged, (nextPage, nextSize) => {
-      currentPage = nextPage;
-      currentPageSize = nextSize;
-      paint();
-    });
-    bindPrint();
-  };
-  paint();
-  bindSearch('#table-search', query => {
-    currentQuery = query;
-    currentPage = 1;
-    paint();
-  });
-}
-
 /* ============================================================================
- * INVITED VIEW — 2-Card Switcher (Invited Candidates / CV Screening) + Month Filter
+ * RECRUITMENT STAGE VIEWS (Lazy-Loaded: Stage 1/2/3, Invited, Interview, Tracking)
  * ============================================================================ */
-function invitedCandidateRowHtml(row) {
-  const statusTone = row.status === 'Responded' ? 'green' : 'gray';
-  return `<tr>
-    <td style="white-space:nowrap" data-sort-value="${esc(row.inviteDate || '')}"><span class="interview-date-meta">${esc(formatDmyDash(row.inviteDate || ''))}</span></td>
-    <td><b>${esc(row.candidateName)}</b>${row.notes ? `<small class="table-subline">${esc(row.notes)}</small>` : ''}</td>
-    <td>${esc(row.appliedPosition)}${row.isDuplicated ? '<small class="table-subline">Duplicated position</small>' : ''}</td>
-    <td>${esc(row.source)}</td>
-    <td><span class="status-pill ${statusTone}">${esc(row.status)}</span></td>
-    <td><div class="row-actions">
-      <button type="button" class="icon-btn" data-inv-edit="${esc(row.rowKey)}">Edit</button>
-      <button type="button" class="icon-btn danger" data-inv-delete="${esc(row.rowKey)}">Delete</button>
-    </div></td>
-  </tr>`;
-}
-
-function renderInvitedView() {
-  const idx = getWorkspaceIndexes();
-  const allBuiltRows = getMemoizedInvitedRows();
-  const screeningMergedList = mergeCvScreeningsWithAuto({
-    manualScreenings: cvScreenings,
-    stage1Leads,
-    applicants,
-    invitedCandidates,
-    indexes: idx
-  });
-  const availableMonths = collectAvailableMonthKeys([
-    ...allBuiltRows.map(r => r.inviteDate),
-    ...screeningMergedList.map(s => resolveCvScreeningDate(s)),
-    cvScreeningDateRange.startDate,
-    cvScreeningDateRange.endDate
-  ]);
-  const effectiveInviteMonth = invitedPeriodMonth === 'custom'
-    ? 'all'
-    : invitedPeriodMonth;
-  const allRows = filterRecordsByMonthPeriod(allBuiltRows, effectiveInviteMonth, r => r.inviteDate);
-  const inviteRowByKey = new Map(allBuiltRows.map(r => [r.rowKey, r]));
-  const indexedInviteRows = allRows.map(r => ({ row: r, _search: null }));
-  const getInviteSearch = item => {
-    if (item._search === null) {
-      const r = item.row;
-      item._search = `${r.inviteDate} ${r.candidateName} ${r.appliedPosition} ${r.source} ${r.status} ${r.notes}`.toLowerCase();
-    }
-    return item._search;
-  };
-  const getAggregatedScreeningSummary = () => aggregateCvScreeningBySource(cvScreenings, {
-    ...cvScreeningDateRange,
-    stage1Leads,
-    applicants,
-    invitedCandidates,
-    indexes: idx
-  });
-  let screeningSummary = getAggregatedScreeningSummary();
-  const linkedApplicantIds = new Set(invitedCandidates.map(i => i.linked_applicant_id).filter(Boolean));
-
-  const migrationBanner = (!isDemoMode && (invitedTableMissing || cvScreeningsTableMissing))
-    ? `<div class="upload-preview-box" style="margin-bottom:14px;border-color:#fca5a5;background:#fef2f2;color:#991b1b">Supabase tables <code>invited_candidates</code> / <code>cv_screenings</code> are not created yet. Run <code>database/migrations/20261121_hrga_workspace_v3.sql</code> and <code>v4</code> in Supabase SQL Editor.</div>`
-    : '';
-
-  const screeningRowHtml = item => `<tr>
-        <td style="white-space:nowrap" data-sort-value="${esc(item.screeningDate || '')}">${item.screeningDate ? `<span class="interview-date-meta">${esc(formatDmyDash(item.screeningDate))}</span>` : '-'}</td>
-        <td><b>${esc(item.position || '-')}</b></td>
-        <td><b>${esc(item.source)}</b>${item.notes ? `<small class="table-subline">${esc(item.notes)}</small>` : ''}</td>
-        <td><span class="status-pill blue">${item.screeningCount}</span> ${item.isAuto ? '<span class="status-pill teal">Auto</span>' : '<span class="status-pill gray">Manual</span>'}</td>
-        <td><div class="row-actions">
-          <button type="button" class="icon-btn" data-scr-edit="${esc(item.rowKey)}">Edit</button>
-          ${item.id ? `<button type="button" class="icon-btn danger" data-scr-delete="${esc(item.id)}">Delete</button>` : ''}
-        </div></td>
-      </tr>`;
-
-  const emptyScreeningMsg = () => (cvScreeningDateRange.startDate || cvScreeningDateRange.endDate)
-    ? 'No CV screening counts in this period'
-    : 'No CV screening counts added yet';
-
-  const invitedCountLabel = `${allRows.length} kandidat`;
-  const screeningCountLabel = `${screeningSummary.totalCount} CV`;
-
-  content.innerHTML = header('Invited', '',
-    buildMonthPeriodSelectHtml('invited-month-filter', invitedPeriodMonth, availableMonths, 'Periode Invited & CV Screening') +
-    '<button type="button" class="btn btn-secondary" id="refresh-invited">Refresh ↻</button>' +
-    '<button type="button" class="btn btn-primary" id="add-invited-candidate">+ Add to List</button>'
-  ) + migrationBanner + `
-    <section class="stage1-card-switch" role="tablist" aria-label="Invited Views">
-      <button type="button" class="stage1-switch-card ${invitedActiveCard === 'invited' ? 'is-active' : ''}" data-invited-card="invited" role="tab" aria-selected="${invitedActiveCard === 'invited'}">
-        <span class="stage1-switch-icon" aria-hidden="true">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/><line x1="20" y1="8" x2="20" y2="14"/><line x1="23" y1="11" x2="17" y2="11"/></svg>
-        </span>
-        <span class="stage1-switch-copy">
-          <span class="stage1-switch-head">
-            <strong>Invited Candidates</strong>
-            <span class="stage1-switch-badge" id="invited-tab-badge">${esc(invitedCountLabel)}</span>
-          </span>
-        </span>
-      </button>
-      <button type="button" class="stage1-switch-card ${invitedActiveCard === 'screening' ? 'is-active' : ''}" data-invited-card="screening" role="tab" aria-selected="${invitedActiveCard === 'screening'}">
-        <span class="stage1-switch-icon" aria-hidden="true">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
-        </span>
-        <span class="stage1-switch-copy">
-          <span class="stage1-switch-head">
-            <strong>CV Screening</strong>
-            <span class="stage1-switch-badge" id="screening-tab-badge">${esc(screeningCountLabel)}</span>
-          </span>
-        </span>
-      </button>
-    </section>
-    <div id="invited-card-host"></div>`;
-
-  $('#refresh-invited')?.addEventListener('click', () => loadView('invited', true));
-  $('#invited-month-filter')?.addEventListener('change', e => {
-    const val = e.target.value || 'all';
-    invitedPeriodMonth = val;
-    cvScreeningDateRange = getMonthDateBounds(val);
-    renderInvitedView();
-  });
-
-  const openInviteEditor = async (existingRow = null) => {
-    const [{ openInvitedCandidateModal }, positions] = await Promise.all([
-      loadAdminModalsModule(),
-      loadPositionList().catch(() => stage2PositionsCache)
-    ]);
-    openInvitedCandidateModal({
-      existing: existingRow,
-      positions,
-      applicants,
-      linkedApplicantIds,
-      onSave: async payload => {
-        const nowIso = new Date().toISOString();
-        const recordPayload = {
-          invite_date: payload.invite_date,
-          candidate_name: payload.candidate_name,
-          applied_position: payload.applied_position,
-          source: payload.source,
-          status: payload.status,
-          linked_applicant_id: payload.linked_applicant_id,
-          linked_stage1_id: payload.linked_stage1_id || null,
-          notes: payload.notes,
-          updated_at: nowIso
-        };
-        if (isDemoMode || !supabase) {
-          if (payload.id) {
-            invitedCandidates = invitedCandidates.map(item => (item.id === payload.id ? { ...item, ...recordPayload } : item));
-            say(`Updated invite record for ${payload.candidate_name}.`);
-          } else {
-            invitedCandidates = [{
-              id: `inv-demo-${Date.now()}`,
-              ...recordPayload,
-              created_at: nowIso
-            }, ...invitedCandidates];
-            const cleanDismissed = dismissedInvitedKeys.filter(k =>
-              k !== (payload.linked_applicant_id ? `app:${payload.linked_applicant_id}` : '') &&
-              k !== (payload.linked_stage1_id ? `stage1:${payload.linked_stage1_id}` : '')
-            );
-            if (cleanDismissed.length !== dismissedInvitedKeys.length) {
-              await persistDismissedInvitedKeys(cleanDismissed);
-            }
-            say(`Added ${payload.candidate_name} to Invited Candidates.`);
-          }
-          bumpDataRevision();
-          renderInvitedView();
-          return;
-        }
-        if (invitedTableMissing) {
-          throw new Error('Run database/migrations/20261121_hrga_workspace_v3.sql in Supabase SQL Editor first.');
-        }
-        if (payload.id) {
-          const { error } = await supabase.from('invited_candidates').update(recordPayload).eq('id', payload.id);
-          if (error) throw error;
-          say(`Updated invite record for ${payload.candidate_name}.`);
-        } else {
-          const { error } = await supabase.from('invited_candidates').insert({
-            ...recordPayload,
-            created_by: currentUserId
-          });
-          if (error) throw error;
-          const cleanDismissed = dismissedInvitedKeys.filter(k =>
-            k !== (payload.linked_applicant_id ? `app:${payload.linked_applicant_id}` : '') &&
-            k !== (payload.linked_stage1_id ? `stage1:${payload.linked_stage1_id}` : '')
-          );
-          if (cleanDismissed.length !== dismissedInvitedKeys.length) {
-            await persistDismissedInvitedKeys(cleanDismissed);
-          }
-          say(`Added ${payload.candidate_name} to Invited Candidates.`);
-        }
-        await refreshWorkspaceSlices(['invited', 'dismissed']);
-        renderInvitedView();
-      }
-    });
-  };
-
-  const bindInviteRowActions = () => {
-    const tbody = $('#invited-rows');
-    if (!tbody || tbody.dataset.invBound === '1') return;
-    tbody.dataset.invBound = '1';
-    tbody.addEventListener('click', async event => {
-      const editBtn = event.target.closest('[data-inv-edit]');
-      if (editBtn) {
-        const target = inviteRowByKey.get(editBtn.dataset.invEdit);
-        if (target) openInviteEditor(target);
-        return;
-      }
-      const delBtn = event.target.closest('[data-inv-delete]');
-      if (!delBtn) return;
-      const rowKey = delBtn.dataset.invDelete;
-      const target = inviteRowByKey.get(rowKey);
-      if (!target) return;
-      const confirmMsg = target.isManual
-        ? `Delete invited record for ${target.candidateName}?`
-        : `Remove ${target.candidateName} from Invited Candidates list? (The candidate profile in Candidate List / Lead Register will remain intact.)`;
-      const { openConfirmDialog } = await loadAdminModalsModule();
-      const ok = await openConfirmDialog({
-        title: 'Delete Invited Candidate',
-        message: confirmMsg,
-        confirmLabel: 'Delete',
-        danger: true
-      });
-      if (!ok) return;
-      try {
-        const extraDismissed = [];
-        if (!target.isManual) extraDismissed.push(target.rowKey);
-        if (target.linkedApplicantId) extraDismissed.push(`app:${target.linkedApplicantId}`);
-        if (target.linkedStage1Id) extraDismissed.push(`stage1:${target.linkedStage1Id}`);
-
-        if (isDemoMode || !supabase) {
-          if (target.isManual && target.manualId) {
-            invitedCandidates = invitedCandidates.filter(i => i.id !== target.manualId);
-          }
-          if (extraDismissed.length) {
-            await persistDismissedInvitedKeys([...dismissedInvitedKeys, ...extraDismissed]);
-          }
-          bumpDataRevision();
-          say(`Removed ${target.candidateName} from Invited Candidates.`);
-          renderInvitedView();
-          return;
-        }
-        if (target.isManual && target.manualId) {
-          const { error } = await supabase.from('invited_candidates').delete().eq('id', target.manualId);
-          if (error) throw error;
-          invitedCandidates = invitedCandidates.filter(i => i.id !== target.manualId);
-        }
-        if (extraDismissed.length) {
-          await persistDismissedInvitedKeys([...dismissedInvitedKeys, ...extraDismissed]);
-        }
-        bumpDataRevision();
-        void syncWorkspaceSliceCache(['invited', 'meta']);
-        say(`Removed ${target.candidateName} from Invited Candidates.`);
-        renderInvitedView();
-      } catch (err) {
-        say(formatAppError(err, 'Failed to delete invited candidate.'));
-      }
-    });
-  };
-
-  const openScreeningEditor = async (existing = null) => {
-    const [{ openCvScreeningModal }, positions] = await Promise.all([
-      loadAdminModalsModule(),
-      loadPositionList().catch(() => stage2PositionsCache)
-    ]);
-    openCvScreeningModal({
-      existing,
-      positions,
-      onSave: async payload => {
-        const matchedExisting = payload.id
-          ? cvScreenings.find(s => s.id === payload.id)
-          : cvScreenings.find(s =>
-              String(s.position || '').trim().toLowerCase() === payload.position.toLowerCase() &&
-              String(s.source || '').trim().toLowerCase() === payload.source.toLowerCase() &&
-              resolveCvScreeningDate(s) === payload.screening_date
-            );
-        const recordPayload = {
-          screening_date: payload.screening_date,
-          position: payload.position,
-          source: payload.source,
-          screening_count: payload.screening_count,
-          notes: payload.notes,
-          updated_by: currentUserId,
-          updated_at: `${payload.screening_date}T12:00:00.000Z`
-        };
-        if (isDemoMode || !supabase) {
-          if (matchedExisting?.id) {
-            cvScreenings = cvScreenings.map(s => (s.id === matchedExisting.id ? { ...s, ...recordPayload } : s));
-          } else {
-            cvScreenings = [...cvScreenings, { id: `scr-demo-${Date.now()}`, ...recordPayload }];
-          }
-          bumpDataRevision();
-          say(`CV screening count saved for ${payload.position} (${payload.source}).`);
-          renderInvitedView();
-          return;
-        }
-        if (cvScreeningsTableMissing) {
-          throw new Error('Run database/migrations/20261121_hrga_workspace_v3.sql & v4 in Supabase SQL Editor first.');
-        }
-        const stripMissingCols = (src, err) => {
-          const msg = String(err?.message || '').toLowerCase();
-          const out = { ...src };
-          if (msg.includes('screening_date')) delete out.screening_date;
-          if (msg.includes('position')) delete out.position;
-          return out;
-        };
-        if (matchedExisting?.id) {
-          let { error } = await supabase.from('cv_screenings').update(recordPayload).eq('id', matchedExisting.id);
-          if (error && isMissingSchemaError(error)) {
-            const compatPayload = stripMissingCols(recordPayload, error);
-            ({ error } = await supabase.from('cv_screenings').update(compatPayload).eq('id', matchedExisting.id));
-          }
-          if (error) throw error;
-        } else {
-          let { error } = await supabase.from('cv_screenings').insert(recordPayload);
-          if (error && isMissingSchemaError(error)) {
-            const compatPayload = stripMissingCols(recordPayload, error);
-            if (!('position' in compatPayload)) {
-              ({ error } = await supabase.from('cv_screenings').upsert(compatPayload, { onConflict: 'source' }));
-            } else {
-              ({ error } = await supabase.from('cv_screenings').insert(compatPayload));
-            }
-          }
-          if (error) {
-            const msg = String(error.message || '').toLowerCase();
-            if (msg.includes('cv_screenings_source_key')) {
-              throw new Error('Run database/migrations/20261121_hrga_workspace_v4.sql in Supabase SQL Editor to store screenings by Position & Source.');
-            }
-            if (msg.includes('cv_screenings_position_source_unique')) {
-              throw new Error('Run database/migrations/20261206_hrga_v13_cv_screening_date.sql in Supabase SQL Editor to store multiple screening dates for the same Position & Source.');
-            }
-            throw error;
-          }
-        }
-        await refreshWorkspaceSlices(['screenings']);
-        say(`CV screening count saved for ${payload.position} (${payload.source}).`);
-        renderInvitedView();
-      }
-    });
-  };
-
-  const bindScreeningActions = () => {
-    const tbody = $('#screening-rows');
-    if (!tbody || tbody.dataset.scrBound === '1') return;
-    tbody.dataset.scrBound = '1';
-    tbody.addEventListener('click', async event => {
-      const editBtn = event.target.closest('[data-scr-edit]');
-      if (editBtn) {
-        const item = screeningSummary.items.find(s => s.rowKey === editBtn.dataset.scrEdit);
-        if (item) openScreeningEditor(item);
-        return;
-      }
-      const delBtn = event.target.closest('[data-scr-delete]');
-      if (!delBtn) return;
-      const id = delBtn.dataset.scrDelete;
-      const { openConfirmDialog } = await loadAdminModalsModule();
-      const ok = await openConfirmDialog({
-        title: 'Delete CV Screening Entry',
-        message: 'Remove this CV screening entry?',
-        confirmLabel: 'Delete',
-        danger: true
-      });
-      if (!ok) return;
-      try {
-        if (isDemoMode || !supabase) {
-          cvScreenings = cvScreenings.filter(s => s.id !== id);
-          bumpDataRevision();
-          say('CV screening entry removed.');
-          renderInvitedView();
-          return;
-        }
-        const { error } = await supabase.from('cv_screenings').delete().eq('id', id);
-        if (error) throw error;
-        cvScreenings = cvScreenings.filter(s => s.id !== id);
-        bumpDataRevision();
-        void syncWorkspaceSliceCache(['screenings', 'meta']);
-        say('CV screening entry removed.');
-        renderInvitedView();
-      } catch (err) {
-        say(formatAppError(err, 'Failed to delete CV screening entry.'));
-      }
-    });
-  };
-
-  $('#add-invited-candidate')?.addEventListener('click', () => openInviteEditor(null));
-
-  let invQuery = '';
-  let invPage = 1;
-  let invPageSize = 'all';
-  let scrQuery = '';
-  let scrPage = 1;
-  let scrPageSize = 'all';
-
-  const renderInvitedCardHost = () => {
-    const host = $('#invited-card-host');
-    if (!host) return;
-    $$('[data-invited-card]').forEach(btn => {
-      const isAct = btn.dataset.invitedCard === invitedActiveCard;
-      btn.classList.toggle('is-active', isAct);
-      btn.setAttribute('aria-selected', String(isAct));
-    });
-
-    if (invitedActiveCard === 'screening') {
-      const hasScrRange = Boolean(cvScreeningDateRange.startDate || cvScreeningDateRange.endDate);
-      host.innerHTML = `<section class="panel table-panel cv-screening-panel">
-        <div class="panel-head">
-          <div><h3>CV Screening</h3><small class="subtle">Total: <b id="screening-total">${screeningSummary.totalCount}</b></small></div>
-          <div class="cv-screening-actions">
-            <div class="date-range-filter" aria-label="Filter tanggal CV Screening">
-              <input id="scr-date-from" type="date" value="${esc(cvScreeningDateRange.startDate)}" aria-label="Tanggal mulai CV Screening" title="Dari tanggal">
-              <span class="date-range-sep">–</span>
-              <input id="scr-date-to" type="date" value="${esc(cvScreeningDateRange.endDate)}" aria-label="Tanggal akhir CV Screening" title="Sampai tanggal">
-              <button type="button" class="btn btn-secondary btn-xs${hasScrRange ? '' : ' hidden'}" id="scr-date-reset">All Periode</button>
-            </div>
-            <input id="table-search" class="scr-search-input" type="search" placeholder="Search position / source / notes…" value="${esc(scrQuery)}">
-            <button type="button" class="btn btn-secondary btn-xs" id="add-cv-screening">+ Add Screening</button>
-          </div>
-        </div>
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead><tr><th>DATE</th><th>POSITION</th><th>SOURCE</th><th>SCREENING COUNT</th><th>ACTIONS</th></tr></thead>
-            <tbody id="screening-rows"></tbody>
-          </table>
-        </div>
-        <div id="screening-pager"></div>
-      </section>`;
-
-      const syncTopMonthSelectFromRange = () => {
-        const detected = detectMonthKeyFromDateRange(cvScreeningDateRange);
-        invitedPeriodMonth = detected;
-        const sel = $('#invited-month-filter');
-        if (!sel) return;
-        if (detected === 'custom' && !sel.querySelector('option[value="custom"]')) {
-          const opt = document.createElement('option');
-          opt.value = 'custom';
-          opt.textContent = 'Rentang Kustom';
-          sel.insertBefore(opt, sel.firstChild);
-        } else if (detected !== 'custom') {
-          sel.querySelector('option[value="custom"]')?.remove();
-        }
-        sel.value = detected;
-      };
-
-      const paintScreenings = () => {
-        screeningSummary = getAggregatedScreeningSummary();
-        const totalEl = $('#screening-total');
-        if (totalEl) totalEl.textContent = String(screeningSummary.totalCount);
-        const badgeEl = $('#screening-tab-badge');
-        if (badgeEl) badgeEl.textContent = `${screeningSummary.totalCount} CV`;
-        const q = scrQuery;
-        const filtered = q
-          ? screeningSummary.items.filter(s => `${s.screeningDate || ''} ${s.position || ''} ${s.source || ''} ${s.notes || ''}`.toLowerCase().includes(q))
-          : screeningSummary.items;
-        const paged = paginateRows(filtered, scrPage, scrPageSize);
-        scrPage = paged.page;
-        renderChunkedRows($('#screening-rows'), paged.items, screeningRowHtml, {
-          initialCount: 25,
-          chunkSize: 40,
-          emptyHtml: emptyRow(5, emptyScreeningMsg())
-        });
-        renderPaginationFooter($('#screening-pager'), paged, (nextPage, nextSize) => {
-          scrPage = nextPage;
-          scrPageSize = nextSize;
-          paintScreenings();
-        });
-        const resetEl = $('#scr-date-reset');
-        if (resetEl) resetEl.classList.toggle('hidden', !cvScreeningDateRange.startDate && !cvScreeningDateRange.endDate);
-        bindScreeningActions();
-      };
-
-      paintScreenings();
-      $('#add-cv-screening')?.addEventListener('click', () => openScreeningEditor(null));
-      $('#scr-date-from')?.addEventListener('change', e => {
-        cvScreeningDateRange = { ...cvScreeningDateRange, startDate: e.target.value || '' };
-        syncTopMonthSelectFromRange();
-        scrPage = 1;
-        paintScreenings();
-      });
-      $('#scr-date-to')?.addEventListener('change', e => {
-        cvScreeningDateRange = { ...cvScreeningDateRange, endDate: e.target.value || '' };
-        syncTopMonthSelectFromRange();
-        scrPage = 1;
-        paintScreenings();
-      });
-      $('#scr-date-reset')?.addEventListener('click', () => {
-        invitedPeriodMonth = 'all';
-        cvScreeningDateRange = { startDate: '', endDate: '' };
-        if ($('#scr-date-from')) $('#scr-date-from').value = '';
-        if ($('#scr-date-to')) $('#scr-date-to').value = '';
-        syncTopMonthSelectFromRange();
-        scrPage = 1;
-        paintScreenings();
-      });
-      bindSearch('#table-search', query => {
-        scrQuery = query;
-        scrPage = 1;
-        paintScreenings();
-      });
-      return;
-    }
-
-    host.innerHTML = `<section class="panel table-panel">
-      ${tableToolbar('Search date / name / position / source / status…', 'Invited Candidates')}
-      <div class="table-wrap">
-        <table class="data-table">
-          <thead><tr><th>DATE</th><th>NAME</th><th>APPLIED POSITION</th><th>SOURCE</th><th>STATUS</th><th>ACTIONS</th></tr></thead>
-          <tbody id="invited-rows"></tbody>
-        </table>
-      </div>
-      <div id="invited-pager"></div>
-    </section>`;
-    if ($('#table-search') && invQuery) $('#table-search').value = invQuery;
-
-    const paintInvited = () => {
-      const filtered = invQuery
-        ? indexedInviteRows.filter(item => getInviteSearch(item).includes(invQuery)).map(item => item.row)
-        : allRows;
-      const paged = paginateRows(filtered, invPage, invPageSize);
-      invPage = paged.page;
-      renderChunkedRows($('#invited-rows'), paged.items, invitedCandidateRowHtml, {
-        initialCount: 25,
-        chunkSize: 40,
-        emptyHtml: emptyRow(6, effectiveInviteMonth === 'all' ? 'No invited candidates recorded yet' : 'No invited candidates in this period')
-      });
-      renderPaginationFooter($('#invited-pager'), paged, (nextPage, nextSize) => {
-        invPage = nextPage;
-        invPageSize = nextSize;
-        paintInvited();
-      });
-      bindInviteRowActions();
-    };
-    paintInvited();
-    bindSearch('#table-search', query => {
-      invQuery = query;
-      invPage = 1;
-      paintInvited();
-    });
-  };
-
-  $$('[data-invited-card]').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const nextCard = btn.dataset.invitedCard === 'screening' ? 'screening' : 'invited';
-      if (invitedActiveCard === nextCard) return;
-      invitedActiveCard = nextCard;
-      renderInvitedCardHost();
-    });
-  });
-
-  renderInvitedCardHost();
-}
-
-/* ============================================================================
- * INTERVIEW PIPELINE (5-Card Switcher: HR 1, HR 2, User 1, User 2, Final Interview)
- * ============================================================================ */
-function buildUnifiedInterviewCandidates() {
-  if (unifiedInterviewCandidatesMemo && unifiedInterviewCandidatesMemo.rev === dataRevision) {
-    return unifiedInterviewCandidatesMemo.list;
-  }
-  const fromApplicants = [];
-  for (let i = 0; i < applicants.length; i += 1) {
-    const a = applicants[i];
-    if (!a) continue;
-    fromApplicants.push({
-      key: `applicant:${a.id}`,
-      source_type: 'applicant',
-      applicant_id: a.id,
-      stage1_id: null,
-      candidate_name: a.full_name,
-      candidate_nik: a.nik || '',
-      candidate_whatsapp: a.application_data?.telepon || '',
-      applied_position: a.position || a.application_data?.posisi || '',
-      applicantRef: a
-    });
-  }
-  const fromLead = [];
-  for (let i = 0; i < stage1Leads.length; i += 1) {
-    const s = stage1Leads[i];
-    if (!s) continue;
-    fromLead.push({
-      key: `stage1:${s.id}`,
-      source_type: 'stage1',
-      applicant_id: null,
-      stage1_id: s.id,
-      candidate_name: s.full_name,
-      candidate_nik: '',
-      candidate_whatsapp: s.whatsapp || '',
-      applied_position: s.position || '',
-      applicantRef: null
-    });
-  }
-  const list = [...fromApplicants, ...fromLead];
-  unifiedInterviewCandidatesMemo = { rev: dataRevision, list };
-  return list;
-}
-
-function getInterviewByIdMap() {
-  if (interviewByIdMapMemo && interviewByIdMapMemo.rev === dataRevision) {
-    return interviewByIdMapMemo.map;
-  }
-  const map = new Map();
-  for (let i = 0; i < interviews.length; i += 1) {
-    const row = interviews[i];
-    if (row && row.id !== undefined && row.id !== null) {
-      map.set(String(row.id), row);
-    }
-  }
-  interviewByIdMapMemo = { rev: dataRevision, map };
-  return map;
-}
-
-const interviewRowSearchCache = new WeakMap();
-
-function getInterviewRowSearchText(r) {
-  if (!r || typeof r !== 'object') return '';
-  const cached = interviewRowSearchCache.get(r);
-  if (cached && cached.rev === dataRevision) return cached.text;
-  const text = `${r.candidate_name || ''} ${r.applied_position || ''} ${r.pic_name || ''} ${r.decision || ''} ${r.notes || ''} ${r.official_department || ''} ${r.assigned_nik || ''}`.toLowerCase();
-  interviewRowSearchCache.set(r, { rev: dataRevision, text });
-  return text;
-}
-
-function interviewStageRowHtml(row, isFinal) {
-  const dec = normalizeInterviewDecision(row.decision);
-  const tone = dec === 'Recommended' || dec === 'Accepted'
-    ? 'green'
-    : dec === 'Not Recommended' || dec === 'Rejected'
-      ? 'gray'
-      : 'gold';
-  const dateRaw = row.interview_date || String(row.created_at || '').slice(0, 10);
-  const dateLabel = formatDmyDash(dateRaw);
-  let extra = esc(row.notes || '-');
-  if (isFinal) {
-    if (dec === 'Rejected') {
-      extra = `${esc(row.rejection_reason_category)}${row.rejection_reason_detail ? ` · ${esc(row.rejection_reason_detail)}` : ''}`;
-    } else if (dec === 'Accepted') {
-      const period = row.contract_start_date && row.contract_end_date
-        ? `${formatDmyDash(row.contract_start_date)} to ${formatDmyDash(row.contract_end_date)}`
-        : '-';
-      const deptPart = row.official_department ? ` · ${esc(row.official_department)}` : '';
-      const contractPart = row.contract_number ? ` · Contract ${esc(row.contract_number)}` : '';
-      extra = `${esc(row.official_position || row.applied_position)}${deptPart} · NIK ${esc(row.assigned_nik)}${contractPart} · ${period}`;
-    }
-  }
-  const actionButtons = [
-    `<button type="button" class="icon-btn" data-interview-edit="${esc(row.id)}">Edit</button>`
-  ];
-  if (isFinal && dec === 'Accepted') {
-    actionButtons.push(`<button type="button" class="icon-btn pkwt-inline-btn" data-interview-pkwt="${esc(row.id)}">Print PKWT</button>`);
-  }
-  actionButtons.push(`<button type="button" class="icon-btn danger" data-interview-delete="${esc(row.id)}">Delete</button>`);
-  const actionHtml = `<div class="row-actions">${actionButtons.join('')}</div>`;
-  return `<tr>
-    <td><b>${esc(row.candidate_name)}</b></td>
-    <td>${esc(row.applied_position || '-')}</td>
-    <td style="white-space:nowrap" data-sort-value="${esc(dateRaw)}"><span class="interview-date-meta">${esc(dateLabel)}</span></td>
-    <td>${esc(row.pic_name || '-')}</td>
-    <td><span class="status-pill ${tone}">${esc(dec)}</span></td>
-    <td style="max-width:260px;white-space:normal">${extra}</td>
-    <td>${actionHtml}</td>
-  </tr>`;
-}
-
-function renderInterviewView() {
-  void loadAdminModalsModule().catch(() => {});
-  const banner = interviewsTableMissing
-    ? `<div class="upload-preview-box" style="margin-bottom:14px;border-color:#fca5a5;background:#fef2f2;color:#991b1b">Table <code>candidate_interviews</code> is not available in Supabase yet. Run <code>database/migrations/20261121_hrga_workspace_v3.sql</code> in Supabase SQL Editor.</div>`
-    : '';
-  const interviewDateOf = row => row.interview_date || row.created_at || row.updated_at;
-  const availableMonths = collectAvailableMonthKeys(interviews.map(interviewDateOf));
-  const periodInterviews = filterRecordsByMonthPeriod(interviews, interviewPeriodMonth, interviewDateOf);
-  const stageRowsMap = new Map(INTERVIEW_STAGES.map(stage => [stage, []]));
-  for (const row of periodInterviews) {
-    const bucket = stageRowsMap.get(row.interview_stage);
-    if (bucket) bucket.push(row);
-  }
-  for (const bucket of stageRowsMap.values()) {
-    bucket.sort((a, b) => {
-      const tA = parseSortableDateMs(a.updated_at || a.interview_date || a.created_at) || 0;
-      const tB = parseSortableDateMs(b.updated_at || b.interview_date || b.created_at) || 0;
-      return tB - tA;
-    });
-  }
-  if (!INTERVIEW_STAGES.includes(interviewActiveStage)) {
-    interviewActiveStage = INTERVIEW_STAGES[0];
-  }
-
-  const stageCardsHtml = INTERVIEW_STAGES.map(stage => {
-    const isAct = interviewActiveStage === stage;
-    const count = stageRowsMap.get(stage)?.length || 0;
-    const iconSvg = stage === 'Final Interview'
-      ? '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>'
-      : '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>';
-    return `<button type="button" class="stage1-switch-card interview-stage-switch-card ${stage === 'Final Interview' ? 'is-final-stage' : ''} ${isAct ? 'is-active' : ''}" data-interview-stage-card="${esc(stage)}" role="tab" aria-selected="${isAct}">
-      <span class="stage1-switch-icon" aria-hidden="true">${iconSvg}</span>
-      <span class="stage1-switch-copy">
-        <span class="stage1-switch-head">
-          <strong>${esc(INTERVIEW_STAGE_LABELS[stage])}</strong>
-          <span class="stage1-switch-badge">${count}</span>
-        </span>
-      </span>
-    </button>`;
-  }).join('');
-
-  content.innerHTML = header('Interview Pipeline', '',
-    buildMonthPeriodSelectHtml('interview-month-filter', interviewPeriodMonth, availableMonths, 'Periode Interview Pipeline') +
-    '<button class="btn btn-secondary" id="refresh-interview">Refresh ↻</button>'
-  ) +
-    banner +
-    `<section class="stage1-card-switch interview-card-switch" role="tablist" aria-label="Interview Stages">${stageCardsHtml}</section>` +
-    `<div id="interview-card-host"></div>`;
-
-  $('#refresh-interview')?.addEventListener('click', () => loadView('interview', true));
-  $('#interview-month-filter')?.addEventListener('change', e => {
-    interviewPeriodMonth = e.target.value || 'all';
-    renderInterviewView();
-  });
-
-  const openForStage = async (stage, existing = null) => {
-    try {
-      await loadContractWorkspaceState(false).catch(() => {});
-      const { openInterviewModal } = await loadAdminModalsModule();
-      const candidates = buildUnifiedInterviewCandidates();
-      const existingWithPkwt = existing
-        ? {
-            ...existing,
-            pkwt_type: resolveStoredPkwtType(contractPkwtTypes, {
-              interviewId: existing.id,
-              applicantId: existing.applicant_id,
-              employeeNik: existing.assigned_nik,
-              fallback: existing.pkwt_type
-            })
-          }
-        : null;
-      openInterviewModal({
-        stage,
-        existing: existingWithPkwt,
-        candidates,
-        employees,
-        interviews,
-        currUmkAmount: getActiveUmkThreshold(),
-        onPrintPkwt: (draftRow, cand) => {
-          openPkwtForRecord(buildContractRecordFromInterview(draftRow, cand));
-        },
-      onSave: async (payloadOrEntries, selectedCand) => {
-        const entries = (Array.isArray(payloadOrEntries) ? payloadOrEntries : [payloadOrEntries]).filter(Boolean);
-        if (!entries.length) return;
-        const nowIso = new Date().toISOString();
-        const buildFinalEmpPayload = payload => {
-          const app = selectedCand?.applicantRef || applicants.find(a => a.id === payload.applicant_id);
-          const appData = app?.application_data || {};
-          const genderRaw = appData.gender || '';
-          const genderNormalized = genderRaw === 'L' ? 'Laki-laki' : genderRaw === 'P' ? 'Perempuan' : genderRaw;
-          const baseNotes = payload.notes || `Passed Final Interview (${payload.pic_name})`;
-          return normalizeEmployeeRecordUppercase({
-            applicant_id: payload.applicant_id || null,
-            employee_no: payload.assigned_nik,
-            full_name: payload.candidate_name,
-            department: payload.official_department || '',
-            position: payload.official_position || payload.applied_position,
-            employment_status: 'KONTRAK',
-            join_date: payload.work_start_date,
-            contract_start_date: payload.contract_start_date,
-            contract_end_date: payload.contract_end_date,
-            address: appData.alamat_asal || appData.domisili || '',
-            ktp_nik: payload.candidate_nik || app?.nik || appData.nik || '',
-            birth_place: appData.tempat_lahir || '',
-            birth_date: appData.tanggal_lahir || null,
-            phone: payload.candidate_whatsapp || appData.telepon || '',
-            education: appData.pendidikan_terakhir || '',
-            gender: genderNormalized,
-            religion: appData.agama || '',
-            salary: payload.salary,
-            salary_tier: normalizeSalaryTier(payload.salary_tier, payload.salary, getActiveUmkThreshold()),
-            notes: baseNotes,
-            updated_at: nowIso
-          });
-        };
-
-        const finalEntries = entries.filter(item => (item.interview_stage || stage) === 'Final Interview');
-        const hasFinalEntry = finalEntries.length > 0;
-        const savedStageLabels = [];
-
-        if (isDemoMode) {
-          for (let i = 0; i < entries.length; i += 1) {
-            const payload = entries[i];
-            const rowStage = payload.interview_stage || stage;
-            const dec = normalizeInterviewDecision(payload.decision);
-            const demoRow = {
-              id: payload.id || `intv-demo-${Date.now()}-${i}`,
-              ...payload,
-              interview_stage: rowStage,
-              decision: dec,
-              updated_at: nowIso
-            };
-            const idx = interviews.findIndex(item => item.id === demoRow.id);
-            if (idx >= 0) interviews[idx] = demoRow;
-            else interviews.unshift(demoRow);
-            savedStageLabels.push(INTERVIEW_STAGE_LABELS[rowStage] || rowStage);
-
-            if (rowStage === 'Final Interview' && dec === 'Accepted') {
-              await persistPkwtTypeRefs({
-                interviewId: demoRow.id,
-                applicantId: demoRow.applicant_id,
-                employeeNik: demoRow.assigned_nik
-              }, payload.pkwt_type);
-              const empFields = buildFinalEmpPayload(payload);
-              const nikKey = String(empFields.employee_no || '').trim().toUpperCase();
-              const existingEmpIdx = employees.findIndex(e =>
-                (payload.applicant_id && e.applicant_id === payload.applicant_id) ||
-                (nikKey && String(e.employee_no || '').trim().toUpperCase() === nikKey)
-              );
-              if (existingEmpIdx >= 0) {
-                employees[existingEmpIdx] = { ...employees[existingEmpIdx], ...empFields };
-              } else {
-                employees.unshift({ id: `emp-demo-${Date.now()}-${i}`, ...empFields });
-              }
-              if (payload.applicant_id) {
-                const appIdx = applicants.findIndex(a => a.id === payload.applicant_id);
-                if (appIdx >= 0) applicants[appIdx] = { ...applicants[appIdx], stage: 'hired' };
-              }
-            } else if (rowStage === 'Final Interview' && payload.applicant_id) {
-              const nextAppStage = (dec === 'Rejected' || dec === 'Withdrawn from Process')
-                ? 'rejected'
-                : (dec === 'Transferred to OS' || dec === 'Sent to OS')
-                  ? 'os_sent'
-                  : 'stage4_pending';
-              const appIdx = applicants.findIndex(a => a.id === payload.applicant_id);
-              if (appIdx >= 0) applicants[appIdx] = { ...applicants[appIdx], stage: nextAppStage };
-            } else if (rowStage === 'HR 1' && payload.applicant_id && (dec === 'Transferred to OS' || dec === 'Sent to OS')) {
-              const appIdx = applicants.findIndex(a => a.id === payload.applicant_id);
-              if (appIdx >= 0 && applicants[appIdx].stage !== 'hired') applicants[appIdx] = { ...applicants[appIdx], stage: 'os_sent' };
-            } else if (payload.applicant_id && dec === 'Withdrawn from Process') {
-              const appIdx = applicants.findIndex(a => a.id === payload.applicant_id);
-              if (appIdx >= 0 && applicants[appIdx].stage !== 'hired') applicants[appIdx] = { ...applicants[appIdx], stage: 'rejected' };
-            }
-          }
-          bumpDataRevision();
-          const acceptedFinal = finalEntries.find(item => normalizeInterviewDecision(item.decision) === 'Accepted');
-          if (acceptedFinal) {
-            say(`${acceptedFinal.candidate_name} accepted & added to Employee Directory.`);
-          } else {
-            say(entries.length > 1
-              ? `Saved ${entries.length} interview records (${savedStageLabels.join(', ')}).`
-              : `Saved ${savedStageLabels[0]} record.`);
-          }
-          renderInterviewView();
-          return;
-        }
-
-        if (interviewsTableMissing) {
-          throw new Error('Please run database/migrations/20261121_hrga_workspace_v3.sql in Supabase SQL Editor first.');
-        }
-
-        let toastMessage = '';
-        const orderedEntries = [
-          ...entries.filter(item => (item.interview_stage || stage) !== 'Final Interview'),
-          ...finalEntries
-        ];
-
-        for (const payload of orderedEntries) {
-          const rowStage = payload.interview_stage || stage;
-          const dec = normalizeInterviewDecision(payload.decision);
-          const recordPayload = {
-            source_type: payload.source_type,
-            applicant_id: payload.applicant_id,
-            stage1_id: payload.stage1_id,
-            candidate_name: payload.candidate_name,
-            candidate_nik: payload.candidate_nik,
-            candidate_whatsapp: payload.candidate_whatsapp,
-            applied_position: payload.applied_position,
-            interview_stage: rowStage,
-            ...(interviewDateColMissing ? {} : { interview_date: payload.interview_date }),
-            pic_employee_id: payload.pic_employee_id || null,
-            pic_nik: payload.pic_nik,
-            pic_name: payload.pic_name,
-            notes: payload.notes,
-            decision: dec,
-            rejection_reason_category: payload.rejection_reason_category,
-            rejection_reason_detail: payload.rejection_reason_detail,
-            work_start_date: payload.work_start_date,
-            salary: payload.salary,
-            ...(interviewSalaryTierColMissing ? {} : { salary_tier: payload.salary_tier || 'umk_or_above' }),
-            contract_duration_months: payload.contract_duration_months,
-            contract_start_date: payload.contract_start_date,
-            contract_end_date: payload.contract_end_date,
-            official_position: payload.official_position,
-            ...(interviewOfficialDeptColMissing ? {} : { official_department: payload.official_department || '' }),
-            assigned_nik: payload.assigned_nik,
-            ...(interviewContractNoColMissing ? {} : { contract_number: payload.contract_number || '' }),
-            updated_at: nowIso
-          };
-
-          const persistRecord = async body => {
-            if (payload.id) {
-              return supabase.from('candidate_interviews').update(body).eq('id', payload.id).select('id').maybeSingle();
-            }
-            return supabase.from('candidate_interviews').insert({ ...body, created_by: currentUserId }).select('id').maybeSingle();
-          };
-
-          let { data: savedIntv, error } = await persistRecord(recordPayload);
-          if (error && isMissingSchemaError(error)) {
-            const msg = String(error.message || '').toLowerCase();
-            if (msg.includes('interview_date')) interviewDateColMissing = true;
-            if (msg.includes('contract_number')) interviewContractNoColMissing = true;
-            if (msg.includes('official_department')) interviewOfficialDeptColMissing = true;
-            if (msg.includes('salary_tier')) interviewSalaryTierColMissing = true;
-            const fallbackBody = { ...recordPayload };
-            if (interviewDateColMissing) delete fallbackBody.interview_date;
-            if (interviewContractNoColMissing) delete fallbackBody.contract_number;
-            if (interviewOfficialDeptColMissing) delete fallbackBody.official_department;
-            if (interviewSalaryTierColMissing) delete fallbackBody.salary_tier;
-            ({ data: savedIntv, error } = await persistRecord(fallbackBody));
-          }
-          if (error) throw error;
-          savedStageLabels.push(INTERVIEW_STAGE_LABELS[rowStage] || rowStage);
-
-          if (rowStage === 'Final Interview') {
-            if (dec === 'Accepted') {
-              await persistPkwtTypeRefs({
-                interviewId: savedIntv?.id || payload.id,
-                applicantId: payload.applicant_id,
-                employeeNik: payload.assigned_nik
-              }, payload.pkwt_type).catch(() => {});
-              const empPayload = buildFinalEmpPayload(payload);
-              if (employeesSalaryTierMissing) delete empPayload.salary_tier;
-              let { error: empErr } = await supabase.from('employees')
-                .upsert(empPayload, { onConflict: 'employee_no' });
-              if (empErr && isMissingSchemaError(empErr) && String(empErr.message || '').toLowerCase().includes('salary_tier')) {
-                employeesSalaryTierMissing = true;
-                delete empPayload.salary_tier;
-                ({ error: empErr } = await supabase.from('employees').upsert(empPayload, { onConflict: 'employee_no' }));
-              }
-              if (empErr) throw empErr;
-              if (payload.applicant_id) {
-                await supabase.from('applicants')
-                  .update({ stage: 'hired', updated_at: nowIso })
-                  .eq('id', payload.applicant_id);
-              }
-              toastMessage = `${payload.candidate_name} accepted & added to Employee Directory.`;
-            } else if (dec === 'Rejected' && payload.applicant_id) {
-              await supabase.from('applicants')
-                .update({ stage: 'rejected', updated_at: nowIso })
-                .eq('id', payload.applicant_id);
-              toastMessage = `Final Interview decision (${payload.candidate_name}: Rejected) saved.`;
-            } else if (dec === 'Holded' && payload.applicant_id) {
-              await supabase.from('applicants')
-                .update({ stage: 'stage4_pending', updated_at: nowIso })
-                .eq('id', payload.applicant_id);
-              toastMessage = `Final Interview decision (${payload.candidate_name}: Holded) saved.`;
-            } else if ((dec === 'Transferred to OS' || dec === 'Sent to OS') && payload.applicant_id) {
-              const { error: osErr } = await supabase.from('applicants')
-                .update({ stage: 'os_sent', updated_at: nowIso })
-                .eq('id', payload.applicant_id);
-              if (osErr) {
-                await supabase.from('applicants')
-                  .update({ stage: 'stage4_pending', updated_at: nowIso })
-                  .eq('id', payload.applicant_id);
-              }
-              toastMessage = `${payload.candidate_name} marked as Transferred to OS.`;
-            } else if (dec === 'Withdrawn from Process' && payload.applicant_id) {
-              await supabase.from('applicants')
-                .update({ stage: 'rejected', updated_at: nowIso })
-                .eq('id', payload.applicant_id);
-              toastMessage = `Final Interview decision (${payload.candidate_name}: Withdrawn from Process) saved.`;
-            } else {
-              toastMessage = 'Final Interview result saved.';
-            }
-          } else if (payload.applicant_id && !hasFinalEntry) {
-            const decPre = normalizeInterviewDecision(payload.decision);
-            if (rowStage === 'HR 1' && (decPre === 'Transferred to OS' || decPre === 'Sent to OS')) {
-              const { error: osErr } = await supabase.from('applicants')
-                .update({ stage: 'os_sent', updated_at: nowIso })
-                .eq('id', payload.applicant_id);
-              if (osErr) {
-                await supabase.from('applicants')
-                  .update({ stage: 'stage4_pending', updated_at: nowIso })
-                  .eq('id', payload.applicant_id);
-              }
-              toastMessage = `${payload.candidate_name} marked as Transferred to OS.`;
-            } else if (decPre === 'Withdrawn from Process') {
-              await supabase.from('applicants')
-                .update({ stage: 'rejected', updated_at: nowIso })
-                .eq('id', payload.applicant_id);
-              toastMessage = `${payload.candidate_name} marked as Withdrawn from Process.`;
-            } else {
-              const app = applicants.find(a => a.id === payload.applicant_id);
-              if (app && ['application_submitted', 'disc_completed'].includes(app.stage)) {
-                await supabase.from('applicants')
-                  .update({ stage: 'stage4_pending', updated_at: nowIso })
-                  .eq('id', payload.applicant_id);
-              }
-            }
-          }
-        }
-
-        say(toastMessage || (entries.length > 1
-          ? `Saved ${entries.length} interview records (${savedStageLabels.join(', ')}).`
-          : `Saved ${savedStageLabels[0]} record.`));
-
-        await refreshWorkspaceSlices(
-          hasFinalEntry
-            ? ['interviews', 'employees', 'applicants']
-            : ['interviews', 'applicants']
-        );
-        renderInterviewView();
-      }
-    });
-    } catch (err) {
-      console.error('Failed to open interview modal:', err);
-      say(formatAppError(err, 'Gagal membuka form interview.'), true);
-    }
-  };
-
-  let interviewPage = 1;
-  let interviewPageSize = 'all';
-
-  const renderActiveInterviewStageHost = () => {
-    const host = $('#interview-card-host');
-    if (!host) return;
-    $$('[data-interview-stage-card]').forEach(btn => {
-      const isAct = btn.dataset.interviewStageCard === interviewActiveStage;
-      btn.classList.toggle('is-active', isAct);
-      btn.setAttribute('aria-selected', String(isAct));
-    });
-    const stage = interviewActiveStage;
-    const isFinal = stage === 'Final Interview';
-    const stageRows = stageRowsMap.get(stage) || [];
-    const byId = getInterviewByIdMap();
-
-    const addBtnHtml = `<button type="button" class="btn btn-primary btn-xs" data-interview-add="${esc(stage)}">+ Add Candidate</button>`;
-    host.innerHTML = `<section class="panel table-panel ${isFinal ? 'is-final' : ''}">
-      ${tableToolbar('Search candidate / position / PIC / decision / notes…', INTERVIEW_STAGE_LABELS[stage], addBtnHtml)}
-      <div class="table-wrap recruitment-data-scroll">
-        <table class="data-table">
-          <thead><tr><th>CANDIDATE</th><th>POSITION</th><th>DATE</th><th>PIC</th><th>DECISION</th><th>NOTES</th><th>ACTION</th></tr></thead>
-          <tbody id="interview-rows"></tbody>
-        </table>
-      </div>
-      <div id="interview-pager"></div>
-    </section>`;
-    if ($('#table-search') && interviewSearchQuery) $('#table-search').value = interviewSearchQuery;
-
-    host.querySelector('[data-interview-add]')?.addEventListener('click', ev => {
-      const btn = ev.currentTarget;
-      void openForStage(btn.dataset.interviewAdd || stage, null);
-    });
-    $('#interview-rows')?.addEventListener('click', async event => {
-      const editBtn = event.target.closest('[data-interview-edit]');
-      if (editBtn) {
-        const existing = byId.get(String(editBtn.dataset.interviewEdit || ''));
-        if (existing) {
-          void openForStage(existing.interview_stage || stage, existing);
-        } else {
-          say('Data interview tidak ditemukan untuk diedit.', true);
-        }
-        return;
-      }
-      const pkwtBtn = event.target.closest('[data-interview-pkwt]');
-      if (pkwtBtn) {
-        const existing = byId.get(String(pkwtBtn.dataset.interviewPkwt || ''));
-        if (existing) openPkwtForRecord(buildContractRecordFromInterview(existing));
-        return;
-      }
-      const delBtn = event.target.closest('[data-interview-delete]');
-      if (delBtn) {
-        const targetRow = byId.get(String(delBtn.dataset.interviewDelete || ''));
-        if (!targetRow) return;
-        try {
-          const { openConfirmDialog } = await loadAdminModalsModule();
-          const stageLabel = INTERVIEW_STAGE_LABELS[targetRow.interview_stage] || targetRow.interview_stage || 'Interview';
-          const confirmed = await openConfirmDialog({
-            title: `Hapus ${stageLabel}`,
-            message: `Hapus data ${targetRow.candidate_name || 'kandidat'} (${targetRow.applied_position || 'Unspecified'}) dari ${stageLabel}? Kandidat akan kembali tersedia di dropdown tahap ini.`,
-            confirmLabel: 'Hapus',
-            danger: true
-          });
-          if (!confirmed) return;
-          if (isDemoMode || !supabase) {
-            interviews = interviews.filter(item => String(item.id) !== String(targetRow.id));
-            bumpDataRevision();
-          } else {
-            const { error } = await supabase.from('candidate_interviews').delete().eq('id', targetRow.id);
-            if (error) throw error;
-            await refreshWorkspaceSlices(['interviews', 'applicants']);
-          }
-          renderInterviewView();
-          say(`${targetRow.candidate_name || 'Candidate'} removed from ${stageLabel}.`);
-        } catch (err) {
-          say(formatAppError(err, 'Failed to delete interview record.'), true);
-        }
-      }
-    });
-
-    const paintStage = () => {
-      const q = interviewSearchQuery;
-      const filtered = q
-        ? stageRows.filter(row => getInterviewRowSearchText(row).includes(q))
-        : stageRows;
-      const paged = paginateRows(filtered, interviewPage, interviewPageSize);
-      interviewPage = paged.page;
-      renderChunkedRows($('#interview-rows'), paged.items, row => interviewStageRowHtml(row, isFinal), {
-        initialCount: 25,
-        chunkSize: 35,
-        emptyHtml: emptyRow(7, interviewPeriodMonth === 'all' ? 'No candidates recorded' : 'No candidates recorded in this month')
-      });
-      renderPaginationFooter($('#interview-pager'), paged, (nextPage, nextSize) => {
-        interviewPage = nextPage;
-        interviewPageSize = nextSize;
-        paintStage();
-      });
-    };
-
-    paintStage();
-    bindSearch('#table-search', query => {
-      interviewSearchQuery = query;
-      interviewPage = 1;
-      paintStage();
-    });
-  };
-
-  $$('[data-interview-stage-card]').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const nextStage = btn.dataset.interviewStageCard;
-      if (!nextStage || !INTERVIEW_STAGES.includes(nextStage) || interviewActiveStage === nextStage) return;
-      interviewActiveStage = nextStage;
-      interviewPage = 1;
-      renderActiveInterviewStageHost();
-    });
-  });
-
-  renderActiveInterviewStageHost();
-}
-
-/* ============================================================================
- * TRACKING & REPORT — 13 Structured English Columns + 2-Page A4 Landscape Print
- * ============================================================================ */
-function trackingStageCellHtml(cell) {
-  if (!cell) return '<span class="status-pill gray">-</span>';
-  const dec = normalizeInterviewDecision(cell.decision);
-  const tone = ['Recommended', 'Accepted'].includes(dec)
-    ? 'green'
-    : ['Not Recommended', 'Rejected'].includes(dec)
-      ? 'gray'
-      : 'gold';
-  const dateText = cell.date ? formatDmyDash(cell.date) : '';
-  const noteText = String(cell.notes || '').trim();
-  return `<div class="tracking-stage-cell">
-    <span class="status-pill ${tone}" title="${esc(cell.picName || '')}">${esc(dec)}</span>
-    ${dateText ? `<small class="tracking-date-sub">${esc(dateText)}</small>` : ''}
-    ${noteText ? `<small class="stage-note" title="${esc(noteText)}">${esc(noteText)}</small>` : ''}
-  </div>`;
-}
-
-function getTrackingRowSearch(r) {
-  if (r._search !== undefined) return r._search;
-  r._search = `${r.name} ${r.position} ${r.inviteSource} ${r.inviteStatus} ${r.hrTestLabel || ''} ${r.hrPretestLabel || ''} ${r.decision} ${r.rejectionReason}`.toLowerCase();
-  return r._search;
-}
-
-function trackingRowHtml(r) {
-  const hrTestLabel = r.hrTestLabel || (r.hrTestDone ? 'DISC Completed' : '');
-  const hrTestTone = r.hrTestTone || (r.hrTestDone ? 'green' : 'gray');
-  return `<tr data-tracking-id="${esc(r.id)}">
-    <td><b>${esc(r.name)}</b></td>
-    <td>${esc(r.position || '-')}</td>
-    <td>${esc(r.inviteSource || '-')}</td>
-    <td data-sort-value="${esc(r.inviteDate || '')}"><div class="tracking-stage-cell">
-      <span class="status-pill ${r.inviteStatus === 'Responded' ? 'green' : r.inviteStatus === 'Lead Register' ? 'blue' : 'gray'}">${esc(r.inviteStatus)}</span>
-      ${r.inviteDate ? `<small class="tracking-date-sub">${esc(formatDmyDash(r.inviteDate))}</small>` : ''}
-    </div></td>
-    <td data-sort-value="${esc(r.formSubmittedDate || '')}">${r.formSubmittedDate
-      ? `<div class="tracking-stage-cell"><span class="status-pill green">Submitted</span><small class="tracking-date-sub">${esc(formatDmyDash(r.formSubmittedDate))}</small></div>`
-      : '<span class="status-pill gray">-</span>'}</td>
-    <td data-sort-value="${esc(r.hrTestDate || '')}">${hrTestLabel
-      ? `<div class="tracking-stage-cell"><span class="status-pill ${esc(hrTestTone)}">${esc(hrTestLabel)}</span>${r.hrTestDate ? `<small class="tracking-date-sub">${esc(formatDmyDash(r.hrTestDate))}</small>` : ''}</div>`
-      : '<span class="status-pill gray">-</span>'}</td>
-    <td data-sort-value="${esc(r.hr1?.date || '')}">${trackingStageCellHtml(r.hr1)}</td>
-    <td data-sort-value="${esc(r.hr2?.date || '')}">${trackingStageCellHtml(r.hr2)}</td>
-    <td data-sort-value="${esc(r.user1?.date || '')}">${trackingStageCellHtml(r.user1)}</td>
-    <td data-sort-value="${esc(r.user2?.date || '')}">${trackingStageCellHtml(r.user2)}</td>
-    <td data-sort-value="${esc(r.finalInt?.date || '')}">${trackingStageCellHtml(r.finalInt)}</td>
-    <td>
-      <span class="status-pill ${r.decisionTone}">${esc(r.decision)}</span>
-      ${r.rejectionReason ? `<small class="tracking-reason-sub">${esc(r.rejectionReason)}</small>` : ''}
-    </td>
-    <td style="white-space:nowrap" data-sort-value="${esc(r.decisionDate || '')}">${r.decisionDate ? `<span class="interview-date-meta">${esc(formatDmyDash(r.decisionDate))}</span>` : '-'}</td>
-    <td style="white-space:nowrap" data-sort-value="${esc(r.joinDate || '')}">${r.joinDate ? `<span class="interview-date-meta">${esc(formatDmyDash(r.joinDate))}</span>` : '-'}</td>
-  </tr>`;
-}
-
-function renderTrackingView() {
-  const allRows = getMemoizedTrackingRows();
-  const availableMonths = collectAvailableMonthKeys([
-    ...allRows.flatMap(r => [r.inviteDate, r.formSubmittedDate, r.hrTestDate, r.hr1?.date, r.hr2?.date, r.user1?.date, r.user2?.date, r.finalInt?.date, r.decisionDate, r.joinDate]),
-    trackingDateRange.startDate,
-    trackingDateRange.endDate
-  ]);
-  trackingPeriodMonth = detectMonthKeyFromDateRange(trackingDateRange);
-
-  let activeFilteredRows = filterTrackingRowsByDateRange(allRows, trackingDateRange);
-  let trkQuery = '';
-  let trkPage = 1;
-  let trkPageSize = 'all';
-
-  const hasTrkRange = Boolean(trackingDateRange.startDate || trackingDateRange.endDate);
-  const trackingDateFilterHtml = `<div class="date-range-filter" aria-label="Rentang tanggal Tracking & Report">
-    ${buildMonthPeriodSelectHtml('trk-month-filter', trackingPeriodMonth, availableMonths, 'Periode bulan Tracking & Report')}
-    <input id="trk-date-from" type="date" value="${esc(trackingDateRange.startDate)}" aria-label="Tanggal mulai Tracking" title="Dari tanggal">
-    <span class="date-range-sep">–</span>
-    <input id="trk-date-to" type="date" value="${esc(trackingDateRange.endDate)}" aria-label="Tanggal akhir Tracking" title="Sampai tanggal">
-    <button type="button" class="btn btn-secondary btn-xs${hasTrkRange ? '' : ' hidden'}" id="trk-date-reset">All Periode</button>
-  </div>`;
-
-  content.innerHTML = header('Tracking & Report', '',
-    '<button class="btn btn-secondary" id="refresh-tracking">Refresh ↻</button>' +
-    '<button type="button" class="btn btn-primary" id="export-tracking">Export XLSX ↓</button>' +
-    '<button type="button" class="btn btn-primary" id="print-tracking">Print Report ↗</button>'
-  ) +
-    `<section class="panel table-panel">${tableToolbar('Search name / position / source / status…', 'Tracking & Report', trackingDateFilterHtml)}
-      <div class="table-wrap recruitment-data-scroll">
-        <table class="data-table" id="tracking-table">
-          <thead><tr>
-            <th>NAME</th><th>POSITION</th><th>SOURCE</th><th>INVITE</th><th>FORM SUBMITTED</th><th>HR TEST</th>
-            <th>HR 1 INTERVIEW</th><th>HR 2 INTERVIEW</th><th>USER 1 INTERVIEW</th><th>USER 2 INTERVIEW</th>
-            <th>FINAL INTERVIEW</th><th>DECISION</th><th>DECISION DATE</th><th>JOIN DATE</th>
-          </tr></thead>
-          <tbody id="tracking-rows"></tbody>
-        </table>
-      </div><div id="tracking-pager"></div></section>`;
-
-  const syncTrackingMonthSelect = () => {
-    const detected = detectMonthKeyFromDateRange(trackingDateRange);
-    trackingPeriodMonth = detected;
-    const sel = $('#trk-month-filter');
-    if (!sel) return;
-    if (detected === 'custom' && !sel.querySelector('option[value="custom"]')) {
-      const opt = document.createElement('option');
-      opt.value = 'custom';
-      opt.textContent = 'Rentang Kustom';
-      sel.insertBefore(opt, sel.firstChild);
-    } else if (detected !== 'custom') {
-      sel.querySelector('option[value="custom"]')?.remove();
-    }
-    sel.value = detected;
-  };
-
-  const paintTracking = () => {
-    const paged = paginateRows(activeFilteredRows, trkPage, trkPageSize);
-    trkPage = paged.page;
-    renderChunkedRows($('#tracking-rows'), paged.items, trackingRowHtml, {
-      initialCount: 20,
-      chunkSize: 30,
-      emptyHtml: emptyRow(14, (trackingDateRange.startDate || trackingDateRange.endDate)
-        ? 'No candidate tracking records in this period'
-        : 'No candidate tracking records yet')
-    });
-    renderPaginationFooter($('#tracking-pager'), paged, (nextPage, nextSize) => {
-      trkPage = nextPage;
-      trkPageSize = nextSize;
-      paintTracking();
-    });
-  };
-  const applyTrackingFilters = () => {
-    const dateFiltered = filterTrackingRowsByDateRange(allRows, trackingDateRange);
-    activeFilteredRows = trkQuery ? dateFiltered.filter(r => getTrackingRowSearch(r).includes(trkQuery)) : dateFiltered;
-    const resetEl = $('#trk-date-reset');
-    if (resetEl) resetEl.classList.toggle('hidden', !trackingDateRange.startDate && !trackingDateRange.endDate);
-    trkPage = 1;
-    paintTracking();
-  };
-  applyTrackingFilters();
-
-  const getTrackingOutputContext = () => {
-    const tbl = $('#tracking-table');
-    const activeFilterHeaders = tbl
-      ? [...tbl.querySelectorAll('thead th.th-has-filter')].map(th => String(th.dataset.colTitle || th.textContent || '').trim()).filter(Boolean)
-      : [];
-    const hasColFilter = activeFilterHeaders.length > 0;
-    let outputRows = activeFilteredRows;
-    if (hasColFilter && tbl?.tBodies?.[0]) {
-      const visibleIds = new Set(
-        [...tbl.tBodies[0].querySelectorAll('tr[data-tracking-id]:not(.th-filter-hidden-row)')]
-          .map(tr => tr.dataset.trackingId)
-          .filter(Boolean)
-      );
-      outputRows = activeFilteredRows.filter(r => visibleIds.has(r.id));
-    }
-    const filterParts = [];
-    const rawSearch = $('#table-search')?.value?.trim() || trkQuery;
-    if (rawSearch) filterParts.push(rawSearch);
-    if (activeFilterHeaders.length) filterParts.push(`Kolom: ${activeFilterHeaders.join(', ')}`);
-    return {
-      outputRows,
-      isSubFiltered: Boolean(rawSearch || hasColFilter),
-      filterLabel: filterParts.join(' · ')
-    };
-  };
-
-  $('#refresh-tracking')?.addEventListener('click', () => loadView('tracking', true));
-  $('#export-tracking')?.addEventListener('click', async () => {
-    const { openTrackingExportFormatModal } = await loadAdminModalsModule();
-    const templateFormat = await openTrackingExportFormatModal();
-    if (!templateFormat) return;
-    const isRingkas = templateFormat === 'ringkas';
-    const button = $('#export-tracking');
-    if (button) {
-      button.disabled = true;
-      button.textContent = 'Preparing XLSX…';
-    }
-    try {
-      if (!loadedSlices.has('screenings') && !isDemoMode && supabase) {
-        await refreshWorkspaceSlices(['screenings']).catch(() => {});
-      }
-      const positions = await loadPositionList().catch(() => stage2PositionsCache);
-      const { outputRows, isSubFiltered, filterLabel } = getTrackingOutputContext();
-      const activeVacancies = Array.isArray(recruitVacancies) && recruitVacancies.length
-        ? recruitVacancies
-        : DEFAULT_VACANCIES;
-      const mergedScreenings = mergeCvScreeningsWithAuto({
-        manualScreenings: cvScreenings,
-        stage1Leads,
-        applicants,
-        invitedCandidates,
-        indexes: getWorkspaceIndexes()
-      });
-      const summary = isSubFiltered
-        ? buildConclusionSummaryFromTrackingRows({
-            rows: outputRows,
-            cvScreenings: mergedScreenings,
-            startDate: trackingDateRange.startDate,
-            endDate: trackingDateRange.endDate
-          })
-        : buildRecruitmentConclusionSummary({
-            positions,
-            cvScreenings,
-            invitedCandidates,
-            stage1Leads,
-            applicants,
-            interviews,
-            employees,
-            indexes: getWorkspaceIndexes(),
-            vacancies: activeVacancies,
-            scoringConfig: recruitScoringConfig,
-            startDate: trackingDateRange.startDate,
-            endDate: trackingDateRange.endDate
-          });
-      const fileName = `Tracking_${isRingkas ? 'Ringkas' : 'Lengkap'}_${new Date().toISOString().slice(0, 10)}.xlsx`;
-      const dateRangeLabel = formatDateRangeLabel(trackingDateRange);
-
-      const { generateMasterTrackingXlsxBlob } = await loadTrackingXlsxClientModule();
-      const blob = await generateMasterTrackingXlsxBlob({
-        summary,
-        rows: outputRows,
-        filterQuery: filterLabel,
-        dateRangeLabel,
-        templateFormat
-      });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = fileName;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-      say(`Exported ${outputRows.length} tracking row(s) (${isRingkas ? 'Ringkas' : 'Lengkap'}).`);
-    } catch (err) {
-      say(formatAppError(err, 'Failed to export Tracking & Report XLSX.'));
-    } finally {
-      if (button) {
-        button.disabled = false;
-        button.textContent = 'Export XLSX ↓';
-      }
-    }
-  });
-  $('#print-tracking')?.addEventListener('click', async () => {
-    try {
-      if (!loadedSlices.has('screenings') && !isDemoMode && supabase) {
-        await refreshWorkspaceSlices(['screenings']).catch(() => {});
-      }
-      const positions = await loadPositionList().catch(() => stage2PositionsCache);
-      const { outputRows, isSubFiltered, filterLabel } = getTrackingOutputContext();
-      const activeVacancies = Array.isArray(recruitVacancies) && recruitVacancies.length
-        ? recruitVacancies
-        : DEFAULT_VACANCIES;
-      const mergedScreenings = mergeCvScreeningsWithAuto({
-        manualScreenings: cvScreenings,
-        stage1Leads,
-        applicants,
-        invitedCandidates,
-        indexes: getWorkspaceIndexes()
-      });
-      const summary = isSubFiltered
-        ? buildConclusionSummaryFromTrackingRows({
-            rows: outputRows,
-            cvScreenings: mergedScreenings,
-            startDate: trackingDateRange.startDate,
-            endDate: trackingDateRange.endDate
-          })
-        : buildRecruitmentConclusionSummary({
-            positions,
-            cvScreenings,
-            invitedCandidates,
-            stage1Leads,
-            applicants,
-            interviews,
-            employees,
-            indexes: getWorkspaceIndexes(),
-            vacancies: activeVacancies,
-            scoringConfig: recruitScoringConfig,
-            startDate: trackingDateRange.startDate,
-            endDate: trackingDateRange.endDate
-          });
-      const { printTrackingReport } = await loadPrintModule();
-      printTrackingReport({
-        summary,
-        rows: outputRows,
-        filterQuery: filterLabel,
-        dateRangeLabel: formatDateRangeLabel(trackingDateRange)
-      });
-    } catch (err) {
-      say(formatAppError(err, 'Unable to prepare Tracking & Report print view.'));
-    }
-  });
-  $('#trk-month-filter')?.addEventListener('change', e => {
-    const val = e.target.value || 'all';
-    trackingPeriodMonth = val;
-    trackingDateRange = getMonthDateBounds(val);
-    if ($('#trk-date-from')) $('#trk-date-from').value = trackingDateRange.startDate;
-    if ($('#trk-date-to')) $('#trk-date-to').value = trackingDateRange.endDate;
-    syncTrackingMonthSelect();
-    applyTrackingFilters();
-  });
-  $('#trk-date-from')?.addEventListener('change', e => {
-    trackingDateRange = { ...trackingDateRange, startDate: e.target.value || '' };
-    syncTrackingMonthSelect();
-    applyTrackingFilters();
-  });
-  $('#trk-date-to')?.addEventListener('change', e => {
-    trackingDateRange = { ...trackingDateRange, endDate: e.target.value || '' };
-    syncTrackingMonthSelect();
-    applyTrackingFilters();
-  });
-  $('#trk-date-reset')?.addEventListener('click', () => {
-    trackingPeriodMonth = 'all';
-    trackingDateRange = { startDate: '', endDate: '' };
-    if ($('#trk-date-from')) $('#trk-date-from').value = '';
-    if ($('#trk-date-to')) $('#trk-date-to').value = '';
-    syncTrackingMonthSelect();
-    applyTrackingFilters();
-  });
-  bindSearch('#table-search', query => {
-    trkQuery = query;
-    applyTrackingFilters();
-  });
-}
-
-/* ============================================================================
- * EMPLOYEE DIRECTORY — 18 Columns (Home Base + Perusahaan) + Upload XLSX/CSV
- * ============================================================================ */
-const empSortCollator = new Intl.Collator('id', { numeric: true, sensitivity: 'base' });
-const EMP_DATE_COLS = new Set([3, 5, 6, 10]);
-
-function employeeRowHtml(entry, idx = getWorkspaceIndexes()) {
-  const employee = entry && entry.employee ? entry.employee : entry;
-  const applicant = entry && entry.employee
-    ? entry.applicant
-    : (idx.applicantById.get(employee.applicant_id) || null);
-  const formatted = (entry && entry.formatted) ? entry.formatted : formatEmployeeExportRow(employee, applicant);
-  const statusUpper = String(formatted.Status || '').toUpperCase();
-  const statusTone = statusUpper === 'TETAP' ? 'green' : statusUpper === 'KONTRAK' ? 'blue' : statusUpper === 'NONAKTIF' ? 'gray' : 'gold';
-  const entityCode = normalizeCompanyEntity(formatted.Perusahaan);
-  const addr = formatted.Alamat || '—';
-  const addrHtml = addr !== '—' && (addr.length > 36 || addr.includes('\n'))
-    ? `<div class="cell-clamp-2" title="${esc(addr)}">${esc(addr)}</div>`
-    : esc(addr);
-  return `<tr class="emp-row-clickable" data-employee-id="${esc(employee.id)}">
-    <td><b>${esc(formatted.Nama || '—')}</b></td>
-    <td style="font-family:var(--font-mono)">${esc(formatted.Nik || '—')}</td>
-    <td>${esc(formatted.Departement || '—')}</td>
-    <td style="white-space:nowrap" data-sort-value="${esc(employee.join_date || '')}">${esc(formatted['Tgl Masuk'])}</td>
-    <td>${esc(formatted.Jabatan || '—')}</td>
-    <td style="white-space:nowrap" data-sort-value="${esc(employee.contract_start_date || '')}">${esc(formatted['Mulai Kontrak'])}</td>
-    <td style="white-space:nowrap" data-sort-value="${esc(employee.contract_end_date || '')}">${esc(formatted['Kontrak Berakhir'])}</td>
-    <td style="max-width:240px;white-space:normal">${addrHtml}</td>
-    <td style="font-family:var(--font-mono)">${esc(formatted.Nik2 || '—')}</td>
-    <td>${esc(formatted['Tempat Lahir'] || '—')}</td>
-    <td style="white-space:nowrap" data-sort-value="${esc(employee.birth_date || applicant?.application_data?.tanggal_lahir || '')}">${esc(formatted['Tanggal Lahir'])}</td>
-    <td>${esc(formatted['No. Telp'] || '—')}</td>
-    <td><span class="status-pill ${statusTone}">${esc(formatted.Status || '—')}</span></td>
-    <td>${esc(formatted.Pendidikan || '—')}</td>
-    <td>${esc(formatted['Jenis Kelamin'] || '—')}</td>
-    <td>${esc(formatted.Agama || '—')}</td>
-    <td>${esc(formatted['Home Base'] || 'PASURUAN')}</td>
-    <td><span class="status-pill ${entityCode === 'REHOLZ' ? 'gold' : 'blue'}" title="${esc(formatCompanyEntityName(entityCode))}">${esc(entityCode)}</span></td>
-    <td><div class="row-actions">
-      <button type="button" class="icon-btn" data-edit-employee="${esc(employee.id)}">Edit</button>
-      <button type="button" class="icon-btn danger" data-delete-employee="${esc(employee.id)}">Delete</button>
-    </div></td>
-  </tr>`;
-}
-
-function employeeRows(rows) {
-  if (!rows.length) return emptyRow(19, 'No employee records found');
-  const idx = getWorkspaceIndexes();
-  return rows.map(entry => employeeRowHtml(entry, idx)).join('');
-}
-
-function getEmployeeSortKey(item, colIdx) {
-  const { employee: e, applicant: a, formatted: f } = item;
-  switch (colIdx) {
-    case 0: return f.Nama || '';
-    case 1: return f.Nik || '';
-    case 2: return f.Departement || '';
-    case 3: return e.join_date || f['Tgl Masuk'] || '';
-    case 4: return f.Jabatan || '';
-    case 5: return e.contract_start_date || f['Mulai Kontrak'] || '';
-    case 6: return e.contract_end_date || f['Kontrak Berakhir'] || '';
-    case 7: return f.Alamat || '';
-    case 8: return f.Nik2 || '';
-    case 9: return f['Tempat Lahir'] || '';
-    case 10: return e.birth_date || a?.application_data?.tanggal_lahir || f['Tanggal Lahir'] || '';
-    case 11: return f['No. Telp'] || '';
-    case 12: return f.Status || '';
-    case 13: return f.Pendidikan || '';
-    case 14: return f['Jenis Kelamin'] || '';
-    case 15: return f.Agama || '';
-    case 16: return f['Home Base'] || '';
-    case 17: return f.Perusahaan || '';
-    default: return '';
-  }
-}
-
-function renderEmployees() {
-  const migrationWarn = employeesExtendedMissing
-    ? `<div class="upload-preview-box" style="margin-bottom:14px;border-color:#fde68a;background:#fffbeb;color:#92400e">Extended Employee Directory columns are not migrated yet. Run <code>database/migrations/20261124_hrga_v8_dk_integration_and_clear_attendance.sql</code> in Supabase SQL Editor.</div>`
-    : employeesV8Missing
-      ? `<div class="upload-preview-box" style="margin-bottom:14px;border-color:#fde68a;background:#fffbeb;color:#92400e">Kolom <code>home_base</code> dan <code>company_entity</code> belum dimigrasi di database. Jalankan <code>database/migrations/20261124_hrga_v8_dk_integration_and_clear_attendance.sql</code> di Supabase SQL Editor.</div>`
-      : '';
-
-  const idx = getWorkspaceIndexes();
-  const indexedEmployees = employees.map(e => {
-    const a = idx.applicantById.get(e.applicant_id) || null;
-    const row = formatEmployeeExportRow(e, a);
-    return {
-      employee: e,
-      applicant: a,
-      formatted: row,
-      _search: null
-    };
-  });
-  const getEmpSearch = item => {
-    if (item._search === null) {
-      item._search = `${Object.values(item.formatted).join(' ')} ${formatCompanyEntityName(item.formatted.Perusahaan)}`.toLowerCase();
-    }
-    return item._search;
-  };
-
-  content.innerHTML = header('Employee Directory', '',
-    '<button id="refresh-employees" class="btn btn-secondary">Refresh &#8635;</button>' +
-    '<button id="sync-hrms-employees" class="btn btn-secondary">Sinkronkan dengan HRMS</button>' +
-    '<button id="post-hrms-employees" class="btn btn-secondary hidden">Post Directory ke HRMS</button>' +
-    '<button id="add-employee" class="btn btn-secondary">+ Add Employee</button>' +
-    '<button id="upload-employees" class="btn btn-secondary">Upload XLSX / CSV ↑</button>' +
-    '<button id="export-employees" class="btn btn-primary">Download XLSX ↓</button>'
-  ) + migrationWarn + `
-    <section class="panel table-panel">${tableToolbar('Search name / NIK / department / home base / company…', 'Employee Directory')}
-      <div class="table-wrap recruitment-data-scroll">
-        <table id="employee-table" class="data-table" data-custom-sort="true">
-          <thead><tr>${EMPLOYEE_UI_HEADERS.map((h, i) => `<th data-emp-sort="${i}">${esc(h.toUpperCase())}</th>`).join('')}<th data-no-sort="true">ACTIONS</th></tr></thead>
-          <tbody id="employee-rows"></tbody>
-        </table>
-      </div><div id="employee-pager"></div>
-    </section>`;
-
-  let empQuery = '';
-  let empPage = 1;
-  let empPageSize = 'all';
-  let empSortCol = null;
-  let empSortDir = 'asc';
-
-  const paintEmployees = () => {
-    let list = empQuery
-      ? indexedEmployees.filter(item => getEmpSearch(item).includes(empQuery))
-      : indexedEmployees;
-
-    if (empSortCol !== null) {
-      const mul = empSortDir === 'asc' ? 1 : -1;
-      const isDateCol = EMP_DATE_COLS.has(empSortCol);
-      list = [...list].sort((a, b) => {
-        const rawA = String(getEmployeeSortKey(a, empSortCol) || '').trim();
-        const rawB = String(getEmployeeSortKey(b, empSortCol) || '').trim();
-        const cleanA = rawA === '-' || rawA === '—' ? '' : rawA;
-        const cleanB = rawB === '-' || rawB === '—' ? '' : rawB;
-        if (!cleanA && !cleanB) return 0;
-        if (!cleanA) return 1;
-        if (!cleanB) return -1;
-        if (isDateCol) {
-          const msA = parseSortableDateMs(cleanA);
-          const msB = parseSortableDateMs(cleanB);
-          if (msA === null && msB === null) return 0;
-          if (msA === null) return 1;
-          if (msB === null) return -1;
-          return (msA - msB) * mul;
-        }
-        return empSortCollator.compare(cleanA, cleanB) * mul;
-      });
-    }
-
-    const paged = paginateRows(list, empPage, empPageSize);
-    empPage = paged.page;
-    renderChunkedRows($('#employee-rows'), paged.items, entry => employeeRowHtml(entry, idx), {
-      initialCount: 24,
-      chunkSize: 32,
-      emptyHtml: emptyRow(19, 'No employee records found')
-    });
-    renderPaginationFooter($('#employee-pager'), paged, (nextPage, nextSize) => {
-      empPage = nextPage;
-      empPageSize = nextSize;
-      paintEmployees();
-
-  Promise.all([loadHrmsSyncLogicModule(), loadHrmsConnectorConfig()])
-    .then(([mod, cfg]) => {
-      const postBtn = $('#post-hrms-employees');
-      if (postBtn) postBtn.classList.toggle('hidden', !mod.canUserPostToHrms(currentAdminProfile, cfg));
-    })
-    .catch(() => {});
-    });
-    bindEmployeeEdit();
-  };
-  paintEmployees();
-
-  const applyEmployeeSort = (col, dir, thEl) => {
-    empSortCol = col;
-    empSortDir = dir === 'desc' ? 'desc' : 'asc';
-    $$('#employee-table thead th').forEach(h => {
-      delete h.dataset.sortDirection;
-      h.removeAttribute('aria-sort');
-    });
-    const targetTh = thEl || $(`#employee-table thead th[data-emp-sort="${col}"]`);
-    if (targetTh) {
-      targetTh.dataset.sortDirection = empSortDir;
-      targetTh.setAttribute('aria-sort', empSortDir === 'asc' ? 'ascending' : 'descending');
-    }
-    empPage = 1;
-    paintEmployees();
-  };
-
-  $$('#employee-table thead th[data-emp-sort]').forEach(th => {
-    th.addEventListener('click', event => {
-      if (event.target.closest('.th-filter-btn, .th-filter-popover')) return;
-      const col = Number(th.dataset.empSort);
-      const nextDir = empSortCol === col && empSortDir === 'asc' ? 'desc' : 'asc';
-      applyEmployeeSort(col, nextDir, th);
-    });
-  });
-
-  $('#employee-table')?.addEventListener('portal:set-sort', event => {
-    const { colIndex, direction, header } = event.detail || {};
-    if (colIndex === undefined || Number.isNaN(Number(colIndex))) return;
-    applyEmployeeSort(Number(colIndex), direction || 'asc', header || null);
-  });
-
-  bindSearch('#table-search', query => {
-    empQuery = query;
-    empPage = 1;
-    paintEmployees();
-  });
-
-  $('#refresh-employees')?.addEventListener('click', () => loadView('employees', true));
-  $('#add-employee').addEventListener('click', () => openEmployeeEditor(null, null));
-  $('#upload-employees').addEventListener('click', async () => {
-    const { openEmployeeUploadModal } = await loadAdminModalsModule();
-    openEmployeeUploadModal({
-      onDownloadTemplate: downloadEmployeeTemplateXlsx,
-      onImport: async parsedRows => {
-        const normalizedRows = parsedRows.map(r => normalizeEmployeeRecordUppercase(r));
-        try {
-          if (isDemoMode || !supabase) {
-            const nowIso = new Date().toISOString();
-            normalizedRows.forEach(r => {
-              const key = String(r.employee_no || '').trim().toUpperCase();
-              const existingIdx = employees.findIndex(e => String(e.employee_no || '').trim().toUpperCase() === key);
-              if (existingIdx >= 0) {
-                employees[existingIdx] = { ...employees[existingIdx], ...r, updated_at: nowIso };
-              } else {
-                employees.unshift({ id: `emp-imp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, ...r, updated_at: nowIso });
-              }
-            });
-            workspaceIndexesCache = null;
-            logWorkspaceActivity({
-              module: 'employees',
-              action: 'import_employees',
-              status: 'success',
-              target_type: 'employees',
-              summary: `Import ${normalizedRows.length} data Employee Directory (Demo)`,
-              details: { count: normalizedRows.length, demo: true }
-            });
-            say(`${normalizedRows.length} employee records imported into Employee Directory (Demo).`);
-            renderEmployees();
-            return;
-          }
-          if (employeesExtendedMissing) {
-            throw new Error('Please run SQL migration v8 (database/migrations/20261124_hrga_v8_dk_integration_and_clear_attendance.sql) before importing the 18-column Employee Directory.');
-          }
-          const chunkSize = 100;
-          for (let i = 0; i < normalizedRows.length; i += chunkSize) {
-            const batch = normalizedRows.slice(i, i + chunkSize).map(r => {
-              const item = { ...r, updated_at: new Date().toISOString() };
-              if (employeesV8Missing) {
-                delete item.home_base;
-                delete item.company_entity;
-              }
-              if (employeesSalaryTierMissing) {
-                delete item.salary_tier;
-              }
-              return item;
-            });
-            const { error } = await supabase.from('employees').upsert(batch, { onConflict: 'employee_no' });
-            if (error) throw error;
-          }
-          invalidateWorkspaceSlices(['employees']);
-          logWorkspaceActivity({
-            module: 'employees',
-            action: 'import_employees',
-            status: 'success',
-            target_type: 'employees',
-            summary: `Import ${normalizedRows.length} data Employee Directory`,
-            details: { count: normalizedRows.length }
-          });
-          say(`${normalizedRows.length} employee records imported into Employee Directory.`);
-          await loadView('employees', true);
-        } catch (err) {
-          logWorkspaceActivity({
-            module: 'employees',
-            action: 'import_employees',
-            status: 'failed',
-            target_type: 'employees',
-            summary: `Gagal import ${normalizedRows.length} data Employee Directory`,
-            error_message: formatAppError(err, 'Gagal import Employee Directory.')
-          });
-          throw err;
-        }
-      }
-    });
-  });
-  $('#export-employees').addEventListener('click', exportEmployees);
-  $('#sync-hrms-employees').addEventListener('click', async () => {
-    const [{ openHrmsSyncModal }, savedConfig] = await Promise.all([
-      loadAdminModalsModule(),
-      loadHrmsConnectorConfig()
-    ]);
-    openHrmsSyncModal({
-      employees,
-      applicants,
-      currentProfile: currentAdminProfile,
-      savedConfig,
-      onSaveConfig: saveHrmsConnectorConfig,
-      onOpenSettings: () => {
-        content.dataset.opsSetTab = 'hrms';
-        void loadView('opsSettings', false);
-      },
-      onReplaceAll: async plan => {
-        if (!plan?.canReplace || !Array.isArray(plan?.finalEmployees) || !plan.finalEmployees.length) {
-          throw new Error('Data HRMS kosong. Penggantian 100% Employee Directory dibatalkan.');
-        }
-        const nowIso = new Date().toISOString();
-
-        if (isDemoMode || !supabase) {
-          employees = plan.finalEmployees.map(item => {
-            const clean = normalizeEmployeeRecordUppercase(item);
-            delete clean._hrmsRowNumber;
-            return {
-              ...clean,
-              id: clean.id || `emp-hrms-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-              updated_at: nowIso
-            };
-          });
-          workspaceIndexesCache = null;
-          invalidateWorkspaceSlices(['employees']);
-          return employees;
-        }
-
-        if (employeesExtendedMissing) {
-          throw new Error('Please run SQL migration v8 (database/migrations/20261124_hrga_v8_dk_integration_and_clear_attendance.sql) before syncing the 18-column Employee Directory.');
-        }
-
-        const prepareDbPayload = (row, includeId = false) => {
-          const clean = normalizeEmployeeRecordUppercase(row);
-          const item = {
-            full_name: clean.full_name || '',
-            employee_no: clean.employee_no || '',
-            department: clean.department || '',
-            join_date: clean.join_date || null,
-            position: clean.position || '',
-            contract_start_date: clean.contract_start_date || null,
-            contract_end_date: clean.contract_end_date || null,
-            address: clean.address || '',
-            ktp_nik: clean.ktp_nik || '',
-            birth_place: clean.birth_place || '',
-            birth_date: clean.birth_date || null,
-            phone: clean.phone || '',
-            employment_status: clean.employment_status || 'KONTRAK',
-            is_active: isEmployeeActive(clean),
-            education: clean.education || '',
-            gender: clean.gender || '',
-            religion: clean.religion || '',
-            home_base: clean.home_base || 'PASURUAN',
-            company_entity: clean.company_entity || 'MITRA',
-            applicant_id: row.applicant_id || null,
-            updated_at: nowIso
-          };
-          if (includeId && row.id) item.id = row.id;
-          if (employeesV8Missing) {
-            delete item.home_base;
-            delete item.company_entity;
-          }
-          if (employeesSalaryTierMissing) {
-            delete item.salary_tier;
-          }
-          return item;
-        };
-
-        // Prefer atomic PostgreSQL replace_employees_from_hrms_rpc when available
-        const rpcRows = plan.finalEmployees.map(row => prepareDbPayload(row, false));
-        const { error: rpcReplaceErr } = await supabase.rpc('replace_employees_from_hrms_rpc', {
-          p_rows: rpcRows
-        });
-        const rpcMissing = rpcReplaceErr && (
-          String(rpcReplaceErr.code || '') === 'PGRST202' ||
-          String(rpcReplaceErr.code || '') === '42883' ||
-          /replace_employees_from_hrms_rpc|does not exist|could not find/i.test(String(rpcReplaceErr.message || ''))
-        );
-        if (rpcReplaceErr && !rpcMissing) {
-          throw rpcReplaceErr;
-        }
-
-        if (rpcMissing) {
-          // Fallback for environments without replace_employees_from_hrms_rpc:
-          // reconcile against authoritative DB rows so stale or duplicate NIKs are 100% replaced
-          const { data: freshDbRows, error: fetchErr } = await supabase
-            .from('employees')
-            .select('id,employee_no,applicant_id,created_at');
-          if (fetchErr) throw fetchErr;
-
-          const { buildHrmsFullReplacePlan } = await loadHrmsSyncLogicModule();
-          const dbPlan = buildHrmsFullReplacePlan(plan.hrmsRawRows || [], freshDbRows || [], applicants);
-          if (!dbPlan.canReplace || !dbPlan.finalEmployees.length) {
-            throw new Error('Data HRMS kosong. Penggantian 100% Employee Directory dibatalkan.');
-          }
-
-          const chunkSize = 100;
-          const deleteIds = dbPlan.toDelete.map(d => d.id).filter(Boolean);
-          for (let i = 0; i < deleteIds.length; i += chunkSize) {
-            const { error: delErr } = await supabase
-              .from('employees')
-              .delete()
-              .in('id', deleteIds.slice(i, i + chunkSize));
-            if (delErr) throw delErr;
-          }
-
-          for (let i = 0; i < dbPlan.toUpdate.length; i += chunkSize) {
-            const batch = dbPlan.toUpdate.slice(i, i + chunkSize).map(row => prepareDbPayload(row, true));
-            const { error: updErr } = await supabase.from('employees').upsert(batch, { onConflict: 'id' });
-            if (updErr) throw updErr;
-          }
-
-          for (let i = 0; i < dbPlan.toInsert.length; i += chunkSize) {
-            const batch = dbPlan.toInsert.slice(i, i + chunkSize).map(row => prepareDbPayload(row, false));
-            const { error: insErr } = await supabase.from('employees').upsert(batch, { onConflict: 'employee_no' });
-            if (insErr) throw insErr;
-          }
-        }
-
-        await Promise.resolve(supabase.rpc('reconcile_attendance_backend_rpc')).catch(() => {});
-
-        const { data: syncedRows } = await supabase
-          .from('employees')
-          .select('*')
-          .order('full_name', { ascending: true });
-        if (Array.isArray(syncedRows)) {
-          employees = syncedRows;
-        }
-        invalidateWorkspaceSlices(['employees']);
-        workspaceIndexesCache = null;
-        return employees;
-      },
-      onCompleted: async ({ summaryText }) => {
-        logWorkspaceActivity({
-          module: 'hrms',
-          action: 'pull_directory',
-          status: 'success',
-          target_type: 'employees',
-          summary: summaryText || 'Sinkronisasi Employee Directory dengan HRMS selesai',
-          details: { employee_count: employees.length }
-        });
-        if (summaryText) say(summaryText);
-        invalidateWorkspaceSlices(['employees']);
-        workspaceIndexesCache = null;
-        if (isDemoMode || !supabase) {
-          renderEmployees();
-        } else {
-          await loadView('employees', true);
-        }
-      }
-    });
-  });
-
-  $('#post-hrms-employees')?.addEventListener('click', async () => {
-    const btn = $('#post-hrms-employees');
-    if (!btn) return;
-    const origText = btn.textContent;
-    btn.disabled = true;
-    btn.textContent = 'Memeriksa HRMS…';
-    try {
-      const [mod, cfg, { openConfirmDialog }] = await Promise.all([
-        loadHrmsSyncLogicModule(),
-        loadHrmsConnectorConfig(),
-        loadAdminModalsModule()
-      ]);
-      if (!mod.canUserPostToHrms(currentAdminProfile, cfg)) {
-        throw new Error('Akun Anda tidak memiliki akses Mode Post ke HRMS.');
-      }
-      if (!mod.hasCompleteHrmsConnectorConfig(cfg)) {
-        throw new Error('Konfigurasi kredensial HRMS belum lengkap. Buka System & Settings → Integrasi HRMS.');
-      }
-      const baseHref = new URL('../../', import.meta.url).href;
-      const pullRes = await mod.callHrmsCloudRelayEndpoint({
-        proxyPath: 'api/hrms/pull',
-        action: 'pull',
-        webAppUrl: cfg.webAppUrl,
-        payload: {
-          action: 'hrms_sync_pull',
-          email: cfg.email,
-          password: cfg.password
-        },
-        supabaseClient: supabase,
-        supabaseUrl: SUPABASE_URL,
-        supabaseAnonKey: SUPABASE_PUBLISHABLE_KEY,
-        isSupabaseConfigured: isConfigured,
-        baseHref
-      });
-      const hrmsRows = Array.isArray(pullRes?.rows) ? pullRes.rows : [];
-      const plan = mod.buildHrmsDirectoryPostItems(employees, hrmsRows, applicants);
-      if (!plan.items.length) {
-        say('Employee Directory sudah sinkron dengan HRMS (tidak ada perubahan untuk di-post).');
-        return;
-      }
-      const confirmed = await openConfirmDialog({
-        title: 'Post Employee Directory ke HRMS',
-        message: `Kirim ${plan.items.length} perubahan Employee Directory (${plan.counts.updateCount} diperbarui, ${plan.counts.addCount} ditambahkan) ke HRMS via Cloud Relay?`,
-        confirmLabel: 'Post ke HRMS',
-        danger: false
-      });
-      if (!confirmed) return;
-
-      btn.textContent = 'Mengirim ke HRMS…';
-      const postRes = await mod.callHrmsCloudRelayEndpoint({
-        proxyPath: 'api/hrms/post',
-        action: 'post',
-        webAppUrl: cfg.webAppUrl,
-        payload: {
-          action: 'hrms_sync_post',
-          email: cfg.email,
-          password: cfg.password,
-          submittedBy: currentAdminProfile?.employeeNik || currentAdminProfile?.username || 'ADMIN',
-          items: plan.items
-        },
-        supabaseClient: supabase,
-        supabaseUrl: SUPABASE_URL,
-        supabaseAnonKey: SUPABASE_PUBLISHABLE_KEY,
-        isSupabaseConfigured: isConfigured,
-        baseHref
-      });
-      const summaryMsg = `Post Employee Directory ke HRMS selesai: ${postRes?.updatedCount ?? plan.counts.updateCount} diperbarui, ${postRes?.addedCount ?? plan.counts.addCount} ditambahkan.`;
-      logWorkspaceActivity({
-        module: 'hrms',
-        action: 'post_directory',
-        status: 'success',
-        target_type: 'employees',
-        summary: summaryMsg,
-        details: {
-          total_items: plan.items.length,
-          updated_count: postRes?.updatedCount ?? plan.counts.updateCount,
-          added_count: postRes?.addedCount ?? plan.counts.addCount,
-          hrms_only_count: plan.counts.hrmsOnlyCount
-        }
-      });
-      say(summaryMsg);
-    } catch (err) {
-      const errMsg = formatAppError(err, 'Gagal mem-post Employee Directory ke HRMS.');
-      logWorkspaceActivity({
-        module: 'hrms',
-        action: 'post_directory',
-        status: 'failed',
-        target_type: 'employees',
-        summary: 'Gagal post Employee Directory ke HRMS',
-        error_message: errMsg
-      });
-      say(errMsg);
-    } finally {
-      if (btn.isConnected) {
-        btn.disabled = false;
-        btn.textContent = origText;
-      }
-    }
-  });
-}
-
-async function openEmployeeEditor(employee = null, applicant = null) {
-  const { openFullEmployeeModal } = await loadAdminModalsModule();
-  openFullEmployeeModal({
-    employee,
-    applicant,
-    onSave: async rawFields => {
-      const fields = normalizeEmployeeRecordUppercase(rawFields);
-      const nowIso = new Date().toISOString();
-      const actionType = fields.id ? 'update_employee' : 'create_employee';
-      try {
-        if (isDemoMode || !supabase) {
-          if (fields.id) {
-            const idx = employees.findIndex(e => e.id === fields.id);
-            if (idx >= 0) employees[idx] = { ...employees[idx], ...fields, updated_at: nowIso };
-            say('Employee record updated (Demo).');
-          } else {
-            const key = String(fields.employee_no || '').trim().toUpperCase();
-            const byNikIdx = employees.findIndex(e => String(e.employee_no || '').trim().toUpperCase() === key);
-            if (byNikIdx >= 0) {
-              employees[byNikIdx] = { ...employees[byNikIdx], ...fields, updated_at: nowIso };
-            } else {
-              employees.unshift({ id: `emp-demo-${Date.now()}`, ...fields, updated_at: nowIso });
-            }
-            if (fields.applicant_id) {
-              const aIdx = applicants.findIndex(a => a.id === fields.applicant_id);
-              if (aIdx >= 0) applicants[aIdx] = { ...applicants[aIdx], stage: 'hired' };
-            }
-            say('Employee record saved to Employee Directory (Demo).');
-          }
-          logWorkspaceActivity({
-            module: 'employees',
-            action: actionType,
-            status: 'success',
-            target_type: 'employee',
-            target_id: String(fields.employee_no || fields.id || ''),
-            summary: `${fields.id ? 'Perbarui' : 'Tambah'} karyawan ${fields.full_name || ''} (${fields.employee_no || ''}) [Demo]`.trim()
-          });
-          workspaceIndexesCache = null;
-          renderEmployees();
-          return;
-        }
-
-        if (fields.id) {
-          const updatePayload = employeesExtendedMissing
-            ? {
-                employee_no: fields.employee_no,
-                department: fields.department,
-                position: fields.position,
-                employment_status: fields.employment_status,
-                is_active: isEmployeeActive(fields),
-                join_date: fields.join_date,
-                notes: fields.notes,
-                updated_at: nowIso
-              }
-            : { ...fields, id: undefined, is_active: isEmployeeActive(fields), updated_at: nowIso };
-          delete updatePayload.id;
-          if (employeesV8Missing) {
-            delete updatePayload.home_base;
-            delete updatePayload.company_entity;
-          }
-          if (employeesSalaryTierMissing) {
-            delete updatePayload.salary_tier;
-          }
-          const { error } = await supabase.from('employees').update(updatePayload).eq('id', fields.id);
-          if (error) throw error;
-          say('Employee record updated.');
-        } else if (fields.applicant_id && employeesExtendedMissing) {
-          const { error } = await supabase.rpc('convert_applicant_to_employee', {
-            p_applicant_id: fields.applicant_id,
-            p_employee_no: fields.employee_no,
-            p_department: fields.department,
-            p_position: fields.position,
-            p_employment_status: fields.employment_status,
-            p_join_date: fields.join_date,
-            p_notes: fields.notes
-          });
-          if (error) throw error;
-          say('Candidate added to Employee Directory.');
-        } else {
-          const insertPayload = { ...fields, is_active: isEmployeeActive(fields) };
-          delete insertPayload.id;
-          insertPayload.updated_at = nowIso;
-          if (employeesV8Missing) {
-            delete insertPayload.home_base;
-            delete insertPayload.company_entity;
-          }
-          if (employeesSalaryTierMissing) {
-            delete insertPayload.salary_tier;
-          }
-          const { error } = await supabase.from('employees').upsert(insertPayload, { onConflict: 'employee_no' });
-          if (error) throw error;
-          if (fields.applicant_id) {
-            await supabase.from('applicants').update({ stage: 'hired', updated_at: nowIso }).eq('id', fields.applicant_id);
-          }
-          say('Employee record saved to Employee Directory.');
-        }
-        logWorkspaceActivity({
-          module: 'employees',
-          action: actionType,
-          status: 'success',
-          target_type: 'employee',
-          target_id: String(fields.employee_no || fields.id || ''),
-          summary: `${fields.id ? 'Perbarui' : 'Tambah'} karyawan ${fields.full_name || ''} (${fields.employee_no || ''})`.trim(),
-          details: { department: fields.department, position: fields.position, status: fields.employment_status }
-        });
-        invalidateWorkspaceSlices(['employees', 'applicants']);
-        await loadView('employees', true);
-      } catch (err) {
-        logWorkspaceActivity({
-          module: 'employees',
-          action: actionType,
-          status: 'failed',
-          target_type: 'employee',
-          target_id: String(fields.employee_no || fields.id || ''),
-          summary: `Gagal ${fields.id ? 'memperbarui' : 'menambahkan'} karyawan ${fields.employee_no || ''}`.trim(),
-          error_message: formatAppError(err, 'Gagal menyimpan data karyawan.')
-        });
-        throw err;
-      }
-    }
-  });
-}
-
-function bindEmployeeEdit() {
-  const tbody = $('#employee-rows');
-  if (!tbody || tbody.dataset.empBound === '1') return;
-  tbody.dataset.empBound = '1';
-  tbody.addEventListener('click', async event => {
-    const editBtn = event.target.closest('[data-edit-employee]');
-    if (editBtn) {
-      event.stopPropagation();
-      const employee = employees.find(e => e.id === editBtn.dataset.editEmployee);
-      if (employee) openEmployeeEditor(employee);
-      return;
-    }
-    const delBtn = event.target.closest('[data-delete-employee]');
-    if (delBtn) {
-      event.stopPropagation();
-      const employee = employees.find(e => e.id === delBtn.dataset.deleteEmployee);
-      if (!employee) return;
-      const { openConfirmDialog } = await loadAdminModalsModule();
-      const confirmed = await openConfirmDialog({
-        title: 'Delete Employee',
-        message: `Hapus ${employee.full_name || 'karyawan ini'} (${employee.employee_no || 'Tanpa NIK'}) dari Employee Directory? Tindakan ini tidak dapat dibatalkan.`,
-        confirmLabel: 'Delete',
-        danger: true
-      });
-      if (!confirmed) return;
-      delBtn.disabled = true;
-      delBtn.textContent = 'Deleting…';
-      try {
-        if (isDemoMode || !supabase) {
-          employees = employees.filter(e => e.id !== employee.id);
-          invalidateWorkspaceSlices(['employees']);
-          logWorkspaceActivity({
-            module: 'employees',
-            action: 'delete_employee',
-            status: 'success',
-            target_type: 'employee',
-            target_id: String(employee.employee_no || employee.id),
-            summary: `Hapus karyawan ${employee.full_name || ''} (${employee.employee_no || ''}) [Demo]`.trim()
-          });
-          say(`Deleted employee ${employee.full_name || employee.employee_no || ''}.`);
-          renderEmployees();
-        } else {
-          const { error } = await supabase.from('employees').delete().eq('id', employee.id);
-          if (error) throw error;
-          employees = employees.filter(e => e.id !== employee.id);
-          invalidateWorkspaceSlices(['employees']);
-          logWorkspaceActivity({
-            module: 'employees',
-            action: 'delete_employee',
-            status: 'success',
-            target_type: 'employee',
-            target_id: String(employee.employee_no || employee.id),
-            summary: `Hapus karyawan ${employee.full_name || ''} (${employee.employee_no || ''})`.trim()
-          });
-          say(`Deleted employee ${employee.full_name || employee.employee_no || ''}.`);
-          await loadView('employees', true);
-        }
-      } catch (error) {
-        logWorkspaceActivity({
-          module: 'employees',
-          action: 'delete_employee',
-          status: 'failed',
-          target_type: 'employee',
-          target_id: String(employee.employee_no || employee.id),
-          summary: `Gagal hapus karyawan ${employee.employee_no || ''}`,
-          error_message: formatAppError(error, 'Failed to delete employee.')
-        });
-        delBtn.disabled = false;
-        delBtn.textContent = 'Delete';
-        say(formatAppError(error, 'Failed to delete employee.'));
-      }
-      return;
-    }
-    if (event.target.closest('button, a, input, select, label')) return;
-    const tr = event.target.closest('tr.emp-row-clickable');
-    if (tr) {
-      const employee = employees.find(e => e.id === tr.dataset.employeeId);
-      if (employee) openEmployeeEditor(employee);
-    }
-  });
-}
-
-async function downloadEmployeeTemplateXlsx() {
-  try {
-    const XLSX = await loadXlsxLib();
-    const sample = [{
-      Nama: 'ABD. KHAMID',
-      Nik: 'ST 130116',
-      Departement: 'PURCHASING',
-      'Tgl Masuk': '05-11-2004',
-      Jabatan: 'MMD',
-      'Mulai Kontrak': '-',
-      'Kontrak Berakhir': '-',
-      Alamat: 'Subontoro Rt 16/07 Medali Puri - Mojokerto',
-      Nik2: '3516112304830004',
-      'Tempat Lahir': 'Mojokerto',
-      'Tanggal Lahir': '31-12-1983',
-      'No. Telp': '82230164498',
-      Status: 'TETAP',
-      Pendidikan: 'SMP',
-      'Jenis Kelamin': 'Laki-laki',
-      Agama: 'Islam',
-      'Home Base': 'KILN DRY',
-      Perusahaan: 'MITRA'
-    }];
-    const wb = XLSX.utils.book_new();
-    const ws = XLSX.utils.json_to_sheet(sample, { header: EMPLOYEE_TABLE_HEADERS });
-    ws['!cols'] = EMPLOYEE_TABLE_HEADERS.map(key => ({ wch: Math.max(15, key.length + 4) }));
-    XLSX.utils.book_append_sheet(wb, ws, 'Employee Template');
-    XLSX.writeFile(wb, 'Template_Employee_Directory.xlsx');
-    say('XLSX template downloaded.');
-  } catch (err) {
-    say(formatAppError(err, 'Failed to prepare XLSX template.'));
-  }
-}
-
-async function exportEmployees() {
-  const button = $('#export-employees');
-  button.disabled = true;
-  button.textContent = 'Preparing XLSX…';
-  try {
-    const XLSX = await loadXlsxLib();
-    const idx = getWorkspaceIndexes();
-    const rowsData = employees.map(employee => {
-      const applicant = idx.applicantById.get(employee.applicant_id) || null;
-      return formatEmployeeExportRow(employee, applicant);
-    });
-    const workbook = XLSX.utils.book_new();
-    const sheet = XLSX.utils.json_to_sheet(rowsData.length ? rowsData : [Object.fromEntries(EMPLOYEE_TABLE_HEADERS.map(h => [h, '']))], { header: EMPLOYEE_TABLE_HEADERS });
-    sheet['!cols'] = EMPLOYEE_TABLE_HEADERS.map(key => ({ wch: Math.min(34, Math.max(14, key.length + 4)) }));
-    XLSX.utils.book_append_sheet(workbook, sheet, 'Employee Directory');
-    XLSX.writeFile(workbook, `Employee_Directory_${new Date().toISOString().slice(0, 10)}.xlsx`);
-    say(`${employees.length} employee records exported to XLSX.`);
-  } catch (error) {
-    say(formatAppError(error, 'Failed to export XLSX file.'));
-  } finally {
-    button.disabled = false;
-    button.textContent = 'Download XLSX ↓';
-  }
-}
-
-/* ============================================================================
- * CONTRACTS, PKWT APPROVAL WORKFLOW, SYSTEM CONTRACT SETTINGS & BULK IMPORT
- * ============================================================================ */
-function readLocalJson(key, fallback) {
-  try {
-    const parsed = JSON.parse(localStorage.getItem(key) || 'null');
-    return parsed !== null && parsed !== undefined ? parsed : fallback;
-  } catch {
-    return fallback;
-  }
-}
-
-function writeLocalJson(key, value) {
-  try {
-    localStorage.setItem(key, JSON.stringify(value));
-  } catch {}
-}
-
-function mapDbHistoryToLocal(row = {}) {
+function buildAdminRecruitStagesCtx() {
   return {
-    id: row.id,
-    requestId: row.request_id ?? row.requestId ?? null,
-    employeeId: row.employee_id ?? row.employeeId ?? null,
-    createdEmployeeId: row.created_employee_id ?? row.createdEmployeeId ?? null,
-    applicantId: row.applicant_id ?? row.applicantId ?? null,
-    interviewId: row.interview_id ?? row.interviewId ?? null,
-    fullName: row.full_name ?? row.fullName ?? '',
-    employeeNik: row.employee_nik ?? row.employeeNik ?? '',
-    position: row.position ?? '',
-    contractNumber: row.contract_number ?? row.contractNumber ?? '',
-    docSequence: row.doc_sequence ?? row.docSequence ?? '',
-    contractStartDate: row.contract_start_date ?? row.contractStartDate ?? '',
-    contractEndDate: row.contract_end_date ?? row.contractEndDate ?? '',
-    salary: Number(row.salary ?? 0) || 0,
-    status: row.status || 'applied',
-    previousSnapshot: row.previous_snapshot ?? row.previousSnapshot ?? {},
-    appliedBy: row.applied_by_name ?? row.appliedBy ?? 'Administrator',
-    appliedAt: row.created_at ?? row.appliedAt ?? new Date().toISOString(),
-    cancelledBy: row.cancelled_by_name ?? row.cancelledBy ?? null,
-    cancelledAt: row.cancelled_at ?? row.cancelledAt ?? null
+    content,
+    isDemoMode,
+    supabase,
+    currentUserId,
+    getCurrentAdminProfile: () => currentAdminProfile,
+    getActiveView: () => activeView,
+    getDataRevision: () => dataRevision,
+    getRecruitConfigRevision: () => recruitConfigRevision,
+    getLoadedSlices: () => loadedSlices,
+    getSchemaFlags: () => ({
+      interviewsTableMissing,
+      invitedTableMissing,
+      cvScreeningsTableMissing
+    }),
+    getApplicants: () => applicants,
+    setApplicants: list => { applicants = list; },
+    getStage1Leads: () => stage1Leads,
+    setStage1Leads: list => { stage1Leads = list; },
+    getEmployees: () => employees,
+    setEmployees: list => { employees = list; },
+    getInterviews: () => interviews,
+    setInterviews: list => { interviews = list; },
+    getInvitedCandidates: () => invitedCandidates,
+    setInvitedCandidates: list => { invitedCandidates = list; },
+    getDismissedInvitedKeys: () => dismissedInvitedKeys,
+    getCvScreenings: () => cvScreenings,
+    setCvScreenings: list => { cvScreenings = list; },
+    getContractPkwtTypes: () => contractPkwtTypes,
+    getRecruitConfig: () => ({
+      loaded: recruitConfigLoaded,
+      vacancies: recruitVacancies,
+      scoringConfig: recruitScoringConfig,
+      applySchema: recruitApplySchema,
+      permanentMapPins: recruitPermanentMapPins
+    }),
+    setRecruitActiveTab: val => { recruitActiveTab = val; },
+    getStage2PositionsCache: () => stage2PositionsCache,
+    loadPositionList,
+    loadRecruitmentConfig,
+    loadContractWorkspaceState,
+    persistPkwtTypeRefs,
+    persistDismissedInvitedKeys,
+    getActiveUmkThreshold,
+    buildContractRecordFromInterview,
+    openPkwtForRecord,
+    getWorkspaceIndexes,
+    invalidateWorkspaceIndexes: () => { workspaceIndexesCache = null; },
+    getMemoizedInvitedRows,
+    getMemoizedTrackingRows,
+    getEmployeeForApplicant,
+    getDiscForApplicant,
+    getInterviewsForApplicant,
+    applicantRowHtml,
+    applicationFieldLabel,
+    displayApplicationValue,
+    candidateBrandBadgeHtml,
+    resolveCandidateBrandKey,
+    buildMonthPeriodSelectHtml,
+    renderPaginationFooter,
+    header,
+    tableToolbar,
+    emptyRow,
+    debounce,
+    bindSearch,
+    bindPrint,
+    bindSafeModalClose,
+    hydrateSingleApplicantDetail,
+    refreshWorkspaceSlices,
+    syncWorkspaceSliceCache,
+    bumpDataRevision,
+    isMissingSchemaError,
+    say,
+    loadView,
+    loadAdminModalsModule,
+    loadLeadMapModule,
+    loadPrintModule,
+    loadTrackingXlsxClientModule,
+    loadApplicantModule
+  };
+}
+
+async function renderStage1() {
+  const { renderStage1View } = await loadAdminRecruitStagesModule();
+  return renderStage1View(buildAdminRecruitStagesCtx());
+}
+async function renderStage2() {
+  const { renderStage2View } = await loadAdminRecruitStagesModule();
+  return renderStage2View(buildAdminRecruitStagesCtx());
+}
+async function renderStage3() {
+  const { renderStage3View } = await loadAdminRecruitStagesModule();
+  return renderStage3View(buildAdminRecruitStagesCtx());
+}
+async function renderInvitedView() {
+  const { renderInvitedViewModule } = await loadAdminRecruitStagesModule();
+  return renderInvitedViewModule(buildAdminRecruitStagesCtx());
+}
+async function renderInterviewView() {
+  const { renderInterviewViewModule } = await loadAdminRecruitStagesModule();
+  return renderInterviewViewModule(buildAdminRecruitStagesCtx());
+}
+async function renderTrackingView() {
+  const { renderTrackingViewModule } = await loadAdminRecruitStagesModule();
+  return renderTrackingViewModule(buildAdminRecruitStagesCtx());
+}
+
+/* ============================================================================
+ * EMPLOYEE DIRECTORY & CONTRACTS (Lazy-Loaded View Controllers)
+ * ============================================================================ */
+function buildAdminEmployeesCtx() {
+  return {
+    content,
+    isDemoMode,
+    supabase,
+    isConfigured,
+    SUPABASE_URL,
+    SUPABASE_PUBLISHABLE_KEY,
+    getCurrentAdminProfile: () => currentAdminProfile,
+    getEmployees: () => employees,
+    setEmployees: list => { employees = list; },
+    getApplicants: () => applicants,
+    getWorkspaceIndexes,
+    invalidateWorkspaceIndexes: () => { workspaceIndexesCache = null; },
+    invalidateWorkspaceSlices,
+    logWorkspaceActivity,
+    header,
+    tableToolbar,
+    emptyRow,
+    renderPaginationFooter,
+    bindSearch,
+    say,
+    loadView,
+    loadXlsxLib,
+    loadAdminModalsModule,
+    loadHrmsSyncLogicModule,
+    loadHrmsConnectorConfig,
+    saveHrmsConnectorConfig
+  };
+}
+
+async function renderEmployees() {
+  const { renderEmployeesView } = await loadAdminEmployeesModule();
+  return renderEmployeesView(buildAdminEmployeesCtx());
+}
+
+function buildAdminContractsControllerCtx() {
+  return {
+    content,
+    isDemoMode,
+    supabase,
+    currentUserId,
+    getActiveView: () => activeView,
+    getCurrentAdminProfile: () => currentAdminProfile,
+    getLoadedSlices: () => loadedSlices,
+    getEmployees: () => employees,
+    setEmployees: list => { employees = list; },
+    getInterviews: () => interviews,
+    setInterviews: list => { interviews = list; },
+    getApplicants: () => applicants,
+    getContractSettings: () => contractSettings,
+    setContractSettings: next => { contractSettings = next; },
+    getContractHistory: () => contractHistory,
+    setContractHistory: next => { contractHistory = next; },
+    getContractWorkflowMap: () => contractWorkflowMap,
+    setContractWorkflowMap: next => { contractWorkflowMap = next; },
+    getContractPkwtTypes: () => contractPkwtTypes,
+    setContractPkwtTypes: next => { contractPkwtTypes = next; },
+    getContractWorkspaceLoaded: () => contractWorkspaceLoaded,
+    setContractWorkspaceLoaded: val => { contractWorkspaceLoaded = Boolean(val); },
+    getContractTablesMissing: () => contractTablesMissing,
+    setContractTablesMissing: val => { contractTablesMissing = Boolean(val); },
+    getPrintedContractsMap: () => printedContractsMap,
+    savePrintedContractsMap,
+    readSavedContractSettings,
+    writeSavedContractSettings,
+    refreshWorkspaceSlices,
+    invalidateWorkspaceSlices,
+    logWorkspaceActivity,
+    isMissingSchemaError,
+    getActiveUmkThreshold,
+    header,
+    emptyRow,
+    debounce,
+    say,
+    loadView,
+    loadAdminModalsModule,
+    loadContractModalModule
   };
 }
 
 async function persistPkwtTypeRefs(refs = {}, pkwtType = 'pkwt') {
-  contractPkwtTypes = applyPkwtTypeToMap(contractPkwtTypes, { ...refs, pkwtType });
-  if (isDemoMode || !supabase) {
-    writeLocalJson(DEMO_PKWT_TYPE_SETTINGS_KEY, contractPkwtTypes);
-    return;
-  }
-  const { error } = await savePortalSettingsBatch(supabase, {
-    key: PKWT_TYPE_SETTINGS_KEY,
-    value: contractPkwtTypes
-  });
-  if (error) throw error;
+  const { persistPkwtTypeRefsData } = await loadAdminContractsModule();
+  return persistPkwtTypeRefsData(buildAdminContractsControllerCtx(), refs, pkwtType);
 }
 
 async function loadContractWorkspaceState(force = false) {
-  const modalMod = await loadContractModalModule().catch(() => null);
-  const localOverrides = modalMod?.readSavedContractTemplateOverrides
-    ? modalMod.readSavedContractTemplateOverrides()
-    : {};
-  if (isDemoMode || !supabase) {
-    contractSettings = { ...readSavedContractSettings(), templateOverrides: localOverrides };
-    const storedHist = readLocalJson(DEMO_CONTRACT_HISTORY_KEY, []);
-    if (Array.isArray(storedHist)) contractHistory = storedHist;
-    const storedTypes = readLocalJson(DEMO_PKWT_TYPE_SETTINGS_KEY, {});
-    contractPkwtTypes = storedTypes && typeof storedTypes === 'object' ? storedTypes : {};
-    const cMod = await loadAdminContractsModule().catch(() => null);
-    if (cMod?.fetchContractWorkflowMap) contractWorkflowMap = (await cMod.fetchContractWorkflowMap({ isDemoMode: true, supabase: null })) || new Map();
-    return;
-  }
-  if (!force && contractWorkspaceLoaded) return;
-  try {
-    const [settingsRes, tplOverrideRes, histSettingRes, histTableRes, pkwtTypeRes] = await Promise.all([
-      supabase.from('portal_settings').select('value').eq('key', 'contract_settings').maybeSingle(),
-      supabase.from('portal_settings').select('value').eq('key', 'contract_template_overrides').maybeSingle(),
-      supabase.from('portal_settings').select('value').eq('key', 'contract_history').maybeSingle(),
-      supabase.from('contract_history').select('*').order('created_at', { ascending: false }).limit(200),
-      supabase.from('portal_settings').select('value').eq('key', PKWT_TYPE_SETTINGS_KEY).maybeSingle()
-    ]);
-
-    const remoteOverrides = tplOverrideRes?.data?.value && typeof tplOverrideRes.data.value === 'object'
-      ? normalizeContractTemplateOverrides(tplOverrideRes.data.value)
-      : localOverrides;
-    if (tplOverrideRes?.data?.value && modalMod?.writeSavedContractTemplateOverrides) {
-      modalMod.writeSavedContractTemplateOverrides(remoteOverrides);
-    }
-
-    if (settingsRes?.data?.value && typeof settingsRes.data.value === 'object') {
-      contractSettings = { ...DEFAULT_CONTRACT_SETTINGS, ...settingsRes.data.value, templateOverrides: remoteOverrides };
-      writeSavedContractSettings(contractSettings);
-    } else {
-      contractSettings = { ...readSavedContractSettings(), templateOverrides: remoteOverrides };
-    }
-
-    if (histTableRes.error) {
-      contractTablesMissing = true;
-      contractHistory = Array.isArray(histSettingRes?.data?.value) ? histSettingRes.data.value : [];
-    } else {
-      contractTablesMissing = false;
-      contractHistory = (histTableRes.data || []).map(mapDbHistoryToLocal);
-    }
-    contractPkwtTypes = pkwtTypeRes?.data?.value && typeof pkwtTypeRes.data.value === 'object'
-      ? pkwtTypeRes.data.value
-      : {};
-    const cMod = await loadAdminContractsModule().catch(() => null);
-    if (cMod?.fetchContractWorkflowMap) {
-      const wfMap = await cMod.fetchContractWorkflowMap({ isDemoMode: false, supabase });
-      if (wfMap instanceof Map) contractWorkflowMap = wfMap;
-    }
-    contractWorkspaceLoaded = true;
-  } catch {
-    contractSettings = { ...readSavedContractSettings(), templateOverrides: localOverrides };
-  }
+  const { loadContractWorkspaceData } = await loadAdminContractsModule();
+  return loadContractWorkspaceData(buildAdminContractsControllerCtx(), force);
 }
 
 async function saveContractSettingsState(nextSettings) {
-  contractSettings = { ...DEFAULT_CONTRACT_SETTINGS, ...contractSettings, ...nextSettings };
-  writeSavedContractSettings(contractSettings);
-  if (isDemoMode || !supabase) return;
-  const { error } = await savePortalSettingsBatch(supabase, {
-    key: 'contract_settings',
-    value: contractSettings
-  });
-  if (error) throw error;
-}
-
-async function saveContractHistoryFallback() {
-  if (isDemoMode || !supabase) {
-    writeLocalJson(DEMO_CONTRACT_HISTORY_KEY, contractHistory);
-    return;
-  }
-  const { error } = await savePortalSettingsBatch(supabase, {
-    key: 'contract_history',
-    value: contractHistory
-  });
-  if (error) throw error;
-}
-
-async function syncPrintedContractToDirectory(queueKey, draftOverride = null) {
-  const printed = draftOverride || printedContractsMap.get(queueKey);
-  if (!printed) {
-    throw new Error('Configure and save the PKWT contract draft first.');
-  }
-
-  const queue = buildContractWorkspaceQueue({ employees, interviews, applicants });
-  const rec = queue.rows.find(r => r.queueKey === queueKey) || printed.record || {};
-  const currentEmployee = (rec.employeeId && employees.find(e => e.id === rec.employeeId)) ||
-    (rec.applicantId && employees.find(e => e.applicant_id === rec.applicantId)) ||
-    (rec.employeeNik && employees.find(e =>
-      String(e.employee_no || '').trim().toUpperCase() === String(rec.employeeNik || '').trim().toUpperCase()
-    )) ||
-    null;
-  const currentInterview = (rec.interviewId && interviews.find(i => i.id === rec.interviewId)) || null;
-  const nowIso = new Date().toISOString();
-
-  const sync = buildDirectContractSyncPayloads({
-    record: { ...rec, queueKey },
-    config: printed.config || {},
-    payload: printed.payload || {},
-    currentEmployee,
-    currentInterview,
-    appliedBy: currentAdminProfile?.displayName || 'HR Admin',
-    appliedAt: nowIso
-  });
-
-  const empFields = {
-    ...sync.employeePayload,
-    updated_at: nowIso
-  };
-
-  let targetEmployeeId = currentEmployee?.id || rec.employeeId || null;
-  let createdEmployeeId = null;
-
-  if (isDemoMode || !supabase) {
-    if (targetEmployeeId) {
-      const idx = employees.findIndex(e => e.id === targetEmployeeId);
-      if (idx >= 0) employees[idx] = { ...employees[idx], ...empFields };
-    } else {
-      const byNikIdx = employees.findIndex(e =>
-        String(e.employee_no || '').trim().toUpperCase() === String(empFields.employee_no || '').trim().toUpperCase()
-      );
-      if (byNikIdx >= 0) {
-        targetEmployeeId = employees[byNikIdx].id;
-        employees[byNikIdx] = { ...employees[byNikIdx], ...empFields };
-      } else {
-        targetEmployeeId = `emp-demo-${Date.now()}`;
-        createdEmployeeId = targetEmployeeId;
-        employees.unshift({ id: targetEmployeeId, ...empFields });
-      }
-    }
-    if (sync.interviewPatch?.id) {
-      const iIdx = interviews.findIndex(i => i.id === sync.interviewPatch.id);
-      if (iIdx >= 0) interviews[iIdx] = { ...interviews[iIdx], ...sync.interviewPatch };
-    }
-    if (sync.applicantId) {
-      const aIdx = applicants.findIndex(a => a.id === sync.applicantId);
-      if (aIdx >= 0) applicants[aIdx] = { ...applicants[aIdx], stage: 'hired' };
-    }
-  } else {
-    const buildEmpWriteBody = () => {
-      const body = { ...empFields };
-      if (employeesSalaryTierMissing) delete body.salary_tier;
-      return body;
-    };
-    if (targetEmployeeId) {
-      let { error } = await supabase.from('employees').update(buildEmpWriteBody()).eq('id', targetEmployeeId);
-      if (error && isMissingSchemaError(error) && String(error.message || '').toLowerCase().includes('salary_tier')) {
-        employeesSalaryTierMissing = true;
-        ({ error } = await supabase.from('employees').update(buildEmpWriteBody()).eq('id', targetEmployeeId));
-      }
-      if (error) throw error;
-    } else {
-      const existingByNik = employees.find(e =>
-        String(e.employee_no || '').trim().toUpperCase() === String(empFields.employee_no || '').trim().toUpperCase()
-      );
-      let { data: upserted, error } = await supabase.from('employees')
-        .upsert(buildEmpWriteBody(), { onConflict: 'employee_no' })
-        .select('id')
-        .single();
-      if (error && isMissingSchemaError(error) && String(error.message || '').toLowerCase().includes('salary_tier')) {
-        employeesSalaryTierMissing = true;
-        ({ data: upserted, error } = await supabase.from('employees')
-          .upsert(buildEmpWriteBody(), { onConflict: 'employee_no' })
-          .select('id')
-          .single());
-      }
-      if (error) throw error;
-      targetEmployeeId = upserted?.id || existingByNik?.id || null;
-      if (!existingByNik && targetEmployeeId) createdEmployeeId = targetEmployeeId;
-    }
-    if (sync.interviewPatch?.id) {
-      const buildIntPatch = () => {
-        const patchBody = { ...sync.interviewPatch };
-        delete patchBody.id;
-        if (interviewOfficialDeptColMissing) delete patchBody.official_department;
-        if (interviewSalaryTierColMissing) delete patchBody.salary_tier;
-        return patchBody;
-      };
-      let { error: intPatchErr } = await supabase.from('candidate_interviews').update(buildIntPatch()).eq('id', sync.interviewPatch.id);
-      if (intPatchErr && isMissingSchemaError(intPatchErr)) {
-        const msg = String(intPatchErr.message || '').toLowerCase();
-        if (msg.includes('official_department')) interviewOfficialDeptColMissing = true;
-        if (msg.includes('salary_tier')) interviewSalaryTierColMissing = true;
-        await supabase.from('candidate_interviews').update(buildIntPatch()).eq('id', sync.interviewPatch.id);
-      }
-    }
-    if (sync.applicantId) {
-      await supabase.from('applicants')
-        .update({ stage: 'hired', updated_at: nowIso })
-        .eq('id', sync.applicantId);
-    }
-  }
-
-  const historyEntry = {
-    ...sync.historyEntry,
-    employeeId: targetEmployeeId,
-    createdEmployeeId
-  };
-
-  if (isDemoMode || !supabase || contractTablesMissing) {
-    contractHistory = [historyEntry, ...contractHistory];
-    await saveContractHistoryFallback();
-  } else {
-    const { data: hData, error: hErr } = await supabase.from('contract_history').insert({
-      request_id: null,
-      employee_id: targetEmployeeId,
-      created_employee_id: createdEmployeeId,
-      applicant_id: historyEntry.applicantId || null,
-      interview_id: historyEntry.interviewId || null,
-      full_name: historyEntry.fullName,
-      employee_nik: historyEntry.employeeNik,
-      position: historyEntry.position,
-      contract_number: historyEntry.contractNumber,
-      doc_sequence: historyEntry.docSequence,
-      contract_start_date: historyEntry.contractStartDate || null,
-      contract_end_date: historyEntry.contractEndDate || null,
-      salary: historyEntry.salary || 0,
-      status: 'applied',
-      previous_snapshot: historyEntry.previousSnapshot || {},
-      applied_by: currentUserId || null,
-      applied_by_name: historyEntry.appliedBy
-    }).select('*').single();
-
-    if (hErr && isMissingSchemaError(hErr)) {
-      contractTablesMissing = true;
-      contractHistory = [historyEntry, ...contractHistory];
-      await saveContractHistoryFallback();
-    } else if (hErr) {
-      throw hErr;
-    } else if (hData) {
-      historyEntry.id = hData.id;
-      contractHistory = [mapDbHistoryToLocal(hData), ...contractHistory];
-    }
-  }
-
-  printedContractsMap.set(queueKey, { ...printed, syncedAt: nowIso });
-  savePrintedContractsMap();
-  await persistPkwtTypeRefs({
-    interviewId: sync.interviewPatch?.id || rec.interviewId,
-    employeeId: targetEmployeeId,
-    applicantId: sync.applicantId,
-    employeeNik: sync.employeePayload?.employee_no
-  }, sync.pkwtType).catch(() => {});
-  invalidateWorkspaceSlices(['employees', 'interviews', 'applicants'], { invalidateContractWorkspace: true });
-  logWorkspaceActivity({
-    module: 'pkwt',
-    action: 'apply_contract',
-    status: 'success',
-    target_type: 'contract',
-    target_id: String(historyEntry.contractNumber || historyEntry.employeeNik || ''),
-    summary: `Apply kontrak PKWT ${historyEntry.contractNumber || ''} untuk ${historyEntry.fullName || ''} (${historyEntry.employeeNik || ''})`.trim(),
-    details: { position: historyEntry.position, start: historyEntry.contractStartDate, end: historyEntry.contractEndDate }
-  });
-  return historyEntry;
+  const { saveContractSettingsData } = await loadAdminContractsModule();
+  return saveContractSettingsData(buildAdminContractsControllerCtx(), nextSettings);
 }
 
 async function cancelAppliedContract(historyId) {
-  if (!isRootAdminAccount(currentAdminProfile)) {
-    throw new Error('Only Administrator / Root Admin can cancel applied contracts.');
-  }
-  const entry = contractHistory.find(h => h.id === historyId);
-  if (!entry) throw new Error('Contract history record not found.');
-
-  const rollback = applyContractCancellationRollback(entry, { employees, interviews });
-  const nowIso = new Date().toISOString();
-
-  if (isDemoMode || !supabase) {
-    employees = rollback.updatedEmployees;
-    if (rollback.createdEmployeeToDelete) {
-      employees = employees.filter(e => e.id !== rollback.createdEmployeeToDelete);
-    }
-    interviews = rollback.updatedInterviews;
-  } else {
-    if (rollback.createdEmployeeToDelete) {
-      const { error } = await supabase.from('employees').delete().eq('id', rollback.createdEmployeeToDelete);
-      if (error) throw error;
-    } else if (rollback.employeeId && rollback.employeeRestore) {
-      const { error } = await supabase.from('employees')
-        .update({ ...rollback.employeeRestore, updated_at: nowIso })
-        .eq('id', rollback.employeeId);
-      if (error) throw error;
-    }
-    if (rollback.interviewId && rollback.interviewRestore) {
-      const { error } = await supabase.from('candidate_interviews')
-        .update({ ...rollback.interviewRestore, updated_at: nowIso })
-        .eq('id', rollback.interviewId);
-      if (error) throw error;
-    }
-    employees = rollback.updatedEmployees;
-    interviews = rollback.updatedInterviews;
-  }
-
-  entry.status = 'cancelled';
-  entry.cancelledBy = currentAdminProfile?.displayName || 'Administrator';
-  entry.cancelledAt = nowIso;
-
-  if (isDemoMode || !supabase || contractTablesMissing) {
-    await saveContractHistoryFallback();
-  } else {
-    const { error } = await supabase.from('contract_history').update({
-      status: 'cancelled',
-      cancelled_by: currentUserId || null,
-      cancelled_by_name: entry.cancelledBy,
-      cancelled_at: nowIso
-    }).eq('id', entry.id);
-    if (error) throw error;
-  }
-  invalidateWorkspaceSlices(['employees', 'interviews', 'applicants'], { invalidateContractWorkspace: true });
-  if (contractWorkflowMap.size) {
-    for (const wf of contractWorkflowMap.values()) {
-      if (wf.historyId === entry.id && wf.workflowStatus === 'posted') {
-        wf.workflowStatus = 'drafted';
-        wf.historyId = null;
-        if (!isDemoMode && supabase) {
-          await supabase.from('contract_workflow_records').update({ workflow_status: 'drafted', history_id: null }).eq('queue_key', wf.queueKey);
-        }
-      }
-    }
-  }
-  logWorkspaceActivity({
-    module: 'pkwt',
-    action: 'cancel_contract',
-    status: 'success',
-    target_type: 'contract',
-    target_id: String(entry.contractNumber || entry.employeeNik || entry.id),
-    summary: `Batalkan kontrak PKWT ${entry.contractNumber || ''} (${entry.fullName || ''})`.trim()
-  });
+  const { cancelAppliedContractData } = await loadAdminContractsModule();
+  return cancelAppliedContractData(buildAdminContractsControllerCtx(), historyId);
 }
 
 function getActiveUmkThreshold() {
@@ -6861,142 +2377,21 @@ function buildContractRecordFromInterview(intv, cand = null) {
 }
 
 async function openPkwtForRecord(record, existingWorkflow = null) {
-  if (!contractWorkspaceLoaded) await loadContractWorkspaceState(false);
-  const qKey = record?.queueKey || (record?.employeeId ? `exp:${record.employeeId}` : record?.interviewId ? `intv:${record.interviewId}` : '');
-  const wf = existingWorkflow || (qKey ? contractWorkflowMap.get(qKey) : null) || null;
-  if (wf?.workflowStatus === 'posted') {
-    say('PKWT sudah berstatus Posted. Unpost oleh Root Admin terlebih dahulu.');
-    return;
-  }
-  const nextDocSequence = computeNextPostedDocSequence({
-    workflowRecords: contractWorkflowMap,
-    contractHistory,
-    lastDocSequence: contractSettings?.lastDocSequence || 0
-  });
-  const saveDraftAndRefresh = async ({ record: rec, config, payload, printed }) => {
-    const cMod = await loadAdminContractsModule();
-    const saved = await cMod.persistContractDraft({
-      isDemoMode,
-      supabase,
-      workflowMap: contractWorkflowMap,
-      record: rec,
-      config,
-      payload,
-      printed,
-      actorName: currentAdminProfile?.displayName || 'HR Admin'
-    });
-    printedContractsMap.set(saved.queueKey, { queueKey: saved.queueKey, record: { ...rec, pkwtType: config.pkwtType }, config, payload, printedAt: printed ? new Date().toISOString() : null });
-    savePrintedContractsMap();
-    await persistPkwtTypeRefs({
-      interviewId: rec.interviewId,
-      employeeId: rec.employeeId,
-      applicantId: rec.applicantId,
-      employeeNik: config.employeeNik || rec.employeeNik
-    }, config.pkwtType).catch(() => {});
-    say(printed ? `PKWT ${saved.contractNumber} dicetak & disimpan sebagai Drafted.` : `Draft PKWT ${saved.contractNumber} disimpan.`);
-    if (activeView === 'contracts') await renderContractsView();
-  };
-  try {
-    const modalMod = await loadContractModalModule();
-    if (!contractSettings?.templateOverrides) {
-      contractSettings = { ...DEFAULT_CONTRACT_SETTINGS, ...contractSettings, templateOverrides: modalMod.readSavedContractTemplateOverrides() };
-    }
-    const wfSeqDigits = wf?.workflowStatus === 'drafted' && !wf.draftConfig
-      ? String(wf.docSequence || '').replace(/[^\d]/g, '')
-      : '';
-    const effectiveNextDocSeq = wfSeqDigits ? wfSeqDigits.padStart(3, '0') : nextDocSequence;
-    await modalMod.openPkwtConfigModal({
-      record,
-      contractSettings,
-      nextDocSequence: effectiveNextDocSeq,
-      initialConfig: wf?.draftConfig || null,
-      onSaveDraft: args => saveDraftAndRefresh({ ...args, printed: false }),
-      onAfterPrint: args => saveDraftAndRefresh({ ...args, printed: true })
-    });
-  } catch (err) {
-    say(formatAppError(err, 'Unable to open PKWT configuration.'));
-  }
+  const { openPkwtForRecordData } = await loadAdminContractsModule();
+  return openPkwtForRecordData(buildAdminContractsControllerCtx(), record, existingWorkflow);
 }
 
 async function renderContractsView(forceRefresh = false) {
-  if (!isDemoMode && supabase && (!loadedSlices.has('employees') || !loadedSlices.has('interviews'))) {
-    const missing = ['employees', 'interviews', 'applicants'].filter(s => !loadedSlices.has(s));
-    if (missing.length) await refreshWorkspaceSlices(missing);
-  }
-  await loadContractWorkspaceState(Boolean(forceRefresh));
-  const mod = await loadAdminContractsModule();
-  const rootAdmin = isRootAdminAccount(currentAdminProfile);
-  await mod.renderContractsViewModule(content, {
-    header,
-    emptyRow,
-    debounce,
-    say,
-    isRootAdmin: rootAdmin,
-    getEmployees: () => employees,
-    getInterviews: () => interviews,
-    getApplicants: () => applicants,
-    getContractPkwtTypes: () => contractPkwtTypes,
-    getContractWorkflowMap: () => contractWorkflowMap,
-    getActiveUmkThreshold,
-    openPkwtForRecord,
-    postContractWorkflowRecord: async queueKey => {
-      const { saved } = await mod.postContractWorkflow({
-        isDemoMode,
-        supabase,
-        workflowMap: contractWorkflowMap,
-        queueKey,
-        actorName: currentAdminProfile?.displayName || 'HR Admin',
-        syncToDirectory: syncPrintedContractToDirectory
-      });
-      const seqNum = Number(String(saved.docSequence || '').replace(/\D/g, '')) || 0;
-      if (seqNum > (Number(contractSettings.lastDocSequence) || 0)) {
-        await saveContractSettingsState({ lastDocSequence: seqNum }).catch(() => {});
-      }
-    },
-    unpostContractWorkflowRecord: async queueKey => {
-      await mod.unpostContractWorkflow({
-        isDemoMode,
-        supabase,
-        workflowMap: contractWorkflowMap,
-        queueKey,
-        isRootAdmin: rootAdmin,
-        actorName: currentAdminProfile?.displayName || 'Administrator',
-        cancelHistoryIfApplied: async hId => {
-          const hit = contractHistory.find(h => h.id === hId && h.status === 'applied');
-          if (hit) await cancelAppliedContract(hId);
-        }
-      });
-    },
-    saveContractDocTracking: async (queueKey, docStatus) => {
-      await mod.updateContractDocTracking({ isDemoMode, supabase, workflowMap: contractWorkflowMap, queueKey, docStatus });
-    },
-    loadAdminModalsModule,
-    loadContractModalModule,
-    onRefresh: () => loadView('contracts', true),
-    onRerender: () => renderContractsView()
-  });
+  const { renderContractsEntry } = await loadAdminContractsModule();
+  return renderContractsEntry(buildAdminContractsControllerCtx(), forceRefresh);
 }
-
 
 /* ============================================================================
  * SYSTEM SETTINGS -> CONTRACT SETTINGS (A. PKWT & B. Contract Cancellation)
  * ============================================================================ */
 async function saveContractTemplateOverridesState(nextOverrides) {
-  const clean = normalizeContractTemplateOverrides(nextOverrides);
-  contractSettings = { ...DEFAULT_CONTRACT_SETTINGS, ...contractSettings, templateOverrides: clean };
-  const modalMod = await loadContractModalModule().catch(() => null);
-  if (modalMod?.writeSavedContractTemplateOverrides) {
-    modalMod.writeSavedContractTemplateOverrides(clean);
-  }
-  if (modalMod?.clearContractTemplateCache) {
-    modalMod.clearContractTemplateCache();
-  }
-  if (isDemoMode || !supabase) return;
-  const { error } = await savePortalSettingsBatch(supabase, {
-    key: 'contract_template_overrides',
-    value: clean
-  });
-  if (error) throw error;
+  const { saveContractTemplateOverridesData } = await loadAdminContractsModule();
+  return saveContractTemplateOverridesData(buildAdminContractsControllerCtx(), nextOverrides);
 }
 
 async function renderContractSettings(force = false) {
@@ -7377,7 +2772,7 @@ async function renderRecruitmentSettings(force = false) {
           candidate_whatsapp: String(cand.candidate_whatsapp || '').trim(),
           applied_position: String(cand.applied_position || '').trim(),
           interview_stage: cleanStage,
-          ...(interviewDateColMissing ? {} : { interview_date: cleanDate }),
+          interview_date: cleanDate,
           pic_employee_id: picEmpId,
           pic_nik: picNik,
           pic_name: picName,
@@ -7387,14 +2782,14 @@ async function renderRecruitmentSettings(force = false) {
           rejection_reason_detail: '',
           work_start_date: null,
           salary: null,
-          ...(interviewSalaryTierColMissing ? {} : { salary_tier: existingSameStage?.salary_tier || 'umk_or_above' }),
+          salary_tier: existingSameStage?.salary_tier || 'umk_or_above',
           contract_duration_months: null,
           contract_start_date: null,
           contract_end_date: null,
           official_position: '',
-          ...(interviewOfficialDeptColMissing ? {} : { official_department: '' }),
+          official_department: '',
           assigned_nik: '',
-          ...(interviewContractNoColMissing ? {} : { contract_number: '' }),
+          contract_number: '',
           updated_at: nowIso
         };
 
@@ -7415,20 +2810,7 @@ async function renderRecruitmentSettings(force = false) {
             ? supabase.from('candidate_interviews').update(body).eq('id', existingSameStage.id).select('*').single()
             : supabase.from('candidate_interviews').insert({ ...body, created_by: currentUserId }).select('*').single());
 
-          let { data: savedRow, error } = await persist(basePayload);
-          if (error && isMissingSchemaError(error)) {
-            const msg = String(error.message || '').toLowerCase();
-            if (msg.includes('interview_date')) interviewDateColMissing = true;
-            if (msg.includes('contract_number')) interviewContractNoColMissing = true;
-            if (msg.includes('official_department')) interviewOfficialDeptColMissing = true;
-            if (msg.includes('salary_tier')) interviewSalaryTierColMissing = true;
-            const fallbackBody = { ...basePayload };
-            if (interviewDateColMissing) delete fallbackBody.interview_date;
-            if (interviewContractNoColMissing) delete fallbackBody.contract_number;
-            if (interviewOfficialDeptColMissing) delete fallbackBody.official_department;
-            if (interviewSalaryTierColMissing) delete fallbackBody.salary_tier;
-            ({ data: savedRow, error } = await persist(fallbackBody));
-          }
+          const { data: savedRow, error } = await persist(basePayload);
           if (error) throw error;
           const finalRow = savedRow || { ...basePayload, id: existingSameStage?.id || `intv-os-${Date.now()}-${i}` };
           const idx = interviews.findIndex(r => String(r.id) === String(finalRow.id));
@@ -7659,7 +3041,7 @@ function buildAdminUsersCtx() {
     getCurrentAdminProfile: () => currentAdminProfile,
     getEmployees: () => employees,
     setEmployees: list => { employees = list; },
-    fetchEmployeesSafe,
+    fetchEmployees,
     getPortalUsers: () => portalUsers,
     setPortalUsers: list => { portalUsers = list; },
     loadUserMenuPermissions,
@@ -7738,6 +3120,39 @@ function renderPlaceholder(title) {
   content.innerHTML = `<section class="panel placeholder-panel"><div><div class="placeholder-symbol" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18"/><path d="M9 21V9"/></svg></div><h2>${esc(title || 'Module In Development')}</h2><p>This module is prepared for integrated HR&amp;GA operations.</p></div></section>`;
 }
 
+const realtimeInvalidator = createRealtimeInvalidator({
+  getSupabase: () => supabase,
+  isDemoMode: () => isDemoMode,
+  onInvalidate: ({ domain, view, tables }) => {
+    if (!domain || !currentAdminProfile) return;
+    if (domain === 'recruit') {
+      const sliceMap = {
+        applicants: 'applicants',
+        lead_pool: 'stage1',
+        interviews: 'interviews',
+        cv_screenings: 'screenings'
+      };
+      const slices = [...new Set(tables.map(t => sliceMap[t]).filter(Boolean))];
+      if (slices.length) invalidateWorkspaceSlices(slices);
+    } else if (domain === 'employees') {
+      invalidateWorkspaceSlices(['employees']);
+    } else if (domain === 'contracts') {
+      contractWorkflowCacheLoaded = false;
+    } else if (domain === 'ops-att') {
+      opsViewsModuleRef?.invalidateOpsDomain?.('attendance');
+    } else if (domain === 'ops-stationery') {
+      opsViewsModuleRef?.invalidateOpsDomain?.('stationery');
+    } else if (domain === 'ops-driver') {
+      opsViewsModuleRef?.invalidateOpsDomain?.('driver');
+    } else if (domain === 'ops-pa') {
+      opsViewsModuleRef?.invalidateOpsDomain?.('pa');
+    }
+    if (view && view === activeView && !isUserBusyInContent() && !document.hidden) {
+      void loadView(activeView, true);
+    }
+  }
+});
+
 /* ============================================================================
  * ROUTING, COLLAPSIBLE SIDEBAR & AUTH
  * ============================================================================ */
@@ -7794,6 +3209,12 @@ function prewarmModuleForView(view) {
   const v = String(view || 'dashboard');
   if (v === 'contractSettings') {
     void loadAdminContractSettingsModule().catch(() => {});
+  } else if (v === 'employees') {
+    void loadAdminEmployeesModule().catch(() => {});
+  } else if (v === 'contracts') {
+    void loadAdminContractsModule().catch(() => {});
+  } else if (v === 'invited' || v === 'stage1' || v === 'stage2' || v === 'stage3' || v === 'interview' || v === 'tracking') {
+    void loadAdminRecruitStagesModule().catch(() => {});
   } else if (v === 'systemImport') {
     void loadAdminSystemImportModule().catch(() => {});
   } else if (v === 'recruitmentSettings' || v === 'settings') {
@@ -7889,12 +3310,13 @@ async function loadView(view, forceRefresh = false) {
   else if (view === 'attendanceDriverReports') view = 'driverSalaryReport';
   else if (view === 'attendanceDriverSchedule' || view === 'attendanceDriverManagement') view = 'attendanceStaffManagement';
   const navSeq = ++activeNavSeq;
-  destroyStage1Map();
+  adminRecruitStagesRef?.destroyStage1Map?.();
   document.getElementById('ops-atk-modal')?.remove();
   document.getElementById('ops-atk-edit-modal')?.remove();
   document.getElementById('stage1-lead-detail-modal')?.remove();
   document.getElementById('ast-entry-modal')?.remove();
   activeView = view;
+  realtimeInvalidator.syncView(view);
   if (typeof history?.replaceState === 'function' && TITLES[view]) {
     const nextHash = `#${view}`;
     if (location.hash !== nextHash && location.hash !== '#top') {
@@ -7933,17 +3355,30 @@ async function loadView(view, forceRefresh = false) {
     'stationeryInput', 'stationeryStock', 'stationeryReports', 'stationeryMaterials', 'vehicleReports'
   ]);
   const viewRequired = getRequiredSlicesForView(view);
-  const viewHasData = !forceRefresh && (
+  const checkViewHasData = () => !forceRefresh && (
     (view === 'dashboard' && dashboardBundleSnapshot && !loadedSlices.has('applicants')) ||
     (viewRequired.every(s => s === 'dismissed' || loadedSlices.has(s)) &&
       (!viewRequired.includes('applicants') || hasSufficientApplicantHydration(view)))
   );
+  let viewHasData = checkViewHasData();
 
-  if (dataViews.has(view) && (!viewHasData || forceRefresh) && !forceRefresh && !isDemoMode) {
+  if (dataViews.has(view) && !viewHasData && !forceRefresh && !isDemoMode) {
     await loadCachedWorkspaceSnapshot(view).catch(() => {});
     if (navSeq !== activeNavSeq) return;
+    viewHasData = checkViewHasData();
     advanceWorkspaceProgress(24, navSeq);
   }
+
+  const computeActiveViewSignature = () => {
+    if (view === 'dashboard') {
+      return dashboardBundleSnapshot
+        ? `bundle:${JSON.stringify(dashboardBundleSnapshot)}:${loadedSlices.has('applicants') ? dataRevision : 0}`
+        : `dash:${dataRevision}:${employees.length}:${applicants.length}:${stage1Leads.length}`;
+    }
+    const sliceMap = getSliceStateMap();
+    const base = viewRequired.map(s => `${s}:${sliceMap[s]?.sig || '0'}`).join('|');
+    return view === 'stage1' ? `${base}|rc:${recruitConfigRevision}` : base;
+  };
 
   const opsCtx = buildOpsCtx(navSeq);
   const resolveOpsDomainForView = v => {
@@ -7957,16 +3392,16 @@ async function loadView(view, forceRefresh = false) {
   };
   const needsOpsModule = view.startsWith('attendance') || view.startsWith('stationery') || view === 'opsSettings' || view === 'vehicleReports' || view === 'performanceAppraisal' || view === 'attendanceReport' || view === 'mealAllowanceReport' || view === 'driverSalaryReport' || view === 'driverChecksheetReport' || view === 'holidayDutyReport';
 
-  const renderClientViewImmediate = async () => {
+  const renderClientViewImmediate = async (forceContractReload = false) => {
     if (view === 'dashboard') await renderDashboard(opsCtx);
-    else if (view === 'invited') renderInvitedView();
-    else if (view === 'stage1') renderStage1();
-    else if (view === 'stage2') renderStage2();
-    else if (view === 'stage3') renderStage3();
-    else if (view === 'interview') renderInterviewView();
-    else if (view === 'tracking') renderTrackingView();
-    else if (view === 'employees') renderEmployees();
-    else if (view === 'contracts') await renderContractsView(forceRefresh);
+    else if (view === 'invited') await renderInvitedView();
+    else if (view === 'stage1') await renderStage1();
+    else if (view === 'stage2') await renderStage2();
+    else if (view === 'stage3') await renderStage3();
+    else if (view === 'interview') await renderInterviewView();
+    else if (view === 'tracking') await renderTrackingView();
+    else if (view === 'employees') await renderEmployees();
+    else if (view === 'contracts') await renderContractsView(forceContractReload);
     else if (view === 'contractSettings') await renderContractSettings(forceRefresh);
     else if (view === 'recruitmentSettings') await renderRecruitmentSettings(forceRefresh);
     else if (view === 'systemImport') await renderSystemImport(opsCtx);
@@ -7979,9 +3414,12 @@ async function loadView(view, forceRefresh = false) {
     'employees', 'contracts', 'contractSettings', 'recruitmentSettings', 'systemImport', 'print', 'userManagement'
   ]).has(view);
 
-  if (isClientInstantView) {
+  const shouldRenderCachedClientImmediate = isClientInstantView && (!dataViews.has(view) || viewHasData);
+  const beforeViewSig = shouldRenderCachedClientImmediate ? computeActiveViewSignature() : '';
+
+  if (shouldRenderCachedClientImmediate) {
     try {
-      await renderClientViewImmediate();
+      await renderClientViewImmediate(false);
     } catch {}
     if (navSeq !== activeNavSeq) return;
     advanceWorkspaceProgress(34, navSeq);
@@ -8007,18 +3445,19 @@ async function loadView(view, forceRefresh = false) {
         : null;
       const tasks = [refreshData(forceRefresh, {
         view,
+        navSeq,
         onProgress: pct => advanceWorkspaceProgress(pct, navSeq)
       })];
       if (prewarmOpsPromise) tasks.push(prewarmOpsPromise);
       if (configTask) tasks.push(configTask);
-      const [refreshRes] = await Promise.all(tasks);
+      await Promise.all(tasks);
       if (navSeq !== activeNavSeq) return;
       advanceWorkspaceProgress(90, navSeq);
 
       if (isClientInstantView) {
-        const shouldRepaint = forceRefresh || !viewHasData || Boolean(refreshRes?.changed);
+        const shouldRepaint = !shouldRenderCachedClientImmediate || forceRefresh || computeActiveViewSignature() !== beforeViewSig;
         if (shouldRepaint && !isUserBusyInContent()) {
-          await renderClientViewImmediate();
+          await renderClientViewImmediate(forceRefresh);
         }
         finishWorkspaceProgress(navSeq);
         return;
@@ -8249,6 +3688,7 @@ async function openAdmin(session, { fromSessionRestore = false } = {}) {
   applyAdminProfileUi(profile);
   loginView.classList.add('hidden');
   shell.classList.remove('hidden');
+  realtimeInvalidator.resume(targetView);
   await loadView(targetView, false);
 }
 
@@ -8371,10 +3811,12 @@ $('#logout-btn').addEventListener('click', () => {
       ]).catch(() => {})
     : Promise.resolve();
   localStorage.removeItem(SESSION_PROFILE_KEY);
+  realtimeInvalidator.stop();
   invalidateDataCache();
   workspaceIndexesCache = null;
   opsViewsModuleRef?.invalidateOpsStateCache?.();
   adminPrintModRef?.resetPrintState?.();
+  adminRecruitStagesRef?.resetRecruitStageUiState?.();
   currentAdminProfile = null;
   currentUserId = null;
   applicants = [];
@@ -8383,8 +3825,6 @@ $('#logout-btn').addEventListener('click', () => {
   interviews = [];
   invitedCandidates = [];
   cvScreenings = [];
-  cvScreeningDateRange = { startDate: '', endDate: '' };
-  trackingDateRange = { startDate: '', endDate: '' };
   portalUsers = [];
   contractHistory = [];
   contractWorkflowMap = new Map();
@@ -8496,7 +3936,12 @@ function setupPwaInstallAndAutoUpdate() {
     }, 650);
   };
 
-  const pollRemoteVersion = async () => {
+  let lastRemotePollAt = 0;
+  const pollRemoteVersion = async (force = false) => {
+    if (document.hidden || navigator.onLine === false) return;
+    const now = Date.now();
+    if (!force && now - lastRemotePollAt < 15000) return;
+    lastRemotePollAt = now;
     try {
       const remote =
         (await fetchServerAssetVersion({ versionUrl: './api/version' })) ||
@@ -8507,9 +3952,11 @@ function setupPwaInstallAndAutoUpdate() {
     } catch {}
   };
 
-  window.addEventListener('focus', () => void pollRemoteVersion());
-  window.addEventListener('online', () => void pollRemoteVersion());
-  setInterval(() => void pollRemoteVersion(), 60000);
+  window.addEventListener('focus', () => void pollRemoteVersion(false));
+  window.addEventListener('online', () => void pollRemoteVersion(true));
+  setInterval(() => {
+    if (!document.hidden && navigator.onLine !== false) void pollRemoteVersion(false);
+  }, 60000);
 
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.addEventListener('message', event => {

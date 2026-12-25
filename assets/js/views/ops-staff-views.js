@@ -92,8 +92,10 @@ import {
   enrichOpsStateWithReholzLive,
   overlayReholzLiveOntoComputed,
   overlayReholzLiveOntoMeal,
-  buildOpsPaginationHtml,
-  bindOpsPagination,
+  renderOpsPager,
+  bindDebouncedInput,
+  buildEntitySelectOptionsHtml,
+  mountOpsModal,
   loadDriverReportsModule,
   loadXlsx,
   esc,
@@ -404,9 +406,7 @@ export async function renderStaffManagementView(host, ctx) {
           </div>
           <div class="ops-actions">
             <select id="ops-staff-entity" class="input" aria-label="Filter entitas staff">
-              <option value="ALL" ${entityFilter === 'ALL' ? 'selected' : ''}>Semua Perusahaan</option>
-              <option value="MITRA" ${entityFilter === 'MITRA' ? 'selected' : ''}>PT. Mitra Binamandiri Makmur</option>
-              <option value="REHOLZ" ${entityFilter === 'REHOLZ' ? 'selected' : ''}>PT. Radin Mitra Lestari</option>
+              ${buildEntitySelectOptionsHtml(entityFilter)}
             </select>
             <button type="button" class="btn btn-secondary" id="ops-staff-refresh">↻ Refresh</button>
             <button type="button" class="btn btn-primary" id="ops-staff-save-all" disabled>Simpan Penyesuaian</button>
@@ -868,15 +868,11 @@ export async function renderStaffManagementView(host, ctx) {
       });
     }
 
-    const pagerEl = host.querySelector('#ops-staff-pager');
-    if (pagerEl) {
-      pagerEl.innerHTML = buildOpsPaginationHtml(staffPaged);
-      bindOpsPagination(pagerEl, staffPaged, (nextPage, nextSize) => {
-        host.dataset.staffPage = String(nextPage);
-        host.dataset.staffPageSize = String(nextSize);
-        paintStaffRowsOnly();
-      });
-    }
+    renderOpsPager(host.querySelector('#ops-staff-pager'), staffPaged, (nextPage, nextSize) => {
+      host.dataset.staffPage = String(nextPage);
+      host.dataset.staffPageSize = String(nextSize);
+      paintStaffRowsOnly();
+    });
     syncBulkSaveButton();
   };
 
@@ -933,13 +929,11 @@ export async function renderStaffManagementView(host, ctx) {
     paintStaffRowsOnly();
   });
 
-  let searchTimer = null;
-  host.querySelector('#ops-staff-search')?.addEventListener('input', e => {
+  bindDebouncedInput(host.querySelector('#ops-staff-search'), e => {
     host.dataset.staffQuery = e.target.value || '';
     host.dataset.staffPage = '1';
-    clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => paintStaffRowsOnly(), 100);
-  });
+    paintStaffRowsOnly();
+  }, 100);
 
   const inferCodeFromTimes = (nik, workDate, rawIn, rawOut, { isOvernight = false } = {}) => {
     const nk = compactNik(nik);
@@ -1654,28 +1648,6 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
   const entityFilterBoot = (activeCardBoot === 'uang_makan' ? host.dataset.staffMealEntity : host.dataset.staffRepEntity) || 'ALL';
   const useLiveRpc = !ctx.isDemoMode && typeof ctx.supabase?.rpc === 'function';
 
-  let state;
-  if (useLiveRpc) {
-    const seedSettings = getCachedOpsSettings();
-    const bootPeriod = host.dataset.staffRepPeriod || getStaffPayrollPeriodKeyForDate(todayIsoBoot, seedSettings);
-    const bootMealAnchor = host.dataset.staffMealAnchor || todayIsoBoot;
-    const bootMealEndDate = host.dataset.staffMealEndDate || '';
-    const bootAbsWin = getStaffPayrollPeriodWindow(bootPeriod, seedSettings);
-
-    const prefetchTask = activeCardBoot === 'uang_makan'
-      ? callStaffMealRpc(ctx.supabase, { anchorDate: bootMealAnchor, endDate: bootMealEndDate, entity: entityFilterBoot })
-      : callStaffComputedRpc(ctx.supabase, { startDate: bootAbsWin.startDate, endDate: bootAbsWin.endDate, entity: entityFilterBoot, mode: 'report' });
-
-    const [loadedState] = await Promise.all([
-      loadOpsState(ctx, false, { domain: 'settings' }),
-      prefetchTask
-    ]);
-    state = loadedState;
-  } else {
-    state = await loadOpsState(ctx, false, { domain: 'attendance' });
-  }
-
-  let assistanceRecords = [];
   const loadAssistanceRecordsSafe = async () => {
     try {
       if (ctx.isDemoMode || !ctx.supabase) {
@@ -1691,7 +1663,35 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
       return [];
     }
   };
-  assistanceRecords = await loadAssistanceRecordsSafe();
+
+  let state;
+  let assistanceRecords = [];
+  if (useLiveRpc) {
+    const seedSettings = getCachedOpsSettings();
+    const bootPeriod = host.dataset.staffRepPeriod || getStaffPayrollPeriodKeyForDate(todayIsoBoot, seedSettings);
+    const bootMealAnchor = host.dataset.staffMealAnchor || todayIsoBoot;
+    const bootMealEndDate = host.dataset.staffMealEndDate || '';
+    const bootAbsWin = getStaffPayrollPeriodWindow(bootPeriod, seedSettings);
+
+    const prefetchTask = activeCardBoot === 'uang_makan'
+      ? callStaffMealRpc(ctx.supabase, { anchorDate: bootMealAnchor, endDate: bootMealEndDate, entity: entityFilterBoot })
+      : callStaffComputedRpc(ctx.supabase, { startDate: bootAbsWin.startDate, endDate: bootAbsWin.endDate, entity: entityFilterBoot, mode: 'report' });
+
+    const [loadedState, loadedAssistance] = await Promise.all([
+      loadOpsState(ctx, false, { domain: 'settings' }),
+      loadAssistanceRecordsSafe(),
+      prefetchTask
+    ]);
+    state = loadedState;
+    assistanceRecords = loadedAssistance;
+  } else {
+    const [loadedState, loadedAssistance] = await Promise.all([
+      loadOpsState(ctx, false, { domain: 'attendance' }),
+      loadAssistanceRecordsSafe()
+    ]);
+    state = loadedState;
+    assistanceRecords = loadedAssistance;
+  }
 
   const DISC_SUMMARY_COLS = [
     { key: 'teguranLisan', label: 'T. Lisan', isDisc: true },
@@ -1739,9 +1739,7 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
           </div>
           <div class="ops-actions">
             <select id="ops-srep-entity" class="input" aria-label="Filter perusahaan laporan staff">
-              <option value="ALL" ${entityFilterBoot === 'ALL' ? 'selected' : ''}>Semua Perusahaan</option>
-              <option value="MITRA" ${entityFilterBoot === 'MITRA' ? 'selected' : ''}>PT. Mitra Binamandiri Makmur</option>
-              <option value="REHOLZ" ${entityFilterBoot === 'REHOLZ' ? 'selected' : ''}>PT. Radin Mitra Lestari</option>
+              ${buildEntitySelectOptionsHtml(entityFilterBoot)}
             </select>
             <input id="ops-srep-search" type="search" class="input" value="${esc(host.dataset.staffRepQuery || '')}" placeholder="Cari Nama / NIK...">
             <button type="button" class="btn btn-secondary" id="ops-srep-refresh">↻ Refresh</button>
@@ -2793,13 +2791,12 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
         paintStaffReportResults();
       });
       resultsHost.querySelector('#ops-meal-custom-btn')?.addEventListener('click', () => {
-        document.getElementById('ops-meal-custom-modal')?.remove();
-        const modal = document.createElement('div');
-        modal.id = 'ops-meal-custom-modal';
-        modal.className = 'modal-backdrop';
         const curStart = mealRep?.window?.startDate || mealAnchor;
         const curEnd = mealRep?.window?.endDate || curStart;
-        modal.innerHTML = `
+        const { modal, close: closeCustom } = mountOpsModal({
+          id: 'ops-meal-custom-modal',
+          closeSelectors: ['#ops-meal-custom-close', '#ops-meal-custom-cancel'],
+          html: `
           <section class="employee-modal-card" style="max-width:440px" role="dialog" aria-modal="true" aria-labelledby="ops-meal-custom-title">
             <div class="employee-modal-head">
               <div><h2 id="ops-meal-custom-title">Custom Rentang Tanggal Uang Makan</h2></div>
@@ -2824,12 +2821,8 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
               </div>
             </form>
           </section>
-        `;
-        document.body.append(modal);
-        const closeCustom = () => modal.remove();
-        modal.querySelector('#ops-meal-custom-close')?.addEventListener('click', closeCustom);
-        modal.querySelector('#ops-meal-custom-cancel')?.addEventListener('click', closeCustom);
-        modal.addEventListener('click', ev => { if (ev.target === modal) closeCustom(); });
+        `
+        });
         modal.querySelector('#ops-meal-custom-reset')?.addEventListener('click', () => {
           host.dataset.staffMealEndDate = '';
           closeCustom();
@@ -2893,12 +2886,10 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
     paintStaffReportResults();
   });
 
-  let repSearchTimer = null;
-  host.querySelector('#ops-srep-search')?.addEventListener('input', e => {
+  bindDebouncedInput(host.querySelector('#ops-srep-search'), e => {
     host.dataset.staffRepQuery = e.target.value || '';
-    clearTimeout(repSearchTimer);
-    repSearchTimer = setTimeout(() => paintStaffReportResults(), 140);
-  });
+    paintStaffReportResults();
+  }, 140);
 
   host.querySelector('#ops-srep-xlsx')?.addEventListener('click', async () => {
     if (!currentReportCtx) return;

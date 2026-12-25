@@ -1353,7 +1353,8 @@ export async function renderApplicationHtmlToClientPdfBytes(html) {
     const targets = sheets.length ? sheets : [idoc.body];
     const pageImages = [];
 
-    for (const sheetEl of targets) {
+    for (let sIdx = 0; sIdx < targets.length; sIdx += 1) {
+      const sheetEl = targets[sIdx];
       if (sheetEl.classList?.contains('cv-page-sheet') && !sheetEl.classList.contains('cv-missing')) {
         const fastPage = await renderCvSheetFastToJpegPage(sheetEl, 0.86);
         if (fastPage) {
@@ -1374,10 +1375,22 @@ export async function renderApplicationHtmlToClientPdfBytes(html) {
       pageImages.push(...sliced);
       canvas.width = 0;
       canvas.height = 0;
+      if (sIdx + 1 < targets.length) {
+        await new Promise(res => setTimeout(res, 0));
+      }
     }
 
     return buildPdfFromJpegPages(pageImages);
   } finally {
+    try {
+      const idoc = iframe.contentDocument;
+      if (idoc) {
+        idoc.querySelectorAll('img').forEach(img => {
+          img.removeAttribute('src');
+        });
+        if (idoc.body) idoc.body.innerHTML = '';
+      }
+    } catch {}
     iframe.remove();
   }
 }
@@ -1593,7 +1606,7 @@ export async function exportBulkApplicationsZip(records = [], options = {}) {
 
   const usedNames = new Set();
   const results = new Array(records.length).fill(null);
-  const workerCount = Math.min(3, records.length);
+  const workerCount = Math.min(2, records.length);
   let cursor = 0;
   let completedCount = 0;
   let fatalError = null;

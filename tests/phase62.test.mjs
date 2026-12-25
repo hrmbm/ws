@@ -12,7 +12,8 @@ import {
 } from '../assets/js/attendance-logic.js';
 import {
   computeDriverDayMealAllowance,
-  getEligibleDrivers
+  getEligibleDrivers,
+  calculateDriverPayrollPeriod
 } from '../assets/js/driver-logic.js';
 import {
   aggregateReholzMonitoringRecords,
@@ -52,7 +53,7 @@ test('CP-62.3: ReHolz approved or explicit attendance codes are never downgraded
   assert.equal(siti.raw_payload.isPendingApproval, true);
 });
 
-test('CP-62.4: Driver flexible attendance (1 punch -> HR review, 2 punch -> H/P, empty -> L/OFF, no T/PA)', () => {
+test('CP-62.4 / Phase 63: Driver flexible attendance (1 punch -> HR review, 2 punch -> H/P, empty workday -> HR review, holiday -> OFF, no T/PA)', () => {
   const driver = {
     id: 'drv-1',
     employee_no: 'KT 120509',
@@ -89,7 +90,7 @@ test('CP-62.4: Driver flexible attendance (1 punch -> HR review, 2 punch -> H/P,
   assert.equal(byDate.get('2026-12-06').code, 'PERLU_PEMERIKSAAN_HR');
   assert.equal(byDate.get('2026-12-14').code, 'H');
   assert.equal(byDate.get('2026-12-13').code, 'P');
-  assert.equal(byDate.get('2026-12-16').code, 'L');
+  assert.equal(byDate.get('2026-12-16').code, 'PERLU_PEMERIKSAAN_HR');
   assert.equal(byDate.get('2026-12-20').code, 'OFF');
   for (const d of out.summaries[0].days) {
     assert.notEqual(d.code, 'T');
@@ -142,3 +143,171 @@ test('CP-62.6: driver.excludedDriverNames does NOT exclude employees from genera
   const eligibleDrv = getEligibleDrivers([sikus, sylvia, budi], settings);
   assert.deepEqual(eligibleDrv.map(d => d.full_name), ['BUDI HARTOYO']);
 });
+
+test('Phase 63: Driver Time Checksheet overrides drive Driver Cost Summary (Support/Indoor/Outdoor/Radin)', async () => {
+  const settings = normalizeOpsSettings({
+    ...DEFAULT_OPS_SETTINGS,
+    driver: {
+      ...DEFAULT_OPS_SETTINGS.driver,
+      payrollRulesConfirmed: true,
+      defaultDailyWage: 100000
+    }
+  });
+  const driver = {
+    id: 'drv-1',
+    employee_no: 'KT 120509',
+    full_name: 'BUDI HARTOYO',
+    department: 'GA',
+    position: 'SOPIR',
+    employment_status: 'PKWT',
+    company_entity: 'MITRA',
+    is_active: true
+  };
+  const schedules = [
+    {
+      id: 'sch-1',
+      employee_no: 'KT 120509',
+      driver_name: 'BUDI HARTOYO',
+      work_date: '2026-12-09',
+      section: 'Support',
+      start_time: '07:00',
+      end_time: '17:00',
+      activities: [{ start_time: '07:00', end_time: '17:00', is_until_home: false, activity: 'Support' }]
+    }
+  ];
+  const rawEvents = [
+    { employee_no: 'KT 120509', work_date: '2026-12-09', check_in: '07:00', check_out: '17:00', source_type: 'fingerprint' }
+  ];
+
+  // Baseline: all Support
+  const basePayroll = calculateDriverPayrollPeriod({
+    monthKey: '2026-12',
+    halfPeriod: 'P1',
+    drivers: [driver],
+    schedules,
+    rawEvents,
+    settings
+  });
+  assert.equal(basePayroll.deptTotals.Support.presentDays, 1);
+  assert.equal(basePayroll.deptTotals.Support.normalPay, 100000);
+  assert.equal(basePayroll.deptTotals.Radin.presentDays, 0);
+  assert.equal(basePayroll.deptTotals.Outdoor.overtimeHours, 0);
+
+  // Override 4 normal slots to Radin (R), 2 normal slots to Indoor (I), and 2 OT slots to Outdoor (O)
+  const overrides = {
+    KT120509: {
+      '2026-12-09': {
+        slot_07: 'S',
+        slot_08: 'S',
+        slot_09: 'I',
+        slot_10: 'I',
+        slot_11: 'R',
+        slot_12: 'R',
+        slot_13: 'R',
+        slot_14: 'R',
+        slot_15: 'O',
+        slot_16: 'O'
+      }
+    }
+  };
+  const nextPayroll = calculateDriverPayrollPeriod({
+    monthKey: '2026-12',
+    halfPeriod: 'P1',
+    drivers: [driver],
+    schedules,
+    rawEvents,
+    checksheetOverrides: overrides,
+    settings
+  });
+
+  assert.equal(nextPayroll.deptTotals.Support.presentDays, 0.25);
+  assert.equal(nextPayroll.deptTotals.Support.normalPay, 25000);
+  assert.equal(nextPayroll.deptTotals.Indoor.presentDays, 0.25);
+  assert.equal(nextPayroll.deptTotals.Indoor.normalPay, 25000);
+  assert.equal(nextPayroll.deptTotals.Radin.presentDays, 0.5);
+  assert.equal(nextPayroll.deptTotals.Radin.normalPay, 50000);
+  assert.equal(nextPayroll.deptTotals.Outdoor.overtimeHours, 2);
+  assert.equal(nextPayroll.deptTotals.Outdoor.overtimePay, nextPayroll.summaryTotals.overtimePay);
+  assert.equal(nextPayroll.summaryTotals.normalPay, 100000);
+  assert.equal(nextPayroll.summaryTotals.driverMealPay, 0);
+  assert.equal(nextPayroll.summaryTotals.ekstraMealPay, 0);
+  assert.equal(nextPayroll.summaryTotals.grossPay, nextPayroll.summaryTotals.normalPay + nextPayroll.summaryTotals.overtimePay);
+
+  const deptGrossSum = ['Support', 'Indoor', 'Outdoor', 'Radin']
+    .reduce((s, k) => s + nextPayroll.deptTotals[k].grossPay, 0);
+  assert.equal(deptGrossSum, nextPayroll.summaryTotals.grossPay);
+
+  // Verify clearing all editable slots on an attended day zeros its cost
+  const clearedPayroll = calculateDriverPayrollPeriod({
+    monthKey: '2026-12',
+    halfPeriod: 'P1',
+    drivers: [driver],
+    schedules,
+    rawEvents,
+    checksheetOverrides: {
+      KT120509: {
+        '2026-12-09': {
+          slot_07: '', slot_08: '', slot_09: '', slot_10: '', slot_11: '',
+          slot_12: '', slot_13: '', slot_14: '', slot_15: '', slot_16: ''
+        }
+      }
+    },
+    settings
+  });
+  assert.equal(clearedPayroll.summaryTotals.normalPay, 0);
+  assert.equal(clearedPayroll.summaryTotals.overtimePay, 0);
+  assert.equal(clearedPayroll.deptTotals.Support.grossPay, 0);
+
+  // Verify writing SIOR on an absent day is strictly locked/ignored
+  const absentOverridePayroll = calculateDriverPayrollPeriod({
+    monthKey: '2026-12',
+    halfPeriod: 'P1',
+    drivers: [driver],
+    schedules: [],
+    rawEvents: [],
+    checksheetOverrides: {
+      KT120509: {
+        '2026-12-10': {
+          slot_07: 'I', slot_08: 'I', slot_09: 'I', slot_10: 'I'
+        }
+      }
+    },
+    settings
+  });
+  assert.equal(absentOverridePayroll.deptTotals.Indoor.presentDays, 0);
+  assert.equal(absentOverridePayroll.deptTotals.Indoor.normalPay, 0);
+  assert.equal(absentOverridePayroll.summaryTotals.normalPay, 0);
+
+  // Verify slots outside clock-in/clock-out window (07:00-17:00) are ignored
+  const outOfWindowPayroll = calculateDriverPayrollPeriod({
+    monthKey: '2026-12',
+    halfPeriod: 'P1',
+    drivers: [driver],
+    schedules,
+    rawEvents,
+    checksheetOverrides: {
+      KT120509: {
+        '2026-12-09': {
+          slot_00_05: 'R',
+          slot_06: 'R',
+          slot_17_end: 'R'
+        }
+      }
+    },
+    settings
+  });
+  assert.equal(outOfWindowPayroll.deptTotals.Radin.presentDays, 0);
+  assert.equal(outOfWindowPayroll.deptTotals.Radin.overtimeHours, 0);
+  assert.equal(outOfWindowPayroll.deptTotals.Support.presentDays, 1);
+
+  // Verify Audit column headings & Plotting format in driver-reports.js
+  const fs = await import('node:fs');
+  const drvRepSrc = fs.readFileSync(new URL('../assets/js/driver-reports.js', import.meta.url), 'utf8');
+  assert.match(drvRepSrc, /<th class="num">Nominal Hadir<\/th>/);
+  assert.match(drvRepSrc, /<th class="num">Nominal Lembur<\/th>/);
+  assert.match(drvRepSrc, /<th class="num">Total Upah<\/th>/);
+  assert.match(drvRepSrc, /<th>Plotting<\/th>/);
+  assert.doesNotMatch(drvRepSrc, /UANG<br>MAKAN/);
+  assert.doesNotMatch(drvRepSrc, /EKSTRA<br>MEAL/);
+});
+

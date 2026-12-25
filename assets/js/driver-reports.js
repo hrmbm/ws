@@ -11,6 +11,7 @@ import {
   DRIVER_CHECKSHEET_OVERRIDES_KEY as DEFAULT_CS_OVERRIDES_KEY,
   normalizeDriverChecksheetCode,
   applyDriverChecksheetOverrides,
+  getDriverPlottingOptions,
   getEligibleDrivers,
   calculateDriverPayrollPeriod
 } from './driver-logic.js?v=20261124-hrga-workspace-22';
@@ -354,11 +355,15 @@ const STANDALONE_PRINT_CSS = `
   }
   .cs-grid-table {
     width: 100%;
+    table-layout: fixed;
     border-collapse: collapse;
     font-size: 8px;
     font-variant-numeric: tabular-nums;
     color: #000000;
   }
+  .cs-col-vlabel { width: 24px; }
+  .cs-col-sec { width: 64px; }
+  .cs-col-tot { width: 28px; }
   .cs-grid-table th,
   .cs-grid-table td {
     border: 1px solid #000000;
@@ -369,7 +374,7 @@ const STANDALONE_PRINT_CSS = `
     background: #ffffff;
   }
   .cs-th-waktu { width: 88px; font-weight: 700; }
-  .cs-th-day { min-width: 15px; font-weight: 700; background: #ffffff !important; }
+  .cs-th-day { font-weight: 700; background: #ffffff !important; }
   .cs-th-total { width: 28px; font-weight: 700; }
   .cs-waktu {
     text-align: center !important;
@@ -864,8 +869,6 @@ function buildSummaryTableHtml(payroll, { includeFillerRows = true } = {}) {
       <td class="c">${fmtFixed1(r.overtimeHours)}</td>
       <td class="num">${fmtRpCell(r.normalPay)}</td>
       <td class="num">${fmtRpCell(r.overtimePay)}</td>
-      <td class="num">${fmtRpCell(r.driverMealPay || 0)}</td>
-      <td class="num">${fmtRpCell(r.ekstraMealPay)}</td>
       <td class="num">${fmtRpCell(r.priorShortfall)}</td>
       <td class="num">${fmtRpCell(r.grossPay)}</td>
       <td class="num">${fmtRpCell(r.bpjsDeduction)}</td>
@@ -873,7 +876,7 @@ function buildSummaryTableHtml(payroll, { includeFillerRows = true } = {}) {
     </tr>
   `).join('') + Array.from({ length: fillerCount }, () => `
     <tr class="drv-empty-row">
-      <td>&nbsp;</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td>
+      <td>&nbsp;</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td>
     </tr>
   `).join('');
 
@@ -884,24 +887,22 @@ function buildSummaryTableHtml(payroll, { includeFillerRows = true } = {}) {
           <th rowspan="3" style="width:24px">NO</th>
           <th rowspan="3">NAMA</th>
           <th rowspan="3" style="width:66px">NIK</th>
-          <th rowspan="3" style="width:72px">UPAH PER<br>BULAN</th>
-          <th colspan="6">${esc(win.headerLabel)}</th>
-          <th rowspan="3" style="width:84px">KEKURANGAN<br>GAJI PERIODE LALU</th>
-          <th rowspan="3" style="width:72px">UPAH BRUTO</th>
-          <th rowspan="3" style="width:70px">JUMLAH<br>POT. BPJS</th>
-          <th rowspan="3" style="width:72px">UPAH NETTO</th>
+          <th rowspan="3" style="width:76px">UPAH PER<br>BULAN</th>
+          <th colspan="4">${esc(win.headerLabel)}</th>
+          <th rowspan="3" style="width:88px">KEKURANGAN<br>GAJI PERIODE LALU</th>
+          <th rowspan="3" style="width:78px">UPAH BRUTO</th>
+          <th rowspan="3" style="width:74px">JUMLAH<br>POT. BPJS</th>
+          <th rowspan="3" style="width:78px">UPAH NETTO</th>
         </tr>
         <tr>
           <th colspan="2">TOTAL</th>
-          <th colspan="4">TOTAL UPAH</th>
+          <th colspan="2">TOTAL UPAH</th>
         </tr>
         <tr>
-          <th style="width:38px">HADIR</th>
-          <th style="width:44px">LEMBUR</th>
-          <th style="width:64px">HADIR (RP)</th>
-          <th style="width:64px">LEMBUR</th>
-          <th style="width:62px">UANG<br>MAKAN</th>
-          <th style="width:62px">EKSTRA<br>MEAL</th>
+          <th style="width:42px">HADIR</th>
+          <th style="width:48px">LEMBUR</th>
+          <th style="width:76px">HADIR (RP)</th>
+          <th style="width:76px">LEMBUR</th>
         </tr>
       </thead>
       <tbody>${bodyRows}</tbody>
@@ -912,8 +913,6 @@ function buildSummaryTableHtml(payroll, { includeFillerRows = true } = {}) {
           <th class="c">${fmtFixed1(tot.overtimeHours)}</th>
           <th class="num">${fmtRpCell(tot.normalPay, true)}</th>
           <th class="num">${fmtRpCell(tot.overtimePay, true)}</th>
-          <th class="num">${fmtRpCell(tot.driverMealPay || 0, true)}</th>
-          <th class="num">${fmtRpCell(tot.ekstraMealPay, true)}</th>
           <th class="num">${fmtRpCell(tot.priorShortfall, true)}</th>
           <th class="num">${fmtRpCell(tot.grossPay, true)}</th>
           <th class="num">${fmtRpCell(tot.bpjsDeduction, true)}</th>
@@ -935,7 +934,7 @@ export function buildSummaryPdfSheetHtml(payroll, settings) {
     <div class="drv-pdf-sheet pkwt-print-sheet">
       <div class="drv-pdf-header">
         <div>PT. MITRA BINAMANDIRI MAKMUR</div>
-        <div>LAPORAN GAJI DRIVER</div>
+        <div>DRIVER COST SUMMARY</div>
         <div>${summaryLabel}</div>
         <div class="drv-pdf-header-line"><span class="drv-pdf-header-lbl">PERIODE</span>: ${esc(win.headerLabel)}</div>
       </div>
@@ -948,7 +947,7 @@ export function buildSummaryPdfSheetHtml(payroll, settings) {
 function buildDeptTableHtml(sectionName, payroll, { includeFillerRows = true } = {}) {
   const win = payroll.window;
   const rows = payroll.deptTables[sectionName] || [];
-  const tot = payroll.deptTotals[sectionName] || { presentDays: 0, normalHours: 0, overtimeHours: 0, normalPay: 0, overtimePay: 0, ekstraMealPay: 0, priorShortfall: 0, grossPay: 0 };
+  const tot = payroll.deptTotals[sectionName] || { presentDays: 0, normalHours: 0, overtimeHours: 0, normalPay: 0, overtimePay: 0, priorShortfall: 0, grossPay: 0 };
   const minRows = includeFillerRows ? Math.max(rows.length, 6) : Math.max(rows.length, 1);
   const fillerCount = Math.max(0, minRows - rows.length);
 
@@ -961,13 +960,12 @@ function buildDeptTableHtml(sectionName, payroll, { includeFillerRows = true } =
       <td class="c">${fmtFixed1(r.overtimeHours)}</td>
       <td class="num">${fmtRpCell(r.normalPay)}</td>
       <td class="num">${fmtRpCell(r.overtimePay)}</td>
-      <td class="num">${fmtRpCell(r.ekstraMealPay)}</td>
       <td class="num">${fmtRpCell(r.priorShortfall)}</td>
       <td class="num">${fmtRpCell(r.grossPay)}</td>
     </tr>
   `).join('') + Array.from({ length: fillerCount }, () => `
     <tr class="drv-empty-row">
-      <td>&nbsp;</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td>
+      <td>&nbsp;</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td>
     </tr>
   `).join('');
 
@@ -978,20 +976,19 @@ function buildDeptTableHtml(sectionName, payroll, { includeFillerRows = true } =
           <th rowspan="3" style="width:26px">NO</th>
           <th rowspan="3">NAMA</th>
           <th rowspan="3" style="width:76px">NIK</th>
-          <th colspan="5">${esc(win.headerLabel)}</th>
-          <th rowspan="3" style="width:96px">KEKURANGAN<br>GAJI PERIODE LALU</th>
-          <th rowspan="3" style="width:84px">UPAH BRUTO</th>
+          <th colspan="4">${esc(win.headerLabel)}</th>
+          <th rowspan="3" style="width:98px">KEKURANGAN<br>GAJI PERIODE LALU</th>
+          <th rowspan="3" style="width:88px">UPAH BRUTO</th>
         </tr>
         <tr>
           <th colspan="2">TOTAL</th>
-          <th colspan="3">TOTAL UPAH</th>
+          <th colspan="2">TOTAL UPAH</th>
         </tr>
         <tr>
-          <th style="width:48px">HADIR</th>
-          <th style="width:54px">LEMBUR</th>
-          <th style="width:78px">HADIR (RP)</th>
-          <th style="width:78px">LEMBUR (RP)</th>
-          <th style="width:74px">EKSTRA<br>MEAL</th>
+          <th style="width:52px">HADIR</th>
+          <th style="width:58px">LEMBUR</th>
+          <th style="width:86px">HADIR (RP)</th>
+          <th style="width:86px">LEMBUR (RP)</th>
         </tr>
       </thead>
       <tbody>${bodyRows}</tbody>
@@ -1002,7 +999,6 @@ function buildDeptTableHtml(sectionName, payroll, { includeFillerRows = true } =
           <th class="c">${fmtFixed1(tot.overtimeHours)}</th>
           <th class="num">${fmtRpCell(tot.normalPay, true)}</th>
           <th class="num">${fmtRpCell(tot.overtimePay, true)}</th>
-          <th class="num">${fmtRpCell(tot.ekstraMealPay, true)}</th>
           <th class="num">${fmtRpCell(tot.priorShortfall, true)}</th>
           <th class="num">${fmtRpCell(tot.grossPay, true)}</th>
         </tr>
@@ -1025,7 +1021,7 @@ export function buildDeptPdfSheetHtml(sectionName, payroll, settings) {
     <div class="drv-pdf-sheet pkwt-print-sheet">
       <div class="drv-pdf-header">
         <div>PT. MITRA BINAMANDIRI MAKMUR</div>
-        <div>LAPORAN GAJI DRIVER</div>
+        <div>DRIVER COST SUMMARY</div>
         <div>${secLabel}</div>
         <div class="drv-pdf-header-line"><span class="drv-pdf-header-lbl">PERIODE</span>: ${esc(win.headerLabel)}</div>
       </div>
@@ -1066,12 +1062,13 @@ function buildSingleChecksheetCardHtml(cs, settings, { forPrint = true } = {}) {
     </tr>
   `).join('');
 
+  const plottingOpts = getDriverPlottingOptions(settings);
+  const noteItemsHtml = plottingOpts.map(p => `<span>${esc(p.code)} = ${esc(p.section.toUpperCase())}</span>`).join('');
   const footerPrintHtml = forPrint ? `
       <div class="cs-note-row">
         <b>NOTE :</b>
         <div class="cs-note-grid">
-          <span>I = INDOOR</span><span>S = SUPPORT</span>
-          <span>O = OUTDOOR</span><span>R = RADIN</span>
+          ${noteItemsHtml}
         </div>
       </div>
       <div class="cs-sig-row">
@@ -1091,13 +1088,19 @@ function buildSingleChecksheetCardHtml(cs, settings, { forPrint = true } = {}) {
   ` : '';
 
   return `
-    <div class="cs-sheet-box${forPrint ? '' : ' is-interactive'}"${forPrint ? '' : ` data-cs-nik="${esc(cs.driver.employee_no)}" tabindex="0" role="button" title="Klik untuk menyesuaikan S / I / O / R manual"`}>
+    <div class="cs-sheet-box${forPrint ? '' : ' is-interactive'}"${forPrint ? '' : ` data-cs-nik="${esc(cs.driver.employee_no)}" tabindex="0" role="button" title="Klik untuk edit Time Checksheet"`}>
       <div class="cs-sheet-title">TIME CHECKSHEET SOPIR${!forPrint && cs.hasManualOverrides ? ' <span class="cs-edited-dot">· Manual</span>' : ''}</div>
       <div class="cs-sheet-meta">
         <div><span>NAMA SOPIR</span>: ${esc(cs.driver.full_name)}</div>
         <div><span>PERIODE</span>: ${esc(cs.periodWindow.checksheetLabel)}</div>
       </div>
       <table class="cs-grid-table">
+        <colgroup>
+          <col class="cs-col-vlabel">
+          <col class="cs-col-sec">
+          ${cs.dayMeta.map(() => '<col class="cs-col-day">').join('')}
+          <col class="cs-col-tot">
+        </colgroup>
         <thead>
           <tr>
             <th rowspan="2" colspan="2" class="cs-th-waktu">WAKTU</th>
@@ -1127,8 +1130,13 @@ function openDriverChecksheetEditModal({
 }) {
   document.getElementById('drv-cs-edit-modal')?.remove();
   const baseCs = cs;
+  const rawCs = baseCs._raw || baseCs;
+  const nk = compactNik(baseCs.driver.employee_no);
+  const plottingOpts = getDriverPlottingOptions(settings);
+  const validCodes = plottingOpts.map(p => p.code);
+  const maxCodeLen = Math.max(1, ...validCodes.map(c => c.length));
+  const noteItemsHtml = plottingOpts.map(p => `<span>${esc(p.code)} = ${esc(p.section.toUpperCase())}</span>`).join('');
   const draftEmpOv = JSON.parse(JSON.stringify(existingEmpOverrides && typeof existingEmpOverrides === 'object' ? existingEmpOverrides : {}));
-  let activeBrush = 'CYCLE';
 
   const modal = document.createElement('div');
   modal.id = 'drv-cs-edit-modal';
@@ -1140,15 +1148,6 @@ function openDriverChecksheetEditModal({
           <h2 id="drv-cs-edit-title">Edit Time Checksheet — ${esc(baseCs.driver.full_name)}</h2>
         </div>
         <button type="button" class="modal-close" id="drv-cs-edit-close" aria-label="Tutup">&times;</button>
-      </div>
-      <div class="cs-edit-brush-bar" id="drv-cs-brush-bar">
-        <span class="cs-edit-brush-lbl">Mode Klik:</span>
-        <button type="button" class="btn btn-sm btn-primary" data-brush="CYCLE">Putar (S/I/O/R/-)</button>
-        <button type="button" class="btn btn-sm btn-secondary" data-brush="S">S = Support</button>
-        <button type="button" class="btn btn-sm btn-secondary" data-brush="I">I = Indoor</button>
-        <button type="button" class="btn btn-sm btn-secondary" data-brush="O">O = Outdoor</button>
-        <button type="button" class="btn btn-sm btn-secondary" data-brush="R">R = Radin</button>
-        <button type="button" class="btn btn-sm btn-secondary" data-brush="">Kosong (-)</button>
       </div>
       <div id="drv-cs-edit-body" class="cs-edit-body ops-modal-scroll"></div>
       <div id="drv-cs-edit-err" class="form-error" role="alert" style="margin-top:8px"></div>
@@ -1164,26 +1163,33 @@ function openDriverChecksheetEditModal({
   document.body.appendChild(modal);
 
   const colClass = mark => (mark === 'yellow' ? 'cs-col-sun' : (mark === 'red' ? 'cs-col-hol' : ''));
-  const cycleNext = cur => {
-    const order = ['', 'S', 'I', 'O', 'R'];
-    const idx = order.indexOf(normalizeDriverChecksheetCode(cur));
-    return order[(idx + 1) % order.length];
-  };
+  const bodyEl = modal.querySelector('#drv-cs-edit-body');
 
-  const renderGrid = () => {
-    const previewCs = applyDriverChecksheetOverrides(baseCs._raw || baseCs, {
-      [compactNik(baseCs.driver.employee_no)]: draftEmpOv
-    }, settings);
+  const computePreview = () => applyDriverChecksheetOverrides(rawCs, { [nk]: draftEmpOv }, settings);
+
+  const buildInitialGrid = () => {
+    const editableMask = rawCs.editableMask || null;
+    const dayWindows = rawCs.dayWindows || [];
+    const previewCs = computePreview();
     const dayCount = previewCs.dayMeta.length;
-    const slotRowsHtml = previewCs.timeRows.map(tr => `
+
+    const slotRowsHtml = previewCs.timeRows.map((tr, rIdx) => `
       <tr>
         <td colspan="2" class="cs-waktu">${esc(tr.label)}</td>
         ${tr.cells.map((code, i) => {
           const dateStr = previewCs.dayMeta[i]?.dateStr || '';
           const mark = colClass(previewCs.dayMeta[i]?.colorMark);
-          const normCode = normalizeDriverChecksheetCode(code);
-          const isOv = Boolean(dateStr && draftEmpOv?.[dateStr] && Object.prototype.hasOwnProperty.call(draftEmpOv[dateStr], tr.id));
-          return `<td class="cs-cell ${mark}${isOv ? ' cs-cell-overridden' : ''}"><button type="button" class="cs-edit-cell-btn" data-slot-id="${esc(tr.id)}" data-date-str="${esc(dateStr)}" data-cur="${esc(normCode)}" title="${esc(tr.label)} · ${esc(formatDmyDash(dateStr))}">${esc(normCode || '')}</button></td>`;
+          const dayWin = dayWindows[i] || { hasAttendance: false, effectiveIn: '', effectiveOut: '' };
+          const isEditable = Array.isArray(editableMask?.[rIdx]) ? Boolean(editableMask[rIdx][i]) : true;
+          if (!isEditable) {
+            const lockTitle = dayWin.hasAttendance
+              ? `${dayWin.effectiveIn}–${dayWin.effectiveOut}`
+              : `${formatDmyDash(dateStr)}`;
+            return `<td class="cs-cell ${mark} cs-cell-locked" title="${esc(lockTitle)}"><span class="cs-edit-cell-locked" aria-hidden="true"></span></td>`;
+          }
+          const normCode = normalizeDriverChecksheetCode(code, settings);
+          const isAnchor = Boolean(previewCs.anchorMask?.[rIdx]?.[i]);
+          return `<td class="cs-cell ${mark}${isAnchor ? ' cs-cell-overridden' : ''}"><input type="text" maxlength="${maxCodeLen}" autocomplete="off" spellcheck="false" class="cs-edit-cell-input" data-slot-id="${esc(tr.id)}" data-slot-idx="${rIdx}" data-day-idx="${i}" data-date-str="${esc(dateStr)}" value="${esc(normCode)}" aria-label="${esc(tr.label)} ${esc(formatDmyDash(dateStr))}" title="${esc(tr.label)} · ${esc(formatDmyDash(dateStr))} (${esc(dayWin.effectiveIn)}–${esc(dayWin.effectiveOut)})"></td>`;
         }).join('')}
         <td class="cs-total-blank"></td>
       </tr>
@@ -1193,8 +1199,8 @@ function openDriverChecksheetEditModal({
       <tr>
         ${idx === 0 ? `<td rowspan="${previewCs.normalRows.length}" class="cs-vlabel"><span>TOTAL JAM<br>NORMAL</span></td>` : ''}
         <td class="cs-sec-label">${esc(nr.label)}</td>
-        ${nr.dailyValues.map((v, i) => `<td class="cs-cell ${colClass(previewCs.dayMeta[i]?.colorMark)}">${v > 0 ? esc(fmtNum(v, 2)) : ''}</td>`).join('')}
-        <td class="cs-cell cs-tot-col">${esc(fmtNum(nr.total, 2) || '0')}</td>
+        ${nr.dailyValues.map((v, i) => `<td class="cs-cell ${colClass(previewCs.dayMeta[i]?.colorMark)}" data-cs-norm-sec="${esc(nr.section)}" data-cs-day="${i}">${v > 0 ? esc(fmtNum(v, 2)) : ''}</td>`).join('')}
+        <td class="cs-cell cs-tot-col" data-cs-norm-tot="${esc(nr.section)}">${esc(fmtNum(nr.total, 2) || '0')}</td>
       </tr>
     `).join('');
 
@@ -1202,12 +1208,11 @@ function openDriverChecksheetEditModal({
       <tr>
         ${idx === 0 ? `<td rowspan="${previewCs.overtimeRows.length}" class="cs-vlabel"><span>TOTAL<br>LEMBUR</span></td>` : ''}
         <td class="cs-sec-label">${esc(or.label)}</td>
-        ${or.dailyValues.map((v, i) => `<td class="cs-cell ${colClass(previewCs.dayMeta[i]?.colorMark)}">${v > 0 ? esc(fmtNum(v, 1)) : ''}</td>`).join('')}
-        <td class="cs-cell cs-tot-col">${esc(fmtNum(or.total, 1) || '0')}</td>
+        ${or.dailyValues.map((v, i) => `<td class="cs-cell ${colClass(previewCs.dayMeta[i]?.colorMark)}" data-cs-ot-sec="${esc(or.section)}" data-cs-day="${i}">${v > 0 ? esc(fmtNum(v, 1)) : ''}</td>`).join('')}
+        <td class="cs-cell cs-tot-col" data-cs-ot-tot="${esc(or.section)}">${esc(fmtNum(or.total, 1) || '0')}</td>
       </tr>
     `).join('');
 
-    const bodyEl = modal.querySelector('#drv-cs-edit-body');
     if (bodyEl) {
       bodyEl.innerHTML = `
         <div class="cs-sheet-box is-modal-editor">
@@ -1217,6 +1222,12 @@ function openDriverChecksheetEditModal({
             <div><span>PERIODE</span>: ${esc(previewCs.periodWindow.checksheetLabel)}</div>
           </div>
           <table class="cs-grid-table" data-no-filter="true">
+            <colgroup>
+              <col class="cs-col-vlabel">
+              <col class="cs-col-sec">
+              ${previewCs.dayMeta.map(() => '<col class="cs-col-day">').join('')}
+              <col class="cs-col-tot">
+            </colgroup>
             <thead>
               <tr>
                 <th rowspan="2" colspan="2" class="cs-th-waktu">WAKTU</th>
@@ -1224,7 +1235,13 @@ function openDriverChecksheetEditModal({
                 <th rowspan="2" class="cs-th-total">TOTAL</th>
               </tr>
               <tr>
-                ${previewCs.dayMeta.map(d => `<th class="cs-th-day">${d.dayNum}</th>`).join('')}
+                ${previewCs.dayMeta.map((d, i) => {
+                  const dayWin = dayWindows[i] || { hasAttendance: false, effectiveIn: '', effectiveOut: '' };
+                  const hdrTitle = dayWin.hasAttendance
+                    ? `${formatDmyDash(d.dateStr)} · ${dayWin.effectiveIn}–${dayWin.effectiveOut}`
+                    : `${formatDmyDash(d.dateStr)}`;
+                  return `<th class="cs-th-day${dayWin.hasAttendance ? '' : ' cs-th-day-locked'}" title="${esc(hdrTitle)}">${d.dayNum}</th>`;
+                }).join('')}
               </tr>
             </thead>
             <tbody>
@@ -1236,8 +1253,7 @@ function openDriverChecksheetEditModal({
           <div class="cs-note-row">
             <b>NOTE :</b>
             <div class="cs-note-grid">
-              <span>I = INDOOR</span><span>S = SUPPORT</span>
-              <span>O = OUTDOOR</span><span>R = RADIN</span>
+              ${noteItemsHtml}
             </div>
           </div>
         </div>
@@ -1245,7 +1261,104 @@ function openDriverChecksheetEditModal({
     }
   };
 
-  renderGrid();
+  const syncGridDom = ({ skipInput = null } = {}) => {
+    if (!bodyEl) return;
+    const previewCs = computePreview();
+
+    bodyEl.querySelectorAll('.cs-edit-cell-input').forEach(inp => {
+      const rIdx = Number(inp.dataset.slotIdx);
+      const dIdx = Number(inp.dataset.dayIdx);
+      const normCode = normalizeDriverChecksheetCode(previewCs.timeRows[rIdx]?.cells?.[dIdx], settings);
+      const isAnchor = Boolean(previewCs.anchorMask?.[rIdx]?.[dIdx]);
+      if (inp !== skipInput) {
+        inp.value = normCode;
+      }
+      inp.closest('td')?.classList.toggle('cs-cell-overridden', isAnchor);
+    });
+
+    previewCs.normalRows.forEach(nr => {
+      nr.dailyValues.forEach((v, i) => {
+        const cell = bodyEl.querySelector(`[data-cs-norm-sec="${CSS.escape(nr.section)}"][data-cs-day="${i}"]`);
+        if (cell) cell.textContent = v > 0 ? fmtNum(v, 2) : '';
+      });
+      const totCell = bodyEl.querySelector(`[data-cs-norm-tot="${CSS.escape(nr.section)}"]`);
+      if (totCell) totCell.textContent = fmtNum(nr.total, 2) || '0';
+    });
+
+    previewCs.overtimeRows.forEach(or => {
+      or.dailyValues.forEach((v, i) => {
+        const cell = bodyEl.querySelector(`[data-cs-ot-sec="${CSS.escape(or.section)}"][data-cs-day="${i}"]`);
+        if (cell) cell.textContent = v > 0 ? fmtNum(v, 1) : '';
+      });
+      const totCell = bodyEl.querySelector(`[data-cs-ot-tot="${CSS.escape(or.section)}"]`);
+      if (totCell) totCell.textContent = fmtNum(or.total, 1) || '0';
+    });
+  };
+
+  const setAnchor = (dateStr, slotId, code) => {
+    if (!dateStr || !slotId) return;
+    draftEmpOv[dateStr] ||= {};
+    draftEmpOv[dateStr][slotId] = code;
+  };
+
+  const clearAnchor = (dateStr, slotId) => {
+    if (!dateStr || !slotId || !draftEmpOv[dateStr]) return;
+    delete draftEmpOv[dateStr][slotId];
+    if (!Object.keys(draftEmpOv[dateStr]).length) {
+      delete draftEmpOv[dateStr];
+    }
+  };
+
+  const focusCell = (rIdx, dIdx) => {
+    const inp = bodyEl?.querySelector(`.cs-edit-cell-input[data-slot-idx="${rIdx}"][data-day-idx="${dIdx}"]`);
+    if (inp) {
+      inp.focus();
+      inp.select();
+      return true;
+    }
+    return false;
+  };
+
+  const moveFocus = (fromInp, dr, dc, wrap = false) => {
+    if (!bodyEl) return;
+    const allInputs = Array.from(bodyEl.querySelectorAll('.cs-edit-cell-input'));
+    if (!allInputs.length) return;
+    const curR = Number(fromInp.dataset.slotIdx);
+    const curD = Number(fromInp.dataset.dayIdx);
+    if (wrap) {
+      const idx = allInputs.indexOf(fromInp);
+      const step = dc >= 0 ? 1 : -1;
+      const next = allInputs[(idx + step + allInputs.length) % allInputs.length];
+      if (next) {
+        next.focus();
+        next.select();
+      }
+      return;
+    }
+    if (dr !== 0) {
+      const candidates = allInputs
+        .map(el => ({ el, r: Number(el.dataset.slotIdx), d: Number(el.dataset.dayIdx) }))
+        .filter(x => x.d === curD && (dr > 0 ? x.r > curR : x.r < curR))
+        .sort((a, b) => (dr > 0 ? a.r - b.r : b.r - a.r));
+      if (candidates[0]) {
+        candidates[0].el.focus();
+        candidates[0].el.select();
+      }
+      return;
+    }
+    if (dc !== 0) {
+      const candidates = allInputs
+        .map(el => ({ el, r: Number(el.dataset.slotIdx), d: Number(el.dataset.dayIdx) }))
+        .filter(x => x.r === curR && (dc > 0 ? x.d > curD : x.d < curD))
+        .sort((a, b) => (dc > 0 ? a.d - b.d : b.d - a.d));
+      if (candidates[0]) {
+        candidates[0].el.focus();
+        candidates[0].el.select();
+      }
+    }
+  };
+
+  buildInitialGrid();
 
   const closeModal = () => {
     document.removeEventListener('keydown', onEsc);
@@ -1257,34 +1370,114 @@ function openDriverChecksheetEditModal({
   modal.querySelector('#drv-cs-edit-close')?.addEventListener('click', closeModal);
   modal.querySelector('#drv-cs-edit-cancel')?.addEventListener('click', closeModal);
 
-  modal.querySelector('#drv-cs-brush-bar')?.addEventListener('click', e => {
-    const btn = e.target.closest('[data-brush]');
-    if (!btn) return;
-    activeBrush = btn.dataset.brush ?? 'CYCLE';
-    modal.querySelectorAll('#drv-cs-brush-bar [data-brush]').forEach(b => {
-      const isAct = (b.dataset.brush ?? 'CYCLE') === activeBrush;
-      b.className = `btn btn-sm ${isAct ? 'btn-primary' : 'btn-secondary'}`;
-    });
+  bodyEl?.addEventListener('focusin', e => {
+    const inp = e.target.closest('.cs-edit-cell-input');
+    if (inp) inp.select();
   });
 
-  modal.querySelector('#drv-cs-edit-body')?.addEventListener('click', e => {
-    const cellBtn = e.target.closest('.cs-edit-cell-btn');
-    if (!cellBtn) return;
-    const slotId = cellBtn.dataset.slotId;
-    const dateStr = cellBtn.dataset.dateStr;
-    if (!slotId || !dateStr) return;
-    const cur = cellBtn.dataset.cur || '';
-    const nextVal = activeBrush === 'CYCLE' ? cycleNext(cur) : normalizeDriverChecksheetCode(activeBrush);
-    draftEmpOv[dateStr] ||= {};
-    draftEmpOv[dateStr][slotId] = nextVal;
-    renderGrid();
+  bodyEl?.addEventListener('keydown', e => {
+    const inp = e.target.closest('.cs-edit-cell-input');
+    if (!inp) return;
+    const slotId = inp.dataset.slotId;
+    const dateStr = inp.dataset.dateStr;
+
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      moveFocus(inp, e.shiftKey ? -1 : 1, 0, false);
+      return;
+    }
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      moveFocus(inp, 0, e.shiftKey ? -1 : 1, true);
+      return;
+    }
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      moveFocus(inp, 1, 0, false);
+      return;
+    }
+    if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      moveFocus(inp, -1, 0, false);
+      return;
+    }
+    if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      moveFocus(inp, 0, 1, false);
+      return;
+    }
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      moveFocus(inp, 0, -1, false);
+      return;
+    }
+    if (e.key === 'Backspace' || e.key === 'Delete') {
+      e.preventDefault();
+      clearAnchor(dateStr, slotId);
+      syncGridDom();
+      inp.select();
+      return;
+    }
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key.length === 1) {
+      const ch = e.key.toUpperCase();
+      if (maxCodeLen === 1) {
+        e.preventDefault();
+        if (validCodes.includes(ch)) {
+          setAnchor(dateStr, slotId, ch);
+          syncGridDom();
+          inp.select();
+        }
+      } else {
+        if (!/[A-Z0-9]/.test(ch)) {
+          e.preventDefault();
+        }
+      }
+    }
   });
+
+  bodyEl?.addEventListener('input', e => {
+    const inp = e.target.closest('.cs-edit-cell-input');
+    if (!inp) return;
+    const slotId = inp.dataset.slotId;
+    const dateStr = inp.dataset.dateStr;
+    const clean = String(inp.value || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, maxCodeLen);
+    inp.value = clean;
+    if (!clean) {
+      clearAnchor(dateStr, slotId);
+      syncGridDom();
+      return;
+    }
+    if (validCodes.includes(clean)) {
+      setAnchor(dateStr, slotId, clean);
+      syncGridDom({ skipInput: maxCodeLen > 1 ? inp : null });
+      if (maxCodeLen === 1) inp.select();
+      return;
+    }
+    if (maxCodeLen > 1 && validCodes.some(c => c.startsWith(clean))) {
+      return;
+    }
+    syncGridDom();
+    inp.select();
+  });
+
+  bodyEl?.addEventListener('blur', e => {
+    const inp = e.target.closest('.cs-edit-cell-input');
+    if (!inp) return;
+    syncGridDom();
+  }, true);
 
   modal.querySelector('#drv-cs-edit-reset')?.addEventListener('click', () => {
     for (const m of baseCs.dayMeta || []) {
       if (m?.dateStr) delete draftEmpOv[m.dateStr];
     }
-    renderGrid();
+    syncGridDom();
+    const first = bodyEl?.querySelector('.cs-edit-cell-input');
+    if (first) {
+      const r = Number(first.dataset.slotIdx);
+      const d = Number(first.dataset.dayIdx);
+      focusCell(r, d);
+    }
   });
 
   modal.querySelector('#drv-cs-edit-save')?.addEventListener('click', async () => {
@@ -1373,42 +1566,45 @@ export async function renderDriverReportsView(host, ctx, helpers) {
     rawEvents: state.rawEvents,
     reconciliations: state.driverReconciliations || [],
     adjustmentsByPeriod: state.driverAdjustments,
+    checksheetOverrides: state.driverChecksheetOverrides || {},
     calendarDays: state.calendarDays,
     settings: state.settings
-  });
-  payroll.checksheets = (payroll.checksheets || []).map(cs => {
-    const merged = applyDriverChecksheetOverrides(cs, state.driverChecksheetOverrides || {}, state.settings);
-    merged._raw = cs;
-    return merged;
   });
 
   const win = payroll.window;
   const periodAdj = state.driverAdjustments?.[win.periodKey] || {};
   const anomalies = payroll.reconciliation.anomalies;
 
+  const plottingOpts = getDriverPlottingOptions(state.settings);
+  const plottingSections = plottingOpts.map(p => p.section);
+  const plottingCodes = plottingOpts.map(p => p.code);
+  const resolvedUpahTab = activeUpahTab === 'summary' || activeUpahTab === 'kurang_gaji' || activeUpahTab === 'audit' || plottingSections.includes(activeUpahTab)
+    ? activeUpahTab
+    : 'summary';
+
   const renderUpahActionHtml = () => {
-    if (activeUpahTab === 'summary') {
+    if (resolvedUpahTab === 'summary') {
       return '<button type="button" class="btn btn-primary" id="drv-print-summary">Print Summary</button>';
     }
-    if (['Support', 'Indoor', 'Outdoor', 'Radin'].includes(activeUpahTab)) {
-      return `<button type="button" class="btn btn-primary" id="drv-print-dept" data-sec="${esc(activeUpahTab)}">Print ${esc(activeUpahTab)}</button>`;
+    if (plottingSections.includes(resolvedUpahTab)) {
+      return `<button type="button" class="btn btn-primary" id="drv-print-dept" data-sec="${esc(resolvedUpahTab)}">Print ${esc(resolvedUpahTab)}</button>`;
     }
-    if (activeUpahTab === 'kurang_gaji') {
+    if (resolvedUpahTab === 'kurang_gaji') {
       return '<button type="button" class="btn btn-primary" id="drv-adj-save-all">Simpan Penyesuaian</button>';
     }
-    const deptSumGross = ['Support', 'Indoor', 'Outdoor', 'Radin'].reduce((s, k) => s + (payroll.deptTotals[k]?.grossPay || 0), 0);
-    const matchedAll = deptSumGross === (payroll.summaryTotals.grossPay - (payroll.summaryTotals.driverMealPay || 0));
+    const deptSumGross = plottingSections.reduce((s, k) => s + (payroll.deptTotals[k]?.grossPay || 0), 0);
+    const matchedAll = deptSumGross === payroll.summaryTotals.grossPay;
     return `<span class="pill ${matchedAll ? 'green' : 'danger'}">${matchedAll ? 'Rekonsiliasi Cocok' : 'Selisih Rekonsiliasi'}</span>`;
   };
 
   const renderUpahBodyHtml = () => {
-    if (activeUpahTab === 'summary') {
+    if (resolvedUpahTab === 'summary') {
       return `<div class="table-wrap">${buildSummaryTableHtml(payroll, { includeFillerRows: false })}</div>`;
     }
-    if (['Support', 'Indoor', 'Outdoor', 'Radin'].includes(activeUpahTab)) {
-      return `<div class="table-wrap">${buildDeptTableHtml(activeUpahTab, payroll, { includeFillerRows: false })}</div>`;
+    if (plottingSections.includes(resolvedUpahTab)) {
+      return `<div class="table-wrap">${buildDeptTableHtml(resolvedUpahTab, payroll, { includeFillerRows: false })}</div>`;
     }
-    if (activeUpahTab === 'kurang_gaji') {
+    if (resolvedUpahTab === 'kurang_gaji') {
       const isP2 = win.halfPeriod === 'P2' || win.halfPeriod === 'FULL';
       return `
         <div class="table-wrap">
@@ -1417,10 +1613,7 @@ export async function renderDriverReportsView(host, ctx, helpers) {
               <tr>
                 <th>NIK</th>
                 <th>Nama Driver</th>
-                <th class="num">Support (Rp)</th>
-                <th class="num">Indoor (Rp)</th>
-                <th class="num">Outdoor (Rp)</th>
-                <th class="num">Radin (Rp)</th>
+                ${plottingSections.map(sec => `<th class="num">${esc(sec)} (Rp)</th>`).join('')}
                 <th class="num">Total Kekurangan Gaji Periode Lalu</th>
                 <th class="num">BPJS (${isP2 ? 'Aktif' : 'Non BPJS'})</th>
               </tr>
@@ -1429,11 +1622,10 @@ export async function renderDriverReportsView(host, ctx, helpers) {
               ${eligibleDrivers.map(d => {
                 const adj = periodAdj[d.employee_no] || {};
                 const bySec = adj.bySection || {};
-                const sVal = Number(bySec.Support || 0);
-                const iVal = Number(bySec.Indoor || 0);
-                const oVal = Number(bySec.Outdoor || 0);
-                const rVal = Number(bySec.Radin || 0);
-                const totalSf = bySec && Object.keys(bySec).length ? (sVal + iVal + oVal + rVal) : Number(adj.priorShortfall || 0);
+                const secVals = plottingSections.map(sec => ({ sec, val: Number(bySec[sec] || 0) }));
+                const totalSf = bySec && Object.keys(bySec).length
+                  ? secVals.reduce((a, b) => a + b.val, 0)
+                  : Number(adj.priorShortfall || 0);
                 const bpjsVal = adj.bpjsOverride !== undefined && adj.bpjsOverride !== ''
                   ? Number(adj.bpjsOverride)
                   : (isP2 ? state.settings.driver.bpjsDefaultAmount : 0);
@@ -1441,10 +1633,7 @@ export async function renderDriverReportsView(host, ctx, helpers) {
                   <tr data-adj-nik="${esc(d.employee_no)}">
                     <td class="nowrap"><code>${esc(d.employee_no)}</code></td>
                     <td class="nowrap"><b>${esc(d.full_name)}</b></td>
-                    <td class="num"><input type="number" class="input drv-sf-input" data-sec="Support" value="${sVal}" style="width:105px" aria-label="Kurang gaji Support ${esc(d.full_name)}"></td>
-                    <td class="num"><input type="number" class="input drv-sf-input" data-sec="Indoor" value="${iVal}" style="width:105px" aria-label="Kurang gaji Indoor ${esc(d.full_name)}"></td>
-                    <td class="num"><input type="number" class="input drv-sf-input" data-sec="Outdoor" value="${oVal}" style="width:105px" aria-label="Kurang gaji Outdoor ${esc(d.full_name)}"></td>
-                    <td class="num"><input type="number" class="input drv-sf-input" data-sec="Radin" value="${rVal}" style="width:105px" aria-label="Kurang gaji Radin ${esc(d.full_name)}"></td>
+                    ${secVals.map(({ sec, val }) => `<td class="num"><input type="number" class="input drv-sf-input" data-sec="${esc(sec)}" value="${val}" style="width:105px" aria-label="Kurang gaji ${esc(sec)} ${esc(d.full_name)}"></td>`).join('')}
                     <td class="num nowrap"><b>Rp ${totalSf.toLocaleString('id-ID')}</b></td>
                     <td class="num"><input type="number" class="input drv-bpjs-input" value="${bpjsVal}" style="width:115px" aria-label="BPJS ${esc(d.full_name)}"></td>
                   </tr>
@@ -1456,9 +1645,48 @@ export async function renderDriverReportsView(host, ctx, helpers) {
       `;
     }
 
+    const floorHalfHour = val => {
+      const n = Number(val);
+      if (!Number.isFinite(n) || n <= 0) return 0;
+      return Math.floor((n + 1e-9) * 2) / 2;
+    };
+    const formatHalfHour = val => {
+      const f = floorHalfHour(val);
+      return Number.isInteger(f) ? String(f) : f.toFixed(1);
+    };
+    const auditTotals = payroll.reconciliation.rows.reduce((acc, r) => {
+      acc.presentDays += Number(r.metrics?.presentDays || 0);
+      acc.overtimeHours += Number(r.metrics?.overtimeHours || 0);
+      const np = Math.round(Number(r.metrics?.normalPay || 0));
+      const op = Math.round(Number(r.metrics?.overtimePay || 0));
+      acc.normalPay += np;
+      acc.overtimePay += op;
+      acc.totalPay += np + op;
+      const dayPlotTotals = {};
+      for (const s of Object.values(r.bySection || {})) {
+        const hrs = (Number(s?.normalMinutes || 0) + Number(s?.overtimeMinutes || 0)) / 60;
+        if (hrs <= 0.001) continue;
+        const code = String(s?.code || '').toUpperCase();
+        if (!plottingCodes.includes(code)) continue;
+        dayPlotTotals[code] = (dayPlotTotals[code] || 0) + hrs;
+      }
+      for (const code of plottingCodes) {
+        const floored = floorHalfHour(dayPlotTotals[code] || 0);
+        if (floored > 0) acc.plotByCode[code] = (acc.plotByCode[code] || 0) + floored;
+      }
+      return acc;
+    }, { presentDays: 0, overtimeHours: 0, normalPay: 0, overtimePay: 0, totalPay: 0, plotByCode: {} });
+    const auditTotalPlottingText = plottingCodes
+      .map(code => {
+        const val = floorHalfHour(auditTotals.plotByCode[code] || 0);
+        return val > 0 ? `${code}=${formatHalfHour(val)}jam` : '';
+      })
+      .filter(Boolean)
+      .join(', ');
+
     return `
       <div class="table-wrap">
-        <table>
+        <table id="drv-audit-table">
           <thead>
             <tr>
               <th>Tanggal</th>
@@ -1466,35 +1694,89 @@ export async function renderDriverReportsView(host, ctx, helpers) {
               <th>Jam Kerja</th>
               <th class="num">Hadir</th>
               <th class="num">Lembur</th>
-              <th class="num">Uang Makan</th>
-              <th class="num">Ekstra Meal</th>
-              <th class="num">Upah</th>
-              <th>Departemen</th>
+              <th class="num">Nominal Hadir</th>
+              <th class="num">Nominal Lembur</th>
+              <th class="num">Total Upah</th>
+              <th>Plotting</th>
             </tr>
           </thead>
           <tbody id="drv-audit-tbody"></tbody>
+          ${payroll.reconciliation.rows.length ? `
+          <tfoot id="drv-audit-tfoot">
+            <tr>
+              <th colspan="3">TOTAL</th>
+              <th class="num" data-audit-tot="hadir">${fmtFixed1(auditTotals.presentDays)}</th>
+              <th class="num" data-audit-tot="lembur">${fmtFixed1(auditTotals.overtimeHours)}</th>
+              <th class="num nowrap" data-audit-tot="norm-pay">Rp ${auditTotals.normalPay.toLocaleString('id-ID')}</th>
+              <th class="num nowrap" data-audit-tot="ot-pay">Rp ${auditTotals.overtimePay.toLocaleString('id-ID')}</th>
+              <th class="num nowrap" data-audit-tot="total-pay">Rp ${auditTotals.totalPay.toLocaleString('id-ID')}</th>
+              <th data-audit-tot="plotting">${esc(auditTotalPlottingText || '-')}</th>
+            </tr>
+          </tfoot>
+          ` : ''}
         </table>
       </div>
     `;
   };
 
+  const getAuditPlotEntries = (bySection = {}) => {
+    const order = plottingCodes;
+    const totals = {};
+    for (const s of Object.values(bySection || {})) {
+      const hrs = (Number(s?.normalMinutes || 0) + Number(s?.overtimeMinutes || 0)) / 60;
+      if (hrs <= 0.001) continue;
+      const code = String(s?.code || '').toUpperCase();
+      if (!order.includes(code)) continue;
+      totals[code] = (totals[code] || 0) + hrs;
+    }
+    const entries = {};
+    for (const code of order) {
+      const floored = Math.floor(((Number(totals[code] || 0)) + 1e-9) * 2) / 2;
+      if (floored > 0) entries[code] = floored;
+    }
+    return entries;
+  };
+
+  const formatDriverPlotting = (bySection = {}) => {
+    const entries = getAuditPlotEntries(bySection);
+    return plottingCodes
+      .filter(code => entries[code] > 0)
+      .map(code => {
+        const val = entries[code];
+        const txt = Number.isInteger(val) ? String(val) : val.toFixed(1);
+        return `${code}=${txt}jam`;
+      })
+      .join(', ');
+  };
+
   const renderAuditRowHtml = r => {
-    const splitText = Object.values(r.bySection)
-      .filter(s => s.presentDays > 0 || s.overtimeHours > 0)
-      .map(s => `${s.code}: ${s.presentDays.toFixed(1)}h / OT ${s.overtimeHours}j`)
-      .join(' · ');
-    const dayPayTotal = r.metrics.normalPay + r.metrics.overtimePay + (r.metrics.driverMealPay || 0) + (r.metrics.ekstraMealPay || 0);
+    const plotEntries = getAuditPlotEntries(r.bySection);
+    const plottingText = plottingCodes
+      .filter(code => plotEntries[code] > 0)
+      .map(code => {
+        const val = plotEntries[code];
+        const txt = Number.isInteger(val) ? String(val) : val.toFixed(1);
+        return `${code}=${txt}jam`;
+      })
+      .join(', ');
+    const plotAttr = plottingCodes
+      .filter(code => plotEntries[code] > 0)
+      .map(code => `${code}:${plotEntries[code]}`)
+      .join(',');
+    const normPay = Math.round(Number(r.metrics.normalPay || 0));
+    const otPay = Math.round(Number(r.metrics.overtimePay || 0));
+    const dayPayTotal = normPay + otPay;
     return `
-      <tr>
-        <td class="nowrap" data-sort-value="${esc(r.work_date)}"><b>${esc(formatDmyDash(r.work_date))}</b>${r.isOvernight ? ' <span class="pill gold">Lewat Hari</span>' : ''}</td>
+      <tr data-audit-row="1" data-hadir="${Number(r.metrics.presentDays || 0)}" data-lembur="${Number(r.metrics.overtimeHours || 0)}" data-norm-pay="${normPay}" data-ot-pay="${otPay}" data-total-pay="${dayPayTotal}" data-plot="${esc(plotAttr)}">
+        <td class="nowrap" data-sort-value="${esc(r.work_date)}"><b>${esc(formatDmyDash(r.work_date))}</b>${r.isOvernight ? ' <span class="pill gold">Lewat Hari</span>' : ''}${r.hasChecksheetOverride ? ' <span class="pill muted">Manual CS</span>' : ''}</td>
         <td class="nowrap"><b>${esc(r.driver_name)}</b></td>
         <td class="nowrap">${esc(r.effectiveIn || '-')} – ${esc(r.effectiveOut || '-')}</td>
         <td class="num">${fmtFixed1(r.metrics.presentDays)}</td>
         <td class="num">${fmtFixed1(r.metrics.overtimeHours)}</td>
-        <td class="num nowrap">Rp ${(r.metrics.driverMealPay || 0).toLocaleString('id-ID')}</td>
-        <td class="num nowrap">Rp ${(r.metrics.ekstraMealPay || 0).toLocaleString('id-ID')}</td>
+        <td class="num nowrap">Rp ${normPay.toLocaleString('id-ID')}</td>
+        <td class="num nowrap">Rp ${otPay.toLocaleString('id-ID')}</td>
         <td class="num nowrap"><b>Rp ${dayPayTotal.toLocaleString('id-ID')}</b></td>
-        <td>${esc(splitText || '-')}</td>
+        <td>${esc(plottingText || '-')}</td>
       </tr>
     `;
   };
@@ -1505,7 +1787,11 @@ export async function renderDriverReportsView(host, ctx, helpers) {
 
   const drvReportHeading = forcedMode === 'checksheet'
     ? "Driver's Time Checksheets"
-    : (forcedMode === 'upah' ? "Drivers's Salary" : 'Laporan Driver');
+    : (forcedMode === 'upah' ? 'Driver Cost Summary' : 'Laporan Driver');
+
+  const relevantAnomalies = activeCard === 'checksheet' && csFilterNik !== 'ALL'
+    ? anomalies.filter(a => String(a.employee_no) === String(csFilterNik))
+    : anomalies;
 
   host.innerHTML = `
     <div class="ops-stack">
@@ -1522,24 +1808,24 @@ export async function renderDriverReportsView(host, ctx, helpers) {
               <option value="P2" ${halfPeriod === 'P2' ? 'selected' : ''}>16 – Akhir Bulan (Pot. BPJS)</option>
               <option value="FULL" ${halfPeriod === 'FULL' ? 'selected' : ''}>1 – Akhir Bulan (Pot. BPJS)</option>
             </select>
-            ${forcedMode === 'checksheet' ? '' : '<button type="button" class="btn btn-primary" id="drv-rep-xlsx">Download Excel</button>'}
+            ${forcedMode === 'checksheet' ? '' : '<button type="button" class="btn btn-primary" id="drv-rep-xlsx">Download Excel</button><button type="button" class="btn btn-primary" id="drv-rep-pdf-all">Print PDF</button>'}
             ${isSingleReportMode ? '' : '<button type="button" class="btn btn-primary" id="drv-rep-print-all">Print Semua</button>'}
           </div>
         </div>
 
-        ${anomalies.length ? `
+        ${relevantAnomalies.length ? `
           <div class="ops-flash-banner ops-flash-error" role="alert">
-            <b>Peringatan (${anomalies.length} Data Janggal):</b> Masih ada absensi driver belum diselesaikan di Attendance Management.
+            <b>Peringatan (${relevantAnomalies.length}):</b> Masih ada absensi driver belum diselesaikan di Attendance Management (${esc(win.headerLabel)}).
           </div>
         ` : ''}
 
         ${isSingleReportMode ? '' : `
           <div class="drv-report-cards">
-            <button type="button" class="drv-report-card ${activeCard === 'upah' ? 'is-active' : ''}" data-card="upah">
-              <div class="drv-report-card-title">1. Laporan Upah Driver</div>
-            </button>
             <button type="button" class="drv-report-card ${activeCard === 'checksheet' ? 'is-active' : ''}" data-card="checksheet">
-              <div class="drv-report-card-title">2. Time Check Sheet</div>
+              <div class="drv-report-card-title">1. Driver's Time Checksheets</div>
+            </button>
+            <button type="button" class="drv-report-card ${activeCard === 'upah' ? 'is-active' : ''}" data-card="upah">
+              <div class="drv-report-card-title">2. Driver Cost Summary</div>
             </button>
           </div>
         `}
@@ -1549,13 +1835,10 @@ export async function renderDriverReportsView(host, ctx, helpers) {
         <div class="card ops-card">
           <div class="drv-upah-toolbar">
             <div class="tab-bar" role="tablist">
-              <button type="button" class="tab-btn ${activeUpahTab === 'summary' ? 'active' : ''}" data-upah-tab="summary">Summary</button>
-              <button type="button" class="tab-btn ${activeUpahTab === 'Support' ? 'active' : ''}" data-upah-tab="Support">Support</button>
-              <button type="button" class="tab-btn ${activeUpahTab === 'Indoor' ? 'active' : ''}" data-upah-tab="Indoor">Indoor</button>
-              <button type="button" class="tab-btn ${activeUpahTab === 'Outdoor' ? 'active' : ''}" data-upah-tab="Outdoor">Outdoor</button>
-              <button type="button" class="tab-btn ${activeUpahTab === 'Radin' ? 'active' : ''}" data-upah-tab="Radin">Radin</button>
-              <button type="button" class="tab-btn ${activeUpahTab === 'kurang_gaji' ? 'active' : ''}" data-upah-tab="kurang_gaji">Kekurangan Gaji Periode Lalu &amp; BPJS</button>
-              <button type="button" class="tab-btn ${activeUpahTab === 'audit' ? 'active' : ''}" data-upah-tab="audit">Audit</button>
+              <button type="button" class="tab-btn ${resolvedUpahTab === 'summary' ? 'active' : ''}" data-upah-tab="summary">Summary</button>
+              ${plottingSections.map(sec => `<button type="button" class="tab-btn ${resolvedUpahTab === sec ? 'active' : ''}" data-upah-tab="${esc(sec)}">${esc(sec)}</button>`).join('')}
+              <button type="button" class="tab-btn ${resolvedUpahTab === 'kurang_gaji' ? 'active' : ''}" data-upah-tab="kurang_gaji">Kekurangan Gaji Periode Lalu &amp; BPJS</button>
+              <button type="button" class="tab-btn ${resolvedUpahTab === 'audit' ? 'active' : ''}" data-upah-tab="audit">Audit</button>
             </div>
             <div class="ops-actions">${renderUpahActionHtml()}</div>
           </div>
@@ -1582,8 +1865,10 @@ export async function renderDriverReportsView(host, ctx, helpers) {
   `;
 
   if (activeCard === 'upah' && activeUpahTab === 'audit') {
+    const auditTbody = host.querySelector('#drv-audit-tbody');
+    const auditTable = host.querySelector('#drv-audit-table');
     renderChunkedRows(
-      host.querySelector('#drv-audit-tbody'),
+      auditTbody,
       payroll.reconciliation.rows,
       renderAuditRowHtml,
       {
@@ -1592,6 +1877,52 @@ export async function renderDriverReportsView(host, ctx, helpers) {
         emptyHtml: '<tr><td colspan="9" class="empty">Belum ada aktivitas driver pada periode ini.</td></tr>'
       }
     );
+    auditTable?.addEventListener('tablefilterchange', () => {
+      const tfoot = auditTable.querySelector('#drv-audit-tfoot');
+      if (!tfoot || !auditTbody) return;
+      let hadir = 0;
+      let lembur = 0;
+      let normPay = 0;
+      let otPay = 0;
+      let totalPay = 0;
+      const plotByCode = {};
+      for (let i = 0; i < auditTbody.rows.length; i++) {
+        const tr = auditTbody.rows[i];
+        if (tr.dataset.auditRow !== '1' || tr.classList.contains('th-filter-hidden-row')) continue;
+        hadir += Number(tr.dataset.hadir || 0);
+        lembur += Number(tr.dataset.lembur || 0);
+        normPay += Number(tr.dataset.normPay || 0);
+        otPay += Number(tr.dataset.otPay || 0);
+        totalPay += Number(tr.dataset.totalPay || 0);
+        const plotRaw = String(tr.dataset.plot || '').trim();
+        if (plotRaw) {
+          for (const pair of plotRaw.split(',')) {
+            const [code, hrsStr] = pair.split(':');
+            const hrs = Number(hrsStr || 0);
+            if (code && hrs > 0) plotByCode[code] = (plotByCode[code] || 0) + hrs;
+          }
+        }
+      }
+      const plotText = plottingCodes
+        .map(code => {
+          const val = Math.floor(((Number(plotByCode[code] || 0)) + 1e-9) * 2) / 2;
+          if (val <= 0) return '';
+          const txt = Number.isInteger(val) ? String(val) : val.toFixed(1);
+          return `${code}=${txt}jam`;
+        })
+        .filter(Boolean)
+        .join(', ');
+      const setTxt = (key, val) => {
+        const el = tfoot.querySelector(`[data-audit-tot="${key}"]`);
+        if (el) el.textContent = val;
+      };
+      setTxt('hadir', fmtFixed1(hadir));
+      setTxt('lembur', fmtFixed1(lembur));
+      setTxt('norm-pay', `Rp ${Math.round(normPay).toLocaleString('id-ID')}`);
+      setTxt('ot-pay', `Rp ${Math.round(otPay).toLocaleString('id-ID')}`);
+      setTxt('total-pay', `Rp ${Math.round(totalPay).toLocaleString('id-ID')}`);
+      setTxt('plotting', plotText || '-');
+    });
   }
 
   host.querySelector('#drv-rep-refresh')?.addEventListener('click', async ev => {
@@ -1651,7 +1982,7 @@ export async function renderDriverReportsView(host, ctx, helpers) {
 
   host.querySelector('#drv-print-summary')?.addEventListener('click', () => {
     openDomPrintPreview({
-      title: `Laporan Gaji Driver Summary — ${win.headerLabel}`,
+      title: `Driver Cost Summary — ${win.headerLabel}`,
       pagesHtml: buildSummaryPdfSheetHtml(payroll, state.settings),
       landscape: false
     });
@@ -1660,7 +1991,7 @@ export async function renderDriverReportsView(host, ctx, helpers) {
   host.querySelector('#drv-print-dept')?.addEventListener('click', btnEv => {
     const sec = btnEv.currentTarget.dataset.sec || 'Support';
     openDomPrintPreview({
-      title: `Laporan Gaji Driver ${sec} — ${win.headerLabel}`,
+      title: `Driver Cost Summary ${sec} — ${win.headerLabel}`,
       pagesHtml: buildDeptPdfSheetHtml(sec, payroll, state.settings),
       landscape: false
     });
@@ -1705,7 +2036,7 @@ export async function renderDriverReportsView(host, ctx, helpers) {
           else invalidateOpsStateCache?.();
         }
         await renderDriverReportsView(host, ctx, helpers);
-        showInlineBanner(host, `Time Checksheet ${targetCs.driver.full_name} berhasil diperbarui.`, 'ok');
+        showInlineBanner(host, `Time Checksheet ${targetCs.driver.full_name} berhasil diperbarui. Alokasi Driver Cost Summary ikut disesuaikan.`, 'ok');
       }
     });
   };
@@ -1728,7 +2059,7 @@ export async function renderDriverReportsView(host, ctx, helpers) {
   host.querySelector('#drv-rep-print-all')?.addEventListener('click', () => {
     const upahAll = [
       buildSummaryPdfSheetHtml(payroll, state.settings),
-      ...['Support', 'Indoor', 'Outdoor', 'Radin'].map(sec => buildDeptPdfSheetHtml(sec, payroll, state.settings))
+      ...plottingSections.map(sec => buildDeptPdfSheetHtml(sec, payroll, state.settings))
     ].join('');
     const csAll = buildChecksheetsPrintHtml(payroll.checksheets, state.settings);
     openDomPrintPreview({
@@ -1739,15 +2070,27 @@ export async function renderDriverReportsView(host, ctx, helpers) {
     });
   });
 
+  host.querySelector('#drv-rep-pdf-all')?.addEventListener('click', () => {
+    const pagesHtml = [
+      buildSummaryPdfSheetHtml(payroll, state.settings),
+      ...plottingSections.map(sec => buildDeptPdfSheetHtml(sec, payroll, state.settings))
+    ].join('');
+    openDomPrintPreview({
+      title: `Driver Cost Summary — ${win.headerLabel}`,
+      pagesHtml,
+      landscape: false
+    });
+  });
+
   host.querySelector('#drv-rep-xlsx')?.addEventListener('click', async () => {
     const aoa = [
-      ['NO', 'NAMA', 'NIK', 'UPAH PER BULAN', 'HADIR', 'LEMBUR', 'HADIR (RP)', 'LEMBUR (RP)', 'UANG MAKAN (RP)', 'EKSTRA MEAL (RP)', 'KEKURANGAN GAJI PERIODE LALU', 'UPAH BRUTO', 'POT. BPJS', 'UPAH NETTO'],
+      ['NO', 'NAMA', 'NIK', 'UPAH PER BULAN', 'HADIR', 'LEMBUR', 'HADIR (RP)', 'LEMBUR (RP)', 'KEKURANGAN GAJI PERIODE LALU', 'UPAH BRUTO', 'POT. BPJS', 'UPAH NETTO'],
       ...payroll.summaryRows.map((r, i) => [
         i + 1, r.driver_name, r.employee_no, r.monthlyWage, Number(r.presentDays.toFixed(1)), Number(r.overtimeHours.toFixed(1)),
-        r.normalPay, r.overtimePay, r.driverMealPay || 0, r.ekstraMealPay || 0, r.priorShortfall, r.grossPay, r.bpjsDeduction, r.netPay
+        r.normalPay, r.overtimePay, r.priorShortfall, r.grossPay, r.bpjsDeduction, r.netPay
       ])
     ];
-    await exportSheetXlsx(`Laporan_Upah_Driver_${win.periodKey}.xlsx`, 'Summary Upah', aoa);
+    await exportSheetXlsx(`Driver_Cost_Summary_${win.periodKey}.xlsx`, 'Driver Cost Summary', aoa);
   });
 
   host.querySelector('#drv-adj-save-all')?.addEventListener('click', async () => {

@@ -2911,8 +2911,8 @@ table th[data-no-sort="true"]::after {
 }
 
 .cs-edit-modal-card {
-  width: min(1140px, calc(100vw - 24px)) !important;
-  max-width: min(1140px, calc(100vw - 24px)) !important;
+  width: min(1320px, calc(100vw - 24px)) !important;
+  max-width: min(1320px, calc(100vw - 24px)) !important;
 }
 
 .cs-edit-brush-bar {
@@ -2931,12 +2931,45 @@ table th[data-no-sort="true"]::after {
 }
 
 .cs-edit-body {
-  max-height: 68vh;
+  max-height: 74vh;
   overflow: auto;
 }
 
 .cs-cell-overridden {
   box-shadow: inset 0 0 0 1.5px #0d5c6b;
+  background-color: rgba(13, 92, 107, 0.08);
+}
+
+.cs-edit-cell-input {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  height: 22px;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  margin: 0;
+  box-sizing: border-box;
+  text-align: center;
+  text-transform: uppercase;
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: inherit;
+  outline: none;
+  cursor: cell;
+  caret-color: #0d5c6b;
+}
+
+.cs-edit-cell-input:hover {
+  background: rgba(13, 92, 107, 0.1);
+}
+
+.cs-edit-cell-input:focus {
+  background: #e6f4f7;
+  box-shadow: inset 0 0 0 2px #0d5c6b;
+  position: relative;
+  z-index: 2;
 }
 
 .cs-edit-cell-btn {
@@ -2958,6 +2991,29 @@ table th[data-no-sort="true"]::after {
 
 .cs-edit-cell-btn:hover {
   background: rgba(13, 92, 107, 0.12);
+}
+
+.cs-cell-locked {
+  background: repeating-linear-gradient(
+    -45deg,
+    rgba(148, 163, 184, 0.14),
+    rgba(148, 163, 184, 0.14) 3px,
+    rgba(241, 245, 249, 0.35) 3px,
+    rgba(241, 245, 249, 0.35) 6px
+  ) !important;
+  cursor: not-allowed;
+}
+
+.cs-edit-cell-locked {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  height: 22px;
+}
+
+.cs-th-day-locked {
+  color: #94a3b8 !important;
+  background: #f1f5f9 !important;
 }
 
 .cs-sheet-empty {
@@ -2987,11 +3043,32 @@ table th[data-no-sort="true"]::after {
 
 .cs-grid-table {
   width: 100%;
+  table-layout: fixed;
   border-collapse: collapse;
   font-size: 9px;
   font-variant-numeric: tabular-nums;
   background: #ffffff;
 }
+
+.cs-sheet-box.is-modal-editor .cs-grid-table {
+  font-size: 10.5px;
+}
+
+.cs-sheet-box.is-modal-editor .cs-grid-table th,
+.cs-sheet-box.is-modal-editor .cs-grid-table td {
+  height: 24px;
+  padding: 0;
+  overflow: hidden;
+}
+
+.cs-sheet-box.is-modal-editor .cs-grid-table .cs-waktu,
+.cs-sheet-box.is-modal-editor .cs-grid-table .cs-sec-label {
+  padding: 2px 4px;
+}
+
+.cs-col-vlabel { width: 28px; }
+.cs-col-sec { width: 92px; }
+.cs-col-tot { width: 52px; }
 
 .cs-grid-table th,
 .cs-grid-table td {
@@ -3004,17 +3081,16 @@ table th[data-no-sort="true"]::after {
 }
 
 .cs-th-waktu {
-  width: 96px;
+  width: 120px;
 }
 
 .cs-th-day {
-  min-width: 18px;
   font-weight: 700;
   background: #ffffff !important;
 }
 
 .cs-th-total {
-  width: 34px;
+  width: 52px;
 }
 
 .cs-waktu {

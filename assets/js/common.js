@@ -1039,6 +1039,7 @@ export function applyActiveTableFilters(table) {
     }
     state.hasEverFiltered = false;
     syncTableHeaderFilterBadges(table);
+    table.dispatchEvent(new CustomEvent('tablefilterchange', { bubbles: true, detail: { hasFilters: false } }));
     return;
   }
 
@@ -1087,6 +1088,7 @@ export function applyActiveTableFilters(table) {
   }
 
   syncTableHeaderFilterBadges(table);
+  table.dispatchEvent(new CustomEvent('tablefilterchange', { bubbles: true, detail: { hasFilters: true, visibleCount } }));
 }
 
 export function refreshTableColumnFilters(table) {

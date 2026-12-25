@@ -958,7 +958,7 @@ export async function renderStaffManagementView(host, ctx) {
     const dInfo = dayLookup[nk]?.[workDate] || null;
     const isDrv = Boolean(emp?.is_driver) || /SOPIR|DRIVER/i.test(String(emp?.position || '')) || /SOPIR|DRIVER/i.test(String(emp?.department || ''));
     if (!rawIn && !rawOut) {
-      return isDrv ? (dInfo?.isOffDay ? 'OFF' : 'L') : '';
+      return isDrv && dInfo?.isOffDay ? 'OFF' : '';
     }
     if (!emp || !workDate) return '';
     if (isDrv) {
@@ -1020,7 +1020,7 @@ export async function renderStaffManagementView(host, ctx) {
         const inferred = inferCodeFromTimes(nik, workDate, `${normIn}:00`, `${normOut}:00`);
         if (inferred) codeSel.value = inferred;
       } else if (isDrv && !rawIn && !rawOut) {
-        codeSel.value = dInfo?.isOffDay ? 'OFF' : 'L';
+        codeSel.value = dInfo?.isOffDay ? 'OFF' : '';
       }
     }
 
@@ -1428,7 +1428,7 @@ export async function renderStaffManagementView(host, ctx) {
         finalCode = normalizeStaffAttendanceCode(entry.code || '');
         const isDrvEntry = Boolean(empObj?.is_driver) || /SOPIR|DRIVER/i.test(String(empObj?.position || '')) || /SOPIR|DRIVER/i.test(String(empObj?.department || ''));
         if (!STAFF_DROPDOWN_CODES.includes(finalCode) && ((manualIn && manualOut) || isDrvEntry)) {
-          finalCode = inferCodeFromTimes(entry.nik, entry.workDate, manualIn, manualOut, { allowSingle: isDrvEntry }) || (dInfo?.isOffDay ? 'OFF' : 'L');
+          finalCode = inferCodeFromTimes(entry.nik, entry.workDate, manualIn, manualOut, { allowSingle: isDrvEntry }) || (dInfo?.isOffDay ? 'OFF' : '');
         }
       }
       if (!entry.workDate || !STAFF_DROPDOWN_CODES.includes(finalCode)) {
@@ -1760,7 +1760,7 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
     + `<span><b>Tot Pot</b> = Tot PG (${esc(formatReportMetricNumber(summaryColsBoot.pgMultiplier))}×I) + Tot L (${esc(formatReportMetricNumber(summaryColsBoot.multiplier))}×L)</span>`;
 
   const reportHeading = forcedMode === 'absensi'
-    ? 'Attendance Report'
+    ? 'Daily Attendance Conclusion'
     : (forcedMode === 'uang_makan' ? 'Meal Allowance Report' : 'Staff Reports');
 
   host.innerHTML = `

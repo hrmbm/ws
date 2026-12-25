@@ -2392,7 +2392,7 @@ export function processStaffAttendancePeriod({
         } else if (hasPlannedAnnualLeave) {
           finalCode = 'CT';
         } else {
-          finalCode = isDriver ? 'L' : attCfg.autoMarkNoPunchAs;
+          finalCode = isDriver ? 'PERLU_PEMERIKSAAN_HR' : attCfg.autoMarkNoPunchAs;
           needsReview = finalCode === 'PERLU_PEMERIKSAAN_HR';
         }
       } else if (review?.final_code && !(isOffDay && !review.is_confirmed && String(review.final_code).trim().toUpperCase() === 'L')) {
@@ -2403,7 +2403,7 @@ export function processStaffAttendancePeriod({
       } else if (hasPlannedAnnualLeave) {
         finalCode = 'CT';
       } else {
-        finalCode = isDriver ? 'L' : attCfg.autoMarkNoPunchAs;
+        finalCode = isDriver ? 'PERLU_PEMERIKSAAN_HR' : attCfg.autoMarkNoPunchAs;
         needsReview = finalCode === 'PERLU_PEMERIKSAAN_HR';
       }
 
@@ -2651,7 +2651,7 @@ export function processStaffMealAllowanceReport({
         else if (checkIn || checkOut) attCode = isOffDay ? 'P' : 'H';
         else if (isOffDay) attCode = 'OFF';
         else if (hasPlannedCt) attCode = 'CT';
-        else if (isDriver) attCode = 'L';
+        else if (isDriver) attCode = 'PERLU_PEMERIKSAAN_HR';
       } else if (review?.final_code && !(isOffDay && !review.is_confirmed && String(review.final_code).trim().toUpperCase() === 'L')) {
         attCode = normalizeStaffAttendanceCode(review.final_code, { isReholz: isReholzEmp });
       } else if (hasPlannedCt && !isOffDay) {
@@ -2659,7 +2659,7 @@ export function processStaffMealAllowanceReport({
       } else if (isOffDay) {
         attCode = 'OFF';
       } else if (isDriver) {
-        attCode = 'L';
+        attCode = 'PERLU_PEMERIKSAAN_HR';
       }
 
       const rawArrivalEval = checkIn

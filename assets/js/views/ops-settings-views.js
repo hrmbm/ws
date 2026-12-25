@@ -34,7 +34,8 @@ import {
   normalizeReportExclusions,
   normalizeMealTitikGroups,
   normalizeOpsSettings,
-  normalizePaSettings
+  normalizePaSettings,
+  getDriverPlottingOptions
 } from '../ops-settings-logic.js?v=20261124-hrga-workspace-22';
 import { invalidateReholzSyncCache } from '../reholz-sync.js?v=20261124-hrga-workspace-22';
 import {
@@ -539,6 +540,27 @@ export async function renderOpsSettingsView(host, ctx) {
             <label class="ops-check"><input id="set-drv-meal-ex-hol" type="checkbox" ${s.driver.driverMealExcludeHolidays !== false && s.driver.driverMealExcludeSaturday !== false ? 'checked' : ''}> <span>Uang Makan Driver Kecuali Hari Sabtu &amp; Hari Libur</span></label>
             <label class="ops-check"><input id="set-drv-meal-single" type="checkbox" ${s.driver.driverMealAllowSinglePunch !== false ? 'checked' : ''}> <span>Absen 1x (Hanya Clock In / Out) Tetap Dapat Uang Makan</span></label>
             <label class="ops-check"><input id="set-drv-ekstra-meal" type="checkbox" ${s.driver.driverEkstraMealEnabled === true ? 'checked' : ''}> <span>Aktifkan Ekstra Meal Driver</span></label>
+          </div>
+        </div>
+
+        <div class="card ops-card">
+          <div class="ops-head">
+            <h3>Kode Plotting Time Checksheet</h3>
+            <button type="button" class="btn btn-sm btn-secondary" id="drv-plot-add">+ Baris</button>
+          </div>
+          <div class="table-wrap" style="max-height:280px">
+            <table>
+              <thead><tr><th style="width:100px">Kode</th><th>Departemen / Label</th><th style="width:90px">Aksi</th></tr></thead>
+              <tbody id="drv-plot-tbody">
+                ${getDriverPlottingOptions(s).map(p => `
+                  <tr class="drv-plot-row">
+                    <td><input type="text" maxlength="2" class="input drv-plot-code" value="${esc(p.code)}" style="text-transform:uppercase;text-align:center;font-weight:700" autocomplete="off"></td>
+                    <td><input type="text" class="input drv-plot-sec" value="${esc(p.section)}" autocomplete="off"></td>
+                    <td><button type="button" class="btn btn-sm btn-secondary drv-plot-del">Hapus</button></td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
           </div>
         </div>
 
@@ -2337,6 +2359,33 @@ export async function renderOpsSettingsView(host, ctx) {
   host.querySelector('#drv-wk-tariff-add')?.addEventListener('click', () => addTariffRow('drv-wk-tariff-tbody', 'drv-wk-row'));
   host.querySelector('#drv-hol-tariff-add')?.addEventListener('click', () => addTariffRow('drv-hol-tariff-tbody', 'drv-hol-row'));
 
+  const bindDrvPlotRow = tr => {
+    if (!tr) return;
+    tr.querySelector('.drv-plot-code')?.addEventListener('input', ev => {
+      ev.target.value = String(ev.target.value || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 2);
+    });
+    tr.querySelector('.drv-plot-del')?.addEventListener('click', () => {
+      const tbody = host.querySelector('#drv-plot-tbody');
+      if (!tbody || tbody.querySelectorAll('.drv-plot-row').length <= 1) return;
+      tr.remove();
+    });
+  };
+  host.querySelectorAll('#drv-plot-tbody .drv-plot-row').forEach(bindDrvPlotRow);
+  host.querySelector('#drv-plot-add')?.addEventListener('click', () => {
+    const tbody = host.querySelector('#drv-plot-tbody');
+    if (!tbody) return;
+    const tr = document.createElement('tr');
+    tr.className = 'drv-plot-row';
+    tr.innerHTML = `
+      <td><input type="text" maxlength="2" class="input drv-plot-code" value="" style="text-transform:uppercase;text-align:center;font-weight:700" autocomplete="off"></td>
+      <td><input type="text" class="input drv-plot-sec" value="" autocomplete="off"></td>
+      <td><button type="button" class="btn btn-sm btn-secondary drv-plot-del">Hapus</button></td>
+    `;
+    bindDrvPlotRow(tr);
+    tbody.appendChild(tr);
+    tr.querySelector('.drv-plot-code')?.focus();
+  });
+
   const bindMealTitikDel = btn => {
     btn?.addEventListener('click', () => {
       const tbodyEl = btn.closest('#meal-titik-tbody');
@@ -2765,6 +2814,27 @@ export async function renderOpsSettingsView(host, ctx) {
           driverMealExcludeSaturday: Boolean(host.querySelector('#set-drv-meal-ex-hol')?.checked),
           driverMealAllowSinglePunch: Boolean(host.querySelector('#set-drv-meal-single')?.checked),
           driverEkstraMealEnabled: Boolean(host.querySelector('#set-drv-ekstra-meal')?.checked),
+          ...(() => {
+            const seenCodes = new Set();
+            const seenSecs = new Set();
+            const plottingOptions = [];
+            host.querySelectorAll('#drv-plot-tbody .drv-plot-row').forEach(tr => {
+              const code = String(tr.querySelector('.drv-plot-code')?.value || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 2);
+              const section = String(tr.querySelector('.drv-plot-sec')?.value || '').trim();
+              if (!code || !section) return;
+              const secLow = section.toLowerCase();
+              if (seenCodes.has(code) || seenSecs.has(secLow)) return;
+              seenCodes.add(code);
+              seenSecs.add(secLow);
+              plottingOptions.push({ code, section });
+            });
+            const finalOpts = plottingOptions.length ? plottingOptions : getDriverPlottingOptions(s);
+            return {
+              plottingOptions: finalOpts,
+              sections: finalOpts.map(p => p.section),
+              checksheetCodes: Object.fromEntries(finalOpts.map(p => [p.code, p.section.toUpperCase()]))
+            };
+          })(),
           weekdayOvertimeTariff: readTariffRows('.drv-wk-row', DEFAULT_WEEKDAY_OVERTIME_TARIFF),
           holidayOvertimeTariff: readTariffRows('.drv-hol-row', DEFAULT_HOLIDAY_OVERTIME_TARIFF),
           signatories: {

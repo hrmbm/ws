@@ -3688,10 +3688,10 @@ export const PORTAL_MENU_GROUPS = [
       { view: 'attendanceStaffManagement', label: 'Operations · Attendance Management' },
       { view: 'performanceAppraisal', label: 'Operations · Performance Appraisal' },
       { view: 'employeeAssistance', label: 'Operations · Employee Asistance' },
-      { view: 'attendanceReport', label: 'Reports · Attendance' },
+      { view: 'attendanceReport', label: 'Reports · Daily Attendance Conclusion' },
       { view: 'mealAllowanceReport', label: 'Reports · Meal Allowance' },
-      { view: 'driverSalaryReport', label: "Reports · Drivers's salary" },
       { view: 'driverChecksheetReport', label: "Reports · Driver's Time Checksheets" },
+      { view: 'driverSalaryReport', label: 'Reports · Driver Cost Summary' },
       { view: 'holidayDutyReport', label: 'Reports · Holiday Duty' }
     ]
   },

@@ -363,6 +363,91 @@ export function resolveEmployeeTitikGroupName(empOrRow = {}, titikGroups = DEFAU
   return fallbackDept;
 }
 
+export const DEFAULT_DRIVER_PLOTTING_OPTIONS = [
+  { code: 'S', section: 'Support' },
+  { code: 'I', section: 'Indoor' },
+  { code: 'O', section: 'Outdoor' },
+  { code: 'R', section: 'Radin' }
+];
+
+function toTitleSectionLabel(raw = '') {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (s === s.toUpperCase() && s.length > 3) {
+    return s.charAt(0).toUpperCase() + s.slice(1).toLowerCase();
+  }
+  return s;
+}
+
+export function normalizeDriverPlottingOptions(rawOptions, fallbackChecksheetCodes = null, fallbackSections = null) {
+  const seenCodes = new Set();
+  const seenSecs = new Set();
+  const out = [];
+  const push = (rawCode, rawSec) => {
+    const code = String(rawCode || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 2);
+    const section = String(rawSec || '').trim();
+    if (!code || !section) return;
+    const secLow = section.toLowerCase();
+    if (seenCodes.has(code) || seenSecs.has(secLow)) return;
+    seenCodes.add(code);
+    seenSecs.add(secLow);
+    out.push({ code, section });
+  };
+
+  if (Array.isArray(rawOptions) && rawOptions.length) {
+    for (const item of rawOptions) {
+      if (!item || typeof item !== 'object') continue;
+      push(item.code, item.section ?? item.label ?? item.name);
+    }
+    if (out.length) return out;
+  }
+
+  const codeMap = fallbackChecksheetCodes && typeof fallbackChecksheetCodes === 'object'
+    ? fallbackChecksheetCodes
+    : {};
+  const secList = Array.isArray(fallbackSections) && fallbackSections.length
+    ? fallbackSections.map(x => String(x || '').trim()).filter(Boolean)
+    : [];
+
+  if (secList.length) {
+    const secToCode = new Map();
+    for (const [k, v] of Object.entries(codeMap)) {
+      const ck = String(k || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 2);
+      const sv = String(v || '').trim().toLowerCase();
+      if (ck && sv && !secToCode.has(sv)) secToCode.set(sv, ck);
+    }
+    for (const sec of secList) {
+      const low = sec.toLowerCase();
+      let code = secToCode.get(low) || '';
+      if (!code) {
+        const def = DEFAULT_DRIVER_PLOTTING_OPTIONS.find(d => d.section.toLowerCase() === low);
+        code = def?.code || sec.replace(/[^A-Za-z0-9]/g, '').charAt(0).toUpperCase();
+      }
+      if (seenCodes.has(code)) {
+        const clean = sec.toUpperCase().replace(/[^A-Z0-9]/g, '');
+        code = clean.slice(0, 2);
+      }
+      push(code, sec);
+    }
+    if (out.length) return out;
+  }
+
+  if (Object.keys(codeMap).length) {
+    for (const [k, v] of Object.entries(codeMap)) {
+      const match = DEFAULT_DRIVER_PLOTTING_OPTIONS.find(d => d.section.toLowerCase() === String(v || '').trim().toLowerCase());
+      push(k, match ? match.section : toTitleSectionLabel(v));
+    }
+    if (out.length) return out;
+  }
+
+  return DEFAULT_DRIVER_PLOTTING_OPTIONS.map(p => ({ ...p }));
+}
+
+export function getDriverPlottingOptions(settings = DEFAULT_OPS_SETTINGS) {
+  const drv = settings?.driver && typeof settings.driver === 'object' ? settings.driver : {};
+  return normalizeDriverPlottingOptions(drv.plottingOptions, drv.checksheetCodes, drv.sections);
+}
+
 export const DEFAULT_OPS_SETTINGS = {
   attendance: {
     timezone: 'Asia/Jakarta',
@@ -475,6 +560,7 @@ export const DEFAULT_OPS_SETTINGS = {
     payrollPeriodPresets: ['1-15', '16-end'],
     sections: ['Support', 'Indoor', 'Outdoor', 'Radin'],
     reportLocationLabel: 'PASURUAN',
+    plottingOptions: structuredClone(DEFAULT_DRIVER_PLOTTING_OPTIONS),
     checksheetCodes: {
       S: 'SUPPORT',
       I: 'INDOOR',
@@ -659,10 +745,10 @@ export function normalizeExcludedAttendanceEmployees(raw = []) {
 }
 
 export const REPORT_EXCLUSION_KEYS = [
-  { key: 'attendance', label: 'Attendance' },
+  { key: 'attendance', label: 'Daily Attendance Conclusion' },
   { key: 'mealAllowance', label: 'Meal Allowance' },
-  { key: 'driverSalary', label: "Drivers's salary" },
   { key: 'driverChecksheet', label: "Driver's Time Checksheets" },
+  { key: 'driverSalary', label: 'Driver Cost Summary' },
   { key: 'holidayDuty', label: 'Holiday Duty' }
 ];
 
@@ -942,14 +1028,24 @@ export function normalizeOpsSettings(raw = {}) {
       payrollPeriodPresets: Array.isArray(drv.payrollPeriodPresets) && drv.payrollPeriodPresets.length
         ? drv.payrollPeriodPresets
         : [...defDrv.payrollPeriodPresets],
-      sections: Array.isArray(drv.sections) && drv.sections.length
-        ? drv.sections.map(s => String(s || '').trim()).filter(Boolean)
-        : [...defDrv.sections],
+      ...(() => {
+        const plottingOptions = normalizeDriverPlottingOptions(
+          drv.plottingOptions,
+          {
+            ...defDrv.checksheetCodes,
+            ...(drv.checksheetCodes && typeof drv.checksheetCodes === 'object' ? drv.checksheetCodes : {})
+          },
+          Array.isArray(drv.sections) && drv.sections.length
+            ? drv.sections
+            : (Array.isArray(drv.plottingOptions) && drv.plottingOptions.length ? null : defDrv.sections)
+        );
+        return {
+          plottingOptions,
+          sections: plottingOptions.map(p => p.section),
+          checksheetCodes: Object.fromEntries(plottingOptions.map(p => [p.code, p.section.toUpperCase()]))
+        };
+      })(),
       reportLocationLabel: String(drv.reportLocationLabel || defDrv.reportLocationLabel).trim().toUpperCase() || 'PASURUAN',
-      checksheetCodes: {
-        ...defDrv.checksheetCodes,
-        ...(drv.checksheetCodes && typeof drv.checksheetCodes === 'object' ? drv.checksheetCodes : {})
-      },
       sectionHighlightColor: /^#[0-9a-fA-F]{3,8}$/.test(String(drv.sectionHighlightColor || '').trim())
         ? String(drv.sectionHighlightColor).trim()
         : (drv.sectionHighlightColor === '' ? '' : defDrv.sectionHighlightColor),

@@ -1,6 +1,8 @@
 // Pure Driver Eligibility, Period Window, Schedule & Reconciliation, Checksheet Grid, Tariff Lookup, Payroll & Audit Engine
-import { DEFAULT_OPS_SETTINGS, normalizeOpsSettings, calculateEkstraMeal } from './ops-settings-logic.js';
+import { DEFAULT_OPS_SETTINGS, normalizeOpsSettings, calculateEkstraMeal, getDriverPlottingOptions } from './ops-settings-logic.js';
 import { compactNik, normKey, pad2, parseExcelOrTextDate, isEmployeeExcludedFromReport } from './attendance-logic.js';
+
+export { getDriverPlottingOptions };
 
 export const DRIVER_CHECKSHEET_OVERRIDES_KEY = 'hrga_driver_checksheet_overrides_v1';
 
@@ -11,9 +13,33 @@ export const DRIVER_SECTION_CODES = {
   Radin: 'R'
 };
 
-export function normalizeDriverChecksheetCode(value = '') {
-  const code = String(value || '').trim().toUpperCase();
-  return ['S', 'I', 'O', 'R'].includes(code) ? code : '';
+export function getDriverSectionToCodeMap(settings = DEFAULT_OPS_SETTINGS) {
+  const map = {};
+  for (const p of getDriverPlottingOptions(settings)) {
+    map[p.section] = p.code;
+  }
+  return map;
+}
+
+export function getDriverCodeToSectionMap(settings = DEFAULT_OPS_SETTINGS) {
+  const map = {};
+  for (const p of getDriverPlottingOptions(settings)) {
+    map[p.code] = p.section;
+  }
+  return map;
+}
+
+export function getDefaultDriverPlottingCode(settings = DEFAULT_OPS_SETTINGS) {
+  const opts = getDriverPlottingOptions(settings);
+  if (opts.some(p => p.code === 'S')) return 'S';
+  return opts[0]?.code || 'S';
+}
+
+export function normalizeDriverChecksheetCode(value = '', settings = DEFAULT_OPS_SETTINGS) {
+  const code = String(value || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (!code) return '';
+  const validCodes = getDriverPlottingOptions(settings).map(p => p.code);
+  return validCodes.includes(code) ? code : '';
 }
 
 export const CHECKSHEET_TIME_SLOTS = [
@@ -476,8 +502,10 @@ export function validateDriverSchedules(schedules = [], employees = [], settings
   return { valid: conflicts.length === 0, conflicts, nikWarnings };
 }
 
-function getScheduleBlocksRange(daySchedules = [], effStartMin, effEndMin) {
+function getScheduleBlocksRange(daySchedules = [], effStartMin, effEndMin, settings = DEFAULT_OPS_SETTINGS) {
   if (!daySchedules.length) return [];
+  const secToCode = getDriverSectionToCodeMap(settings);
+  const defaultCode = getDefaultDriverPlottingCode(settings);
   const rawSegments = [];
   for (const sch of daySchedules) {
     const acts = normalizeScheduleActivities(sch);
@@ -487,7 +515,7 @@ function getScheduleBlocksRange(daySchedules = [], effStartMin, effEndMin) {
       const adjE = e <= s ? Math.max(effEndMin, s + 60) : e;
       rawSegments.push({
         section: sch.section || 'Support',
-        code: DRIVER_SECTION_CODES[sch.section] || 'S',
+        code: secToCode[sch.section] || defaultCode,
         startMin: s,
         endMin: adjE,
         activity: act.activity || ''
@@ -524,11 +552,12 @@ function allocateDayAcrossDepartments({
 }) {
   const cfg = normalizeOpsSettings(settings).driver;
   const sections = cfg.sections;
+  const secToCode = getDriverSectionToCodeMap(settings);
   const bySection = {};
   sections.forEach(sec => {
     bySection[sec] = {
       section: sec,
-      code: DRIVER_SECTION_CODES[sec] || sec[0],
+      code: secToCode[sec] || String(sec || '').charAt(0).toUpperCase(),
       normalMinutes: 0,
       overtimeMinutes: 0,
       presentDays: 0,
@@ -544,8 +573,8 @@ function allocateDayAcrossDepartments({
 
   const sMin = timeToMinutes(effIn) ?? 420;
   const eMinAbs = sMin + metrics.totalMinutes;
-  const segments = getScheduleBlocksRange(daySchedules, sMin, eMinAbs);
-  const fallbackSection = daySchedules[0]?.section || 'Support';
+  const segments = getScheduleBlocksRange(daySchedules, sMin, eMinAbs, settings);
+  const fallbackSection = sections.includes(daySchedules[0]?.section) ? daySchedules[0].section : (sections[0] || 'Support');
 
   const normalQuotaMin = Math.round(metrics.dayRule.normalQuotaHours * 60);
   const step = 15; // 15-min precision for department split
@@ -553,7 +582,8 @@ function allocateDayAcrossDepartments({
     const slice = Math.min(step, eMinAbs - m);
     const mid = m + slice / 2;
     const sec = resolveSectionForMinute(mid, segments, fallbackSection);
-    const target = bySection[sec] || bySection[fallbackSection] || bySection.Support;
+    const target = bySection[sec] || bySection[fallbackSection] || bySection.Support || Object.values(bySection)[0];
+    if (!target) continue;
     if (normalQuotaMin > 0 && (m - sMin) < normalQuotaMin) {
       target.normalMinutes += slice;
     } else {
@@ -608,7 +638,7 @@ function allocateDayAcrossDepartments({
       }
     });
   } else if (remEkstraMealPay > 0) {
-    const targetSec = Object.values(bySection).sort((a, b) => (b.normalMinutes + b.overtimeMinutes) - (a.normalMinutes + a.overtimeMinutes))[0] || bySection[fallbackSection] || bySection.Support;
+    const targetSec = Object.values(bySection).sort((a, b) => (b.normalMinutes + b.overtimeMinutes) - (a.normalMinutes + a.overtimeMinutes))[0] || bySection[fallbackSection] || bySection.Support || Object.values(bySection)[0];
     if (targetSec) targetSec.ekstraMealPay = remEkstraMealPay;
   }
 
@@ -680,23 +710,18 @@ export function reconcileDriverSchedulesAndAttendance({
 
       let anomalyType = '';
       let anomalyMessage = '';
+      const dayRuleForAnomaly = getDriverDayRule(workDate, calMap, settings);
       if (rec?.resolved) {
         anomalyType = '';
       } else if (punchIn && !punchOut) {
         anomalyType = 'MISSING_CHECKOUT';
-        anomalyMessage = 'Clock-In ada tanpa Clock-Out (kemungkinan lembur lewat hari / lupa tap pulang)';
-      } else if (ev && !daySchedules.length) {
-        anomalyType = 'NO_SCHEDULE';
-        anomalyMessage = 'Ada tap absensi tapi belum ada Jadwal Manual Driver (Departemen S/I/O/R belum diplot)';
-      } else if (daySchedules.length && !ev) {
-        anomalyType = 'NO_ATTENDANCE';
-        anomalyMessage = 'Ada Jadwal Manual Driver tapi belum ada data tap absensi mesin';
-      } else if (punchIn && schStart) {
-        const diff = Math.abs((timeToMinutes(punchIn) ?? 0) - (timeToMinutes(schStart) ?? 0));
-        if (diff > 60) {
-          anomalyType = 'TIME_MISMATCH';
-          anomalyMessage = `Jam tap masuk (${punchIn}) selisih > 60 menit dari jadwal (${schStart})`;
-        }
+        anomalyMessage = 'Clock-In ada tanpa Clock-Out (perlu disesuaikan di Attendance Management)';
+      } else if (!punchIn && punchOut) {
+        anomalyType = 'MISSING_CHECKIN';
+        anomalyMessage = 'Clock-Out ada tanpa Clock-In (perlu disesuaikan di Attendance Management)';
+      } else if (!punchIn && !punchOut && ev && !dayRuleForAnomaly.isHoliday && !dayRuleForAnomaly.isSunday) {
+        anomalyType = 'EMPTY_PUNCH';
+        anomalyMessage = 'Tidak ada Clock-In & Clock-Out (perlu disesuaikan di Attendance Management)';
       }
 
       const effIn = rec?.actual_check_in || punchIn || schStart || '';
@@ -779,22 +804,54 @@ export function buildDriverTimeChecksheetData({
     };
   });
 
-  const timeRows = CHECKSHEET_TIME_SLOTS.map(slot => {
-    const cells = periodWindow.dates.map(dateStr => {
+  const dayWindows = periodWindow.dates.map(dateStr => {
+    const rec = rowByDate.get(dateStr);
+    const isScheduleOnlyNoAttendance = Boolean(
+      rec && !rec.punchIn && !rec.punchOut && !rec.rawEvent && !rec.isResolved && rec.sourceUsed === 'manual_schedule'
+    );
+    const hasAttendance = Boolean(
+      rec && !isScheduleOnlyNoAttendance && rec.effectiveIn && rec.effectiveOut && Number(rec.metrics?.totalMinutes || 0) > 0
+    );
+    if (!hasAttendance) {
+      return { dateStr, hasAttendance: false, effectiveIn: '', effectiveOut: '', startMin: null, endMin: null };
+    }
+    const sMin = timeToMinutes(rec.effectiveIn);
+    if (sMin === null) {
+      return { dateStr, hasAttendance: false, effectiveIn: '', effectiveOut: '', startMin: null, endMin: null };
+    }
+    const eMin = sMin + Number(rec.metrics.totalMinutes || 0);
+    return {
+      dateStr,
+      hasAttendance: true,
+      effectiveIn: String(rec.effectiveIn).slice(0, 5),
+      effectiveOut: String(rec.effectiveOut).slice(0, 5),
+      startMin: sMin,
+      endMin: eMin
+    };
+  });
+
+  const editableMask = CHECKSHEET_TIME_SLOTS.map(slot =>
+    dayWindows.map(win => {
+      if (!win.hasAttendance || win.startMin === null || win.endMin === null) return false;
+      const ovStart = Math.max(slot.startMin, win.startMin);
+      const ovEnd = Math.min(slot.endMin + 1, win.endMin);
+      return ovEnd > ovStart;
+    })
+  );
+
+  const timeRows = CHECKSHEET_TIME_SLOTS.map((slot, slotIdx) => {
+    const secToCode = getDriverSectionToCodeMap(settings);
+    const defaultCode = getDefaultDriverPlottingCode(settings);
+    const defaultSec = sections[0] || 'Support';
+    const cells = periodWindow.dates.map((dateStr, dayIdx) => {
+      if (!editableMask[slotIdx][dayIdx]) return '';
       const rec = rowByDate.get(dateStr);
-      if (!rec || !rec.effectiveIn || !rec.effectiveOut) return '';
-      const sMin = timeToMinutes(rec.effectiveIn);
-      const eMin = sMin + rec.metrics.totalMinutes;
-      if (sMin === null || rec.metrics.totalMinutes <= 0) return '';
-
-      // Check overlap with this time slot
-      const ovStart = Math.max(slot.startMin, sMin);
-      const ovEnd = Math.min(slot.endMin + 1, eMin);
-      if (ovEnd <= ovStart) return '';
-
-      const segments = getScheduleBlocksRange(rec.schedules, sMin, eMin);
-      const sec = resolveSectionForMinute((ovStart + ovEnd) / 2, segments, rec.schedules[0]?.section || 'Support');
-      return DRIVER_SECTION_CODES[sec] || 'S';
+      const win = dayWindows[dayIdx];
+      const ovStart = Math.max(slot.startMin, win.startMin);
+      const ovEnd = Math.min(slot.endMin + 1, win.endMin);
+      const segments = getScheduleBlocksRange(rec.schedules, win.startMin, win.endMin, settings);
+      const sec = resolveSectionForMinute((ovStart + ovEnd) / 2, segments, rec.schedules[0]?.section || defaultSec);
+      return secToCode[sec] || defaultCode;
     });
     return { ...slot, cells };
   });
@@ -823,22 +880,19 @@ export function buildDriverTimeChecksheetData({
     driver,
     periodWindow,
     dayMeta,
+    dayWindows,
+    editableMask,
     timeRows,
     normalRows,
     overtimeRows
   };
 }
 
-const CODE_TO_DRIVER_SECTION = {
-  S: 'Support',
-  I: 'Indoor',
-  O: 'Outdoor',
-  R: 'Radin'
-};
-
 export function applyDriverChecksheetOverrides(cs, overridesByEmp = {}, settings = DEFAULT_OPS_SETTINGS) {
   if (!cs || !Array.isArray(cs.timeRows) || !Array.isArray(cs.dayMeta)) return cs;
   const cfg = normalizeOpsSettings(settings).driver;
+  const codeToSection = getDriverCodeToSectionMap(settings);
+  const fallbackSec = cfg.sections?.[0] || 'Support';
   const nik = String(cs.driver?.employee_no || '').trim();
   const nk = compactNik(nik);
   const empOv = (nk && overridesByEmp?.[nk]) || (nik && overridesByEmp?.[nik]) || null;
@@ -847,6 +901,7 @@ export function applyDriverChecksheetOverrides(cs, overridesByEmp = {}, settings
     ...tr,
     cells: [...(tr.cells || [])]
   }));
+  const anchorMask = timeRows.map(tr => (tr.cells || []).map(() => false));
   const normalRows = (cs.normalRows || []).map(nr => ({
     ...nr,
     dailyValues: [...(nr.dailyValues || [])]
@@ -865,11 +920,24 @@ export function applyDriverChecksheetOverrides(cs, overridesByEmp = {}, settings
       if (!dayOv) continue;
 
       let touchedDay = false;
+      let activeAnchor = null;
       for (let rIdx = 0; rIdx < timeRows.length; rIdx++) {
         const slotId = timeRows[rIdx]?.id;
+        const isEditable = Array.isArray(cs.editableMask?.[rIdx]) ? Boolean(cs.editableMask[rIdx][dayIdx]) : true;
+        if (!isEditable) {
+          if (Array.isArray(cs.editableMask?.[rIdx])) timeRows[rIdx].cells[dayIdx] = '';
+          anchorMask[rIdx][dayIdx] = false;
+          continue;
+        }
         if (slotId && Object.prototype.hasOwnProperty.call(dayOv, slotId)) {
-          timeRows[rIdx].cells[dayIdx] = normalizeDriverChecksheetCode(dayOv[slotId]);
+          const val = normalizeDriverChecksheetCode(dayOv[slotId], settings);
+          activeAnchor = val;
+          timeRows[rIdx].cells[dayIdx] = val;
+          anchorMask[rIdx][dayIdx] = true;
           touchedDay = true;
+        } else if (activeAnchor !== null) {
+          timeRows[rIdx].cells[dayIdx] = activeAnchor;
+          anchorMask[rIdx][dayIdx] = false;
         }
       }
       if (!touchedDay) continue;
@@ -890,9 +958,9 @@ export function applyDriverChecksheetOverrides(cs, overridesByEmp = {}, settings
 
       let usedNormal = 0;
       for (let rIdx = 0; rIdx < timeRows.length; rIdx++) {
-        const code = normalizeDriverChecksheetCode(timeRows[rIdx]?.cells?.[dayIdx]);
+        const code = normalizeDriverChecksheetCode(timeRows[rIdx]?.cells?.[dayIdx], settings);
         if (!code) continue;
-        const sec = CODE_TO_DRIVER_SECTION[code] || 'Support';
+        const sec = codeToSection[code] || fallbackSec;
         if (usedNormal < normalQuota) {
           const normSlice = Math.min(1, normalQuota - usedNormal);
           normalHoursBySec[sec] = (normalHoursBySec[sec] || 0) + normSlice;
@@ -923,16 +991,230 @@ export function applyDriverChecksheetOverrides(cs, overridesByEmp = {}, settings
     nr.total = Math.round((nr.dailyValues || []).reduce((a, b) => a + Number(b || 0), 0) * 100) / 100;
   });
   overtimeRows.forEach(or => {
-    or.total = Math.round((or.dailyValues || []).reduce((a, b) => a + Number(b || 0), 0) * 10) / 10;
+    or.total = Math.round((or.dailyValues || []).reduce((a, b) => a + Number(b || 0), 0) * 100) / 100;
   });
 
   return {
     ...cs,
+    dayWindows: cs.dayWindows,
+    editableMask: cs.editableMask,
+    anchorMask,
     timeRows,
     normalRows,
     overtimeRows,
     hasManualOverrides
   };
+}
+
+function buildEmptySectionMap(sections = [], settings = DEFAULT_OPS_SETTINGS) {
+  const secToCode = getDriverSectionToCodeMap(settings);
+  const map = {};
+  sections.forEach(sec => {
+    map[sec] = {
+      section: sec,
+      code: secToCode[sec] || String(sec || '').charAt(0).toUpperCase(),
+      normalMinutes: 0,
+      overtimeMinutes: 0,
+      presentDays: 0,
+      normalHours: 0,
+      overtimeHours: 0,
+      normalPay: 0,
+      overtimePay: 0,
+      ekstraMealPay: 0
+    };
+  });
+  return map;
+}
+
+function applyChecksheetAllocationToDay({
+  workDate,
+  rawCs,
+  mergedCs,
+  dayIdx,
+  dayRule,
+  existingDay,
+  cfg,
+  settings,
+  calMap
+}) {
+  const sections = cfg.sections || ['Support', 'Indoor', 'Outdoor', 'Radin'];
+  const codeToSection = getDriverCodeToSectionMap(settings);
+  const fallbackSec = sections[0] || 'Support';
+  const normalQuota = dayRule.dayKind === 'SUNDAY' || dayRule.dayKind === 'SUNDAY_HOLIDAY'
+    ? 0
+    : (new Date(`${workDate}T00:00:00Z`).getUTCDay() === 6
+      ? Number(cfg.saturdayNormalHours || 5)
+      : Number(cfg.weekdayNormalHours || 8));
+
+  let baseOccupiedSlots = 0;
+  for (let rIdx = 0; rIdx < (rawCs.timeRows || []).length; rIdx++) {
+    if (normalizeDriverChecksheetCode(rawCs.timeRows[rIdx]?.cells?.[dayIdx], settings)) baseOccupiedSlots++;
+  }
+
+  const normalHoursBySec = {};
+  const otHoursBySec = {};
+  sections.forEach(sec => {
+    normalHoursBySec[sec] = 0;
+    otHoursBySec[sec] = 0;
+  });
+
+  let usedNormal = 0;
+  let totalNormH = 0;
+  let totalOtH = 0;
+  for (let rIdx = 0; rIdx < (mergedCs.timeRows || []).length; rIdx++) {
+    const code = normalizeDriverChecksheetCode(mergedCs.timeRows[rIdx]?.cells?.[dayIdx], settings);
+    if (!code) continue;
+    const sec = codeToSection[code] || fallbackSec;
+    if (!Object.prototype.hasOwnProperty.call(normalHoursBySec, sec)) {
+      normalHoursBySec[sec] = 0;
+      otHoursBySec[sec] = 0;
+    }
+    if (usedNormal < normalQuota) {
+      const normSlice = Math.min(1, normalQuota - usedNormal);
+      normalHoursBySec[sec] += normSlice;
+      usedNormal += normSlice;
+      totalNormH += normSlice;
+      if (normSlice < 1) {
+        const otSlice = 1 - normSlice;
+        otHoursBySec[sec] += otSlice;
+        totalOtH += otSlice;
+      }
+    } else {
+      otHoursBySec[sec] += 1;
+      totalOtH += 1;
+    }
+  }
+
+  const totalSlots = totalNormH + totalOtH;
+  const fallbackMeal = existingDay?.metrics
+    ? { days: existingDay.metrics.driverMealDays || 0, amount: existingDay.metrics.driverMealPay || 0 }
+    : (totalSlots > 0
+      ? computeDriverDayMealAllowance({ workDate, dayRule, punchIn: '07:00', punchOut: '17:00', calendarMap: calMap, settings })
+      : { days: 0, amount: 0 });
+
+  let nextMetrics;
+  const bySection = buildEmptySectionMap(sections, settings);
+
+  if (totalSlots <= 0) {
+    nextMetrics = {
+      dayRule,
+      totalMinutes: 0,
+      totalHoursExact: 0,
+      normalHours: 0,
+      presentDays: 0,
+      rawOvertimeHours: 0,
+      breakDeductionHours: 0,
+      overtimeHours: 0,
+      normalPay: 0,
+      overtimePay: 0,
+      ekstraMealPay: 0,
+      driverMealDays: fallbackMeal.days,
+      driverMealPay: fallbackMeal.amount,
+      auditSteps: ['Alokasi Time Checksheet dikosongkan manual oleh HR.']
+    };
+    return { metrics: nextMetrics, bySection, totalSlots: 0 };
+  }
+
+  const preserveExistingTotals = Boolean(existingDay && existingDay.metrics.totalMinutes > 0 && baseOccupiedSlots === totalSlots);
+  if (preserveExistingTotals) {
+    nextMetrics = {
+      ...existingDay.metrics,
+      auditSteps: [...(existingDay.metrics.auditSteps || []), 'Alokasi departemen disesuaikan manual dari Time Checksheet.']
+    };
+  } else {
+    const presentDays = normalQuota > 0 ? Math.round((totalNormH / normalQuota) * 10000) / 10000 : 0;
+    const normalHours = Math.round(totalNormH * 100) / 100;
+    const overtimeHours = Math.round(totalOtH * 100) / 100;
+    const normalPay = Math.round(presentDays * cfg.defaultDailyWage);
+    const overtimePay = lookupOvertimeTariff(overtimeHours, dayRule.isHolidayTariff, settings);
+    const ekstraMealPay = cfg.driverEkstraMealEnabled === true ? calculateEkstraMeal(overtimeHours, settings) : 0;
+    nextMetrics = {
+      dayRule,
+      totalMinutes: Math.round(totalSlots * 60),
+      totalHoursExact: totalSlots,
+      normalHours,
+      presentDays,
+      rawOvertimeHours: overtimeHours,
+      breakDeductionHours: 0,
+      overtimeHours,
+      normalPay,
+      overtimePay,
+      ekstraMealPay,
+      driverMealDays: fallbackMeal.days,
+      driverMealPay: fallbackMeal.amount,
+      auditSteps: [`Alokasi dihitung ulang dari Time Checksheet manual (${totalNormH}j normal, ${totalOtH}j lembur).`]
+    };
+  }
+
+  sections.forEach(sec => {
+    bySection[sec].normalMinutes = Math.round((normalHoursBySec[sec] || 0) * 60);
+    bySection[sec].overtimeMinutes = Math.round((otHoursBySec[sec] || 0) * 60);
+  });
+
+  // Distribute presentDays & normalPay proportionally across overridden normal slots
+  const activeNormSecs = sections
+    .filter(sec => (normalHoursBySec[sec] || 0) > 0)
+    .sort((a, b) => (normalHoursBySec[b] || 0) - (normalHoursBySec[a] || 0));
+  if (activeNormSecs.length > 0 && totalNormH > 0) {
+    let remDays = nextMetrics.presentDays;
+    let remNormalPay = nextMetrics.normalPay;
+    let remNormalHours = nextMetrics.normalHours;
+    activeNormSecs.forEach((sec, idx) => {
+      if (idx === activeNormSecs.length - 1) {
+        bySection[sec].presentDays = Math.round(remDays * 10000) / 10000;
+        bySection[sec].normalPay = Math.round(remNormalPay);
+        bySection[sec].normalHours = Math.round(remNormalHours * 100) / 100;
+      } else {
+        const ratio = normalHoursBySec[sec] / totalNormH;
+        const pDays = Math.round(nextMetrics.presentDays * ratio * 10000) / 10000;
+        const nPay = Math.round(nextMetrics.normalPay * ratio);
+        const nHrs = Math.round(nextMetrics.normalHours * ratio * 100) / 100;
+        bySection[sec].presentDays = pDays;
+        bySection[sec].normalPay = nPay;
+        bySection[sec].normalHours = nHrs;
+        remDays -= pDays;
+        remNormalPay -= nPay;
+        remNormalHours -= nHrs;
+      }
+    });
+  }
+
+  // Distribute overtimeHours, overtimePay & ekstraMealPay across overridden OT slots
+  const activeOtSecs = sections
+    .filter(sec => (otHoursBySec[sec] || 0) > 0)
+    .sort((a, b) => (otHoursBySec[b] || 0) - (otHoursBySec[a] || 0));
+  let remEkstraMealPay = Math.round(nextMetrics.ekstraMealPay || 0);
+  if (activeOtSecs.length > 0 && totalOtH > 0) {
+    let remOtHours = nextMetrics.overtimeHours;
+    let remOtPay = nextMetrics.overtimePay;
+    activeOtSecs.forEach((sec, idx) => {
+      if (idx === activeOtSecs.length - 1) {
+        bySection[sec].overtimeHours = Math.round(remOtHours * 100) / 100;
+        bySection[sec].overtimePay = Math.round(remOtPay);
+        bySection[sec].ekstraMealPay = Math.round(remEkstraMealPay);
+      } else {
+        const ratio = otHoursBySec[sec] / totalOtH;
+        const oHrs = Math.round(nextMetrics.overtimeHours * ratio * 100) / 100;
+        const oPay = Math.round(nextMetrics.overtimePay * ratio);
+        const ePay = Math.round((nextMetrics.ekstraMealPay || 0) * ratio);
+        bySection[sec].overtimeHours = oHrs;
+        bySection[sec].overtimePay = oPay;
+        bySection[sec].ekstraMealPay = ePay;
+        remOtHours -= oHrs;
+        remOtPay -= oPay;
+        remEkstraMealPay -= ePay;
+      }
+    });
+  } else if (nextMetrics.overtimeHours > 0 || nextMetrics.overtimePay > 0 || remEkstraMealPay > 0) {
+    const fallbackSec = activeNormSecs[0] || sections[0] || 'Support';
+    if (bySection[fallbackSec]) {
+      bySection[fallbackSec].overtimeHours = nextMetrics.overtimeHours;
+      bySection[fallbackSec].overtimePay = nextMetrics.overtimePay;
+      bySection[fallbackSec].ekstraMealPay = remEkstraMealPay;
+    }
+  }
+
+  return { metrics: nextMetrics, bySection, totalSlots };
 }
 
 export function calculateDriverPayrollPeriod({
@@ -943,6 +1225,7 @@ export function calculateDriverPayrollPeriod({
   rawEvents = [],
   reconciliations = [],
   adjustmentsByPeriod = {},
+  checksheetOverrides = {},
   calendarDays = [],
   settings = DEFAULT_OPS_SETTINGS
 }) {
@@ -978,6 +1261,7 @@ export function calculateDriverPayrollPeriod({
     rowsByNik.set(k, arr);
   });
 
+  const hasAnyChecksheetOv = checksheetOverrides && typeof checksheetOverrides === 'object' && Object.keys(checksheetOverrides).length > 0;
   const summaryRows = [];
   const deptTables = {};
   cfg.sections.forEach(sec => { deptTables[sec] = []; });
@@ -986,6 +1270,75 @@ export function calculateDriverPayrollPeriod({
   for (const drv of drivers) {
     const nikKey = compactNik(drv.employee_no);
     const drvDays = rowsByNik.get(nikKey) || [];
+    const empOv = hasAnyChecksheetOv
+      ? ((nikKey && checksheetOverrides[nikKey]) || (drv.employee_no && checksheetOverrides[drv.employee_no]) || null)
+      : null;
+
+    const rawCs = buildDriverTimeChecksheetData({
+      driver: drv,
+      periodWindow: win,
+      driverDayRows: drvDays,
+      calendarMap: calMap,
+      settings
+    });
+    const mergedCs = hasAnyChecksheetOv
+      ? applyDriverChecksheetOverrides(rawCs, checksheetOverrides, settings)
+      : applyDriverChecksheetOverrides(rawCs, {}, settings);
+    mergedCs._raw = rawCs;
+
+    if (empOv && typeof empOv === 'object' && mergedCs.hasManualOverrides) {
+      const drvDayByDate = new Map(drvDays.map(d => [d.work_date, d]));
+      for (let dayIdx = 0; dayIdx < mergedCs.dayMeta.length; dayIdx++) {
+        const meta = mergedCs.dayMeta[dayIdx];
+        const dateStr = meta?.dateStr || '';
+        const dayOv = dateStr && empOv[dateStr] && typeof empOv[dateStr] === 'object' ? empOv[dateStr] : null;
+        const dayWin = mergedCs.dayWindows?.[dayIdx] || null;
+        if (!dayWin?.hasAttendance) continue;
+        const existingDay = drvDayByDate.get(dateStr) || null;
+        if (!existingDay) continue;
+        const touchedDay = (mergedCs.timeRows || []).some((tr, rIdx) => {
+          const isEditable = Array.isArray(mergedCs.editableMask?.[rIdx]) ? Boolean(mergedCs.editableMask[rIdx][dayIdx]) : false;
+          return isEditable && tr?.id && Object.prototype.hasOwnProperty.call(dayOv, tr.id);
+        });
+        if (!touchedDay) continue;
+
+        const dayRule = getDriverDayRule(dateStr, calMap, settings);
+        const applied = applyChecksheetAllocationToDay({
+          workDate: dateStr,
+          rawCs,
+          mergedCs,
+          dayIdx,
+          dayRule,
+          existingDay,
+          cfg,
+          settings,
+          calMap
+        });
+
+        existingDay.metrics = applied.metrics;
+        existingDay.bySection = applied.bySection;
+        existingDay.hasChecksheetOverride = true;
+
+        // Keep checksheet summary rows aligned with exact allocated cost days/OT
+        mergedCs.normalRows.forEach(nr => {
+          const val = applied.bySection[nr.section]?.presentDays || 0;
+          nr.dailyValues[dayIdx] = val > 0 ? Math.round(val * 100) / 100 : 0;
+        });
+        mergedCs.overtimeRows.forEach(or => {
+          const val = applied.bySection[or.section]?.overtimeHours || 0;
+          or.dailyValues[dayIdx] = val > 0 ? Math.round(val * 10) / 10 : 0;
+        });
+      }
+
+      mergedCs.normalRows.forEach(nr => {
+        nr.total = Math.round((nr.dailyValues || []).reduce((a, b) => a + Number(b || 0), 0) * 100) / 100;
+      });
+      mergedCs.overtimeRows.forEach(or => {
+        or.total = Math.round((or.dailyValues || []).reduce((a, b) => a + Number(b || 0), 0) * 10) / 10;
+      });
+      drvDays.sort((a, b) => a.work_date.localeCompare(b.work_date));
+    }
+
     const adj = periodAdj[drv.employee_no] || periodAdj[nikKey] || {};
 
     let totalPresentDays = 0;
@@ -1036,7 +1389,7 @@ export function calculateDriverPayrollPeriod({
     } else {
       totalShortfall = Math.round(Number(adj.priorShortfall || 0));
       // Attribute summary shortfall to primary active section or Support
-      const activeSec = cfg.sections.find(sec => deptAgg[sec].presentDays > 0 || deptAgg[sec].overtimeHours > 0) || 'Support';
+      const activeSec = cfg.sections.find(sec => deptAgg[sec].presentDays > 0 || deptAgg[sec].overtimeHours > 0) || cfg.sections[0] || 'Support';
       cfg.sections.forEach(sec => {
         deptShortfalls[sec] = sec === activeSec ? totalShortfall : 0;
       });
@@ -1051,10 +1404,8 @@ export function calculateDriverPayrollPeriod({
     const roundedOtHours = Math.round(totalOvertimeHours * 100) / 100;
     const roundedNormalPay = Math.round(totalNormalPay);
     const roundedOtPay = Math.round(totalOvertimePay);
-    const roundedEkstraMealPay = Math.round(totalEkstraMealPay);
-    const roundedDriverMealDays = Math.round(totalDriverMealDays);
-    const roundedDriverMealPay = Math.round(totalDriverMealPay);
-    const grossPay = roundedNormalPay + roundedOtPay + roundedEkstraMealPay + roundedDriverMealPay + totalShortfall;
+    // Uang Makan & Ekstra Meal dihitung di Meal Allowance, bukan di Driver Cost Summary
+    const grossPay = roundedNormalPay + roundedOtPay + totalShortfall;
     const netPay = grossPay - bpjsAmount;
 
     summaryRows.push({
@@ -1066,9 +1417,9 @@ export function calculateDriverPayrollPeriod({
       overtimeHours: roundedOtHours,
       normalPay: roundedNormalPay,
       overtimePay: roundedOtPay,
-      ekstraMealPay: roundedEkstraMealPay,
-      driverMealDays: roundedDriverMealDays,
-      driverMealPay: roundedDriverMealPay,
+      ekstraMealPay: 0,
+      driverMealDays: 0,
+      driverMealPay: 0,
       priorShortfall: totalShortfall,
       grossPay,
       bpjsDeduction: bpjsAmount,
@@ -1084,8 +1435,7 @@ export function calculateDriverPayrollPeriod({
       const dOtH = Math.round(da.overtimeHours * 100) / 100;
       const dNormP = Math.round(da.normalPay);
       const dOtP = Math.round(da.overtimePay);
-      const dEkstraMealP = Math.round(da.ekstraMealPay || 0);
-      const dGross = dNormP + dOtP + dEkstraMealP + sf;
+      const dGross = dNormP + dOtP + sf;
       if (dDays > 0 || dOtH > 0 || sf > 0 || dGross > 0) {
         deptTables[sec].push({
           employee_no: drv.employee_no,
@@ -1096,21 +1446,17 @@ export function calculateDriverPayrollPeriod({
           overtimeHours: dOtH,
           normalPay: dNormP,
           overtimePay: dOtP,
-          ekstraMealPay: dEkstraMealP,
+          ekstraMealPay: 0,
           priorShortfall: sf,
           grossPay: dGross
         });
       }
     });
 
-    checksheets.push(buildDriverTimeChecksheetData({
-      driver: drv,
-      periodWindow: win,
-      driverDayRows: drvDays,
-      calendarMap: calMap,
-      settings
-    }));
+    checksheets.push(mergedCs);
   }
+
+  reconciliation.rows.sort((a, b) => a.work_date.localeCompare(b.work_date) || a.driver_name.localeCompare(b.driver_name));
 
   const sumSummary = rows => rows.reduce((acc, r) => {
     acc.presentDays = Math.round((acc.presentDays + r.presentDays) * 100) / 100;

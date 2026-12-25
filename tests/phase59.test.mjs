@@ -128,7 +128,7 @@ test('Phase 59 CP-5: Flexible per-report employee exclusions work across all 5 r
 
   assert.deepEqual(
     REPORT_EXCLUSION_KEYS.map(x => x.key),
-    ['attendance', 'mealAllowance', 'driverSalary', 'driverChecksheet', 'holidayDuty']
+    ['attendance', 'mealAllowance', 'driverChecksheet', 'driverSalary', 'holidayDuty']
   );
 
   const settings = normalizeOpsSettings({
@@ -238,7 +238,19 @@ test('Phase 59 CP-9: Driver Time Checksheets clickable editor popup applies S/I/
   const cs = buildDriverTimeChecksheetData({
     driver,
     periodWindow,
-    driverDayRows: [],
+    driverDayRows: [
+      {
+        work_date: '2026-12-07',
+        effectiveIn: '08:00',
+        effectiveOut: '18:00',
+        punchIn: '08:00',
+        punchOut: '18:00',
+        sourceUsed: 'attendance_machine',
+        schedules: [],
+        metrics: { totalMinutes: 600 },
+        bySection: {}
+      }
+    ],
     calendarMap: new Map(),
     settings
   });
@@ -248,6 +260,7 @@ test('Phase 59 CP-9: Driver Time Checksheets clickable editor popup applies S/I/
   const overrides = {
     DR99: {
       '2026-12-07': {
+        slot_06: 'I', // out of window -> must be ignored
         slot_08: 'S',
         slot_09: 'S',
         slot_10: 'I',
@@ -258,12 +271,19 @@ test('Phase 59 CP-9: Driver Time Checksheets clickable editor popup applies S/I/
         slot_15: 'S',
         slot_16: 'O',
         slot_17_end: 'R'
+      },
+      '2026-12-08': {
+        slot_08: 'R' // absent day -> must be ignored
       }
     }
   };
   const updated = applyDriverChecksheetOverrides(cs, overrides, settings);
   assert.equal(updated.hasManualOverrides, true);
   const monIdx = updated.dayMeta.findIndex(d => d.dateStr === '2026-12-07');
+  const tueIdx = updated.dayMeta.findIndex(d => d.dateStr === '2026-12-08');
+  const slot06 = updated.timeRows.find(r => r.id === 'slot_06');
+  assert.equal(slot06.cells[monIdx], '');
+  assert.equal(updated.timeRows.find(r => r.id === 'slot_08').cells[tueIdx], '');
   const normBySec = Object.fromEntries(updated.normalRows.map(r => [r.section, Number(r.dailyValues[monIdx] || 0)]));
   const otBySec = Object.fromEntries(updated.overtimeRows.map(r => [r.section, Number(r.dailyValues[monIdx] || 0)]));
   assert.deepEqual(normBySec, { Support: 0.5, Indoor: 0.13, Outdoor: 0.25, Radin: 0.13 });

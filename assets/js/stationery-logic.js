@@ -69,6 +69,192 @@ export function parseStationeryPriceNumber(raw) {
   return Number.isFinite(num) && num > 0 ? Math.round(num) : 0;
 }
 
+// Reference price list (purchase_unit_price in IDR) — BUKU SURAT JALAN intentionally omitted (blank price).
+export const ATK_PRICE_LIST_2026 = Object.freeze({
+  'AMPLOP COKLAT UKURAN A3': 69000,
+  'AMPLOP PUTIH PANJANG PAPERLINE NO 90': 25000,
+  'AMPLOP PUTIH POLOS MERK PAPERLINE NO 104': 17000,
+  'BANTALAN STAMPLE KECIL NO. 0': 10000,
+  'BANTALAN STAMPLE KECIL NO. 00': 8000,
+  'BANTALAN STAMPLE KECIL NO. 1': 12500,
+  'BINDER CLIP 105': 3000,
+  'BINDER CLIP 107': 4000,
+  'BINDER CLIP 111': 5500,
+  'BINDER CLIP 155': 10000,
+  'BINDER CLIP 200': 14000,
+  'BINDER CLIP 260': 18000,
+  'BINDER CLIP 280': 28000,
+  'BOLPOINT 4 WARNA': 7500,
+  'BOLPOINT BIRU': 20000,
+  'BOLPOINT DUDUK': 9000,
+  'BOLPOINT HITAM': 18000,
+  'BOLPOINT MERAH': 18000,
+  'BOX FILE KERANJANG': 19000,
+  'BUKU FOLIO 100': 18000,
+  'BUKU FOLIO A5 200': 9000,
+  'BUKU FOLIO F4 200': 34000,
+  'BUKU KECIL ISI 38': 3500,
+  'BUKU KECIL ISI 58': 5000,
+  'CLIPBOARD PAPAN (PLASTIK)': 19000,
+  'CUTTER BESAR': 17000,
+  'CUTTER KECIL': 8000,
+  'DISPLAY BOOK WARNA HIJAU': 17500,
+  'DOUBLETAPE 12 MM': 3000,
+  'DOUBLETAPE 24 MM': 6000,
+  'DOUBLETAPE FOAM 24 MM': 17500,
+  'GUNTING BESAR': 12000,
+  'GUNTING SEDANG': 8500,
+  'ISI CUTTER BESAR': 5000,
+  'ISI CUTTER KECIL': 3500,
+  'ISI STAPLES BESAR MAX': 6000,
+  'ISI STAPLES KECIL MAX': 3000,
+  'ISOLASI BENING 12 MM': 3000,
+  'ISOLASI BENING 24 MM': 6000,
+  'ISOLASI BENING 48 MM': 12000,
+  'ISOLASI KERTAS 24 MM': 7000,
+  'KALKULATOR': 85000,
+  'KERTAS BUFALLO': 28000,
+  'KERTAS BURAM': 27500,
+  'KERTAS HVS A3 70GRAM': 97000,
+  'KERTAS HVS A4 70GRAM': 42000,
+  'KERTAS HVS FOLIO 70GRAM': 47000,
+  'KERTAS HVS WARNA MERAH': 72500,
+  'KERTAS KARBON DAITO': 65000,
+  'KWITANSI': 5000,
+  'LEM CAIR POVINAL': 4500,
+  'LEM STICK': 3500,
+  'MAP BUSINES FILE': 2750,
+  'MAP L MIKA': 2000,
+  'MAP ZIPPER': 15000,
+  'MOUSE PAD': 17500,
+  'NOTA BESAR 160*120 - 1 PLY': 60000,
+  'NOTA KECIL 108*155': 35000,
+  'NOTA KONTAN 160*120 - 2PLY': 85000,
+  'ODNER UK. 1/2 FOLIO': 19000,
+  'ODNER UK. FOLIO': 19000,
+  'PAPER CLIP NO 1': 3500,
+  'PAPER CLIP NO 3': 2000,
+  'PAPER CLIP NO 5': 4500,
+  'PAPER FASTENER': 10000,
+  'PENGGARIS BESI 30 CM': 7000,
+  'PENGGARIS PLASTIK 20 CM': 3000,
+  'PENGGARIS PLASTIK 30 CM': 4000,
+  'PENGHAPUS PAPAN': 12500,
+  'PENGHAPUS PENSIL': 4000,
+  'PENSIL KAYU 2B': 4500,
+  'PENSIL MEKANIK 0.5 MM': 5000,
+  'PENSIL MEKANIK 2 MM': 6000,
+  'PLONG KERTAS BESAR': 65000,
+  'PLONG KERTAS KECIL': 19000,
+  'RAUTAN PENSIL': 5000,
+  'REFIL PENSIL MEKANIK 0.5 MM': 5000,
+  'REFIL PENSIL MEKANIK 2 MM': 6000,
+  'REFIL SPIDOL PERMANENT BIRU': 11000,
+  'REFIL SPIDOL PERMANENT HITAM': 11000,
+  'REFIL SPIDOL PERMANENT MERAH': 11000,
+  'REFIL SPIDOL WHITEBOARD BIRU': 16000,
+  'REFIL SPIDOL WHITEBOARD HITAM': 16000,
+  'REFIL SPIDOL WHITEBOARD MERAH': 16000,
+  'REFIL STAMPLE BIRU': 8000,
+  'REFIL STAMPLE HITAM': 8000,
+  'REFIL STAMPLE MERAH': 8000,
+  'REFIL STAMPLE UNGU': 8000,
+  'SHEET PROTECTOR F4': 120000,
+  'SPIDOL KECIL BIRU': 1500,
+  'SPIDOL KECIL HITAM': 1500,
+  'SPIDOL KECIL MERAH': 1500,
+  'SPIDOL PERMANENT BIRU': 7000,
+  'SPIDOL PERMANENT HITAM': 7000,
+  'SPIDOL PERMANENT MERAH': 7000,
+  'SPIDOL PERMANENT PUTIH': 16000,
+  'SPIDOL WHITEBOARD BIRU': 8000,
+  'SPIDOL WHITEBOARD HITAM': 8000,
+  'SPIDOL WHITEBOARD MERAH': 8000,
+  'STABILLO BIRU MUDA': 7500,
+  'STABILLO HIJAU': 7500,
+  'STABILLO KUNING': 7500,
+  'STABILLO MERAH MUDA': 7500,
+  'STAPLES BESAR': 75000,
+  'STAPLES KECIL': 20000,
+  'STEMPEL ANGKA 7 DIGIT': 15000,
+  'STEMPEL TANGGAL': 15000,
+  'STICK NOTE 51X39': 7500,
+  'STICK NOTE 76X102': 18000,
+  'STICK NOTE 76X127': 27000,
+  'STICK NOTE 76X51': 9000,
+  'STICK NOTE 76X76': 12500,
+  'STICK NOTE JARI': 12500,
+  'STOFMAP FOLIO': 25000,
+  'TEMPAT PENSIL BESI BULAT': 17500,
+  'TIPEX CAIR': 5000,
+  'TIPEX ROLL': 7500
+});
+
+// Legacy seed naming aliases mapped strictly to price values (never renames items).
+export const ATK_PRICE_ALIASES = Object.freeze({
+  'BULPOINT 4 WARNA': 7500,
+  'DISPLAY BOOK (60 SHEET) WARNA HIJAU': 17500,
+  'ISOLASSI BENING 12 MM': 3000,
+  'ISOLASSI BENING 24 MM': 6000,
+  'ISOLASSI BENING 48 MM': 12000,
+  'BUFALLO': 28000,
+  'BUSINES FILE': 2750,
+  'NOTA BESAR 60*120': 60000,
+  'NOTA BESAR 60*120 - 1 PLY': 60000,
+  'ODNER KECIL (MERK TEKA)': 19000,
+  'ODNER BESAR UK.101 (MERK TEKA)': 19000,
+  'ODNER BESAR TIPIS (MERK TEKA)': 19000,
+  'PENSIL MEKANIK 0.5 MM STADLER': 5000,
+  'PENSIL MEKANIK 2 MM STADLER': 6000,
+  'REFIL PENSIL MEKANIK 0.5 MM STADLER': 5000,
+  'REFIL PENSIL MEKANIK 2 MM STADLER': 6000,
+  'SPIDOL PUTIH SNOWMAN': 16000,
+  'STAMPEL TANGGAL': 15000
+});
+
+export function lookupStationeryPresetPrice(itemName = '') {
+  const key = normText(itemName);
+  if (!key) return null;
+  if (Object.prototype.hasOwnProperty.call(ATK_PRICE_LIST_2026, key)) {
+    return ATK_PRICE_LIST_2026[key];
+  }
+  if (Object.prototype.hasOwnProperty.call(ATK_PRICE_ALIASES, key)) {
+    return ATK_PRICE_ALIASES[key];
+  }
+  return null;
+}
+
+export function applyStationeryPresetPricesOnly(items = []) {
+  const updatedItems = [];
+  const changedItems = [];
+  let matchedCount = 0;
+
+  for (const it of items || []) {
+    if (!it || typeof it !== 'object') continue;
+    const preset = lookupStationeryPresetPrice(it.item_name);
+    if (preset === null) {
+      updatedItems.push({ ...it });
+      continue;
+    }
+    matchedCount += 1;
+    const currentPrice = parseStationeryPriceNumber(it.purchase_unit_price ?? it.purchaseUnitPrice ?? 0);
+    if (currentPrice !== preset) {
+      const next = { ...it, purchase_unit_price: preset };
+      updatedItems.push(next);
+      changedItems.push(next);
+    } else {
+      updatedItems.push({ ...it });
+    }
+  }
+
+  return {
+    items: updatedItems,
+    changedItems,
+    matchedCount,
+    changedCount: changedItems.length
+  };
+}
+
 export function normalizeStationeryItems(rawItems = []) {
   return (rawItems || []).map((it, idx) => {
     const unit = normText(it?.unit || 'PCS') || 'PCS';
@@ -544,6 +730,7 @@ export function buildStationeryReports({
       unit: st.item.unit,
       purchase_unit: st.item.purchase_unit || deriveDefaultPurchaseUnit(st.item.item_name, st.item.unit),
       conversion_qty: Math.max(1, Number(st.item.conversion_qty) || 1),
+      purchase_unit_price: parseStationeryPriceNumber(st.item.purchase_unit_price ?? st.item.purchaseUnitPrice ?? 0),
       warehouse_capacity: warehouseCapacity,
       min_purchase_qty: Math.max(1, Number(st.item.min_purchase_qty) || 1),
       openingStock: periodOpeningStock,
@@ -609,6 +796,7 @@ export function buildStationeryReports({
       unit: r.unit,
       purchase_unit: r.purchase_unit,
       conversion_qty: r.conversion_qty,
+      purchase_unit_price: parseStationeryPriceNumber(r.purchase_unit_price ?? 0),
       warehouse_capacity: r.warehouse_capacity || 0,
       min_purchase_qty: r.min_purchase_qty,
       currentStock: r.currentStock,
@@ -897,6 +1085,7 @@ export function buildPurchasePlanSuggestions({
       conversionQty,
       minPurchase,
       purchaseUnit: fav.purchase_unit,
+      purchaseUnitPrice: parseStationeryPriceNumber(fav.purchase_unit_price ?? 0),
       decisionQty,
       convertedDecisionQty,
       exceedsCapacity,
@@ -1030,12 +1219,18 @@ export function buildPurchaseRequisitionWorkspaceRows({
       : (stockPeriodikById && typeof stockPeriodikById === 'object' ? stockPeriodikById[r.id] : null);
 
     const freqRank = Math.max(1, Number(r.favRank ?? r.rank) || 1);
+    const purchaseUnitPrice = parseStationeryPriceNumber(r.purchaseUnitPrice ?? r.purchase_unit_price ?? 0);
+    const estimatedTotalCost = decisionQty !== '' && Number.isFinite(decisionNum) && decisionNum > 0
+      ? Math.round(decisionNum * purchaseUnitPrice)
+      : 0;
     activeRows.push({
       ...r,
       priority: Number(r.priority ?? r.rank) || 1,
       favRank: freqRank,
       minPurchase,
       suggestedPurchaseQty,
+      purchaseUnitPrice,
+      estimatedTotalCost,
       decisionQty,
       isDecisionAdjusted: hasExplicitOverride && String(ov.decisionQty) !== String(suggestedPurchaseQty),
       convertedDecisionQty,
@@ -1082,10 +1277,17 @@ export function buildPurchaseRequisitionPrintData({
   const purchaseItems = (reqRows || [])
     .filter(r => r.decisionQty !== '' && Number.isFinite(Number(r.decisionQty)) && Number(r.decisionQty) > 0)
     .map((r, idx) => {
+      const convQty = Math.max(1, Number(r.conversionQty ?? r.conversion_qty) || 1);
+      const rawPurchaseQty = Number(r.decisionQty);
       const qtyVal = useConvertedUnit && r.convertedDecisionQty !== ''
         ? Number(r.convertedDecisionQty)
-        : Number(r.decisionQty);
+        : rawPurchaseQty;
       const unitLbl = useConvertedUnit ? r.unit : r.purchaseUnit;
+      const rawUnitPrice = parseStationeryPriceNumber(r.purchaseUnitPrice ?? r.purchase_unit_price ?? 0);
+      const displayUnitPrice = useConvertedUnit && convQty > 0
+        ? Math.round(rawUnitPrice / convQty)
+        : rawUnitPrice;
+      const totalCost = Math.round(rawPurchaseQty * rawUnitPrice);
       return {
         no: idx + 1,
         item_code: normalizeMaterialCode(r.item_code),
@@ -1093,11 +1295,26 @@ export function buildPurchaseRequisitionPrintData({
         currentStock: Number(r.currentStock ?? r.current_stock ?? 0),
         baseUnit: String(r.unit || '').trim(),
         purchaseQty: qtyVal,
-        unit: unitLbl
+        unit: unitLbl,
+        purchaseUnitPrice: rawUnitPrice,
+        unitPrice: displayUnitPrice,
+        totalCost
       };
     });
 
-  const attachmentItems = [...(reqRows || [])];
+  const grandTotalCost = purchaseItems.reduce((sum, it) => sum + (Number(it.totalCost) || 0), 0);
+  const attachmentItems = [...(reqRows || [])].map(r => {
+    const rawUnitPrice = parseStationeryPriceNumber(r.purchaseUnitPrice ?? r.purchase_unit_price ?? 0);
+    const decNum = Number(r.decisionQty);
+    const totalCost = r.decisionQty !== '' && Number.isFinite(decNum) && decNum > 0
+      ? Math.round(decNum * rawUnitPrice)
+      : 0;
+    return {
+      ...r,
+      purchaseUnitPrice: rawUnitPrice,
+      estimatedTotalCost: totalCost
+    };
+  });
 
   return {
     meta: {
@@ -1122,10 +1339,12 @@ export function buildPurchaseRequisitionPrintData({
         title: String(draft.approvedBy?.title || prCfg.defaultApprovedTitle || '').trim()
       },
       prTitle: String(prCfg.prTitle || 'PURCHASE REQUISITION').trim(),
-      attachmentTitle: String(prCfg.attachmentTitle || 'LAMPIRAN PURCHASE REQUISITION').trim()
+      attachmentTitle: String(prCfg.attachmentTitle || 'LAMPIRAN PURCHASE REQUISITION').trim(),
+      grandTotalCost
     },
     purchaseItems,
-    attachmentItems
+    attachmentItems,
+    grandTotalCost
   };
 }
 
@@ -1141,7 +1360,7 @@ export function buildPurchaseRequisitionXlsxSheets({
     periodLabel: periodWindow.periodLabel || draft.periodLabel || '',
     dateRangeLabel: periodWindow.dateRangeLabel || draft.dateRangeLabel || ''
   };
-  const { meta, purchaseItems, attachmentItems } = buildPurchaseRequisitionPrintData({
+  const { meta, purchaseItems, attachmentItems, grandTotalCost } = buildPurchaseRequisitionPrintData({
     draft: mergedDraft,
     reqRows,
     stationerySettings
@@ -1155,16 +1374,24 @@ export function buildPurchaseRequisitionXlsxSheets({
     ['PT. MITRA BINAMANDIRI MAKMUR'],
     [meta.prTitle],
     [],
-    ['No', 'Kode Material', 'Nama Item', 'Purchase Qty', 'Unit']
+    ['No', 'Kode Material', 'Nama Item', 'Purchase Qty', 'Unit', 'Harga Satuan', 'Total Estimasi Cost']
   ];
   const page1Merges = [];
 
   if (purchaseItems.length) {
     for (const item of purchaseItems) {
-      page1Aoa.push([item.no, item.item_code, item.item_name, item.purchaseQty, item.unit]);
+      page1Aoa.push([
+        item.no,
+        item.item_code,
+        item.item_name,
+        item.purchaseQty,
+        item.unit,
+        item.unitPrice || 0,
+        item.totalCost || 0
+      ]);
     }
     const totalRowIdx = page1Aoa.length;
-    page1Aoa.push(['TOTAL ITEM DIBELI', '', '', purchaseItems.length, 'ITEM']);
+    page1Aoa.push(['TOTAL ITEM DIBELI', '', '', purchaseItems.length, 'ITEM', 'TOTAL ESTIMASI', grandTotalCost || 0]);
     page1Merges.push({ s: { r: totalRowIdx, c: 0 }, e: { r: totalRowIdx, c: 2 } });
   } else {
     page1Aoa.push(['Belum ada item dengan Purchase Qty > 0.']);
@@ -1188,7 +1415,9 @@ export function buildPurchaseRequisitionXlsxSheets({
     page1Aoa.push([meta.preparedBy.title || '']);
   }
 
-  const reqColLabel = periodWindow?.requirementColumnLabel || draft?.requirementColumnLabel || 'Kebutuhan';
+  const reqColLabel = (draft?.purchasePeriod === '1m' || periodWindow?.periodKey === '1m')
+    ? 'Keb. Bulanan'
+    : (periodWindow?.requirementColumnLabel || draft?.requirementColumnLabel || 'Keb. Bulanan');
   const page2Aoa = [
     ['PT. MITRA BINAMANDIRI MAKMUR'],
     [meta.attachmentTitle],
@@ -1198,19 +1427,21 @@ export function buildPurchaseRequisitionXlsxSheets({
     [
       'Priority',
       'Nama Item',
-      'Stok Saat ini',
+      'Stok Saat Ini',
       reqColLabel,
       'Stok Minimal',
-      'Kapasitas Gudang',
+      'Kap. Gudang',
       'Satuan',
-      'Saran Pembelian (Qty)',
-      'Satuan Pembelian',
-      'Keterangan',
+      'Saran Pembelian',
       'Keputusan Pembelian',
-      'Satuan'
+      'Satuan Pembelian',
+      'Harga Satuan',
+      'Total Cost',
+      'Keterangan'
     ]
   ];
 
+  const page2Merges = [];
   if (attachmentItems.length) {
     for (const r of attachmentItems) {
       page2Aoa.push([
@@ -1222,12 +1453,16 @@ export function buildPurchaseRequisitionXlsxSheets({
         r.warehouseCapacity > 0 ? r.warehouseCapacity : 'Tak Terbatas',
         r.unit,
         r.suggestedPurchaseQty ?? 0,
-        r.purchaseUnit,
-        r.frequency,
         r.decisionQty !== '' && r.decisionQty !== undefined ? Number(r.decisionQty) : '',
-        r.purchaseUnit
+        r.purchaseUnit,
+        r.purchaseUnitPrice || 0,
+        r.estimatedTotalCost || 0,
+        r.frequency
       ]);
     }
+    const attachTotalRowIdx = page2Aoa.length;
+    page2Aoa.push(['TOTAL ESTIMASI COST', '', '', '', '', '', '', '', '', '', '', grandTotalCost || 0, '']);
+    page2Merges.push({ s: { r: attachTotalRowIdx, c: 0 }, e: { r: attachTotalRowIdx, c: 10 } });
   } else {
     page2Aoa.push(['Tidak ada barang dengan suggestion > 0 pada lampiran ini.']);
   }
@@ -1238,11 +1473,20 @@ export function buildPurchaseRequisitionXlsxSheets({
     meta,
     purchaseItems,
     attachmentItems,
+    grandTotalCost,
     sheets: [
       {
         name: 'Purchase Requisition',
         aoa: page1Aoa,
-        cols: [{ wch: 6 }, { wch: 15 }, { wch: 44 }, { wch: 13 }, { wch: 12 }],
+        cols: [
+          { wch: 6 },
+          { wch: 15 },
+          { wch: 40 },
+          { wch: 13 },
+          { wch: 10 },
+          { wch: 16 },
+          { wch: 20 }
+        ],
         rows: [{ hpt: 16 }, { hpt: 16 }, { hpt: 10 }, { hpt: 28 }],
         merges: page1Merges
       },
@@ -1250,19 +1494,21 @@ export function buildPurchaseRequisitionXlsxSheets({
         name: 'Lampiran PR',
         aoa: page2Aoa,
         cols: [
-          { wch: 10 },
-          { wch: 34 },
+          { wch: 9 },
+          { wch: 32 },
+          { wch: 12 },
           { wch: 14 },
+          { wch: 12 },
+          { wch: 13 },
+          { wch: 9 },
+          { wch: 15 },
           { wch: 18 },
-          { wch: 14 },
-          { wch: 16 },
-          { wch: 10 },
-          { wch: 20 },
+          { wch: 15 },
+          { wch: 15 },
           { wch: 18 },
-          { wch: 18 },
-          { wch: 20 },
-          { wch: 10 }
-        ]
+          { wch: 18 }
+        ],
+        merges: page2Merges
       }
     ]
   };
@@ -2002,6 +2248,12 @@ export function normalizeStationeryPrRecords(records = []) {
             conversionQty: Math.max(1, Number(row?.conversionQty) || 1),
             suggestedPurchaseQty: Number(row?.suggestedPurchaseQty ?? 0),
             purchaseUnit: String(row?.purchaseUnit || row?.unit || '').trim(),
+            purchaseUnitPrice: parseStationeryPriceNumber(row?.purchaseUnitPrice ?? row?.purchase_unit_price ?? 0),
+            estimatedTotalCost: Math.max(0, Math.round(Number(row?.estimatedTotalCost ?? 0) || (
+              row?.decisionQty !== undefined && row?.decisionQty !== null && String(row.decisionQty) !== '' && Number(row.decisionQty) > 0
+                ? Number(row.decisionQty) * parseStationeryPriceNumber(row?.purchaseUnitPrice ?? row?.purchase_unit_price ?? 0)
+                : 0
+            ))),
             frequency: String(row?.frequency || '').trim(),
             frequencyMultiplier: Number(row?.frequencyMultiplier || 1),
             decisionQty: row?.decisionQty !== undefined && row?.decisionQty !== null ? String(row.decisionQty) : '0',
@@ -2070,6 +2322,12 @@ export function buildPostedPrRecord({
     conversionQty: Math.max(1, Number(r.conversionQty) || 1),
     suggestedPurchaseQty: Number(r.suggestedPurchaseQty ?? 0),
     purchaseUnit: String(r.purchaseUnit || r.unit || '').trim(),
+    purchaseUnitPrice: parseStationeryPriceNumber(r.purchaseUnitPrice ?? r.purchase_unit_price ?? 0),
+    estimatedTotalCost: Math.max(0, Math.round(Number(r.estimatedTotalCost ?? 0) || (
+      r.decisionQty !== undefined && r.decisionQty !== null && String(r.decisionQty) !== '' && Number(r.decisionQty) > 0
+        ? Number(r.decisionQty) * parseStationeryPriceNumber(r.purchaseUnitPrice ?? r.purchase_unit_price ?? 0)
+        : 0
+    ))),
     frequency: String(r.frequency || '').trim(),
     frequencyMultiplier: Number(r.frequencyMultiplier || 1),
     decisionQty: r.decisionQty !== undefined && r.decisionQty !== null ? String(r.decisionQty) : '0',

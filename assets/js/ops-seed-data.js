@@ -1,4 +1,5 @@
 // Deterministic demo seed data grounded in DK/Data_Karyawan_2026-11-24.xlsx (174 employees) & ATK master
+import { lookupStationeryPresetPrice } from './stationery-logic.js';
 
 const ATK_COMPACT_121 = [
   [1, 'AMPLOP COKLAT UKURAN A3', 'PCS', 69],
@@ -142,6 +143,7 @@ export const SEED_STATIONERY_ITEMS = ATK_COMPACT_121.map(([no, item_name, unit])
   unit,
   purchase_unit: deriveDefaultPurchaseUnit(item_name, unit),
   conversion_qty: 1,
+  purchase_unit_price: lookupStationeryPresetPrice(item_name) ?? 0,
   warehouse_capacity: 0,
   min_purchase_qty: 1,
   opening_stock: 0,

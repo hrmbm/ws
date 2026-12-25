@@ -1809,9 +1809,59 @@ function formatIndoLongDate(iso = '') {
   return formatDmyDash(iso || getLocalTodayIso());
 }
 
+function formatAtkRupiahText(val = 0) {
+  const num = Math.max(0, Math.round(Number(val) || 0));
+  if (!num) return '-';
+  return `Rp ${num.toLocaleString('id-ID')}`;
+}
+
+function getShortReqColumnLabel(purchasePeriod = '', periodWindow = {}) {
+  const p = String(purchasePeriod || periodWindow?.periodKey || '').trim().toLowerCase();
+  if (p === '1m') return 'Keb. Bulanan';
+  if (p === '2w') return 'Keb. 2 Mgg';
+  if (p === '1w') return 'Keb. 1 Mgg';
+  const raw = String(periodWindow?.requirementColumnLabel || '').trim();
+  if (/bulan/i.test(raw)) return 'Keb. Bulanan';
+  if (/2\s*(minggu|mgg|week)/i.test(raw)) return 'Keb. 2 Mgg';
+  if (/1\s*(minggu|mgg|week)/i.test(raw)) return 'Keb. 1 Mgg';
+  return raw || 'Keb. Bulanan';
+}
+
+function enrichPrRowsWithLivePrices(rows = [], stationeryItems = [], stkMod = null) {
+  const parsePrice = stkMod?.parseStationeryPriceNumber || (v => Math.max(0, Math.round(Number(v) || 0)));
+  const normName = stkMod?.normText || (v => String(v || '').trim().replace(/\s+/g, ' ').toUpperCase());
+  const byId = new Map();
+  const byCode = new Map();
+  const byName = new Map();
+  for (const it of stationeryItems || []) {
+    if (!it) continue;
+    const price = parsePrice(it.purchase_unit_price ?? it.purchaseUnitPrice ?? 0);
+    if (price <= 0) continue;
+    if (it.id) byId.set(String(it.id), price);
+    if (it.item_code) byCode.set(String(it.item_code).trim(), price);
+    const n = normName(it.item_name);
+    if (n) byName.set(n, price);
+  }
+  return (rows || []).map(r => {
+    const ownPrice = parsePrice(r?.purchaseUnitPrice ?? r?.purchase_unit_price ?? 0);
+    const fallbackPrice = ownPrice > 0
+      ? ownPrice
+      : (byId.get(String(r?.id || '')) ?? byCode.get(String(r?.item_code || '').trim()) ?? byName.get(normName(r?.item_name)) ?? 0);
+    const decNum = Number(r?.decisionQty);
+    const estimatedTotalCost = r?.decisionQty !== '' && r?.decisionQty !== undefined && Number.isFinite(decNum) && decNum > 0
+      ? Math.round(decNum * fallbackPrice)
+      : 0;
+    return {
+      ...r,
+      purchaseUnitPrice: fallbackPrice,
+      estimatedTotalCost
+    };
+  });
+}
+
 async function buildPurchaseRequisitionPrintPagesHtml({ draft, reqRows, periodWindow, stationerySettings }) {
   const { buildPurchaseRequisitionPrintData } = await loadStationeryLogicModule();
-  const { meta, purchaseItems, attachmentItems } = buildPurchaseRequisitionPrintData({
+  const { meta, purchaseItems, attachmentItems, grandTotalCost } = buildPurchaseRequisitionPrintData({
     draft: {
       ...draft,
       periodLabel: periodWindow.periodLabel,
@@ -1829,17 +1879,21 @@ async function buildPurchaseRequisitionPrintPagesHtml({ draft, reqRows, periodWi
           <td>${esc(item.item_name)}</td>
           <td class="c nowrap">${esc(item.purchaseQty)}</td>
           <td class="c nowrap">${esc(item.unit)}</td>
+          <td class="num nowrap">${esc(formatAtkRupiahText(item.unitPrice))}</td>
+          <td class="num nowrap">${esc(formatAtkRupiahText(item.totalCost))}</td>
         </tr>
       `).join('')
-    : '<tr><td colspan="5" class="c">Belum ada item dengan Purchase Qty &gt; 0.</td></tr>';
+    : '<tr><td colspan="7" class="c">Belum ada item dengan Purchase Qty &gt; 0.</td></tr>';
 
   const buyFootHtml = purchaseItems.length
     ? `
       <tfoot>
         <tr>
-          <th colspan="3" class="c">TOTAL ITEM DIBELI</th>
-          <th class="c">${purchaseItems.length}</th>
-          <th class="c">ITEM</th>
+          <th colspan="3" class="c"><b>TOTAL ITEM DIBELI</b></th>
+          <th class="c"><b>${purchaseItems.length}</b></th>
+          <th class="c"><b>ITEM</b></th>
+          <th class="num"><b>TOTAL</b></th>
+          <th class="num nowrap"><b>${esc(formatAtkRupiahText(grandTotalCost))}</b></th>
         </tr>
       </tfoot>
     `
@@ -1886,11 +1940,13 @@ async function buildPurchaseRequisitionPrintPagesHtml({ draft, reqRows, periodWi
       </div>
       <table class="atk-pr-main-table">
         <colgroup>
-          <col style="width:6.5%">
-          <col style="width:15.5%">
-          <col style="width:51.5%">
-          <col style="width:13.5%">
-          <col style="width:13%">
+          <col style="width:5%">
+          <col style="width:11%">
+          <col style="width:35%">
+          <col style="width:9%">
+          <col style="width:8%">
+          <col style="width:15%">
+          <col style="width:17%">
         </colgroup>
         <thead>
           <tr>
@@ -1899,6 +1955,8 @@ async function buildPurchaseRequisitionPrintPagesHtml({ draft, reqRows, periodWi
             <th>Nama Item</th>
             <th>Purchase<br>Qty</th>
             <th>Unit</th>
+            <th class="num">Harga<br>Satuan</th>
+            <th class="num">Total Estimasi<br>Cost</th>
           </tr>
         </thead>
         <tbody>${buyBodyHtml}</tbody>
@@ -1908,6 +1966,7 @@ async function buildPurchaseRequisitionPrintPagesHtml({ draft, reqRows, periodWi
     </div>
   `;
 
+  const reqShortLabel = getShortReqColumnLabel(draft?.purchasePeriod, periodWindow);
   const attachRowsHtml = attachmentItems.length
     ? attachmentItems.map(r => `
           <tr>
@@ -1916,16 +1975,29 @@ async function buildPurchaseRequisitionPrintPagesHtml({ draft, reqRows, periodWi
             <td class="num">${r.currentStock ?? 0}</td>
             <td class="num"><b>${r.periodRequirement ?? 0}</b></td>
             <td class="num">${r.minStock ?? 0}</td>
-            <td class="num">${r.warehouseCapacity > 0 ? r.warehouseCapacity : 'Tak Terbatas'}</td>
+            <td class="num">${r.warehouseCapacity > 0 ? r.warehouseCapacity : '∞'}</td>
             <td class="c">${esc(r.unit)}</td>
             <td class="num"><b>${r.suggestedPurchaseQty ?? 0}</b></td>
-            <td class="c">${esc(r.purchaseUnit)}</td>
-            <td class="nowrap">${esc(r.frequency)}</td>
             <td class="num"><b>${r.decisionQty !== '' ? esc(r.decisionQty) : ''}</b></td>
             <td class="c">${esc(r.purchaseUnit)}</td>
+            <td class="num nowrap">${esc(formatAtkRupiahText(r.purchaseUnitPrice))}</td>
+            <td class="num nowrap"><b>${esc(formatAtkRupiahText(r.estimatedTotalCost))}</b></td>
+            <td class="nowrap">${esc(r.frequency)}</td>
           </tr>
         `).join('')
-    : '<tr><td colspan="12" class="c">Tidak ada barang dengan suggestion &gt; 0 pada lampiran ini.</td></tr>';
+    : '<tr><td colspan="13" class="c">Tidak ada barang dengan suggestion &gt; 0 pada lampiran ini.</td></tr>';
+
+  const attachFootHtml = attachmentItems.length
+    ? `
+      <tfoot>
+        <tr>
+          <th colspan="11" style="text-align:right">TOTAL ESTIMASI COST</th>
+          <th class="num nowrap">${esc(formatAtkRupiahText(grandTotalCost))}</th>
+          <th></th>
+        </tr>
+      </tfoot>
+    `
+    : '';
 
   const page2Html = `
     <div class="atk-pr-attach-sheet pkwt-print-sheet">
@@ -1938,21 +2010,23 @@ async function buildPurchaseRequisitionPrintPagesHtml({ draft, reqRows, periodWi
       <table class="drv-pdf-table">
         <thead>
           <tr>
-            <th style="width:44px">Priority</th>
+            <th style="width:40px">Priority</th>
             <th>Nama Item</th>
-            <th style="width:52px">Stok Saat ini</th>
-            <th style="width:68px">${esc(periodWindow.requirementColumnLabel || 'Kebutuhan')}</th>
-            <th style="width:52px">Stok Minimal</th>
-            <th style="width:62px">Kapasitas Gudang</th>
-            <th style="width:46px">Satuan</th>
-            <th style="width:60px">Saran Pembelian (Qty)</th>
-            <th style="width:60px">Satuan Pembelian</th>
-            <th style="width:94px">Keterangan</th>
-            <th style="width:62px">Keputusan Pembelian</th>
-            <th style="width:46px">Satuan</th>
+            <th style="width:46px">Stok Saat Ini</th>
+            <th style="width:54px">${esc(reqShortLabel)}</th>
+            <th style="width:46px">Stok Minimal</th>
+            <th style="width:48px">Kap. Gudang</th>
+            <th style="width:42px">Satuan</th>
+            <th style="width:52px">Saran Pembelian</th>
+            <th style="width:54px">Keputusan Pembelian</th>
+            <th style="width:50px">Satuan Pembelian</th>
+            <th class="num" style="width:74px">Harga Satuan</th>
+            <th class="num" style="width:82px">Total Cost</th>
+            <th style="width:86px">Keterangan</th>
           </tr>
         </thead>
         <tbody>${attachRowsHtml}</tbody>
+        ${attachFootHtml}
       </table>
       ${renderPrSigFooter('drv-pdf-footer')}
     </div>
@@ -1965,7 +2039,11 @@ async function buildPurchaseRequisitionPrintPagesHtml({ draft, reqRows, periodWi
 }
 
 export async function renderStationeryReportsView(host, ctx) {
-  const [state, {
+  const [state, stkMod] = await Promise.all([
+    loadOpsState(ctx, false, { domain: 'stationery' }),
+    loadStationeryLogicModule()
+  ]);
+  const {
     normalizeStationeryPrRecords,
     buildNextPrDraftCode,
     buildPurchasePlanSuggestions,
@@ -1977,10 +2055,7 @@ export async function renderStationeryReportsView(host, ctx) {
     buildPostedPrRecord,
     unpostPrRecord,
     buildPurchaseRequisitionXlsxSheets
-  }] = await Promise.all([
-    loadOpsState(ctx, false, { domain: 'stationery' }),
-    loadStationeryLogicModule()
-  ]);
+  } = stkMod;
   const allEmployees = getAllKnownEmployees(ctx);
   const stkCfg = state.settings.stationery;
   const prCfg = stkCfg.prConfig || DEFAULT_OPS_SETTINGS.stationery.prConfig;
@@ -2083,8 +2158,13 @@ export async function renderStationeryReportsView(host, ctx) {
     : null;
   const hasSnapshotRows = isWorkingPosted && Array.isArray(host._prWorkingDraft.snapshotRows) && host._prWorkingDraft.snapshotRows.length > 0;
   const visibleReqRows = mode === 'requisition'
-    ? (hasSnapshotRows ? host._prWorkingDraft.snapshotRows : reqData.rows)
+    ? enrichPrRowsWithLivePrices(
+        hasSnapshotRows ? host._prWorkingDraft.snapshotRows : reqData.rows,
+        state.stationeryItems,
+        stkMod
+      )
     : [];
+  const workingGrandTotalCost = visibleReqRows.reduce((sum, r) => sum + (Number(r.estimatedTotalCost) || 0), 0);
   const displayWindowDateRange = isWorkingPosted && host._prWorkingDraft.dateRangeLabel
     ? host._prWorkingDraft.dateRangeLabel
     : (plan?.window?.dateRangeLabel || '');
@@ -2157,7 +2237,7 @@ export async function renderStationeryReportsView(host, ctx) {
     return `
       <div class="atk-pr-decision-wrap">
         <span class="atk-pr-decision-val${r.isDecisionAdjusted ? ' is-adjusted' : ''}"><b>${esc(r.decisionQty)}</b></span>
-        <button type="button" class="btn btn-xs btn-secondary ops-pr-adjust-btn" data-adjust-item="${esc(r.id)}">Sesuaikan Pembelian</button>
+        <button type="button" class="btn btn-xs btn-secondary ops-pr-adjust-btn" data-adjust-item="${esc(r.id)}" title="Ubah Keputusan Pembelian">Ubah</button>
       </div>
     `;
   };
@@ -2169,25 +2249,30 @@ export async function renderStationeryReportsView(host, ctx) {
     return 'muted';
   };
 
-  const renderReqRowHtml = r => `
+  const renderReqRowHtml = r => {
+    const unitPrice = Number(r.purchaseUnitPrice) || 0;
+    const totalCost = Number(r.estimatedTotalCost) || 0;
+    return `
     <tr data-plan-id="${esc(r.id)}">
-      <td class="col-tight c nowrap">
+      <td class="c col-prio">
         <b>#${r.priority ?? r.rank}</b>
-        ${(!isWorkingPosted && r.isManualAdded) ? `<button type="button" class="btn btn-xs btn-secondary pr-manual-remove" data-item-id="${esc(r.id)}" title="Keluarkan item manual" style="margin-left:4px;padding:1px 6px">×</button>` : ''}
+        ${(!isWorkingPosted && r.isManualAdded) ? `<button type="button" class="btn btn-xs btn-secondary pr-manual-remove" data-item-id="${esc(r.id)}" title="Keluarkan item manual">×</button>` : ''}
       </td>
       <td class="col-item"><b>${esc(r.item_name)}</b>${r.frequencyMultiplier === 1.5 ? ' <span class="pill teal">×1.5</span>' : ''}</td>
-      <td class="num col-tight col-num-fit">${r.currentStock}</td>
-      <td class="num col-tight col-num-fit"><b>${r.periodRequirement}</b></td>
-      <td class="num col-tight col-num-fit">${r.minStock}</td>
-      <td class="num col-tight col-num-fit">${r.warehouseCapacity > 0 ? r.warehouseCapacity : '<span class="ops-muted">Tak Terbatas</span>'}</td>
-      <td class="col-tight col-unit-fit">${esc(r.unit)}</td>
-      <td class="num col-tight col-num-fit"><b>${r.suggestedPurchaseQty}</b></td>
-      <td class="col-tight col-unit-fit">${esc(r.purchaseUnit)}</td>
-      <td class="col-tight col-freq-fit"><span class="status-pill ${freqClass(r.frequency)}">${esc(r.frequency)}</span></td>
-      <td class="num col-tight atk-pr-decision-cell" data-dec-cell="${esc(r.id)}">${renderPrDecisionCellHtml(r)}</td>
-      <td class="col-tight col-unit-fit">${esc(r.purchaseUnit)}</td>
+      <td class="num">${r.currentStock}</td>
+      <td class="num"><b>${r.periodRequirement}</b></td>
+      <td class="num">${r.minStock}</td>
+      <td class="num">${r.warehouseCapacity > 0 ? r.warehouseCapacity : '<span class="ops-muted" title="Tak Terbatas">∞</span>'}</td>
+      <td class="c">${esc(r.unit)}</td>
+      <td class="num"><b>${r.suggestedPurchaseQty}</b></td>
+      <td class="num atk-pr-decision-cell" data-dec-cell="${esc(r.id)}">${renderPrDecisionCellHtml(r)}</td>
+      <td class="c">${esc(r.purchaseUnit)}</td>
+      <td class="num nowrap">${formatAtkRupiah(unitPrice)}</td>
+      <td class="num nowrap" data-cost-cell="${esc(r.id)}"><b>${formatAtkRupiah(totalCost)}</b></td>
+      <td class="col-freq"><span class="status-pill ${freqClass(r.frequency)}">${esc(r.frequency)}</span></td>
     </tr>
   `;
+  };
 
   const renderPlanSuggestionRowHtml = r => `
     <tr data-plan-id="${esc(r.id)}">
@@ -2273,25 +2358,48 @@ export async function renderStationeryReportsView(host, ctx) {
         </div>
 
         <div class="card ops-card">
-          <div class="table-wrap atk-compact-wrap">
-            <table class="atk-pr-table atk-compact-table">
+          <div class="table-wrap atk-pr-wrap">
+            <table class="atk-pr-table">
+              <colgroup>
+                <col style="width:5%">
+                <col style="width:18%">
+                <col style="width:6%">
+                <col style="width:6%">
+                <col style="width:6%">
+                <col style="width:6%">
+                <col style="width:5.5%">
+                <col style="width:6.5%">
+                <col style="width:9%">
+                <col style="width:6%">
+                <col style="width:8.5%">
+                <col style="width:9%">
+                <col style="width:8.5%">
+              </colgroup>
               <thead>
                 <tr>
-                  <th class="col-tight c">Priority</th>
-                  <th class="col-item">Nama Item</th>
-                  <th class="num col-tight col-num-fit">Stok Saat ini</th>
-                  <th class="num col-tight col-num-fit">${esc(plan.window.requirementColumnLabel)}</th>
-                  <th class="num col-tight col-num-fit">Stok Minimal</th>
-                  <th class="num col-tight col-num-fit">Kapasitas Gudang</th>
-                  <th class="col-tight col-unit-fit">Satuan</th>
-                  <th class="num col-tight col-num-fit">Saran Pembelian (Qty)</th>
-                  <th class="col-tight col-unit-fit">Satuan Pembelian</th>
-                  <th class="col-tight col-freq-fit">Keterangan</th>
-                  <th class="num col-tight">Keputusan Pembelian</th>
-                  <th class="col-tight col-unit-fit">Satuan</th>
+                  <th class="c">Priority</th>
+                  <th>Nama Item</th>
+                  <th class="num">Stok Saat Ini</th>
+                  <th class="num" title="${esc(plan.window.requirementColumnLabel)}">${esc(getShortReqColumnLabel(purchasePeriod, plan.window))}</th>
+                  <th class="num">Stok Minimal</th>
+                  <th class="num">Kap. Gudang</th>
+                  <th class="c">Satuan</th>
+                  <th class="num">Saran Pembelian</th>
+                  <th class="num">Keputusan Pembelian</th>
+                  <th class="c">Satuan Pembelian</th>
+                  <th class="num">Harga Satuan</th>
+                  <th class="num">Total Cost</th>
+                  <th>Keterangan</th>
                 </tr>
               </thead>
               <tbody id="ops-pr-req-tbody"></tbody>
+              <tfoot>
+                <tr>
+                  <th colspan="11" style="text-align:right">Total Estimasi Cost</th>
+                  <th class="num nowrap" id="ops-pr-grand-total">${formatAtkRupiah(workingGrandTotalCost)}</th>
+                  <th></th>
+                </tr>
+              </tfoot>
             </table>
           </div>
         </div>
@@ -2301,7 +2409,7 @@ export async function renderStationeryReportsView(host, ctx) {
       host.querySelector('#ops-pr-req-tbody'),
       visibleReqRows,
       renderReqRowHtml,
-      { initialCount: 25, chunkSize: 35, emptyHtml: '<tr><td colspan="12" class="empty">Belum ada item pada Purchase Requisition.</td></tr>' }
+      { initialCount: 25, chunkSize: 35, emptyHtml: '<tr><td colspan="13" class="empty">Belum ada item pada Purchase Requisition.</td></tr>' }
     );
   } else {
     filteredPrRecords = activeCard === 'history' ? filterStationeryPrRecords(prRecords, prSearchQuery) : [];
@@ -2569,6 +2677,24 @@ export async function renderStationeryReportsView(host, ctx) {
 
   const reqRowById = new Map(visibleReqRows.map(r => [String(r.id), r]));
   const prTable = host.querySelector('.atk-pr-table');
+  const updateLiveCostTotals = (itemId, rawDecisionVal) => {
+    const rowObj = reqRowById.get(String(itemId));
+    if (!rowObj) return;
+    const decNum = rawDecisionVal === '' || rawDecisionVal === undefined ? 0 : Math.max(0, Number(rawDecisionVal) || 0);
+    const unitPrice = Number(rowObj.purchaseUnitPrice) || 0;
+    const nextCost = decNum > 0 ? Math.round(decNum * unitPrice) : 0;
+    rowObj.decisionQty = rawDecisionVal === '' ? '' : String(decNum);
+    rowObj.estimatedTotalCost = nextCost;
+    const costCell = prTable?.querySelector(`[data-cost-cell="${CSS.escape(String(itemId))}"]`);
+    if (costCell) costCell.innerHTML = `<b>${formatAtkRupiah(nextCost)}</b>`;
+    const totalEl = prTable?.querySelector('#ops-pr-grand-total');
+    if (totalEl) {
+      let grand = 0;
+      for (const r of visibleReqRows) grand += Number(r.estimatedTotalCost) || 0;
+      totalEl.innerHTML = formatAtkRupiah(grand);
+    }
+  };
+
   prTable?.addEventListener('click', e => {
     if (isWorkingPosted) return;
     const remBtn = e.target.closest('.pr-manual-remove');
@@ -2603,6 +2729,7 @@ export async function renderStationeryReportsView(host, ctx) {
       const curDec = curDecRaw !== undefined && curDecRaw !== '' ? String(curDecRaw) : String(rowObj.suggestedPurchaseQty);
       const isAdj = curDec !== String(rowObj.suggestedPurchaseQty);
       cell.innerHTML = renderPrDecisionCellHtml({ ...rowObj, decisionQty: curDec, isDecisionAdjusted: isAdj });
+      updateLiveCostTotals(itemId, curDec);
     }
   });
 
@@ -2611,6 +2738,7 @@ export async function renderStationeryReportsView(host, ctx) {
     const inp = e.target.closest('.ops-plan-dec-inp');
     if (!inp) return;
     updateWorkingRow(inp.dataset.itemId, 'decisionQty', inp.value);
+    updateLiveCostTotals(inp.dataset.itemId, inp.value);
   });
 
   prTable?.addEventListener('keydown', e => {
@@ -2858,6 +2986,7 @@ export async function renderStationeryReportsView(host, ctx) {
   const resolveWorkingPrintContext = () => {
     const synced = syncDraftWithPrConfig(wdRef);
     const liveReqData = hasSnapshotRows ? { rows: wdRef.snapshotRows } : buildLiveReqRowsForWorking();
+    const enrichedRows = enrichPrRowsWithLivePrices(liveReqData.rows, state.stationeryItems, stkMod);
     const planWin = getPlanLazy().window;
     const printWindow = hasSnapshotRows
       ? {
@@ -2867,7 +2996,7 @@ export async function renderStationeryReportsView(host, ctx) {
           requirementColumnLabel: wdRef.requirementColumnLabel || planWin.requirementColumnLabel
         }
       : planWin;
-    return { synced, reqRows: liveReqData.rows, printWindow };
+    return { synced, reqRows: enrichedRows, printWindow };
   };
 
   host.querySelector('#ops-pr-print')?.addEventListener('click', async () => {
@@ -2938,9 +3067,10 @@ export async function renderStationeryReportsView(host, ctx) {
           requirementColumnLabel: target.requirementColumnLabel || dPlan.window.requirementColumnLabel
         }
       : dPlan.window;
+    const enrichedRows = enrichPrRowsWithLivePrices(dReq.rows, state.stationeryItems, stkMod);
     return {
       synced: syncDraftWithPrConfig(target),
-      reqRows: dReq.rows,
+      reqRows: enrichedRows,
       printWindow: dWindow
     };
   };

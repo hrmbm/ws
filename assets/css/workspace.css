@@ -2847,6 +2847,7 @@ table th[data-no-sort="true"]::after {
   padding: 2.2px 6px;
 }
 .atk-pr-main-table td.c, .atk-pr-main-table th.c { text-align: center; }
+.atk-pr-main-table td.num, .atk-pr-main-table th.num { text-align: right; }
 .atk-pr-main-table td.nowrap { white-space: nowrap; }
 .atk-pr-main-footer {
   display: flex;
@@ -4916,34 +4917,150 @@ table th[data-no-sort="true"]::after {
   min-width: 120px;
 }
 
+.ops-stack .atk-pr-wrap {
+  max-height: 68vh;
+  overflow-y: auto;
+  overflow-x: auto;
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #ffffff;
+}
+
+.ops-stack .atk-pr-table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
 .ops-stack .atk-pr-table th,
 .ops-stack .atk-pr-table td {
-  padding: 7px 6px;
-  font-size: 12px;
+  padding: 5px 4px;
+  font-size: 11px;
+  line-height: 1.25;
   vertical-align: middle;
+  border-bottom: 1px solid var(--line);
+  background: #ffffff;
+  overflow-wrap: break-word;
+  word-break: break-word;
 }
 
 .ops-stack .atk-pr-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--canvas);
+  font-weight: 700;
+  color: var(--ink);
   white-space: normal;
-  line-height: 1.2;
+  line-height: 1.18;
+  font-size: 10.5px;
+  padding: 6px 4px;
+}
+
+.ops-stack .atk-pr-table tfoot th {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  background: var(--canvas);
+  font-weight: 700;
+  color: var(--ink);
+  border-top: 2px solid var(--line-strong, var(--line));
+  border-bottom: 0;
+  padding: 7px 4px;
+  font-size: 11px;
+}
+
+.ops-stack .atk-pr-table tbody tr:hover td {
+  background: #faf8f4;
+}
+
+.ops-stack .atk-pr-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.ops-stack .atk-pr-table th.c,
+.ops-stack .atk-pr-table td.c {
+  text-align: center;
+}
+
+.ops-stack .atk-pr-table th.num,
+.ops-stack .atk-pr-table td.num {
+  text-align: right;
+}
+
+.ops-stack .atk-pr-table td.nowrap {
+  white-space: nowrap;
+  overflow-wrap: normal;
+  word-break: normal;
+}
+
+.atk-pr-table .col-prio {
+  white-space: nowrap;
+}
+
+.atk-pr-table .col-prio .pr-manual-remove {
+  margin-left: 2px;
+  padding: 0 4px;
+  min-height: 18px;
+  font-size: 10px;
 }
 
 .atk-pr-table .col-item {
-  min-width: 150px;
-  max-width: 260px;
   white-space: normal;
+  line-height: 1.25;
+}
+
+.atk-pr-table .col-freq .status-pill {
+  display: inline-block;
+  padding: 2px 5px;
+  font-size: 9.5px;
+  line-height: 1.15;
+  white-space: normal;
+  text-align: center;
+  max-width: 100%;
+}
+
+.atk-pr-table .atk-pr-decision-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 3px;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.atk-pr-table .atk-pr-decision-wrap .ops-pr-adjust-btn,
+.atk-pr-table .atk-pr-decision-wrap .ops-pr-adjust-done {
+  padding: 2px 5px;
+  min-height: 22px;
+  font-size: 10px;
+  line-height: 1.1;
+}
+
+.atk-pr-table .atk-pr-decision-val {
+  min-width: 18px;
 }
 
 .atk-pr-table .atk-plan-input {
-  width: 64px;
-  min-height: 28px;
-  padding: 3px 6px;
+  width: 44px;
+  min-height: 24px;
+  padding: 2px 4px;
+  font-size: 11px;
 }
 
 .atk-pr-table .ops-plan-note-inp {
-  min-width: 120px;
-  min-height: 34px;
-  padding: 5px 8px;
+  min-width: 90px;
+  min-height: 28px;
+  padding: 4px 6px;
+}
+
+.atk-pr-table .pill.teal {
+  padding: 1px 4px;
+  font-size: 9.5px;
 }
 
 /* ============================================================================

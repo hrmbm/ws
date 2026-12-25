@@ -2299,16 +2299,17 @@ export function processStaffAttendancePeriod({
       const evRawNormPreview = ev
         ? (isAutoDayOffEvent(ev) ? 'OFF' : normalizeStaffAttendanceCode(ev.source_status || ev.raw_code, { isReholz: isReholzEmp || isReholzEmployeeRecord(emp, ev) }))
         : '';
-      const isPiketOrPendingPreview = evRawNormPreview === 'P' || evRawNormPreview === 'MENUNGGU_PERSETUJUAN' || Boolean(ev?.raw_payload?.isPendingApproval);
+      const isResolvedPreviewCode = Boolean(evRawNormPreview && !['-', '—', 'PERLU_PEMERIKSAAN_HR', 'MENUNGGU_PERSETUJUAN'].includes(evRawNormPreview));
+      const isPiketOrPendingPreview = evRawNormPreview === 'P' || evRawNormPreview === 'MENUNGGU_PERSETUJUAN' || (!isResolvedPreviewCode && Boolean(ev?.raw_payload?.isPendingApproval));
       const hasIncompletePair = Boolean(checkIn) !== Boolean(checkOut);
       const dlCode = reholzOntime ? extractDinasLuarDisplayCode(ev) : '';
       const ruleFlags = [];
       if (dlCode && !isOffDay && !isPiketOrPendingPreview) ruleFlags.push(dlCode);
-      const isLateByRule = !isOffDay && !isPiketOrPendingPreview && !reholzOntime && !(isDriver && attCfg.exemptDriverLateFlag) && Boolean(arrivalEval?.isLate);
-      const isEarlyByRule = !isOffDay && !isPiketOrPendingPreview && !reholzOntime && !(isDriver && attCfg.exemptDriverLateFlag) && Boolean(departureEval?.isEarlyLeave);
+      const isLateByRule = !isOffDay && !isPiketOrPendingPreview && !reholzOntime && !isDriver && Boolean(arrivalEval?.isLate);
+      const isEarlyByRule = !isOffDay && !isPiketOrPendingPreview && !reholzOntime && !isDriver && Boolean(departureEval?.isEarlyLeave);
       if (isLateByRule) ruleFlags.push('T');
       if (isEarlyByRule) ruleFlags.push('PA');
-      if (!isOffDay && !isPiketOrPendingPreview && hasIncompletePair && attCfg.mealRequireCheckout !== false && !reholzOntime) {
+      if ((isDriver || (!isOffDay && attCfg.mealRequireCheckout !== false && !reholzOntime)) && !isPiketOrPendingPreview && hasIncompletePair) {
         ruleFlags.push(checkIn ? 'Tanpa Clock Out' : 'Tanpa Clock In');
       }
 
@@ -2342,7 +2343,8 @@ export function processStaffAttendancePeriod({
           && !REHOLZ_OFF_CODES.has(dlCode)
           && !['A', 'P', 'PC', 'PG', 'DS', 'S', 'I', 'CT', 'CI', 'OFF', 'MENUNGGU_PERSETUJUAN'].includes(dlCode)
         );
-        if (rawNorm === 'MENUNGGU_PERSETUJUAN' || Boolean(ev?.raw_payload?.isPendingApproval)) {
+        const hasUnresolvedPendingFlag = Boolean(ev?.raw_payload?.isPendingApproval) && (!rawNorm || rawNorm === '-' || rawNorm === 'PERLU_PEMERIKSAAN_HR') && !checkIn && !checkOut;
+        if (rawNorm === 'MENUNGGU_PERSETUJUAN' || hasUnresolvedPendingFlag) {
           finalCode = 'MENUNGGU_PERSETUJUAN';
           needsReview = false;
         } else if (rawNorm === 'P') {
@@ -2364,13 +2366,13 @@ export function processStaffAttendancePeriod({
           } else {
             finalCode = 'H';
           }
-        } else if (hasIncompletePair && attCfg.mealRequireCheckout !== false && !reholzOntime && !isOffDay) {
+        } else if (hasIncompletePair && (isDriver || (attCfg.mealRequireCheckout !== false && !reholzOntime && !isOffDay))) {
           finalCode = 'PERLU_PEMERIKSAAN_HR';
           needsReview = true;
         } else if (checkIn || checkOut) {
           if (isOffDay) {
             finalCode = 'P';
-          } else if (reholzOntime) {
+          } else if (reholzOntime || isDriver) {
             finalCode = 'H';
           } else if (isLateByRule && isEarlyByRule) {
             finalCode = attCfg.lateAndEarlyPriority === 'PA' ? 'PA' : 'T';
@@ -2384,13 +2386,13 @@ export function processStaffAttendancePeriod({
         } else if (rawNorm === 'H') {
           finalCode = isOffDay ? 'P' : 'H';
         } else if (['T', 'PA'].includes(rawNorm)) {
-          finalCode = isOffDay ? 'P' : (reholzOntime ? 'H' : rawNorm);
+          finalCode = isOffDay ? 'P' : ((reholzOntime || isDriver) ? 'H' : rawNorm);
         } else if (isOffDay) {
           finalCode = 'OFF';
         } else if (hasPlannedAnnualLeave) {
           finalCode = 'CT';
         } else {
-          finalCode = attCfg.autoMarkNoPunchAs;
+          finalCode = isDriver ? 'L' : attCfg.autoMarkNoPunchAs;
           needsReview = finalCode === 'PERLU_PEMERIKSAAN_HR';
         }
       } else if (review?.final_code && !(isOffDay && !review.is_confirmed && String(review.final_code).trim().toUpperCase() === 'L')) {
@@ -2401,7 +2403,7 @@ export function processStaffAttendancePeriod({
       } else if (hasPlannedAnnualLeave) {
         finalCode = 'CT';
       } else {
-        finalCode = attCfg.autoMarkNoPunchAs;
+        finalCode = isDriver ? 'L' : attCfg.autoMarkNoPunchAs;
         needsReview = finalCode === 'PERLU_PEMERIKSAAN_HR';
       }
 
@@ -2440,8 +2442,9 @@ export function processStaffAttendancePeriod({
             settings: cfg
           });
       const exBlocksEkstra = mealEx?.mode === 'none' && !mealEx.includeEkstraMeal;
+      const drvBlocksEkstra = isDriver && cfg.driver?.driverEkstraMealEnabled !== true;
       const hasCompletePunchForOt = attCfg.mealRequireCheckout === false || Boolean(checkIn && checkOut);
-      const ekstraMealAmount = !isOffDay && finalCode !== 'OFF' && !exBlocksEkstra && hasCompletePunchForOt && ['H', 'T', 'PA'].includes(finalCode)
+      const ekstraMealAmount = !isOffDay && finalCode !== 'OFF' && !exBlocksEkstra && !drvBlocksEkstra && hasCompletePunchForOt && ['H', 'T', 'PA'].includes(finalCode)
         ? calculateEkstraMeal(staffOtHours, cfg)
         : 0;
 
@@ -2587,6 +2590,7 @@ export function processStaffMealAllowanceReport({
   for (const emp of employees) {
     if (!emp || !isEmployeeActive(emp)) continue;
     const nikKey = compactNik(emp.employee_no);
+    const isDriver = /SOPIR|DRIVER/i.test(String(emp.position || '')) || /SOPIR|DRIVER/i.test(String(emp.department || ''));
     const isReholzEmp = isReholzEmployeeRecord(emp, null);
     const mealEx = resolveEmployeeMealException(emp, cfg);
     const empPlannedCt = plannedLeaveDateSetByNik.get(nikKey) || null;
@@ -2639,18 +2643,23 @@ export function processStaffMealAllowanceReport({
           && !REHOLZ_OFF_CODES.has(dlCodeMeal)
           && !['A', 'P', 'PC', 'PG', 'DS', 'S', 'I', 'CT', 'CI', 'OFF', 'MENUNGGU_PERSETUJUAN'].includes(dlCodeMeal)
         );
-        if (rawNorm === 'MENUNGGU_PERSETUJUAN' || Boolean(ev?.raw_payload?.isPendingApproval)) attCode = 'MENUNGGU_PERSETUJUAN';
+        const hasUnresolvedPendingFlagMeal = Boolean(ev?.raw_payload?.isPendingApproval) && (!rawNorm || rawNorm === '-' || rawNorm === 'PERLU_PEMERIKSAAN_HR') && !checkIn && !checkOut;
+        if (rawNorm === 'MENUNGGU_PERSETUJUAN' || hasUnresolvedPendingFlagMeal) attCode = 'MENUNGGU_PERSETUJUAN';
         else if (rawNorm === 'P') attCode = 'P';
         else if (!isReholzDlPunch && ['S', 'I', 'A', 'CT', 'CI', 'PC', 'L', 'OFF', 'DS', 'PG'].includes(rawNorm)) attCode = rawNorm;
+        else if (Boolean(checkIn) !== Boolean(checkOut) && (isDriver || (attCfg.mealRequireCheckout !== false && !reholzOntime && !isOffDay))) attCode = 'PERLU_PEMERIKSAAN_HR';
         else if (checkIn || checkOut) attCode = isOffDay ? 'P' : 'H';
         else if (isOffDay) attCode = 'OFF';
         else if (hasPlannedCt) attCode = 'CT';
+        else if (isDriver) attCode = 'L';
       } else if (review?.final_code && !(isOffDay && !review.is_confirmed && String(review.final_code).trim().toUpperCase() === 'L')) {
         attCode = normalizeStaffAttendanceCode(review.final_code, { isReholz: isReholzEmp });
       } else if (hasPlannedCt && !isOffDay) {
         attCode = 'CT';
       } else if (isOffDay) {
         attCode = 'OFF';
+      } else if (isDriver) {
+        attCode = 'L';
       }
 
       const rawArrivalEval = checkIn
@@ -2729,10 +2738,12 @@ export function processStaffMealAllowanceReport({
             settings: cfg
           });
       const exBlocksEkstra = mealEx?.mode === 'none' && !mealEx.includeEkstraMeal;
+      const drvBlocksEkstra = isDriver && cfg.driver?.driverEkstraMealEnabled !== true;
       const hasCompletePunchForOt = attCfg.mealRequireCheckout === false || Boolean(checkIn && checkOut);
       const canGetOtMeal = !isOffDay &&
         attCode !== 'OFF' &&
         !exBlocksEkstra &&
+        !drvBlocksEkstra &&
         hasCompletePunchForOt &&
         !(emp.join_date && dateStr < emp.join_date) &&
         !['S', 'I', 'A', 'CT', 'CI', 'PC', 'DS', 'PG', 'L', 'OFF'].includes(attCode);
@@ -3323,17 +3334,7 @@ export function isEmployeeExcludedFromAttendance(employee = null, settingsOrAttC
   if (/ADMIN/i.test(String(employee.employee_no || ''))) return true;
   const cfg = settingsOrAttCfg?.attendance ? normalizeSettingsFast(settingsOrAttCfg) : null;
   const att = cfg ? cfg.attendance : settingsOrAttCfg;
-  const drv = cfg ? cfg.driver : settingsOrAttCfg?.driver;
-
-  const excludedNames = Array.isArray(drv?.excludedDriverNames) ? drv.excludedDriverNames : [];
   const nameKey = normKey(employee.full_name || employee.employee_name || '');
-  if (nameKey && excludedNames.some(ex => {
-    const x = normKey(ex);
-    return x && (nameKey === x || nameKey.split(/\s+/).includes(x));
-  })) {
-    return true;
-  }
-
   const nikKey = compactNik(employee.employee_no || '');
   const excludedAttList = Array.isArray(att?.excludedEmployees) ? att.excludedEmployees : [];
   if (excludedAttList.some(ex =>
@@ -3457,12 +3458,18 @@ export function resolveStaffDayMealEligibility({
   mealOverride = null,
   settings = DEFAULT_OPS_SETTINGS
 } = {}) {
-  const attCfg = normalizeSettingsFast(settings).attendance;
+  const fullCfg = normalizeSettingsFast(settings);
+  const attCfg = fullCfg.attendance;
+  const drvCfg = fullCfg.driver;
   const resolvedDow = typeof dow === 'number'
     ? dow
     : (workDate ? new Date(`${workDate}T00:00:00Z`).getUTCDay() : 1);
+  const isDriver = Boolean(employee?.is_driver) || /SOPIR|DRIVER/i.test(String(employee?.position || '')) || /SOPIR|DRIVER/i.test(String(employee?.department || ''));
   const mealEx = employee ? resolveEmployeeMealException(employee, attCfg) : null;
   const hasCustomAmount = mealEx?.mode === 'custom_amount';
+  const drvAmount = hasCustomAmount
+    ? Math.max(0, Math.round(Number(mealEx.weekdayAmount ?? 0)))
+    : Math.max(0, Math.round(Number(drvCfg?.driverMealAmount ?? 7500)));
   const weekdayAmount = hasCustomAmount
     ? Math.max(0, Math.round(Number(mealEx.weekdayAmount ?? 0)))
     : Math.round(Number(attCfg.mealAllowanceAmount ?? 10000));
@@ -3478,7 +3485,7 @@ export function resolveStaffDayMealEligibility({
 
   if (mealOverride && typeof mealOverride.eligible === 'boolean') {
     const rawEligible = Boolean(mealOverride.eligible);
-    const amount = rawEligible ? (resolvedDow === 6 ? saturdayAmount : weekdayAmount) : 0;
+    const amount = rawEligible ? (isDriver ? drvAmount : (resolvedDow === 6 ? saturdayAmount : weekdayAmount)) : 0;
     const eligible = rawEligible && amount > 0;
     return {
       eligible,
@@ -3498,6 +3505,45 @@ export function resolveStaffDayMealEligibility({
         ? `Pengecualian Karyawan: ${mealEx.reason}`
         : 'Pengecualian Karyawan (Tidak Dapat Uang Makan)'
     };
+  }
+
+  if (isDriver) {
+    if (drvCfg?.driverMealEnabled === false) {
+      return {
+        eligible: false,
+        overridden: false,
+        amount: 0,
+        reason: 'Uang Makan Driver Dinonaktifkan'
+      };
+    }
+    if (['S', 'I', 'A', 'CT', 'CI', 'PC', 'DS', 'PG', 'MENUNGGU_PERSETUJUAN'].includes(attCode)) {
+      return { eligible: false, overridden: false, amount: 0, reason: `Status ${attCode}` };
+    }
+    if (isOffDay || ((attCode === 'L' || attCode === 'OFF') && !checkIn && !checkOut)) {
+      if (drvCfg?.driverMealExcludeHolidays !== false || (!checkIn && !checkOut)) {
+        return { eligible: false, overridden: false, amount: 0, reason: 'Libur (Driver tidak mendapat Uang Makan)' };
+      }
+    }
+    if (resolvedDow === 6 && drvCfg?.driverMealExcludeSaturday !== false) {
+      return { eligible: false, overridden: false, amount: 0, reason: 'Hari Sabtu: Driver tidak mendapat Uang Makan' };
+    }
+    const hasDriverPunch = drvCfg?.driverMealAllowSinglePunch !== false
+      ? Boolean(checkIn || checkOut)
+      : Boolean(checkIn && checkOut);
+    if (hasDriverPunch || attCode === 'H') {
+      if (drvAmount <= 0) {
+        return { eligible: false, overridden: false, amount: 0, reason: 'Tarif Uang Makan Driver Rp 0' };
+      }
+      return {
+        eligible: true,
+        overridden: false,
+        amount: drvAmount,
+        reason: customHint || (hasDriverPunch && (!checkIn || !checkOut)
+          ? `Driver Hadir (1× tap ${checkIn ? 'Clock-In' : 'Clock-Out'}): Rp ${drvAmount.toLocaleString('id-ID')}`
+          : `Dapat Uang Makan Driver (Rp ${drvAmount.toLocaleString('id-ID')})`)
+      };
+    }
+    return { eligible: false, overridden: false, amount: 0, reason: 'Belum ada clock-in atau clock-out' };
   }
 
   if (attCfg.mealAllowanceEnabled === false) {

@@ -13,6 +13,7 @@ import {
   resolveLeadUnifiedStatus,
   findMatchingApplicantForLead,
   mergeCvScreeningsWithAuto,
+  aggregateCvScreeningBySource,
   resolveCvScreeningDate,
   filterTrackingRowsByDateRange,
   formatDateRangeLabel,
@@ -323,6 +324,11 @@ function syncDemoStage1LeadStorage(ctx) {
 async function openStage1LeadDetailById(ctx, leadId, entries, activeVacancies) {
   const matched = entries.find(e => String(e.row.id) === String(leadId));
   if (!matched) return;
+  let targetLead = matched.row;
+  if (targetLead?.experience_details?._slim && typeof ctx.hydrateSingleStage1Detail === 'function') {
+    const detailed = await ctx.hydrateSingleStage1Detail(targetLead.id).catch(() => null);
+    if (detailed) targetLead = detailed;
+  }
   const cfg = ctx.getRecruitConfig();
   const [{ openStage1LeadDetailModal }] = await Promise.all([
     ctx.loadAdminModalsModule(),
@@ -330,13 +336,13 @@ async function openStage1LeadDetailById(ctx, leadId, entries, activeVacancies) {
   ]);
   const latestCfg = ctx.getRecruitConfig();
   openStage1LeadDetailModal({
-    lead: matched.row,
+    lead: targetLead,
     vacancies: Array.isArray(latestCfg.vacancies) && latestCfg.vacancies.length ? latestCfg.vacancies : activeVacancies,
     applySchema: latestCfg.applySchema,
     scoringConfig: latestCfg.scoringConfig,
     statusLabel: matched.unified.label,
     statusTone: matched.unified.tone,
-    onEdit: () => triggerStage1EditById(ctx, matched.row.id)
+    onEdit: () => triggerStage1EditById(ctx, targetLead.id)
   });
 }
 

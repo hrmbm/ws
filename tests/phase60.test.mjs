@@ -39,7 +39,7 @@ test('Phase 60: aggregateReholzMonitoringRecords aggregates punches, handles pen
   const events = aggregateReholzMonitoringRecords([
     { employee_id: 'RML-01', employee_name: 'Budi', date: '2026-12-07', time: '07:55:00', type: 'Clock In', status_approval: 'VALID', attendance_code: 'H', attendance_mode: 'REGULER' },
     { employee_id: 'RML-01', employee_name: 'Budi', date: '2026-12-07', time: '17:10:00', type: 'Clock Out', status_approval: 'VALID', attendance_code: 'H', attendance_mode: 'REGULER' },
-    { employee_id: 'RML-01', employee_name: 'Budi', date: '2026-12-08', time: '08:05:00', type: 'Clock In', status_approval: 'PENDING_HR', attendance_code: 'H', attendance_mode: 'REGULER' },
+    { employee_id: 'RML-01', employee_name: 'Budi', date: '2026-12-08', time: '08:05:00', type: 'Clock In', status_approval: 'PENDING_HR', attendance_mode: 'REGULER' },
     { employee_id: 'RML-01', employee_name: 'Budi', date: '2026-12-09', time: '09:00:00', type: 'Clock In', status_approval: 'VALID', attendance_code: 'P1', attendance_mode: 'PIKET' },
     { employee_id: 'RML-01', employee_name: 'Budi', date: '2026-12-10', time: '08:00:00', type: 'Clock In', status_approval: 'DITOLAK', attendance_code: 'H', attendance_mode: 'REGULER' }
   ], empMap, wsLookup, new Map());

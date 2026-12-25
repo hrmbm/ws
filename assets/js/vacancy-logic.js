@@ -1394,6 +1394,10 @@ export function extractLeadAnswersForVacancy(lead = {}, vacancy = null) {
 
 export function recalculateLeadScore(lead = {}, vacancies = [], globalScoringConfig = null) {
   if (!lead || typeof lead !== 'object') return null;
+  const legacy = lead?.experience_details?._scoring;
+  if (lead?.experience_details?._slim && legacy && typeof legacy === 'object' && legacy.totalScore !== undefined) {
+    return legacy;
+  }
   const matchedVacancy = findVacancyForLead(lead.position, vacancies);
   if (matchedVacancy) {
     const answers = extractLeadAnswersForVacancy(lead, matchedVacancy);
@@ -1405,7 +1409,6 @@ export function recalculateLeadScore(lead = {}, vacancies = [], globalScoringCon
       globalScoringConfig
     );
   }
-  const legacy = lead?.experience_details?._scoring;
   if (legacy && typeof legacy === 'object' && legacy.totalScore !== undefined) {
     return legacy;
   }

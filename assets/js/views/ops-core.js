@@ -584,6 +584,8 @@ export function hydrateStaffMealRpcPayload(data, settings = null, lewatHariMap =
 
           let otHours = 0;
           let eksAmt = 0;
+          const isDriverRow = Boolean(r.is_driver) || /SOPIR|DRIVER/i.test(String(r.position || '')) || /SOPIR|DRIVER/i.test(String(r.department || ''));
+          const drvBlocksEkstra = isDriverRow && effSettings.driver?.driverEkstraMealEnabled !== true;
           if (!isAbsence && hasCompletePunch) {
             if (d.check_in && d.check_out) {
               otHours = computeStaffDayOvertimeHours({
@@ -598,7 +600,7 @@ export function hydrateStaffMealRpcPayload(data, settings = null, lewatHariMap =
             } else {
               otHours = Number(d.overtimeHours || 0);
             }
-            if (!exBlocksEkstra && attCfg.ekstraMealEnabled !== false) {
+            if (!exBlocksEkstra && !drvBlocksEkstra && attCfg.ekstraMealEnabled !== false) {
               eksAmt = calculateEkstraMeal(otHours, effSettings);
             }
           }
@@ -691,7 +693,9 @@ export async function callStaffComputedRpc(sb, { startDate, endDate, entity = 'A
       });
     }
     if (!rpcRes?.error && rpcRes?.data && Array.isArray(rpcRes.data.summaries)) {
-      const lhMap = (rpcRes.data.version === 'v32' || rpcRes.data.version === 'v33')
+      const ver = String(rpcRes.data.version || '');
+      const hasNativeLewatHari = /^v3[2-9]$/.test(ver);
+      const lhMap = hasNativeLewatHari
         ? null
         : await loadLewatHariReviewsMap(sb, startDate, endDate, { force });
       return hydrateStaffComputedRpcPayload(rpcRes.data, getCachedOpsSettings(), lhMap);
@@ -714,7 +718,9 @@ export async function callStaffMealRpc(sb, { anchorDate, endDate = '', entity = 
     if (!rpcRes?.error && rpcRes?.data && Array.isArray(rpcRes.data.rows)) {
       const winStart = rpcRes.data.window?.startDate || '';
       const winEnd = rpcRes.data.window?.endDate || '';
-      const lhMap = (rpcRes.data.version !== 'v32' && winStart && winEnd)
+      const ver = String(rpcRes.data.version || '');
+      const hasNativeLewatHari = /^v3[2-9]$/.test(ver);
+      const lhMap = (!hasNativeLewatHari && winStart && winEnd)
         ? await loadLewatHariReviewsMap(sb, winStart, winEnd, { force })
         : null;
       return hydrateStaffMealRpcPayload(rpcRes.data, getCachedOpsSettings(), lhMap);
@@ -757,6 +763,39 @@ export function invalidateOpsDomain(domains = []) {
   } else {
     bumpOpsDataRevision();
   }
+}
+
+export function invalidateOpsTables(tables = []) {
+  const set = new Set(Array.isArray(tables) ? tables : [tables]);
+  let touched = false;
+  if (set.has('staff_attendance_reviews')) {
+    invalidateStaffReportAndMealCaches();
+    opsStateLoadedDomains.delete('attendance');
+    touched = true;
+  }
+  if (set.has('attendance_upload_batches')) {
+    invalidateStaffRpcCaches();
+    opsStateLoadedDomains.delete('attendance');
+    opsStateLoadedDomains.delete('attendance_upload');
+    touched = true;
+  }
+  if (set.has('ops_settings') || set.has('portal_settings')) {
+    invalidateOpsDomain(['settings', 'attendance']);
+    touched = true;
+  }
+  if (set.has('stationery_items') || set.has('stationery_movements')) {
+    invalidateOpsDomain('stationery');
+    touched = true;
+  }
+  if (set.has('driver_schedules') || set.has('driver_vehicle_daily_logs')) {
+    invalidateOpsDomain('driver');
+    touched = true;
+  }
+  if (set.has('performance_appraisals')) {
+    invalidatePaWorkspaceCaches();
+    touched = true;
+  }
+  if (touched) bumpOpsDataRevision();
 }
 
 export function syncOpsStateCache(state, ctx) {
@@ -1395,7 +1434,9 @@ export async function fetchFreshLiveOpsState(sb, domain = 'all', baseState = nul
   const targetDomain = normalizeOpsDomainKey(domain);
   const loadedTargets = expandOpsDomainTargets(targetDomain);
   const state = baseState && typeof baseState === 'object' ? { ...baseState } : buildEmptyLiveOpsState();
-  const daysBack = (targetDomain === 'attendance' || targetDomain === 'attendance_upload') ? 75 : 120;
+  const daysBack = (targetDomain === 'attendance' || targetDomain === 'attendance_upload')
+    ? 60
+    : (targetDomain === 'vehicle' ? 90 : 120);
   const cutoffIso = resolveOpsCutoffIso(daysBack);
 
   try {
@@ -1854,14 +1895,20 @@ export function overlayReholzLiveOntoComputed(computed, reholzEvents = []) {
       const ev = byEmpDate.get(`${nk}|${String(d.work_date || '').slice(0, 10)}`);
       if (!ev) continue;
       const evCode = String(ev.raw_code || ev.source_status || '').trim().toUpperCase();
+      const dayHasStatus = Boolean(d.code && !['-', '—', 'PERLU_PEMERIKSAAN_HR'].includes(d.code));
+      const dayHasPunch = Boolean(d.check_in || d.check_out);
+      if (evCode === 'MENUNGGU_PERSETUJUAN' && (dayHasStatus || dayHasPunch)) {
+        continue;
+      }
       const dayScore = (d.check_in ? 4 : 0) + (d.check_out ? 4 : 0) + (d.check_in && d.check_out ? 2 : 0)
-        + (d.code && !['-', 'PERLU_PEMERIKSAAN_HR'].includes(d.code) ? 3 : 0);
+        + (dayHasStatus ? 3 : 0);
       const evScore = scoreAttendanceRecordCompleteness(ev);
-      if (evCode === 'MENUNGGU_PERSETUJUAN' || evCode === 'P' || evScore > dayScore) {
+      const resolvedEvCode = (d.is_off_day && evCode === 'H') ? 'P' : evCode;
+      if ((evCode === 'MENUNGGU_PERSETUJUAN' && !dayHasStatus && !dayHasPunch) || evCode === 'P' || evScore > dayScore) {
         if (!d.check_in && ev.check_in) d.check_in = ev.check_in;
         if (!d.check_out && ev.check_out) d.check_out = ev.check_out;
-        if (evCode === 'MENUNGGU_PERSETUJUAN' || evCode === 'P' || d.code === '-' || d.code === 'PERLU_PEMERIKSAAN_HR') {
-          if (evCode) d.code = evCode;
+        if ((evCode === 'MENUNGGU_PERSETUJUAN' && !dayHasStatus && !dayHasPunch) || resolvedEvCode === 'P' || !dayHasStatus) {
+          if (resolvedEvCode) d.code = resolvedEvCode;
           d.needs_review = false;
         }
         d.source_type = ev.source_type || 'reholz_live';
@@ -1911,14 +1958,20 @@ export function overlayReholzLiveOntoMeal(mealReport, reholzEvents = []) {
       const ev = byEmpDate.get(`${nk}|${String(d.work_date || '').slice(0, 10)}`);
       if (!ev) continue;
       const evCode = String(ev.raw_code || ev.source_status || '').trim().toUpperCase();
+      const dayHasAtt = Boolean(d.attCode && !['-', '—', 'PERLU_PEMERIKSAAN_HR'].includes(d.attCode));
+      const dayHasPunch = Boolean(d.check_in || d.check_out);
+      if (evCode === 'MENUNGGU_PERSETUJUAN' && (dayHasAtt || dayHasPunch)) {
+        continue;
+      }
       const dayScore = (d.check_in ? 4 : 0) + (d.check_out ? 4 : 0) + (d.check_in && d.check_out ? 2 : 0)
-        + (d.attCode && !['-', 'PERLU_PEMERIKSAAN_HR'].includes(d.attCode) ? 3 : 0);
+        + (dayHasAtt ? 3 : 0);
       const evScore = scoreAttendanceRecordCompleteness(ev);
-      if (evCode === 'MENUNGGU_PERSETUJUAN' || evCode === 'P' || evScore > dayScore) {
+      const resolvedEvCode = (d.is_off_day && evCode === 'H') ? 'P' : evCode;
+      if ((evCode === 'MENUNGGU_PERSETUJUAN' && !dayHasAtt && !dayHasPunch) || evCode === 'P' || evScore > dayScore) {
         if (!d.check_in && ev.check_in) d.check_in = ev.check_in;
         if (!d.check_out && ev.check_out) d.check_out = ev.check_out;
-        if (evCode === 'MENUNGGU_PERSETUJUAN' || evCode === 'P' || !d.attCode || d.attCode === '-' || d.attCode === 'PERLU_PEMERIKSAAN_HR') {
-          if (evCode) d.attCode = evCode;
+        if ((evCode === 'MENUNGGU_PERSETUJUAN' && !dayHasAtt && !dayHasPunch) || resolvedEvCode === 'P' || !dayHasAtt) {
+          if (resolvedEvCode) d.attCode = resolvedEvCode;
         }
         d.source_type = ev.source_type || 'reholz_live';
       }
@@ -2100,21 +2153,33 @@ export function invalidatePaWorkspaceCaches() {
   paBundleInflight.clear();
 }
 
-export async function loadMonthlyAttendanceRecaps(ctx, { year = 2026, force = false } = {}) {
+const MONTHLY_RECAP_SLIM_COLS = 'year,month,norm_nik,employee_no,employee_name,department,company_entity,s_days,i_days,a_days,t_days,pa_days,ct_days,pc_days,l_days,ds_days,keterangan';
+
+export async function loadMonthlyAttendanceRecaps(ctx, { year = 2026, month = null, force = false } = {}) {
   const numYear = Number(year) || 2026;
+  const numMonth = Number.isFinite(Number(month)) && Number(month) >= 1 && Number(month) <= 12 ? Number(month) : null;
   const isDemo = Boolean(ctx?.isDemoMode || !ctx?.supabase);
   if (isDemo) {
     try {
       const raw = JSON.parse(localStorage.getItem(STAFF_MONTHLY_RECAPS_KEY) || '[]');
-      return normalizeMonthlyRecapList(Array.isArray(raw) ? raw : []).filter(r => r.year === numYear);
+      return normalizeMonthlyRecapList(Array.isArray(raw) ? raw : []).filter(
+        r => r.year === numYear && (!numMonth || Number(r.month) === numMonth)
+      );
     } catch {
       return [];
     }
   }
-  const cacheKey = `live|${numYear}`;
-  const cached = monthlyRecapsCache.get(cacheKey);
-  if (!force && cached && cached.sb === ctx.supabase && Date.now() - cached.at < STAFF_RPC_TTL_MS) {
-    return cached.data;
+  const fullYearKey = `live|${numYear}`;
+  const cacheKey = numMonth ? `live|${numYear}|${numMonth}` : fullYearKey;
+  if (!force) {
+    const fullCached = monthlyRecapsCache.get(fullYearKey);
+    if (fullCached && fullCached.sb === ctx.supabase && Date.now() - fullCached.at < STAFF_RPC_TTL_MS) {
+      return numMonth ? fullCached.data.filter(r => Number(r.month) === numMonth) : fullCached.data;
+    }
+    const cached = monthlyRecapsCache.get(cacheKey);
+    if (cached && cached.sb === ctx.supabase && Date.now() - cached.at < STAFF_RPC_TTL_MS) {
+      return cached.data;
+    }
   }
   if (!force && monthlyRecapsInflight.has(cacheKey)) {
     const inflight = monthlyRecapsInflight.get(cacheKey);
@@ -2129,9 +2194,12 @@ export async function loadMonthlyAttendanceRecaps(ctx, { year = 2026, force = fa
       while (true) {
         let query = ctx.supabase
           .from('staff_attendance_monthly_recaps')
-          .select('*')
-          .eq('year', numYear)
-          .order('month', { ascending: true });
+          .select(MONTHLY_RECAP_SLIM_COLS)
+          .eq('year', numYear);
+        if (numMonth && typeof query?.eq === 'function') {
+          query = query.eq('month', numMonth);
+        }
+        query = query.order('month', { ascending: true });
         if (typeof query?.order === 'function') {
           query = query.order('norm_nik', { ascending: true });
         }
@@ -2158,7 +2226,9 @@ export async function loadMonthlyAttendanceRecaps(ctx, { year = 2026, force = fa
         }
       } catch {}
     }
-    const list = normalizeMonthlyRecapList(merged).filter(r => r.year === numYear);
+    const list = normalizeMonthlyRecapList(merged).filter(
+      r => r.year === numYear && (!numMonth || Number(r.month) === numMonth)
+    );
     monthlyRecapsCache.set(cacheKey, { sb: ctx.supabase, data: list, at: Date.now() });
     return list;
   })().finally(() => {

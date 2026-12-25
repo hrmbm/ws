@@ -469,6 +469,7 @@ export const DEFAULT_OPS_SETTINGS = {
     driverMealEnabled: true,
     driverMealAmount: 7500,
     driverMealExcludeHolidays: true,
+    driverMealExcludeSaturday: true,
     driverMealAllowSinglePunch: true,
     driverEkstraMealEnabled: false,
     payrollPeriodPresets: ['1-15', '16-end'],
@@ -935,6 +936,7 @@ export function normalizeOpsSettings(raw = {}) {
       driverMealEnabled: drv.driverMealEnabled !== false,
       driverMealAmount: Math.round(sanitizeNum(drv.driverMealAmount, defDrv.driverMealAmount, 0, 500000)),
       driverMealExcludeHolidays: drv.driverMealExcludeHolidays !== false,
+      driverMealExcludeSaturday: drv.driverMealExcludeSaturday !== false,
       driverMealAllowSinglePunch: drv.driverMealAllowSinglePunch !== false,
       driverEkstraMealEnabled: Boolean(drv.driverEkstraMealEnabled),
       payrollPeriodPresets: Array.isArray(drv.payrollPeriodPresets) && drv.payrollPeriodPresets.length

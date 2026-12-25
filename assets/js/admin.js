@@ -354,6 +354,7 @@ let recruitConfigRevision = 0;
 let lastSavedSliceSigs = {};
 let loadedSlices = new Set();
 let applicantsHydrationLevel = 'none';
+let stage1HydrationLevel = 'none';
 let lastWatermarks = null;
 let dashboardBundleSnapshot = null;
 let dashboardBundleFetchedAt = 0;
@@ -509,7 +510,7 @@ const WORKSPACE_SLICE_KEYS = {
   screenings: 'ws_v2_screenings'
 };
 
-const WORKSPACE_CACHE_SCHEMA_REV = '20261210-ghp-rpc-v1';
+const WORKSPACE_CACHE_SCHEMA_REV = '20261224-hrga-phase62-v1';
 
 const ALL_RECRUIT_SLICES = ['applicants', 'employees', 'stage1', 'interviews', 'invited', 'screenings', 'dismissed'];
 
@@ -537,16 +538,23 @@ function getRequiredSlicesForView(view = 'dashboard') {
   if (v === 'performanceAppraisal') {
     return ['employees'];
   }
-  if (v.startsWith('attendance') || v.startsWith('stationery') || v === 'opsSettings' || v === 'vehicleReports') {
+  if (v === 'vehicleReports' || v === 'vehicleDatabase' || v === 'vehicleExpenses' || v === 'vehicleManagement' || v === 'attendanceSuite' || v === 'paPortal') {
+    return [];
+  }
+  if (v.startsWith('attendance') || v.startsWith('stationery') || v === 'opsSettings') {
     return ['employees'];
   }
-  return ['employees', 'applicants', 'stage1', 'interviews', 'invited'];
+  if (v === 'dashboard') {
+    return ['employees', 'applicants', 'stage1', 'interviews', 'invited'];
+  }
+  return [];
 }
 
 function getSliceHydrationNeedsForView(view = 'dashboard') {
   return {
     includeAnswers: view === 'stage3' || view === 'systemImport',
-    includeFullForm: view === 'stage2' || view === 'systemImport'
+    includeFullForm: view === 'stage2' || view === 'systemImport',
+    includeStage1Details: view === 'stage1' || view === 'systemImport'
   };
 }
 
@@ -590,6 +598,7 @@ function getSliceStateMap() {
     schemaRev: WORKSPACE_CACHE_SCHEMA_REV,
     loadedSlices: [...loadedSlices],
     applicantsHydrationLevel,
+    stage1HydrationLevel,
     watermarks: lastWatermarks,
     dashboardBundleSnapshot,
     dashboardBundleFetchedAt,
@@ -601,6 +610,7 @@ function getSliceStateMap() {
   const metaSig = [
     WORKSPACE_CACHE_SCHEMA_REV,
     applicantsHydrationLevel,
+    stage1HydrationLevel,
     [...loadedSlices].sort().join(','),
     dismissedInvitedKeys.length,
     dismissedInvitedKeys[0] || '',
@@ -672,6 +682,8 @@ function invalidateWorkspaceSlices(sliceNames = [], { invalidateContractWorkspac
     }
     if (name === 'applicants') {
       applicantsHydrationLevel = 'none';
+    } else if (name === 'stage1') {
+      stage1HydrationLevel = 'none';
     }
   }
   lastDataFetchedAt = 0;
@@ -693,6 +705,7 @@ function invalidateDataCache() {
   lastSavedSliceSigs = {};
   loadedSlices = new Set();
   applicantsHydrationLevel = 'none';
+  stage1HydrationLevel = 'none';
   lastWatermarks = null;
   dashboardBundleSnapshot = null;
   dashboardBundleFetchedAt = 0;
@@ -1005,8 +1018,36 @@ async function fetchEmployees() {
   return res.data || [];
 }
 
-async function fetchStage1Applications() {
-  const cols = 'id,full_name,position,source,city,district,whatsapp,experience_details,cv_path,cv_filename,recommendation,recommendation_notes,status,created_at';
+function hasSufficientStage1Hydration(view = 'dashboard') {
+  const { includeStage1Details } = getSliceHydrationNeedsForView(view);
+  if (stage1HydrationLevel === 'full') return true;
+  if (includeStage1Details) return false;
+  return stage1HydrationLevel !== 'none';
+}
+
+function buildSlimStage1ExperienceDetails(row = {}) {
+  const scoring = row.exp_ts !== null && row.exp_ts !== undefined && row.exp_ts !== ''
+    ? {
+        totalScore: Number(row.exp_ts) || 0,
+        maxScore: Number(row.exp_ms) || 0,
+        percentageScore: Number(row.exp_pct) || 0,
+        recommended: row.exp_rec === 'true' || row.exp_rec === true,
+        disqualified: row.exp_disq === 'true' || row.exp_disq === true
+      }
+    : null;
+  return {
+    _slim: true,
+    ...(row.exp_brand ? { _brand: row.exp_brand } : {}),
+    ...(row.exp_company ? { _company: row.exp_company } : {}),
+    ...(scoring ? { _scoring: scoring } : {})
+  };
+}
+
+async function fetchStage1Applications({ includeStage1Details = false } = {}) {
+  const wantFull = Boolean(includeStage1Details);
+  const cols = wantFull
+    ? 'id,full_name,position,source,city,district,whatsapp,experience_details,cv_path,cv_filename,recommendation,recommendation_notes,status,created_at'
+    : 'id,full_name,position,source,city,district,whatsapp,cv_path,cv_filename,recommendation,recommendation_notes,status,created_at,exp_brand:experience_details->>_brand,exp_company:experience_details->>_company,exp_ts:experience_details->"_scoring"->>"totalScore",exp_ms:experience_details->"_scoring"->>"maxScore",exp_pct:experience_details->"_scoring"->>"percentageScore",exp_rec:experience_details->"_scoring"->>"recommended",exp_disq:experience_details->"_scoring"->>"disqualified"';
   const res = await fetchAllPagedRows((from, to) =>
     supabase.from('candidate_stage1_applications')
       .select(cols)
@@ -1015,17 +1056,74 @@ async function fetchStage1Applications() {
       .range(from, to)
   );
   if (res.error) throw res.error;
-  return (res.data || []).map(item => ({
-    ...item,
-    source: item.source || '',
-    recommendation: normalizeLeadRecommendation(
-      item.recommendation || (
-        item.status === 'invited' ? 'Recommended'
-          : item.status === 'rejected' ? 'Not Recommended'
-            : 'Pending'
+  stage1HydrationLevel = wantFull ? 'full' : 'slim';
+  return (res.data || []).map(raw => {
+    const item = wantFull
+      ? raw
+      : {
+          id: raw.id,
+          full_name: raw.full_name,
+          position: raw.position,
+          source: raw.source,
+          city: raw.city,
+          district: raw.district,
+          whatsapp: raw.whatsapp,
+          cv_path: raw.cv_path,
+          cv_filename: raw.cv_filename,
+          recommendation: raw.recommendation,
+          recommendation_notes: raw.recommendation_notes,
+          status: raw.status,
+          created_at: raw.created_at,
+          experience_details: buildSlimStage1ExperienceDetails(raw)
+        };
+    return {
+      ...item,
+      source: item.source || '',
+      recommendation: normalizeLeadRecommendation(
+        item.recommendation || (
+          item.status === 'invited' ? 'Recommended'
+            : item.status === 'rejected' ? 'Not Recommended'
+              : 'Pending'
+        )
       )
-    )
-  }));
+    };
+  });
+}
+
+async function hydrateSingleStage1Detail(leadId) {
+  const existing = stage1Leads.find(item => String(item.id) === String(leadId));
+  if (!leadId || isDemoMode || !supabase) return existing || null;
+  if (existing && existing.experience_details && !existing.experience_details._slim) {
+    return existing;
+  }
+  const { data, error } = await supabase
+    .from('candidate_stage1_applications')
+    .select('id,full_name,position,source,city,district,whatsapp,experience_details,cv_path,cv_filename,recommendation,recommendation_notes,status,created_at')
+    .eq('id', leadId)
+    .maybeSingle();
+  if (!error && data) {
+    const normalized = {
+      ...data,
+      source: data.source || '',
+      recommendation: normalizeLeadRecommendation(
+        data.recommendation || (
+          data.status === 'invited' ? 'Recommended'
+            : data.status === 'rejected' ? 'Not Recommended'
+              : 'Pending'
+        )
+      )
+    };
+    const idx = stage1Leads.findIndex(item => String(item.id) === String(leadId));
+    if (idx >= 0) {
+      stage1Leads[idx] = { ...stage1Leads[idx], ...normalized };
+      bumpDataRevision();
+      return stage1Leads[idx];
+    }
+    stage1Leads.unshift(normalized);
+    bumpDataRevision();
+    return normalized;
+  }
+  return existing || null;
 }
 
 async function fetchInterviewsSafe() {
@@ -1290,6 +1388,13 @@ function hydrateSnapshotIntoMemory(snapshot, savedAt) {
       applicantsHydrationLevel = 'all';
     }
   }
+  if (canHydrate('stage1', snapshot.stage1Leads) || snapSlices.has('stage1')) {
+    if (snapshot.stage1HydrationLevel) {
+      stage1HydrationLevel = snapshot.stage1HydrationLevel;
+    } else if (stage1Leads.length) {
+      stage1HydrationLevel = stage1Leads.some(r => r?.experience_details?._slim) ? 'slim' : 'full';
+    }
+  }
   if (snapshot.watermarks && !lastWatermarks) lastWatermarks = snapshot.watermarks;
   if (snapshot.dashboardBundleSnapshot && !dashboardBundleSnapshot) {
     dashboardBundleSnapshot = snapshot.dashboardBundleSnapshot;
@@ -1343,6 +1448,7 @@ async function loadCachedWorkspaceSnapshot(targetView = null) {
       loadedSlices: storedSlices,
       _hadStaleSliceMeta: storedSlices.length !== candidateSlices.length,
       applicantsHydrationLevel: meta.applicantsHydrationLevel || (sliceEntries[WORKSPACE_SLICE_KEYS.applicants]?.value ? 'slim' : 'none'),
+      stage1HydrationLevel: meta.stage1HydrationLevel || (sliceEntries[WORKSPACE_SLICE_KEYS.stage1]?.value ? 'slim' : 'none'),
       watermarks: meta.watermarks || null,
       dashboardBundleSnapshot: meta.dashboardBundleSnapshot || null,
       dashboardBundleFetchedAt: meta.dashboardBundleFetchedAt || 0,
@@ -1361,7 +1467,8 @@ async function loadCachedWorkspaceSnapshot(targetView = null) {
     }
     const required = targetView ? getRequiredSlicesForView(targetView) : ['applicants'];
     const coversView = required.every(s => s === 'dismissed' || loadedSlices.has(s))
-      && (!required.includes('applicants') || hasSufficientApplicantHydration(targetView || 'stage2'));
+      && (!required.includes('applicants') || hasSufficientApplicantHydration(targetView || 'stage2'))
+      && (!required.includes('stage1') || hasSufficientStage1Hydration(targetView || 'invited'));
     return { hit: coversView, stale, savedAt };
   }
   const legacyCached = await cacheGet('workspace_snapshot', { maxAgeMs: SNAPSHOT_MAX_AGE_MS });
@@ -1371,7 +1478,8 @@ async function loadCachedWorkspaceSnapshot(targetView = null) {
     const req = targetView ? getRequiredSlicesForView(targetView) : ['applicants'];
     const legacyHit = (targetView === 'dashboard' && Boolean(dashboardBundleSnapshot))
       || (req.every(s => s === 'dismissed' || loadedSlices.has(s))
-        && (!req.includes('applicants') || hasSufficientApplicantHydration(targetView || 'stage2')));
+        && (!req.includes('applicants') || hasSufficientApplicantHydration(targetView || 'stage2'))
+        && (!req.includes('stage1') || hasSufficientStage1Hydration(targetView || 'invited')));
     return { hit: legacyHit, stale: Boolean(legacyCached.stale), savedAt: legacyCached.savedAt };
   }
   return { hit: false, stale: true, savedAt: 0 };
@@ -1414,7 +1522,8 @@ async function refreshWorkspaceSlices(sliceNames = [], options = {}) {
     }));
   }
   if (targets.has('stage1')) {
-    tasks.push(fetchStage1Applications().then(rows => {
+    const includeStage1Details = Boolean(options?.includeStage1Details) || stage1HydrationLevel === 'full';
+    tasks.push(fetchStage1Applications({ includeStage1Details }).then(rows => {
       if (!isSliceCurrent('stage1')) return;
       stage1Leads = rows;
       loadedSlices.add('stage1');
@@ -1511,7 +1620,7 @@ async function fetchAndCacheFreshSnapshot(options = {}) {
     const [appRows, empRows, leadRows, intRows, invRows, scrRows, dismissedKeys] = await Promise.all([
       fetchApplicantsLean({ includeAnswers: Boolean(options.includeAnswers), includeFullForm: Boolean(options.includeFullForm) }),
       fetchEmployees(),
-      fetchStage1Applications(),
+      fetchStage1Applications({ includeStage1Details: Boolean(options.includeStage1Details) }),
       fetchInterviewsSafe(),
       fetchInvitedSafe(),
       fetchCvScreeningsSafe(),
@@ -1651,6 +1760,7 @@ async function refreshData(force = false, options = {}) {
     if (!lastDataFetchedAt || force) await seedDemoWorkspaceData();
     loadedSlices = new Set(ALL_RECRUIT_SLICES);
     applicantsHydrationLevel = 'all';
+    stage1HydrationLevel = 'full';
     reportPct(95);
     return { changed: true };
   }
@@ -1689,6 +1799,7 @@ async function refreshData(force = false, options = {}) {
     : required.filter(slice => {
         if (!loadedSlices.has(slice)) return true;
         if (slice === 'applicants' && !hasSufficientApplicantHydration(targetView)) return true;
+        if (slice === 'stage1' && !hasSufficientStage1Hydration(targetView)) return true;
         return false;
       });
 
@@ -2191,6 +2302,7 @@ function buildAdminRecruitStagesCtx() {
     bindPrint,
     bindSafeModalClose,
     hydrateSingleApplicantDetail,
+    hydrateSingleStage1Detail,
     refreshWorkspaceSlices,
     syncWorkspaceSliceCache,
     bumpDataRevision,
@@ -2427,6 +2539,17 @@ function buildOpsCtx(navSeq = activeNavSeq) {
     getUserMenuPermissions: () => loadUserMenuPermissions(),
     getUserPaScopes: () => loadUserPaScopes(),
     reportLoadProgress: pct => advanceWorkspaceProgress(pct, navSeq),
+    setSubProgress: pct => setWorkspaceLoadProgress(pct),
+    finishSubProgress: () => finishWorkspaceProgress(activeNavSeq),
+    runWithProgress: async (fn, startPct = 22) => {
+      const seq = activeNavSeq;
+      setWorkspaceLoadProgress(startPct);
+      try {
+        return await fn(pct => advanceWorkspaceProgress(pct, seq));
+      } finally {
+        finishWorkspaceProgress(seq);
+      }
+    },
     saveUserPaScopesAndMenuPerms: async (nextPaScopes, nextMenuPerms = null) => {
       if (nextMenuPerms) await persistUserMenuPermissions(nextMenuPerms);
       await persistUserPaScopes(nextPaScopes);
@@ -3139,7 +3262,11 @@ const realtimeInvalidator = createRealtimeInvalidator({
     } else if (domain === 'contracts') {
       contractWorkflowCacheLoaded = false;
     } else if (domain === 'ops-att') {
-      opsViewsModuleRef?.invalidateOpsDomain?.('attendance');
+      if (typeof opsViewsModuleRef?.invalidateOpsTables === 'function') {
+        opsViewsModuleRef.invalidateOpsTables(tables);
+      } else {
+        opsViewsModuleRef?.invalidateOpsDomain?.('attendance');
+      }
     } else if (domain === 'ops-stationery') {
       opsViewsModuleRef?.invalidateOpsDomain?.('stationery');
     } else if (domain === 'ops-driver') {
@@ -3148,7 +3275,7 @@ const realtimeInvalidator = createRealtimeInvalidator({
       opsViewsModuleRef?.invalidateOpsDomain?.('pa');
     }
     if (view && view === activeView && !isUserBusyInContent() && !document.hidden) {
-      void loadView(activeView, true);
+      void loadView(activeView, false);
     }
   }
 });
@@ -3269,8 +3396,8 @@ function finishWorkspaceProgress(navSeq = activeNavSeq) {
       bar.classList.add('hidden');
       bar.classList.remove('is-done');
       wsProgressPct = 0;
-    }, 240);
-  }, 260);
+    }, 150);
+  }, 50);
 }
 
 function renderInstantOpsSkeleton(viewTitle) {
@@ -3358,7 +3485,8 @@ async function loadView(view, forceRefresh = false) {
   const checkViewHasData = () => !forceRefresh && (
     (view === 'dashboard' && dashboardBundleSnapshot && !loadedSlices.has('applicants')) ||
     (viewRequired.every(s => s === 'dismissed' || loadedSlices.has(s)) &&
-      (!viewRequired.includes('applicants') || hasSufficientApplicantHydration(view)))
+      (!viewRequired.includes('applicants') || hasSufficientApplicantHydration(view)) &&
+      (!viewRequired.includes('stage1') || hasSufficientStage1Hydration(view)))
   );
   let viewHasData = checkViewHasData();
 

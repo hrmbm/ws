@@ -1,6 +1,8 @@
 // Lazy-loading Facade for Operational Modules (preserves all 34 public exports)
 export {
   invalidateOpsStateCache,
+  invalidateOpsDomain,
+  invalidateOpsTables,
   loadXlsx,
   readDemoOpsState,
   saveDemoOpsState,

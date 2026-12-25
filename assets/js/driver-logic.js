@@ -219,8 +219,12 @@ export function computeDriverDayMealAllowance({
 
   const rule = dayRule || getDriverDayRule(workDate, calendarMap, settings);
   const isHolidayDay = rule?.dayKind === 'SUNDAY' || rule?.dayKind === 'HOLIDAY' || rule?.dayKind === 'SUNDAY_HOLIDAY';
+  const isSaturdayDay = rule?.dayKind === 'SATURDAY' || (workDate ? new Date(`${workDate}T00:00:00Z`).getUTCDay() === 6 : false);
   if (cfg.driverMealExcludeHolidays !== false && isHolidayDay) {
     return { days: 0, amount: 0, reason: `Hari libur (${rule?.dayLabel || 'Libur'}): tidak mendapat Uang Makan.` };
+  }
+  if (cfg.driverMealExcludeSaturday !== false && isSaturdayDay) {
+    return { days: 0, amount: 0, reason: 'Hari Sabtu: Driver tidak mendapat Uang Makan.' };
   }
 
   const hasIn = Boolean(String(punchIn || '').trim() || (rec?.resolved && String(effIn || '').trim()));

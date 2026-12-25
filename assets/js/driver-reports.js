@@ -1612,32 +1612,40 @@ export async function renderDriverReportsView(host, ctx, helpers) {
     }
   });
 
+  const runDrvSub = async () => {
+    if (typeof ctx?.runWithProgress === 'function') {
+      await ctx.runWithProgress(() => renderDriverReportsView(host, ctx, helpers), 25);
+    } else {
+      await renderDriverReportsView(host, ctx, helpers);
+    }
+  };
+
   host.querySelector('#drv-rep-month')?.addEventListener('change', e => {
     host.dataset.drvRepMonth = e.target.value || getLocalCurrentMonthKey();
-    renderDriverReportsView(host, ctx, helpers);
+    void runDrvSub();
   });
   host.querySelector('#drv-rep-half')?.addEventListener('change', e => {
     host.dataset.drvRepHalf = e.target.value || getCurrentDriverHalfPeriod();
-    renderDriverReportsView(host, ctx, helpers);
+    void runDrvSub();
   });
   const csFilterSel = host.querySelector('#drv-cs-filter');
   csFilterSel?.addEventListener('change', e => {
     host.dataset.drvCsFilter = e.target.value || 'ALL';
-    renderDriverReportsView(host, ctx, helpers);
+    void runDrvSub();
   });
   if (csFilterSel) enhanceSearchableSelect(csFilterSel, { placeholder: 'Cari / pilih sopir…' });
 
   host.querySelectorAll('.drv-report-card').forEach(btn => {
     btn.addEventListener('click', () => {
       host.dataset.drvRepCard = btn.dataset.card;
-      renderDriverReportsView(host, ctx, helpers);
+      void runDrvSub();
     });
   });
 
   host.querySelectorAll('[data-upah-tab]').forEach(btn => {
     btn.addEventListener('click', () => {
       host.dataset.drvUpahTab = btn.dataset.upahTab;
-      renderDriverReportsView(host, ctx, helpers);
+      void runDrvSub();
     });
   });
 

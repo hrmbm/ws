@@ -380,14 +380,15 @@ export async function renderStaffManagementView(host, ctx) {
     return '';
   };
 
+  const STAFF_DROPDOWN_CODES = [...STAFF_ATTENDANCE_CODE_ORDER, 'OFF'];
   const codeSelectOptsCache = new Map();
   const codeSelectOptionsHtml = selectedCode => {
     const cleanSel = selectedCode === 'LEWAT_HARI'
       ? 'LEWAT_HARI'
-      : (STAFF_ATTENDANCE_CODE_ORDER.includes(selectedCode) ? selectedCode : '');
+      : (STAFF_DROPDOWN_CODES.includes(selectedCode) ? selectedCode : '');
     if (codeSelectOptsCache.has(cleanSel)) return codeSelectOptsCache.get(cleanSel);
     const promptOpt = !cleanSel ? '<option value="" selected disabled>-- Pilih Kode --</option>' : '';
-    const html = promptOpt + STAFF_ATTENDANCE_CODE_ORDER.map(c =>
+    const html = promptOpt + STAFF_DROPDOWN_CODES.map(c =>
       `<option value="${c}" ${cleanSel === c ? 'selected' : ''}>${c} — ${esc(codebook[c] || DEFAULT_STAFF_CODEBOOK[c] || c)}</option>`
     ).join('') +
       `<option value="LEWAT_HARI" ${cleanSel === 'LEWAT_HARI' ? 'selected' : ''}>Lewat Hari (Transaksi Hari Ini)</option>`;
@@ -667,7 +668,7 @@ export async function renderStaffManagementView(host, ctx) {
         ? evaluateStaffDepartureStatus({ checkOutTime: effOut, scheduleEnd: sched.endTime, workDate, isOvernight: isLewatHari, settings: state.settings })
         : null;
       const departureEval = rawDepEval && reholzOntime ? { ...rawDepEval, isEarlyLeave: false, isEarlyMealForfeit: false, code: 'H' } : rawDepEval;
-      const mealRes = isOffDay
+      const mealRes = (isOffDay && !mealOverride)
         ? { eligible: false, amount: 0, reason: 'Libur' }
         : resolveStaffDayMealEligibility({
             employee: empObj,
@@ -688,6 +689,8 @@ export async function renderStaffManagementView(host, ctx) {
 
       const mealEx = resolveEmployeeMealException(empObj, state.settings);
       const exBlocksEkstra = mealEx?.mode === 'none' && !mealEx.includeEkstraMeal;
+      const isDriverEmp = Boolean(empObj?.is_driver) || /SOPIR|DRIVER/i.test(String(empObj?.position || '')) || /SOPIR|DRIVER/i.test(String(empObj?.department || ''));
+      const drvBlocksEkstra = isDriverEmp && state.settings?.driver?.driverEkstraMealEnabled !== true;
       const hasCompletePunchForOt = attCfg.mealRequireCheckout === false || Boolean(effIn && effOut);
       otHours = (!isOffDay && effCode !== 'OFF')
         ? computeStaffDayOvertimeHours({
@@ -700,7 +703,7 @@ export async function renderStaffManagementView(host, ctx) {
             settings: state.settings
           })
         : 0;
-      ekstraAmt = (!isOffDay && effCode !== 'OFF' && !exBlocksEkstra && hasCompletePunchForOt && ['H', 'T', 'PA'].includes(effCode))
+      ekstraAmt = (!isOffDay && effCode !== 'OFF' && !exBlocksEkstra && !drvBlocksEkstra && hasCompletePunchForOt && ['H', 'T', 'PA'].includes(effCode))
         ? calculateEkstraMeal(otHours, state.settings)
         : 0;
     }
@@ -888,10 +891,17 @@ export async function renderStaffManagementView(host, ctx) {
     const toInp = host.querySelector('#ops-staff-date-to');
     if (fromInp && fromInp.value !== cleanFrom) fromInp.value = cleanFrom;
     if (toInp && toInp.value !== cleanTo) toInp.value = cleanTo;
+    ctx?.setSubProgress?.(25);
     const tbody = host.querySelector('#ops-staff-tbody');
-    if (tbody) tbody.innerHTML = '<tr><td colspan="8" class="empty">Memuat data absensi…</td></tr>';
-    await recomputeStaffRangeData();
-    paintStaffRowsOnly();
+    if (tbody) tbody.style.opacity = '0.55';
+    try {
+      await recomputeStaffRangeData();
+      ctx?.setSubProgress?.(82);
+      paintStaffRowsOnly();
+    } finally {
+      if (tbody) tbody.style.opacity = '';
+      ctx?.finishSubProgress?.();
+    }
   };
 
   const applyDateRangeShift = direction => {
@@ -917,10 +927,17 @@ export async function renderStaffManagementView(host, ctx) {
   host.querySelector('#ops-staff-entity')?.addEventListener('change', async e => {
     host.dataset.staffEntity = e.target.value || 'ALL';
     host.dataset.staffPage = '1';
+    ctx?.setSubProgress?.(25);
     const tbody = host.querySelector('#ops-staff-tbody');
-    if (tbody) tbody.innerHTML = '<tr><td colspan="8" class="empty">Memuat data absensi…</td></tr>';
-    await recomputeStaffRangeData();
-    paintStaffRowsOnly();
+    if (tbody) tbody.style.opacity = '0.55';
+    try {
+      await recomputeStaffRangeData();
+      ctx?.setSubProgress?.(82);
+      paintStaffRowsOnly();
+    } finally {
+      if (tbody) tbody.style.opacity = '';
+      ctx?.finishSubProgress?.();
+    }
   });
 
   host.querySelector('#ops-staff-status')?.addEventListener('change', e => {
@@ -935,17 +952,23 @@ export async function renderStaffManagementView(host, ctx) {
     paintStaffRowsOnly();
   }, 100);
 
-  const inferCodeFromTimes = (nik, workDate, rawIn, rawOut, { isOvernight = false } = {}) => {
+  const inferCodeFromTimes = (nik, workDate, rawIn, rawOut, { isOvernight = false, allowSingle = false } = {}) => {
     const nk = compactNik(nik);
     const emp = empByNik.get(nk) || summaryByNik.get(nk);
-    if (!emp || !workDate || (!rawIn && !rawOut)) return '';
     const dInfo = dayLookup[nk]?.[workDate] || null;
+    const isDrv = Boolean(emp?.is_driver) || /SOPIR|DRIVER/i.test(String(emp?.position || '')) || /SOPIR|DRIVER/i.test(String(emp?.department || ''));
+    if (!rawIn && !rawOut) {
+      return isDrv ? (dInfo?.isOffDay ? 'OFF' : 'L') : '';
+    }
+    if (!emp || !workDate) return '';
+    if (isDrv) {
+      if (rawIn && rawOut) return dInfo?.isOffDay ? 'P' : 'H';
+      return allowSingle ? (dInfo?.isOffDay ? 'P' : 'H') : '';
+    }
     if (dInfo?.isOffDay) return 'P';
     if (!rawIn || !rawOut) return '';
     const ev = (state.rawEvents || []).length ? (getRawEventByKey().get(`${nk}|${workDate}`) || null) : null;
     if (isReholzEmployeeRecord(emp, ev) && isReholzKetOntime(ev)) return 'H';
-    const isDrv = /SOPIR|DRIVER/i.test(String(emp?.position || '')) || /SOPIR|DRIVER/i.test(String(emp?.department || ''));
-    if (isDrv && attCfg.exemptDriverLateFlag) return 'H';
     const schedule = resolveStaffWorkSchedule(emp, workDate, state.settings);
     const arr = evaluateStaffArrivalStatus({ checkInTime: rawIn, scheduleStart: schedule.startTime, settings: state.settings });
     const dep = evaluateStaffDepartureStatus({ checkOutTime: rawOut, scheduleEnd: schedule.endTime, workDate, isOvernight, settings: state.settings });
@@ -966,7 +989,10 @@ export async function renderStaffManagementView(host, ctx) {
     const mealSel = tr.querySelector('.ops-rev-meal');
     const noteInp = tr.querySelector('.ops-rev-note');
 
-    const dInfo = dayLookup[compactNik(nik)]?.[workDate] || {};
+    const nk = compactNik(nik);
+    const empObj = empByNik.get(nk) || summaryByNik.get(nk);
+    const isDrv = Boolean(empObj?.is_driver) || /SOPIR|DRIVER/i.test(String(empObj?.position || '')) || /SOPIR|DRIVER/i.test(String(empObj?.department || ''));
+    const dInfo = dayLookup[nk]?.[workDate] || {};
     const uploadedIn = normalizeTime24Hm(dInfo.uploaded_check_in || '') || String(dInfo.uploaded_check_in || '').slice(0, 5);
     const uploadedOut = normalizeTime24Hm(dInfo.uploaded_check_out || '') || String(dInfo.uploaded_check_out || '').slice(0, 5);
     const isLewatHariCode = codeSel?.value === 'LEWAT_HARI';
@@ -989,9 +1015,13 @@ export async function renderStaffManagementView(host, ctx) {
 
     const rawIn = uploadedIn || normIn || typedIn;
     const rawOut = lockOutByUpload ? uploadedOut : (normOut || typedOut);
-    if (codeSel && !codeSel.value && normIn && normOut) {
-      const inferred = inferCodeFromTimes(nik, workDate, `${normIn}:00`, `${normOut}:00`);
-      if (inferred) codeSel.value = inferred;
+    if (codeSel && !codeSel.dataset.manualCode) {
+      if (normIn && normOut && (!codeSel.value || isDrv)) {
+        const inferred = inferCodeFromTimes(nik, workDate, `${normIn}:00`, `${normOut}:00`);
+        if (inferred) codeSel.value = inferred;
+      } else if (isDrv && !rawIn && !rawOut) {
+        codeSel.value = dInfo?.isOffDay ? 'OFF' : 'L';
+      }
     }
 
     const code = codeSel?.value || '';
@@ -1004,7 +1034,7 @@ export async function renderStaffManagementView(host, ctx) {
 
     const origIn = String(dInfo.check_in || '').slice(0, 5);
     const origOut = String(dInfo.check_out || '').slice(0, 5);
-    const origCode = dInfo.isLewatHari ? 'LEWAT_HARI' : (STAFF_ATTENDANCE_CODE_ORDER.includes(dInfo.code) ? dInfo.code : '');
+    const origCode = dInfo.isLewatHari ? 'LEWAT_HARI' : (STAFF_DROPDOWN_CODES.includes(dInfo.code) ? dInfo.code : '');
     const origMeal = dInfo.mealMode || 'auto';
     const origNote = String(dInfo.mealReason || '').trim();
 
@@ -1061,6 +1091,7 @@ export async function renderStaffManagementView(host, ctx) {
     if (codeSel) {
       const selCode = pendingOv ? pendingOv.code : (dInfo.isLewatHari ? 'LEWAT_HARI' : dInfo.code);
       codeSel.innerHTML = codeSelectOptionsHtml(selCode);
+      delete codeSel.dataset.manualCode;
       codeSel.disabled = readOnly;
     }
     if (mealSel) {
@@ -1099,6 +1130,7 @@ export async function renderStaffManagementView(host, ctx) {
 
     const codeSel = e.target.closest('.ops-rev-code');
     if (codeSel) {
+      codeSel.dataset.manualCode = codeSel.value ? '1' : '';
       const tr = codeSel.closest('tr');
       const nik = tr?.dataset.staffNik || '';
       const workDate = tr?.querySelector('.ops-rev-date')?.value || '';
@@ -1394,11 +1426,12 @@ export async function renderStaffManagementView(host, ctx) {
           : 'H';
       } else {
         finalCode = normalizeStaffAttendanceCode(entry.code || '');
-        if (!STAFF_ATTENDANCE_CODE_ORDER.includes(finalCode) && manualIn && manualOut) {
-          finalCode = inferCodeFromTimes(entry.nik, entry.workDate, manualIn, manualOut) || 'H';
+        const isDrvEntry = Boolean(empObj?.is_driver) || /SOPIR|DRIVER/i.test(String(empObj?.position || '')) || /SOPIR|DRIVER/i.test(String(empObj?.department || ''));
+        if (!STAFF_DROPDOWN_CODES.includes(finalCode) && ((manualIn && manualOut) || isDrvEntry)) {
+          finalCode = inferCodeFromTimes(entry.nik, entry.workDate, manualIn, manualOut, { allowSingle: isDrvEntry }) || (dInfo?.isOffDay ? 'OFF' : 'L');
         }
       }
-      if (!entry.workDate || !STAFF_ATTENDANCE_CODE_ORDER.includes(finalCode)) {
+      if (!entry.workDate || !STAFF_DROPDOWN_CODES.includes(finalCode)) {
         invalidNames.push(`${dispName} (${formatDmyDash(entry.workDate)})`);
         continue;
       }
@@ -1773,8 +1806,13 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
   const mealReportMemo = new Map();
   let reportPaintSeq = 0;
 
+  let isInitialReportMount = true;
   const paintStaffReportResults = async () => {
     const paintSeq = ++reportPaintSeq;
+    const showSubProg = !isInitialReportMount;
+    if (showSubProg) ctx?.setSubProgress?.(22);
+    const prevResultsHost = host.querySelector('#ops-srep-results');
+    if (showSubProg && prevResultsHost) prevResultsHost.style.opacity = '0.6';
     const activeCard = host.dataset.staffRepCard || 'absensi';
     const todayIso = getLocalTodayIso();
     const periodKey = host.dataset.staffRepPeriod || getStaffPayrollPeriodKeyForDate(todayIso, state.settings);
@@ -1788,7 +1826,7 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
 
     const getFilteredEmployees = ({ forMeal = false, reportKey = '' } = {}) => {
       const resolvedKey = reportKey || (forMeal ? 'mealAllowance' : 'attendance');
-      const employeesAll = getStaffEmployeesList(ctx, state.settings, entityFilter, false, { forMeal, reportKey: resolvedKey });
+      const employeesAll = getStaffEmployeesList(ctx, state.settings, entityFilter, true, { forMeal, reportKey: resolvedKey });
       return query
         ? employeesAll.filter(e =>
             String(e.full_name || '').toLowerCase().includes(query) ||
@@ -1819,7 +1857,7 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
       const memoKey = `HIST|${periodKey}|${entityFilter}|${query}`;
       if (absReportMemo.has(memoKey)) return absReportMemo.get(memoKey);
 
-      const allRecaps = await loadMonthlyAttendanceRecaps(ctx, { year: repYearNum });
+      const allRecaps = await loadMonthlyAttendanceRecaps(ctx, { year: repYearNum, month: repMonthNum });
       const empByNik = new Map(
         getAllKnownEmployees(ctx).map(e => [compactNik(e?.employee_no || ''), e])
       );
@@ -1939,7 +1977,7 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
       if (fullComputed) {
         const hasKnownDirectory = getAllKnownEmployees(ctx).length > 0;
         const activeStaffNiks = hasKnownDirectory
-          ? new Set(getStaffEmployeesList(ctx, state.settings, entityFilter, false, { reportKey: 'attendance' }).map(e => compactNik(e.employee_no)))
+          ? new Set(getStaffEmployeesList(ctx, state.settings, entityFilter, true, { reportKey: 'attendance' }).map(e => compactNik(e.employee_no)))
           : null;
         const activeSummaries = fullComputed.summaries.filter(r => {
           if (activeStaffNiks && !activeStaffNiks.has(compactNik(r.employee_no))) return false;
@@ -2068,7 +2106,7 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
         let effMeal = fullMeal;
         const hasKnownDirectory = getAllKnownEmployees(ctx).length > 0;
         const activeMealNiks = hasKnownDirectory
-          ? new Set(getStaffEmployeesList(ctx, state.settings, entityFilter, false, { forMeal: true, reportKey: 'mealAllowance' }).map(e => compactNik(e.employee_no)))
+          ? new Set(getStaffEmployeesList(ctx, state.settings, entityFilter, true, { forMeal: true, reportKey: 'mealAllowance' }).map(e => compactNik(e.employee_no)))
           : null;
         if (hasKnownDirectory || query || (state.settings?.attendance?.reportExclusions?.mealAllowance?.length || 0) > 0) {
           const rows = fullMeal.rows.filter(r => {
@@ -2670,81 +2708,20 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
 
     const resultsHost = host.querySelector('#ops-srep-results');
     if (resultsHost) {
-      resultsHost.innerHTML = activeCard === 'absensi' ? (isHistoricalView ? `
-        <div class="card ops-card">
-          <div class="drv-upah-toolbar">
-            <div>
-              <h3>1. Rekap Absensi Staff — ${esc(absCtx?.monthLabel || periodKey)}</h3>
-              <div class="stf-legend-row">${legendHtml}</div>
-            </div>
-            <div class="ops-actions">
-              <div class="ops-period-stepper">
-                <button type="button" class="btn btn-sm btn-secondary" id="ops-srep-period-prev">&lt; Prev</button>
-                <input id="ops-srep-period" type="month" class="input" value="${esc(periodKey)}" aria-label="Pilih periode payroll absensi staff">
-                <button type="button" class="btn btn-sm btn-secondary" id="ops-srep-period-next">Next &gt;</button>
-              </div>
-            </div>
-          </div>
-          <div class="table-wrap stf-matrix-wrap">
-            ${buildHistoricalAbsensiTableHtml({ forPrint: false })}
-          </div>
-        </div>
-      ` : `
-        <div class="card ops-card">
-          <div class="drv-upah-toolbar">
-            <div>
-              <h3>1. Report Absensi Staff — ${esc(formatDmyDash(absWin.startDate))} s/d ${esc(formatDmyDash(absWin.endDate))}</h3>
-              <div class="stf-legend-row">${legendHtml}</div>
-            </div>
-            <div class="ops-actions">
-              <div class="ops-period-stepper">
-                <button type="button" class="btn btn-sm btn-secondary" id="ops-srep-period-prev">&lt; Prev</button>
-                <input id="ops-srep-period" type="month" class="input" value="${esc(periodKey)}" aria-label="Pilih periode payroll absensi staff">
-                <button type="button" class="btn btn-sm btn-secondary" id="ops-srep-period-next">Next &gt;</button>
-              </div>
-            </div>
-          </div>
-          <div class="table-wrap stf-matrix-wrap">
-            ${buildAbsensiTableHtml({ forPrint: false })}
-          </div>
-        </div>
-      `) : `
-        <div class="card ops-card">
-          <div class="drv-upah-toolbar">
-            <div>
-              <h3>2. Report Uang Makan Staff (Per Departemen) — ${esc(mealRep.window.label)}</h3>
-              <div class="stf-meal-legend">
-                <span><i class="stf-swatch stf-swatch-yes"></i>Dapat UM Reguler (UM / UM + Ex)</span>
-                <span><i class="stf-swatch stf-swatch-ekstra"></i>Hanya Ekstra OT (UM Reguler Rp 0)</span>
-                <span><i class="stf-swatch stf-swatch-off"></i>Libur (OFF)</span>
-              </div>
-            </div>
-            <div class="ops-actions">
-              <select id="ops-meal-dept-filter" class="input" aria-label="Filter departemen uang makan">
-                <option value="ALL" ${selectedMealDept === 'ALL' ? 'selected' : ''}>Semua Departemen (${mealCtx?.groupedMeal?.departments?.length ?? groupedMeal.departments.length})</option>
-                <option value="__TITIK__" ${selectedMealDept === '__TITIK__' ? 'selected' : ''}>Per Titik Pembagian</option>
-                ${(mealCtx?.groupedMeal?.departments || groupedMeal.departments).map(d => `<option value="${esc(d.department)}" ${selectedMealDept === d.department ? 'selected' : ''}>${esc(d.department)} (${d.rows.length})</option>`).join('')}
-              </select>
-              <div class="ops-period-stepper">
-                <button type="button" class="btn btn-sm btn-secondary" id="ops-meal-prev">&lt; Prev</button>
-                <input id="ops-meal-anchor" type="date" class="input" value="${esc(mealRep.window.startDate)}" aria-label="Pilih tanggal minggu uang makan">
-                <button type="button" class="btn btn-sm btn-secondary" id="ops-meal-next">Next &gt;</button>
-              </div>
-              <button type="button" class="btn btn-sm ${mealEndDate ? 'btn-primary' : 'btn-secondary'}" id="ops-meal-custom-btn" title="Pilih rentang tanggal custom (cut off / akhir tahun)">Custom Rentang</button>
-            </div>
-          </div>
+      if (showSubProg) ctx?.setSubProgress?.(76);
+      const nextPanelKey = activeCard === 'absensi'
+        ? (isHistoricalView ? 'abs-hist' : 'abs-live')
+        : 'meal';
+      const curPanelKey = resultsHost.dataset.panelKey || '';
+      const canPatchInPlace = curPanelKey === nextPanelKey;
 
-          <div class="kpi-grid ops-kpi-4" style="margin-top:12px">
-            <div class="card kpi-card"><div class="kpi-label">Karyawan Staff</div><div class="kpi-val">${mealRep.rows.length}</div></div>
-            <div class="card kpi-card"><div class="kpi-label">Total Uang Makan Reguler</div><div class="kpi-val">${fmtIdr(mealRep.grandTotalAmount)}</div></div>
-            <div class="card kpi-card"><div class="kpi-label">Total Ekstra Meal OT</div><div class="kpi-val">${fmtIdr(mealRep.grandTotalEkstraMealAmount || 0)}</div></div>
-            <div class="card kpi-card"><div class="kpi-label">Grand Total Terima</div><div class="kpi-val">${fmtIdr(mealRep.grandTotalCombinedAmount ?? mealRep.grandTotalAmount)}</div></div>
-          </div>
-        </div>
-        ${deptCardsHtml}
-      `;
-
-      if (activeCard === 'absensi' && !isHistoricalView) {
+      if (canPatchInPlace && nextPanelKey === 'abs-live') {
+        const titleEl = resultsHost.querySelector('#ops-srep-abs-title');
+        if (titleEl) titleEl.textContent = `1. Report Absensi Staff — ${formatDmyDash(absWin.startDate)} s/d ${formatDmyDash(absWin.endDate)}`;
+        const periodInp = resultsHost.querySelector('#ops-srep-period');
+        if (periodInp && periodInp.value !== periodKey) periodInp.value = periodKey;
+        const wrapEl = resultsHost.querySelector('#ops-srep-abs-wrap');
+        if (wrapEl) wrapEl.innerHTML = buildAbsensiTableHtml({ forPrint: false });
         renderChunkedRows(
           resultsHost.querySelector('#ops-srep-abs-tbody'),
           computed.summaries,
@@ -2755,103 +2732,231 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
             emptyHtml: `<tr><td colspan="${2 + computed.window.dayMeta.length + totalCols.length + endCols.length}" class="empty">Tidak ada data staff.</td></tr>`
           }
         );
-      }
-
-      resultsHost.querySelector('#ops-srep-period')?.addEventListener('change', e => {
-        host.dataset.staffRepPeriod = e.target.value || getStaffPayrollPeriodKeyForDate(todayIso, state.settings);
-        paintStaffReportResults();
-      });
-      resultsHost.querySelector('#ops-srep-period-prev')?.addEventListener('click', () => {
-        host.dataset.staffRepPeriod = shiftMonthKey(periodKey, -1);
-        paintStaffReportResults();
-      });
-      resultsHost.querySelector('#ops-srep-period-next')?.addEventListener('click', () => {
-        host.dataset.staffRepPeriod = shiftMonthKey(periodKey, 1);
-        paintStaffReportResults();
-      });
-      resultsHost.querySelector('#ops-meal-dept-filter')?.addEventListener('change', e => {
-        host.dataset.staffMealDept = e.target.value || 'ALL';
-        paintStaffReportResults();
-      });
-      resultsHost.querySelector('#ops-meal-anchor')?.addEventListener('change', e => {
-        if (e.target.value) {
-          host.dataset.staffMealAnchor = e.target.value;
-          host.dataset.staffMealEndDate = '';
-          paintStaffReportResults();
+      } else if (canPatchInPlace && nextPanelKey === 'abs-hist') {
+        const titleEl = resultsHost.querySelector('#ops-srep-abs-title');
+        if (titleEl) titleEl.textContent = `1. Rekap Absensi Staff — ${absCtx?.monthLabel || periodKey}`;
+        const periodInp = resultsHost.querySelector('#ops-srep-period');
+        if (periodInp && periodInp.value !== periodKey) periodInp.value = periodKey;
+        const wrapEl = resultsHost.querySelector('#ops-srep-abs-wrap');
+        if (wrapEl) wrapEl.innerHTML = buildHistoricalAbsensiTableHtml({ forPrint: false });
+      } else if (canPatchInPlace && nextPanelKey === 'meal') {
+        const titleEl = resultsHost.querySelector('#ops-meal-title');
+        if (titleEl) titleEl.textContent = `2. Report Uang Makan Staff (Per Departemen) — ${mealRep.window.label}`;
+        const anchorInp = resultsHost.querySelector('#ops-meal-anchor');
+        if (anchorInp && anchorInp.value !== mealRep.window.startDate) anchorInp.value = mealRep.window.startDate;
+        const customBtn = resultsHost.querySelector('#ops-meal-custom-btn');
+        if (customBtn) customBtn.className = `btn btn-sm ${mealEndDate ? 'btn-primary' : 'btn-secondary'}`;
+        const deptSel = resultsHost.querySelector('#ops-meal-dept-filter');
+        if (deptSel) {
+          const deptsList = mealCtx?.groupedMeal?.departments || groupedMeal.departments;
+          deptSel.innerHTML = `
+            <option value="ALL" ${selectedMealDept === 'ALL' ? 'selected' : ''}>Semua Departemen (${deptsList.length})</option>
+            <option value="__TITIK__" ${selectedMealDept === '__TITIK__' ? 'selected' : ''}>Per Titik Pembagian</option>
+            ${deptsList.map(d => `<option value="${esc(d.department)}" ${selectedMealDept === d.department ? 'selected' : ''}>${esc(d.department)} (${d.rows.length})</option>`).join('')}
+          `;
         }
-      });
-      resultsHost.querySelector('#ops-meal-prev')?.addEventListener('click', () => {
-        host.dataset.staffMealAnchor = shiftIsoDate(mealRep.window.startDate, -7);
-        host.dataset.staffMealEndDate = '';
-        paintStaffReportResults();
-      });
-      resultsHost.querySelector('#ops-meal-next')?.addEventListener('click', () => {
-        host.dataset.staffMealAnchor = shiftIsoDate(mealRep.window.startDate, 7);
-        host.dataset.staffMealEndDate = '';
-        paintStaffReportResults();
-      });
-      resultsHost.querySelector('#ops-meal-custom-btn')?.addEventListener('click', () => {
-        const curStart = mealRep?.window?.startDate || mealAnchor;
-        const curEnd = mealRep?.window?.endDate || curStart;
-        const { modal, close: closeCustom } = mountOpsModal({
-          id: 'ops-meal-custom-modal',
-          closeSelectors: ['#ops-meal-custom-close', '#ops-meal-custom-cancel'],
-          html: `
-          <section class="employee-modal-card" style="max-width:440px" role="dialog" aria-modal="true" aria-labelledby="ops-meal-custom-title">
-            <div class="employee-modal-head">
-              <div><h2 id="ops-meal-custom-title">Custom Rentang Tanggal Uang Makan</h2></div>
-              <button type="button" class="modal-close" id="ops-meal-custom-close" aria-label="Tutup">&times;</button>
-            </div>
-            <form id="ops-meal-custom-form" class="ops-stack" autocomplete="off">
-              <div class="ops-form-grid" style="grid-template-columns:repeat(2,minmax(0,1fr))">
-                <label class="ops-field"><span>Dari Tanggal</span>
-                  <input id="ops-meal-custom-from" type="date" class="input" value="${esc(curStart)}" required>
-                </label>
-                <label class="ops-field"><span>Sampai Tanggal</span>
-                  <input id="ops-meal-custom-to" type="date" class="input" value="${esc(curEnd)}" required>
-                </label>
+        const kpiEl = resultsHost.querySelector('#ops-meal-kpi-slot');
+        if (kpiEl) {
+          kpiEl.innerHTML = `
+            <div class="card kpi-card"><div class="kpi-label">Karyawan Staff</div><div class="kpi-val">${mealRep.rows.length}</div></div>
+            <div class="card kpi-card"><div class="kpi-label">Total Uang Makan Reguler</div><div class="kpi-val">${fmtIdr(mealRep.grandTotalAmount)}</div></div>
+            <div class="card kpi-card"><div class="kpi-label">Total Ekstra Meal OT</div><div class="kpi-val">${fmtIdr(mealRep.grandTotalEkstraMealAmount || 0)}</div></div>
+            <div class="card kpi-card"><div class="kpi-label">Grand Total Terima</div><div class="kpi-val">${fmtIdr(mealRep.grandTotalCombinedAmount ?? mealRep.grandTotalAmount)}</div></div>
+          `;
+        }
+        const deptsSlot = resultsHost.querySelector('#ops-meal-depts-slot');
+        if (deptsSlot) deptsSlot.innerHTML = deptCardsHtml;
+      } else {
+        resultsHost.dataset.panelKey = nextPanelKey;
+        resultsHost.innerHTML = activeCard === 'absensi' ? (isHistoricalView ? `
+          <div class="card ops-card">
+            <div class="drv-upah-toolbar">
+              <div>
+                <h3 id="ops-srep-abs-title">1. Rekap Absensi Staff — ${esc(absCtx?.monthLabel || periodKey)}</h3>
+                <div class="stf-legend-row">${legendHtml}</div>
               </div>
-              <div id="ops-meal-custom-err" class="form-error"></div>
-              <div class="employee-modal-actions" style="justify-content:space-between;margin-top:6px">
-                <button type="button" class="btn btn-secondary" id="ops-meal-custom-reset">Reset Mingguan</button>
-                <div style="display:flex;gap:8px">
-                  <button type="button" class="btn btn-secondary" id="ops-meal-custom-cancel">Batal</button>
-                  <button type="submit" class="btn btn-primary">Terapkan</button>
+              <div class="ops-actions">
+                <div class="ops-period-stepper">
+                  <button type="button" class="btn btn-sm btn-secondary" id="ops-srep-period-prev">&lt; Prev</button>
+                  <input id="ops-srep-period" type="month" class="input" value="${esc(periodKey)}" aria-label="Pilih periode payroll absensi staff">
+                  <button type="button" class="btn btn-sm btn-secondary" id="ops-srep-period-next">Next &gt;</button>
                 </div>
               </div>
-            </form>
-          </section>
-        `
+            </div>
+            <div id="ops-srep-abs-wrap" class="table-wrap stf-matrix-wrap">
+              ${buildHistoricalAbsensiTableHtml({ forPrint: false })}
+            </div>
+          </div>
+        ` : `
+          <div class="card ops-card">
+            <div class="drv-upah-toolbar">
+              <div>
+                <h3 id="ops-srep-abs-title">1. Report Absensi Staff — ${esc(formatDmyDash(absWin.startDate))} s/d ${esc(formatDmyDash(absWin.endDate))}</h3>
+                <div class="stf-legend-row">${legendHtml}</div>
+              </div>
+              <div class="ops-actions">
+                <div class="ops-period-stepper">
+                  <button type="button" class="btn btn-sm btn-secondary" id="ops-srep-period-prev">&lt; Prev</button>
+                  <input id="ops-srep-period" type="month" class="input" value="${esc(periodKey)}" aria-label="Pilih periode payroll absensi staff">
+                  <button type="button" class="btn btn-sm btn-secondary" id="ops-srep-period-next">Next &gt;</button>
+                </div>
+              </div>
+            </div>
+            <div id="ops-srep-abs-wrap" class="table-wrap stf-matrix-wrap">
+              ${buildAbsensiTableHtml({ forPrint: false })}
+            </div>
+          </div>
+        `) : `
+          <div class="card ops-card">
+            <div class="drv-upah-toolbar">
+              <div>
+                <h3 id="ops-meal-title">2. Report Uang Makan Staff (Per Departemen) — ${esc(mealRep.window.label)}</h3>
+                <div class="stf-meal-legend">
+                  <span><i class="stf-swatch stf-swatch-yes"></i>Dapat UM Reguler (UM / UM + Ex)</span>
+                  <span><i class="stf-swatch stf-swatch-ekstra"></i>Hanya Ekstra OT (UM Reguler Rp 0)</span>
+                  <span><i class="stf-swatch stf-swatch-off"></i>Libur (OFF)</span>
+                </div>
+              </div>
+              <div class="ops-actions">
+                <select id="ops-meal-dept-filter" class="input" aria-label="Filter departemen uang makan">
+                  <option value="ALL" ${selectedMealDept === 'ALL' ? 'selected' : ''}>Semua Departemen (${mealCtx?.groupedMeal?.departments?.length ?? groupedMeal.departments.length})</option>
+                  <option value="__TITIK__" ${selectedMealDept === '__TITIK__' ? 'selected' : ''}>Per Titik Pembagian</option>
+                  ${(mealCtx?.groupedMeal?.departments || groupedMeal.departments).map(d => `<option value="${esc(d.department)}" ${selectedMealDept === d.department ? 'selected' : ''}>${esc(d.department)} (${d.rows.length})</option>`).join('')}
+                </select>
+                <div class="ops-period-stepper">
+                  <button type="button" class="btn btn-sm btn-secondary" id="ops-meal-prev">&lt; Prev</button>
+                  <input id="ops-meal-anchor" type="date" class="input" value="${esc(mealRep.window.startDate)}" aria-label="Pilih tanggal minggu uang makan">
+                  <button type="button" class="btn btn-sm btn-secondary" id="ops-meal-next">Next &gt;</button>
+                </div>
+                <button type="button" class="btn btn-sm ${mealEndDate ? 'btn-primary' : 'btn-secondary'}" id="ops-meal-custom-btn" title="Pilih rentang tanggal custom (cut off / akhir tahun)">Custom Rentang</button>
+              </div>
+            </div>
+
+            <div id="ops-meal-kpi-slot" class="kpi-grid ops-kpi-4" style="margin-top:12px">
+              <div class="card kpi-card"><div class="kpi-label">Karyawan Staff</div><div class="kpi-val">${mealRep.rows.length}</div></div>
+              <div class="card kpi-card"><div class="kpi-label">Total Uang Makan Reguler</div><div class="kpi-val">${fmtIdr(mealRep.grandTotalAmount)}</div></div>
+              <div class="card kpi-card"><div class="kpi-label">Total Ekstra Meal OT</div><div class="kpi-val">${fmtIdr(mealRep.grandTotalEkstraMealAmount || 0)}</div></div>
+              <div class="card kpi-card"><div class="kpi-label">Grand Total Terima</div><div class="kpi-val">${fmtIdr(mealRep.grandTotalCombinedAmount ?? mealRep.grandTotalAmount)}</div></div>
+            </div>
+          </div>
+          <div id="ops-meal-depts-slot" class="ops-stack">${deptCardsHtml}</div>
+        `;
+
+        if (activeCard === 'absensi' && !isHistoricalView) {
+          renderChunkedRows(
+            resultsHost.querySelector('#ops-srep-abs-tbody'),
+            computed.summaries,
+            r => buildAbsRowHtml(r, false),
+            {
+              initialCount: 20,
+              chunkSize: 25,
+              emptyHtml: `<tr><td colspan="${2 + computed.window.dayMeta.length + totalCols.length + endCols.length}" class="empty">Tidak ada data staff.</td></tr>`
+            }
+          );
+        }
+
+        resultsHost.querySelector('#ops-srep-period')?.addEventListener('change', e => {
+          host.dataset.staffRepPeriod = e.target.value || getStaffPayrollPeriodKeyForDate(todayIso, state.settings);
+          paintStaffReportResults();
         });
-        modal.querySelector('#ops-meal-custom-reset')?.addEventListener('click', () => {
+        resultsHost.querySelector('#ops-srep-period-prev')?.addEventListener('click', () => {
+          host.dataset.staffRepPeriod = shiftMonthKey(host.dataset.staffRepPeriod || periodKey, -1);
+          paintStaffReportResults();
+        });
+        resultsHost.querySelector('#ops-srep-period-next')?.addEventListener('click', () => {
+          host.dataset.staffRepPeriod = shiftMonthKey(host.dataset.staffRepPeriod || periodKey, 1);
+          paintStaffReportResults();
+        });
+        resultsHost.querySelector('#ops-meal-dept-filter')?.addEventListener('change', e => {
+          host.dataset.staffMealDept = e.target.value || 'ALL';
+          paintStaffReportResults();
+        });
+        resultsHost.querySelector('#ops-meal-anchor')?.addEventListener('change', e => {
+          if (e.target.value) {
+            host.dataset.staffMealAnchor = e.target.value;
+            host.dataset.staffMealEndDate = '';
+            paintStaffReportResults();
+          }
+        });
+        resultsHost.querySelector('#ops-meal-prev')?.addEventListener('click', () => {
+          const curStart = currentReportCtx?.mealRep?.window?.startDate || mealRep.window.startDate;
+          host.dataset.staffMealAnchor = shiftIsoDate(curStart, -7);
           host.dataset.staffMealEndDate = '';
-          closeCustom();
           paintStaffReportResults();
         });
-        modal.querySelector('#ops-meal-custom-form')?.addEventListener('submit', ev => {
-          ev.preventDefault();
-          const dFrom = modal.querySelector('#ops-meal-custom-from')?.value || '';
-          const dTo = modal.querySelector('#ops-meal-custom-to')?.value || '';
-          const errBox = modal.querySelector('#ops-meal-custom-err');
-          if (!dFrom || !dTo || dTo < dFrom) {
-            if (errBox) errBox.textContent = 'Pastikan tanggal akhir sama dengan atau setelah tanggal awal.';
-            return;
-          }
-          const spanDays = Math.round((new Date(`${dTo}T00:00:00Z`) - new Date(`${dFrom}T00:00:00Z`)) / 86400000) + 1;
-          if (spanDays > 31) {
-            if (errBox) errBox.textContent = 'Maksimal rentang custom adalah 31 hari.';
-            return;
-          }
-          host.dataset.staffMealAnchor = dFrom;
-          host.dataset.staffMealEndDate = dTo;
-          closeCustom();
+        resultsHost.querySelector('#ops-meal-next')?.addEventListener('click', () => {
+          const curStart = currentReportCtx?.mealRep?.window?.startDate || mealRep.window.startDate;
+          host.dataset.staffMealAnchor = shiftIsoDate(curStart, 7);
+          host.dataset.staffMealEndDate = '';
           paintStaffReportResults();
         });
-      });
+        resultsHost.querySelector('#ops-meal-custom-btn')?.addEventListener('click', () => {
+          const curWin = currentReportCtx?.mealRep?.window || mealRep?.window || {};
+          const curStart = curWin.startDate || host.dataset.staffMealAnchor || todayIso;
+          const curEnd = curWin.endDate || curStart;
+          const { modal, close: closeCustom } = mountOpsModal({
+            id: 'ops-meal-custom-modal',
+            closeSelectors: ['#ops-meal-custom-close', '#ops-meal-custom-cancel'],
+            html: `
+            <section class="employee-modal-card" style="max-width:440px" role="dialog" aria-modal="true" aria-labelledby="ops-meal-custom-title">
+              <div class="employee-modal-head">
+                <div><h2 id="ops-meal-custom-title">Custom Rentang Tanggal Uang Makan</h2></div>
+                <button type="button" class="modal-close" id="ops-meal-custom-close" aria-label="Tutup">&times;</button>
+              </div>
+              <form id="ops-meal-custom-form" class="ops-stack" autocomplete="off">
+                <div class="ops-form-grid" style="grid-template-columns:repeat(2,minmax(0,1fr))">
+                  <label class="ops-field"><span>Dari Tanggal</span>
+                    <input id="ops-meal-custom-from" type="date" class="input" value="${esc(curStart)}" required>
+                  </label>
+                  <label class="ops-field"><span>Sampai Tanggal</span>
+                    <input id="ops-meal-custom-to" type="date" class="input" value="${esc(curEnd)}" required>
+                  </label>
+                </div>
+                <div id="ops-meal-custom-err" class="form-error"></div>
+                <div class="employee-modal-actions" style="justify-content:space-between;margin-top:6px">
+                  <button type="button" class="btn btn-secondary" id="ops-meal-custom-reset">Reset Mingguan</button>
+                  <div style="display:flex;gap:8px">
+                    <button type="button" class="btn btn-secondary" id="ops-meal-custom-cancel">Batal</button>
+                    <button type="submit" class="btn btn-primary">Terapkan</button>
+                  </div>
+                </div>
+              </form>
+            </section>
+          `
+          });
+          modal.querySelector('#ops-meal-custom-reset')?.addEventListener('click', () => {
+            host.dataset.staffMealEndDate = '';
+            closeCustom();
+            paintStaffReportResults();
+          });
+          modal.querySelector('#ops-meal-custom-form')?.addEventListener('submit', ev => {
+            ev.preventDefault();
+            const dFrom = modal.querySelector('#ops-meal-custom-from')?.value || '';
+            const dTo = modal.querySelector('#ops-meal-custom-to')?.value || '';
+            const errBox = modal.querySelector('#ops-meal-custom-err');
+            if (!dFrom || !dTo || dTo < dFrom) {
+              if (errBox) errBox.textContent = 'Pastikan tanggal akhir sama dengan atau setelah tanggal awal.';
+              return;
+            }
+            const spanDays = Math.round((new Date(`${dTo}T00:00:00Z`) - new Date(`${dFrom}T00:00:00Z`)) / 86400000) + 1;
+            if (spanDays > 31) {
+              if (errBox) errBox.textContent = 'Maksimal rentang custom adalah 31 hari.';
+              return;
+            }
+            host.dataset.staffMealAnchor = dFrom;
+            host.dataset.staffMealEndDate = dTo;
+            closeCustom();
+            paintStaffReportResults();
+          });
+        });
+      }
+      if (resultsHost) resultsHost.style.opacity = '';
+      if (showSubProg && paintSeq === reportPaintSeq) ctx?.finishSubProgress?.();
     }
   };
 
   await paintStaffReportResults();
+  isInitialReportMount = false;
 
   host.querySelectorAll('[data-staff-card]').forEach(btn => {
     btn.addEventListener('click', () => {

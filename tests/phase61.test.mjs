@@ -194,7 +194,7 @@ test('Phase 61: Module versions, CI workflow, single-render shell, and domain lo
   // Retired legacy fallback flags & direct clean table fetchers + truncated reporting
   assert.doesNotMatch(adminJs, /fetchEmployeesSafe|fetchStage1Safe/);
   assert.match(adminJs, /async function fetchEmployees\(\)/);
-  assert.match(adminJs, /async function fetchStage1Applications\(\)/);
+  assert.match(adminJs, /async function fetchStage1Applications\(/);
   assert.match(adminJs, /truncated:\s*true/);
   assert.match(contractsJs, /range\(from,\s*from \+ pageSize - 1\)/);
 

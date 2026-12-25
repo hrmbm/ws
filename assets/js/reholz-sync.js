@@ -5,9 +5,16 @@ import { callReholzReadRpc, isReholzConfigured } from './supabase.js?v=20261124-
 import { compactNik, normKey, normalizeTimeString, parseExcelOrTextDate, scoreAttendanceRecordCompleteness } from './attendance-logic.js?v=20261124-hrga-workspace-22';
 
 const REHOLZ_CACHE_TTL_MS = 4 * 60 * 1000;
+const REHOLZ_DIR_TTL_MS = 5 * 60 * 1000;
+const REHOLZ_PENDING_TTL_MS = 2 * 60 * 1000;
+const REHOLZ_LEAVE_TTL_MS = 5 * 60 * 1000;
 const REHOLZ_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const reholzWindowCache = new Map();
 const reholzWindowInflight = new Map();
+const reholzDirCache = new Map();
+const reholzPendingCache = new Map();
+const reholzLeaveCache = new Map();
+const reholzMonitoringCache = new Map();
 let reholzSessionToken = '';
 let reholzSessionCredKey = '';
 let reholzSessionExpiresAt = 0;
@@ -47,8 +54,32 @@ export function hasReholzReaderCredentials(reholzSettings = {}) {
   return Boolean(employeeId && pin);
 }
 
+function extractReholzNoteTag(note = '', tagKey = '') {
+  const s = String(note || '');
+  if (!s || !tagKey) return '';
+  const re = new RegExp(`\\[\\[${tagKey}=([^\\]]+)\\]\\]`, 'i');
+  const m = s.match(re);
+  return m ? normKey(m[1]) : '';
+}
+
+export function isReholzApprovedRecord(row = {}) {
+  if (!row || typeof row !== 'object') return false;
+  const stApproval = normKey(row.status_approval || row.approval_status || row.status_persetujuan || '');
+  const stAtasan = normKey(row.status_atasan || '');
+  const stHr = normKey(row.status_hr || '');
+  const isApprovedToken = v => /^(VALID|DISETUJUI|APPROVED|AUTO[_\s-]*APPROVED|ACC|SELESAI)$/.test(v);
+  if (isApprovedToken(stApproval)) return true;
+  if (isApprovedToken(stHr)) return true;
+  if (isApprovedToken(stAtasan) && (!stHr || isApprovedToken(stHr))) return true;
+  return false;
+}
+
 export function isReholzPendingApprovalRecord(row = {}) {
   if (!row || typeof row !== 'object') return false;
+  const stApproval = normKey(row.status_approval || '');
+  if (/^(VALID|DISETUJUI|APPROVED|AUTO[_\s-]*APPROVED|ACC|SELESAI)$/.test(stApproval)) {
+    return false;
+  }
   const stAtasan = normKey(row.status_atasan || '');
   const stHr = normKey(row.status_hr || '');
   if (stAtasan === 'PENDING' || (stAtasan === 'DISETUJUI' && (!stHr || stHr === 'PENDING'))) {
@@ -83,14 +114,18 @@ export function isReholzPendingApprovalRecord(row = {}) {
   return false;
 }
 
-export function mapReholzLiveStatusCode(row = {}, leaveRow = null) {
-  if (isReholzPendingApprovalRecord(row) || (leaveRow && isReholzPendingApprovalRecord(leaveRow))) {
-    return 'MENUNGGU_PERSETUJUAN';
-  }
-  if (normKey(row.attendance_mode || '') === 'PIKET') {
+export function mapReholzLiveStatusCode(row = {}, leaveRow = null, { isLeaveRecord = false } = {}) {
+  const noteMode = extractReholzNoteTag(row.note || '', 'RHMODE');
+  const noteAtt = extractReholzNoteTag(row.note || '', 'RHATT');
+  if (normKey(row.attendance_mode || '') === 'PIKET' || noteMode === 'PIKET') {
     return 'P';
   }
-  const rawCandidates = [
+  const isLeave = Boolean(isLeaveRecord || (!row.type && !row.tipe && (row.kode_cuti || row.tanggal_mulai)));
+  if (isLeave && isReholzPendingApprovalRecord(row)) {
+    return 'MENUNGGU_PERSETUJUAN';
+  }
+  const explicitCandidates = [
+    noteAtt,
     row.attendance_code,
     row.time_off,
     row.timeOff,
@@ -105,11 +140,9 @@ export function mapReholzLiveStatusCode(row = {}, leaveRow = null) {
     leaveRow?.kode_cuti,
     leaveRow?.jenis_cuti,
     leaveRow?.tipe_cuti,
-    leaveRow?.kode,
-    row.ket,
-    row.keterangan
+    leaveRow?.kode
   ];
-  for (const cand of rawCandidates) {
+  for (const cand of explicitCandidates) {
     const up = normKey(cand);
     if (!up || up === '-' || up === '—') continue;
     if (/^SDL\s*[-_]?\s*P\d*$/.test(up) || /^P\d*$/.test(up) || up === 'PL' || up === 'PIKET' || up === 'HOLIDAY DUTY') {
@@ -117,6 +150,19 @@ export function mapReholzLiveStatusCode(row = {}, leaveRow = null) {
     }
     if (/^MENUNGGU/.test(up) || /PENDING\s*APPROVAL|WAITING\s*APPROVAL/.test(up)) {
       return 'MENUNGGU_PERSETUJUAN';
+    }
+    if (up !== 'ON TIME' && up !== 'ONTIME' && up !== 'ON_TIME') {
+      return up;
+    }
+  }
+  if (!isReholzApprovedRecord(row) && (isReholzPendingApprovalRecord(row) || (leaveRow && isReholzPendingApprovalRecord(leaveRow)))) {
+    return 'MENUNGGU_PERSETUJUAN';
+  }
+  for (const cand of [row.ket, row.keterangan]) {
+    const up = normKey(cand);
+    if (!up || up === '-' || up === '—') continue;
+    if (/^SDL\s*[-_]?\s*P\d*$/.test(up) || /^P\d*$/.test(up) || up === 'PL' || up === 'PIKET' || up === 'HOLIDAY DUTY') {
+      return 'P';
     }
     if (up !== 'ON TIME' && up !== 'ONTIME' && up !== 'ON_TIME') {
       return up;
@@ -231,7 +277,9 @@ export function aggregateReholzMonitoringRecords(records = [], empMap = new Map(
     const isIn = /CLOCK\s*IN|MASUK|^IN$/.test(typeUp);
     const isOut = /CLOCK\s*OUT|PULANG|^OUT$/.test(typeUp);
     const isPending = isReholzPendingApprovalRecord(rec);
+    const isApproved = isReholzApprovedRecord(rec);
     const mappedCode = mapReholzLiveStatusCode(rec, null);
+    const explicitResolved = Boolean(mappedCode && mappedCode !== 'MENUNGGU_PERSETUJUAN');
 
     let bucket = byEmpDate.get(key);
     if (!bucket) {
@@ -244,7 +292,9 @@ export function aggregateReholzMonitoringRecords(records = [], empMap = new Map(
         workDate,
         checkIn: '',
         checkOut: '',
-        isPending: false,
+        hasPending: false,
+        hasApprovedPunch: false,
+        hasExplicitResolution: false,
         hasPiket: false,
         codes: [],
         notes: [],
@@ -256,11 +306,13 @@ export function aggregateReholzMonitoringRecords(records = [], empMap = new Map(
     }
     if (isIn && punchTime && (!bucket.checkIn || punchTime < bucket.checkIn)) bucket.checkIn = punchTime;
     if (isOut && punchTime && (!bucket.checkOut || punchTime > bucket.checkOut)) bucket.checkOut = punchTime;
-    if (isPending) bucket.isPending = true;
+    if (isPending) bucket.hasPending = true;
+    if (isApproved) bucket.hasApprovedPunch = true;
+    if (explicitResolved) bucket.hasExplicitResolution = true;
     if (mappedCode === 'P') bucket.hasPiket = true;
     if (mappedCode && mappedCode !== 'MENUNGGU_PERSETUJUAN' && mappedCode !== 'H') bucket.codes.push(mappedCode);
     if (rec.note) bucket.notes.push(String(rec.note).trim());
-    if (rec.status_approval && !bucket.statusApproval) bucket.statusApproval = String(rec.status_approval);
+    if (rec.status_approval && (!bucket.statusApproval || isApproved)) bucket.statusApproval = String(rec.status_approval);
     if (!bucket.branch && (rec.employee_branch_snapshot || rec.location_setting_name)) {
       bucket.branch = rec.employee_branch_snapshot || rec.location_setting_name;
     }
@@ -270,12 +322,14 @@ export function aggregateReholzMonitoringRecords(records = [], empMap = new Map(
   for (const b of byEmpDate.values()) {
     const leaveRow = leaveByEmpDate.get(`${b.empKey}|${b.workDate}`) || null;
     const leavePending = leaveRow ? isReholzPendingApprovalRecord(leaveRow) : false;
-    const isPending = b.isPending || leavePending;
+    const isResolvedByPunchOrManual = Boolean(b.hasPiket || b.codes.length || b.hasApprovedPunch || b.hasExplicitResolution);
+    const isPending = !isResolvedByPunchOrManual && (b.hasPending || leavePending);
     let rawCode = '';
-    if (isPending) rawCode = 'MENUNGGU_PERSETUJUAN';
-    else if (b.hasPiket) rawCode = 'P';
+    if (b.hasPiket) rawCode = 'P';
     else if (b.codes.length) rawCode = b.codes[0];
-    else if (leaveRow) rawCode = mapReholzLiveStatusCode(leaveRow, leaveRow);
+    else if (b.hasApprovedPunch || b.hasExplicitResolution) rawCode = 'H';
+    else if (isPending) rawCode = 'MENUNGGU_PERSETUJUAN';
+    else if (leaveRow) rawCode = mapReholzLiveStatusCode(leaveRow, leaveRow, { isLeaveRecord: true });
     else if (b.checkIn || b.checkOut) rawCode = 'H';
 
     events.push({
@@ -403,9 +457,32 @@ export async function fetchReholzLiveAttendanceBundle({
   const { employeeId, pin } = getReholzReaderCredentials(reholzSettings);
   const credKey = fingerprintCredentials(employeeId, pin);
   const cacheKey = `${effStart}|${effEnd}|${credKey}`;
+  const now = Date.now();
   const cached = reholzWindowCache.get(cacheKey);
-  if (!force && cached && (Date.now() - cached.savedAt) < REHOLZ_CACHE_TTL_MS) {
+  if (!force && cached && (now - cached.savedAt) < REHOLZ_CACHE_TTL_MS) {
     return { ...cached.value, fromCache: true };
+  }
+  // Superset window reuse: if an already-cached fresh bundle covers [effStart, effEnd], slice events in memory
+  if (!force) {
+    for (const [k, entry] of reholzWindowCache.entries()) {
+      if ((now - entry.savedAt) >= REHOLZ_CACHE_TTL_MS) continue;
+      const parts = k.split('|');
+      const kStart = parts[0];
+      const kEnd = parts[1];
+      const kCred = parts.slice(2).join('|');
+      if (kCred !== credKey || !kStart || !kEnd) continue;
+      if (kStart <= effStart && kEnd >= effEnd) {
+        const slicedEvents = (entry.value.events || []).filter(ev => {
+          const wd = ev?.work_date || '';
+          return wd >= effStart && wd <= effEnd;
+        });
+        return {
+          ...entry.value,
+          events: slicedEvents,
+          fromCache: true
+        };
+      }
+    }
   }
   if (!force && reholzWindowInflight.has(cacheKey)) {
     return reholzWindowInflight.get(cacheKey);
@@ -413,105 +490,169 @@ export async function fetchReholzLiveAttendanceBundle({
 
   const runBundleFetch = async () => {
     const authState = await ensureReholzPinSession(reholzSettings, { force });
-  if (!authState.authenticated || !authState.token) {
-    return {
-      ok: false,
-      events: [],
-      karyawan: [],
-      pengajuanCuti: [],
-      pendingTracking: [],
-      settingsRows: [],
-      fromCache: false,
-      authError: authState.error || 'Login NIK/PIN Reholz gagal.',
-      error: authState.error || 'Login NIK/PIN Reholz gagal.'
-    };
-  }
-
-  const token = authState.token;
-  const startYear = Number(effStart.slice(0, 4)) || new Date().getUTCFullYear();
-  const endYear = Number(effEnd.slice(0, 4)) || startYear;
-  const years = startYear === endYear ? [startYear] : [startYear, endYear];
-
-  // Strictly whitelisted read-only SECURITY DEFINER RPCs
-  const [dirRes, monRes, pendingRes, ...leaveResList] = await Promise.allSettled([
-    callReholzReadRpc('hr_get_employee_directory', { p_token: token }),
-    callReholzReadRpc('hr_get_attendance_monitoring', {
-      p_token: token,
-      p_start_date: effStart,
-      p_end_date: effEnd
-    }),
-    callReholzReadRpc('hr_get_pending_approval_tracking', { p_token: token }),
-    ...years.map(yr => callReholzReadRpc('hr_get_leave_list_v2', { p_token: token, p_year: yr }))
-  ]);
-
-  const parseRpcArray = (res, fieldName) => {
-    if (res.status !== 'fulfilled') return { rows: [], error: res.reason?.message || 'RPC gagal', unauthorized: false };
-    const err = res.value?.error;
-    if (err) {
-      const msg = err.message || 'RPC ditolak';
-      const unauth = err.code === '42501' || /unauthorized|sesi|expired/i.test(msg);
-      return { rows: [], error: msg, unauthorized: unauth };
+    if (!authState.authenticated || !authState.token) {
+      return {
+        ok: false,
+        events: [],
+        karyawan: [],
+        pengajuanCuti: [],
+        pendingTracking: [],
+        settingsRows: [],
+        fromCache: false,
+        authError: authState.error || 'Login NIK/PIN Reholz gagal.',
+        error: authState.error || 'Login NIK/PIN Reholz gagal.'
+      };
     }
-    const payload = res.value?.data;
-    const rows = Array.isArray(payload?.[fieldName]) ? payload[fieldName] : [];
-    return { rows, error: '', unauthorized: false };
-  };
 
-  const dirParsed = parseRpcArray(dirRes, 'list');
-  const monParsed = parseRpcArray(monRes, 'records');
-  const pendParsed = parseRpcArray(pendingRes, 'records');
-  const leaveParsedList = leaveResList.map(r => parseRpcArray(r, 'list'));
+    const token = authState.token;
+    const startYear = Number(effStart.slice(0, 4)) || new Date().getUTCFullYear();
+    const endYear = Number(effEnd.slice(0, 4)) || startYear;
+    const years = startYear === endYear ? [startYear] : [startYear, endYear];
+    const ts = Date.now();
 
-  const anyUnauthorized = dirParsed.unauthorized || monParsed.unauthorized || leaveParsedList.some(x => x.unauthorized);
-  if (anyUnauthorized) {
-    reholzSessionToken = '';
-    reholzSessionCredKey = '';
-    reholzSessionExpiresAt = 0;
-  }
+    const cachedDir = !force ? reholzDirCache.get(credKey) : null;
+    const useDirCache = Boolean(cachedDir && (ts - cachedDir.savedAt) < REHOLZ_DIR_TTL_MS);
 
-  const karyawan = dirParsed.rows;
-  const monitoringRecords = monParsed.rows;
-  const pendingTracking = pendParsed.rows;
-  const pengajuanCuti = leaveParsedList.flatMap(x => x.rows);
+    const cachedPending = !force ? reholzPendingCache.get(credKey) : null;
+    const usePendingCache = Boolean(cachedPending && (ts - cachedPending.savedAt) < REHOLZ_PENDING_TTL_MS);
 
-  const queryErrors = [
-    dirParsed.error && `employee_directory: ${dirParsed.error}`,
-    monParsed.error && `attendance_monitoring: ${monParsed.error}`,
-    ...leaveParsedList.map((lp, idx) => lp.error && `leave_list_${years[idx]}: ${lp.error}`)
-  ].filter(Boolean);
+    let cachedMonRows = null;
+    if (!force) {
+      for (const entry of reholzMonitoringCache.get(credKey) || []) {
+        if ((ts - entry.savedAt) < REHOLZ_CACHE_TTL_MS && entry.start <= effStart && entry.end >= effEnd) {
+          cachedMonRows = entry.rows.filter(rec => {
+            const wd = cleanIsoDate(rec?.date || rec?.tanggal || rec?.work_date || '');
+            return wd >= effStart && wd <= effEnd;
+          });
+          break;
+        }
+      }
+    }
 
-  const empMap = new Map();
-  for (const k of karyawan) {
-    const kId = String(k.employee_id || k.nik || k.id || '');
-    if (kId) empMap.set(kId, k);
-  }
-  const wsLookup = buildEmployeeLookup(employees);
-  const { byEmpDate: leaveByEmpDate, syntheticEvents: leaveEvents } = expandLeaveDateRangeRows(pengajuanCuti, empMap, wsLookup);
-  const absEvents = aggregateReholzMonitoringRecords(monitoringRecords, empMap, wsLookup, leaveByEmpDate);
+    const parseRpcArray = (res, fieldName) => {
+      if (res.status !== 'fulfilled') return { rows: [], error: res.reason?.message || 'RPC gagal', unauthorized: false };
+      const err = res.value?.error;
+      if (err) {
+        const msg = err.message || 'RPC ditolak';
+        const unauth = err.code === '42501' || /unauthorized|sesi|expired/i.test(msg);
+        return { rows: [], error: msg, unauthorized: unauth };
+      }
+      const payload = res.value?.data;
+      const rows = Array.isArray(payload?.[fieldName]) ? payload[fieldName] : [];
+      return { rows, error: '', unauthorized: false };
+    };
 
-  const filteredLeaveEvents = leaveEvents.filter(ev => {
-    if (startDate && ev.work_date < startDate) return false;
-    if (endDate && ev.work_date > endDate) return false;
-    return true;
-  });
-  const filteredAbsEvents = absEvents.filter(ev => {
-    if (startDate && ev.work_date < startDate) return false;
-    if (endDate && ev.work_date > endDate) return false;
-    return true;
-  });
+    // Strictly whitelisted read-only SECURITY DEFINER RPCs (only fetch uncached slices)
+    const dirPromise = useDirCache
+      ? Promise.resolve({ __cached: true, rows: cachedDir.rows })
+      : callReholzReadRpc('hr_get_employee_directory', { p_token: token });
+    const monPromise = cachedMonRows
+      ? Promise.resolve({ __cached: true, rows: cachedMonRows })
+      : callReholzReadRpc('hr_get_attendance_monitoring', {
+          p_token: token,
+          p_start_date: effStart,
+          p_end_date: effEnd
+        });
+    const pendingPromise = usePendingCache
+      ? Promise.resolve({ __cached: true, rows: cachedPending.rows })
+      : callReholzReadRpc('hr_get_pending_approval_tracking', { p_token: token });
+    const leavePromises = years.map(yr => {
+      const lk = `${credKey}|${yr}`;
+      const cLeave = !force ? reholzLeaveCache.get(lk) : null;
+      if (cLeave && (ts - cLeave.savedAt) < REHOLZ_LEAVE_TTL_MS) {
+        return Promise.resolve({ __cached: true, rows: cLeave.rows });
+      }
+      return callReholzReadRpc('hr_get_leave_list_v2', { p_token: token, p_year: yr });
+    });
 
-  const mergedReholzEvents = mergeAttendanceEventLists(filteredAbsEvents, filteredLeaveEvents);
-  const criticalFailed = Boolean(dirParsed.error && monParsed.error);
-  const value = {
-    ok: !criticalFailed,
-    events: mergedReholzEvents,
-    karyawan,
-    pengajuanCuti,
-    pendingTracking,
-    settingsRows: [],
-    fromCache: false,
-    ...(queryErrors.length ? { queryErrors, error: queryErrors.join('; ') } : {})
-  };
+    const [dirRes, monRes, pendingRes, ...leaveResList] = await Promise.allSettled([
+      dirPromise,
+      monPromise,
+      pendingPromise,
+      ...leavePromises
+    ]);
+
+    const unwrap = (settled, fieldName) => {
+      if (settled.status === 'fulfilled' && settled.value?.__cached) {
+        return { rows: settled.value.rows, error: '', unauthorized: false, cached: true };
+      }
+      return { ...parseRpcArray(settled, fieldName), cached: false };
+    };
+
+    const dirParsed = unwrap(dirRes, 'list');
+    const monParsed = unwrap(monRes, 'records');
+    const pendParsed = unwrap(pendingRes, 'records');
+    const leaveParsedList = leaveResList.map(r => unwrap(r, 'list'));
+
+    const anyUnauthorized = dirParsed.unauthorized || monParsed.unauthorized || leaveParsedList.some(x => x.unauthorized);
+    if (anyUnauthorized) {
+      reholzSessionToken = '';
+      reholzSessionCredKey = '';
+      reholzSessionExpiresAt = 0;
+    }
+
+    const doneAt = Date.now();
+    if (!dirParsed.cached && !dirParsed.error) {
+      reholzDirCache.set(credKey, { savedAt: doneAt, rows: dirParsed.rows });
+    }
+    if (!pendParsed.cached && !pendParsed.error) {
+      reholzPendingCache.set(credKey, { savedAt: doneAt, rows: pendParsed.rows });
+    }
+    if (!monParsed.cached && !monParsed.error) {
+      const list = (reholzMonitoringCache.get(credKey) || []).filter(e => (doneAt - e.savedAt) < REHOLZ_CACHE_TTL_MS);
+      list.unshift({ start: effStart, end: effEnd, savedAt: doneAt, rows: monParsed.rows });
+      if (list.length > 6) list.length = 6;
+      reholzMonitoringCache.set(credKey, list);
+    }
+    leaveParsedList.forEach((lp, idx) => {
+      if (!lp.cached && !lp.error) {
+        reholzLeaveCache.set(`${credKey}|${years[idx]}`, { savedAt: doneAt, rows: lp.rows });
+      }
+    });
+
+    const karyawan = dirParsed.rows;
+    const monitoringRecords = monParsed.rows;
+    const pendingTracking = pendParsed.rows;
+    const pengajuanCuti = leaveParsedList.flatMap(x => x.rows);
+
+    const queryErrors = [
+      dirParsed.error && `employee_directory: ${dirParsed.error}`,
+      monParsed.error && `attendance_monitoring: ${monParsed.error}`,
+      ...leaveParsedList.map((lp, idx) => lp.error && `leave_list_${years[idx]}: ${lp.error}`)
+    ].filter(Boolean);
+
+    const empMap = new Map();
+    for (const k of karyawan) {
+      const kId = String(k.employee_id || k.nik || k.id || '');
+      if (kId) empMap.set(kId, k);
+    }
+    const wsLookup = buildEmployeeLookup(employees);
+    const { byEmpDate: leaveByEmpDate, syntheticEvents: leaveEvents } = expandLeaveDateRangeRows(pengajuanCuti, empMap, wsLookup);
+    const absEvents = aggregateReholzMonitoringRecords(monitoringRecords, empMap, wsLookup, leaveByEmpDate);
+
+    const filteredLeaveEvents = leaveEvents.filter(ev => {
+      if (startDate && ev.work_date < startDate) return false;
+      if (endDate && ev.work_date > endDate) return false;
+      return true;
+    });
+    const filteredAbsEvents = absEvents.filter(ev => {
+      if (startDate && ev.work_date < startDate) return false;
+      if (endDate && ev.work_date > endDate) return false;
+      return true;
+    });
+
+    const mergedReholzEvents = mergeAttendanceEventLists(filteredAbsEvents, filteredLeaveEvents);
+    const criticalFailed = Boolean(dirParsed.error && monParsed.error);
+    const value = {
+      ok: !criticalFailed,
+      events: mergedReholzEvents,
+      karyawan,
+      pengajuanCuti,
+      pendingTracking,
+      settingsRows: [],
+      fromCache: Boolean(dirParsed.cached && monParsed.cached && pendParsed.cached && leaveParsedList.every(x => x.cached)),
+      ...(queryErrors.length ? { queryErrors, error: queryErrors.join('; ') } : {})
+    };
     if (!queryErrors.length) {
       reholzWindowCache.set(cacheKey, { savedAt: Date.now(), value });
     }
@@ -561,6 +702,10 @@ export function mergeAttendanceEventLists(primaryEvents = [], secondaryEvents = 
 export function invalidateReholzSyncCache() {
   reholzWindowCache.clear();
   reholzWindowInflight.clear();
+  reholzDirCache.clear();
+  reholzPendingCache.clear();
+  reholzLeaveCache.clear();
+  reholzMonitoringCache.clear();
   reholzSessionToken = '';
   reholzSessionCredKey = '';
   reholzSessionExpiresAt = 0;

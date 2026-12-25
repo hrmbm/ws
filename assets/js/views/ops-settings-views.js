@@ -536,7 +536,7 @@ export async function renderOpsSettingsView(host, ctx) {
             <label class="ops-field"><span>Tarif Uang Makan Driver / Hari Masuk (Rp)</span><input id="set-drv-meal-amt" type="number" class="input" value="${s.driver.driverMealAmount ?? 7500}"></label>
             <label class="ops-check"><input id="set-drv-confirmed" type="checkbox" ${s.driver.payrollRulesConfirmed ? 'checked' : ''}> <span>Aturan Payroll Driver Aktif</span></label>
             <label class="ops-check"><input id="set-drv-meal-enabled" type="checkbox" ${s.driver.driverMealEnabled !== false ? 'checked' : ''}> <span>Aktifkan Uang Makan Driver</span></label>
-            <label class="ops-check"><input id="set-drv-meal-ex-hol" type="checkbox" ${s.driver.driverMealExcludeHolidays !== false ? 'checked' : ''}> <span>Uang Makan Driver Kecuali Hari Libur</span></label>
+            <label class="ops-check"><input id="set-drv-meal-ex-hol" type="checkbox" ${s.driver.driverMealExcludeHolidays !== false && s.driver.driverMealExcludeSaturday !== false ? 'checked' : ''}> <span>Uang Makan Driver Kecuali Hari Sabtu &amp; Hari Libur</span></label>
             <label class="ops-check"><input id="set-drv-meal-single" type="checkbox" ${s.driver.driverMealAllowSinglePunch !== false ? 'checked' : ''}> <span>Absen 1x (Hanya Clock In / Out) Tetap Dapat Uang Makan</span></label>
             <label class="ops-check"><input id="set-drv-ekstra-meal" type="checkbox" ${s.driver.driverEkstraMealEnabled === true ? 'checked' : ''}> <span>Aktifkan Ekstra Meal Driver</span></label>
           </div>
@@ -2762,6 +2762,7 @@ export async function renderOpsSettingsView(host, ctx) {
           driverMealEnabled: Boolean(host.querySelector('#set-drv-meal-enabled')?.checked),
           driverMealAmount: Number(host.querySelector('#set-drv-meal-amt')?.value ?? 7500),
           driverMealExcludeHolidays: Boolean(host.querySelector('#set-drv-meal-ex-hol')?.checked),
+          driverMealExcludeSaturday: Boolean(host.querySelector('#set-drv-meal-ex-hol')?.checked),
           driverMealAllowSinglePunch: Boolean(host.querySelector('#set-drv-meal-single')?.checked),
           driverEkstraMealEnabled: Boolean(host.querySelector('#set-drv-ekstra-meal')?.checked),
           weekdayOvertimeTariff: readTariffRows('.drv-wk-row', DEFAULT_WEEKDAY_OVERTIME_TARIFF),

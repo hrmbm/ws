@@ -325,6 +325,7 @@ export function normalizeMonthlyRecapRow(raw = {}, fallbackMeta = {}) {
     a_days: toNum(safe.a_days ?? safe.A ?? safe.a ?? 0),
     t_days: toNum(safe.t_days ?? safe.T ?? safe.t ?? 0),
     pa_days: toNum(safe.pa_days ?? safe.PA ?? safe.pa ?? 0),
+    p_days: toNum(safe.p_days ?? safe.P ?? safe.p ?? 0),
     ct_days: toNum(safe.ct_days ?? safe.CT ?? safe.ct ?? 0),
     ci_days: toNum(safe.ci_days ?? safe.CI ?? safe.ci ?? 0),
     pc_days: toNum(safe.pc_days ?? safe.PC ?? safe.pc ?? 0),
@@ -612,7 +613,8 @@ export function aggregateOneYearAttendanceForEmployee(arg1 = {}, arg2 = null) {
 
   if (decRow && decRow.counts) {
     const c = decRow.counts;
-    const hasDec = Object.values(c).some(v => Number(v || 0) > 0);
+    const hasDec = (Array.isArray(decRow.days) && decRow.days.some(d => d && d.code && d.code !== '-' && d.code !== '—'))
+      || Object.values(c).some(v => Number(v || 0) > 0);
     if (hasDec) totals.months_covered.push(12);
     totals.terlambat += Number(c.T || 0);
     totals.mangkir += Number(c.A || 0);

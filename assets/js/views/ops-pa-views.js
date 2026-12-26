@@ -16,7 +16,8 @@ import {
 } from '../pa-logic.js?v=20261124-hrga-workspace-22';
 import {
   compactNik,
-  normKey
+  normKey,
+  getStaffPayrollPeriodWindow
 } from '../attendance-logic.js?v=20261124-hrga-workspace-22';
 import {
   isEmployeeActive,
@@ -32,6 +33,8 @@ import {
   loadOpsState,
   loadPaWorkspaceBundle,
   savePerformanceAppraisal,
+  ensureLiveEmployeesLoaded,
+  enrichOpsStateWithReholzLive,
   getAllKnownEmployees,
   getOpsDataRevision,
   invalidatePaWorkspaceCaches,
@@ -743,7 +746,8 @@ function filterPaEntries(allEntries = [], { entityFilter = 'ALL', deptFilter = '
 }
 
 async function fetchCompiledPaDataset(ctx, year) {
-  const [state, bundle] = await Promise.all([
+  let [, state, bundle] = await Promise.all([
+    ensureLiveEmployeesLoaded(ctx).catch(() => []),
     loadOpsState(ctx, false, { domain: ctx.isDemoMode ? 'attendance' : 'settings' }),
     loadPaWorkspaceBundle(ctx, { year })
   ]);
@@ -754,6 +758,14 @@ async function fetchCompiledPaDataset(ctx, year) {
   const decRows = Array.isArray(bundle?.decemberRows) ? bundle.decemberRows : [];
   const assistanceRecords = Array.isArray(bundle?.assistanceRecords) ? bundle.assistanceRecords : [];
   const paSettings = bundle?.opsSettings?.pa || state?.settings?.pa || null;
+  if (!decRows.length && !state?.rawEvents?.length && !ctx.isDemoMode) {
+    state = await loadOpsState(ctx, false, { domain: 'attendance' }).catch(() => state);
+    const effCfg = bundle?.opsSettings || state?.settings || null;
+    if (effCfg?.reholz?.enabled !== false && state) {
+      const decWin = getStaffPayrollPeriodWindow(`${year}-12`, effCfg);
+      await enrichOpsStateWithReholzLive(state, ctx, { startDate: decWin.startDate, endDate: decWin.endDate }).catch(() => null);
+    }
+  }
   const warningsByNik = resolvePaWarningsIndex(assistanceRecords, year);
 
   const recapsIndex = indexMonthlyRecapsByNik(monthlyRecaps, year);

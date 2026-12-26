@@ -65,6 +65,7 @@ import {
   queueAnnualLeaveDeltaToHrms
 } from '../hrms-sync-logic.js?v=20261124-hrga-workspace-22';
 import {
+  PA_MONTH_NAMES_ID,
   PA_MONTH_NAMES_DISPLAY
 } from '../pa-logic.js?v=20261124-hrga-workspace-22';
 import {
@@ -81,7 +82,10 @@ import {
   invalidatePaWorkspaceCaches,
   syncOpsStateCache,
   saveDemoOpsState,
+  ensureLiveEmployeesLoaded,
   loadMonthlyAttendanceRecaps,
+  pullAndSaveMonthlyRecapsFromHrms,
+  withTimeoutRace,
   getAllKnownEmployees,
   getStaffEmployeesList,
   STAFF_CODE_CLASS_MAP,
@@ -1665,6 +1669,455 @@ export async function renderStaffManagementView(host, ctx) {
   });
 }
 
+export const CONCLUSION_PDF_CODES = ['H', 'S', 'I', 'A', 'T', 'PA', 'P', 'CT', 'CI', 'PC', 'L', 'DS'];
+
+function emptyTwelveCodeCounts() {
+  return { H: 0, S: 0, I: 0, A: 0, T: 0, PA: 0, P: 0, CT: 0, CI: 0, PC: 0, L: 0, DS: 0 };
+}
+
+function addTwelveCounts(target, src, factor = 1) {
+  for (const code of CONCLUSION_PDF_CODES) {
+    const val = Number(src?.[code] ?? src?.[`${code.toLowerCase()}_days`] ?? 0) || 0;
+    target[code] = Math.round((target[code] + val * factor) * 100) / 100;
+  }
+}
+
+function summarizeOverlapDays(winStart, winEnd, rangeStart, rangeEnd) {
+  const s = winStart > rangeStart ? winStart : rangeStart;
+  const e = winEnd < rangeEnd ? winEnd : rangeEnd;
+  if (!s || !e || e < s) return 0;
+  return Math.floor((new Date(`${e}T00:00:00Z`) - new Date(`${s}T00:00:00Z`)) / 86400000) + 1;
+}
+
+function listMonthKeysBetween(startDate, endDate) {
+  const sYm = String(startDate || '').slice(0, 7);
+  const eYm = String(endDate || '').slice(0, 7);
+  if (!/^\d{4}-\d{2}$/.test(sYm) || !/^\d{4}-\d{2}$/.test(eYm) || eYm < sYm) return [];
+  const out = [];
+  let cur = shiftMonthKey(sYm, -1);
+  const endWithNext = shiftMonthKey(eYm, 1);
+  while (cur <= endWithNext && out.length < 48) {
+    out.push(cur);
+    cur = shiftMonthKey(cur, 1);
+  }
+  return out;
+}
+
+export function normalizeRecapRowTwelveCodes(r = {}) {
+  return {
+    H: Number(r.h_days ?? r.H ?? 0) || 0,
+    S: Number(r.s_days ?? r.S ?? 0) || 0,
+    I: Number(r.i_days ?? r.I ?? 0) || 0,
+    A: Number(r.a_days ?? r.A ?? 0) || 0,
+    T: Number(r.t_days ?? r.T ?? 0) || 0,
+    PA: Number(r.pa_days ?? r.PA ?? 0) || 0,
+    P: Number(r.p_days ?? r.P ?? 0) || 0,
+    CT: Number(r.ct_days ?? r.CT ?? 0) || 0,
+    CI: Number(r.ci_days ?? r.CI ?? 0) || 0,
+    PC: Number(r.pc_days ?? r.PC ?? 0) || 0,
+    L: Number(r.l_days ?? r.L ?? 0) || 0,
+    DS: Number(r.ds_days ?? r.DS ?? 0) || 0
+  };
+}
+
+export function buildConclusionReportDataset({
+  periodMode = 'monthly',
+  startDate = '',
+  endDate = '',
+  periodKey = '',
+  year = 2026,
+  scopeType = 'all',
+  scopeValue = '',
+  entityFilter = 'ALL',
+  monthlyRecaps = [],
+  dailyComputedWindows = [],
+  employees = [],
+  settings = null
+} = {}) {
+  const effStart = String(startDate || '').slice(0, 10);
+  const effEnd = String(endDate || '').slice(0, 10);
+  const empByNik = new Map();
+  for (const e of employees || []) {
+    const nk = compactNik(e?.employee_no || '');
+    if (!nk) continue;
+    if (isEmployeeExcludedFromReport(e, settings, 'attendance')) continue;
+    if (entityFilter && entityFilter !== 'ALL') {
+      const ent = String(e.company_entity || 'MITRA').toUpperCase();
+      if (ent !== entityFilter && !(entityFilter === 'REHOLZ' && /REHOLZ|RADIN/i.test(ent))) continue;
+    }
+    empByNik.set(nk, e);
+  }
+
+  const recapByEmpMonth = new Map();
+  const monthsWithRecaps = new Set();
+  for (const r of monthlyRecaps || []) {
+    const yr = Number(r?.year || 0);
+    const mo = Number(r?.month || 0);
+    const nk = compactNik(r?.norm_nik || r?.employee_no || '');
+    if (!yr || !mo || !nk) continue;
+    const mk = `${yr}-${String(mo).padStart(2, '0')}`;
+    monthsWithRecaps.add(mk);
+    recapByEmpMonth.set(`${nk}|${mk}`, r);
+    if (!empByNik.has(nk) && !isEmployeeExcludedFromReport({ employee_no: r.employee_no, full_name: r.employee_name }, settings, 'attendance')) {
+      const ent = String(r.company_entity || 'MITRA').toUpperCase();
+      if (!entityFilter || entityFilter === 'ALL' || ent === entityFilter) {
+        empByNik.set(nk, {
+          employee_no: r.employee_no || nk,
+          full_name: r.employee_name || r.employee_no || nk,
+          department: r.department || '-',
+          company_entity: ent
+        });
+      }
+    }
+  }
+
+  const dailyByEmpDate = new Map();
+  const monthsWithDailyData = new Set();
+  for (const winPayload of dailyComputedWindows || []) {
+    const sums = Array.isArray(winPayload?.summaries) ? winPayload.summaries : [];
+    for (const s of sums) {
+      const nk = compactNik(s?.employee_no || '');
+      if (!nk) continue;
+      if (!empByNik.has(nk) && !isEmployeeExcludedFromReport({ employee_no: s.employee_no, full_name: s.employee_name }, settings, 'attendance')) {
+        const ent = String(s.company_entity || 'MITRA').toUpperCase();
+        if (!entityFilter || entityFilter === 'ALL' || ent === entityFilter) {
+          empByNik.set(nk, {
+            employee_no: s.employee_no || nk,
+            full_name: s.employee_name || s.employee_no || nk,
+            department: s.department || '-',
+            company_entity: ent
+          });
+        }
+      }
+      for (const d of s.days || []) {
+        const iso = String(d?.work_date || '').slice(0, 10);
+        if (!iso) continue;
+        const codeUp = normalizeStaffAttendanceCode(String(d.code || '').trim().toUpperCase(), {
+          isReholz: Boolean(d.source_type === 'radin_xlsx' || d.source_type === 'reholz_live'),
+          settings
+        }) || String(d.code || '').trim().toUpperCase();
+        if (CONCLUSION_PDF_CODES.includes(codeUp)) {
+          monthsWithDailyData.add(getStaffPayrollPeriodKeyForDate(iso, settings));
+        }
+        dailyByEmpDate.set(`${nk}|${iso}`, { ...d, code: codeUp });
+      }
+    }
+  }
+
+  const candidatePeriodKeys = periodMode === 'monthly' && /^\d{4}-\d{2}$/.test(periodKey)
+    ? [periodKey]
+    : (periodMode === 'yearly'
+        ? Array.from({ length: 12 }, (_, idx) => `${Number(year) || 2026}-${String(idx + 1).padStart(2, '0')}`)
+        : listMonthKeysBetween(effStart, effEnd));
+
+  const activePeriodKeys = [];
+  for (const mk of candidatePeriodKeys) {
+    if (periodMode === 'custom') {
+      const win = getStaffPayrollPeriodWindow(mk, settings);
+      const ovPayroll = summarizeOverlapDays(win.startDate, win.endDate, effStart, effEnd);
+      const calStart = `${mk}-01`;
+      const calLast = new Date(Number(mk.slice(0, 4)), Number(mk.slice(5, 7)), 0).getDate();
+      const calEnd = `${mk}-${String(calLast).padStart(2, '0')}`;
+      const ovCal = summarizeOverlapDays(calStart, calEnd, effStart, effEnd);
+      if (ovPayroll <= 0 && ovCal <= 0) continue;
+    }
+    activePeriodKeys.push(mk);
+  }
+
+  const rows = [];
+  for (const [nk, emp] of empByNik.entries()) {
+    const dept = String(emp.department || '-').trim() || '-';
+    if (scopeType === 'department' && scopeValue && scopeValue !== 'ALL' && dept.toUpperCase() !== String(scopeValue).trim().toUpperCase()) {
+      continue;
+    }
+    if (scopeType === 'employee' && scopeValue && compactNik(scopeValue) !== nk) {
+      continue;
+    }
+
+    const totalCounts = emptyTwelveCodeCounts();
+    const monthlyBreakdown = [];
+    const seenDailyDates = new Set();
+
+    for (const mk of activePeriodKeys) {
+      const mCounts = emptyTwelveCodeCounts();
+      const yrNum = Number(mk.slice(0, 4));
+      const moNum = Number(mk.slice(5, 7));
+      const isPreLaunch = yrNum < 2026 || (yrNum === 2026 && moNum <= 11);
+      const win = getStaffPayrollPeriodWindow(mk, settings);
+      const recapRow = recapByEmpMonth.get(`${nk}|${mk}`) || null;
+      const hasDailyMonth = monthsWithDailyData.has(mk);
+
+      let usedDaily = false;
+      if (!isPreLaunch || (!monthsWithRecaps.has(mk) && hasDailyMonth)) {
+        const rangeS = periodMode === 'custom' ? effStart : win.startDate;
+        const rangeE = periodMode === 'custom' ? effEnd : win.endDate;
+        for (const dt of win.dates) {
+          if (rangeS && dt < rangeS) continue;
+          if (rangeE && dt > rangeE) continue;
+          if (seenDailyDates.has(dt)) continue;
+          const cell = dailyByEmpDate.get(`${nk}|${dt}`);
+          if (cell && CONCLUSION_PDF_CODES.includes(cell.code)) {
+            seenDailyDates.add(dt);
+            mCounts[cell.code] += 1;
+            usedDaily = true;
+          }
+        }
+      }
+
+      let usedRecap = false;
+      if (!usedDaily && recapRow && (isPreLaunch || !hasDailyMonth)) {
+        let factor = 1;
+        if (periodMode === 'custom') {
+          const ovPayroll = summarizeOverlapDays(win.startDate, win.endDate, effStart, effEnd);
+          const calStart = `${mk}-01`;
+          const calLast = new Date(yrNum, moNum, 0).getDate();
+          const calEnd = `${mk}-${String(calLast).padStart(2, '0')}`;
+          const ovCal = summarizeOverlapDays(calStart, calEnd, effStart, effEnd);
+          const bestOv = Math.max(ovPayroll, ovCal);
+          const fullLen = Math.max(1, win.dates.length);
+          if (bestOv <= 0) factor = 0;
+          else if (bestOv >= Math.min(25, fullLen)) factor = 1;
+          else factor = bestOv / fullLen;
+        }
+        if (factor > 0) {
+          addTwelveCounts(mCounts, normalizeRecapRowTwelveCodes(recapRow), factor);
+          usedRecap = true;
+        }
+      }
+
+      if (usedDaily || usedRecap || CONCLUSION_PDF_CODES.some(c => mCounts[c] > 0)) {
+        addTwelveCounts(totalCounts, mCounts, 1);
+        monthlyBreakdown.push({
+          periodKey: mk,
+          label: `${PA_MONTH_NAMES_DISPLAY[moNum - 1] || mk} ${yrNum}`,
+          counts: mCounts,
+          source: usedDaily ? 'daily' : 'recap'
+        });
+      }
+    }
+
+    rows.push({
+      nikKey: nk,
+      employee_no: emp.employee_no || nk,
+      employee_name: emp.full_name || emp.employee_no || nk,
+      department: dept,
+      company_entity: emp.company_entity || 'MITRA',
+      counts: totalCounts,
+      monthlyBreakdown
+    });
+  }
+
+  rows.sort((a, b) =>
+    scopeType === 'department'
+      ? (a.department.localeCompare(b.department, 'id') || a.employee_name.localeCompare(b.employee_name, 'id'))
+      : a.employee_name.localeCompare(b.employee_name, 'id')
+  );
+
+  const grandTotals = emptyTwelveCodeCounts();
+  const deptMap = new Map();
+  for (const r of rows) {
+    addTwelveCounts(grandTotals, r.counts, 1);
+    const dKey = r.department || '-';
+    let grp = deptMap.get(dKey);
+    if (!grp) {
+      grp = { department: dKey, rows: [], totals: emptyTwelveCodeCounts() };
+      deptMap.set(dKey, grp);
+    }
+    grp.rows.push(r);
+    addTwelveCounts(grp.totals, r.counts, 1);
+  }
+  const departments = [...deptMap.values()].sort((a, b) => a.department.localeCompare(b.department, 'id'));
+
+  return {
+    periodMode,
+    startDate: effStart,
+    endDate: effEnd,
+    periodKey,
+    year,
+    scopeType,
+    scopeValue,
+    entityFilter,
+    codes: CONCLUSION_PDF_CODES,
+    rows,
+    departments,
+    grandTotals
+  };
+}
+
+export function buildConclusionReportPdfHtml({
+  dataset,
+  periodLabel = '',
+  settings = null,
+  signatoriesHtml = ''
+} = {}) {
+  const escFn = v => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const fmtNum = v => {
+    const n = Math.round((Number(v) || 0) * 100) / 100;
+    return Number.isInteger(n) ? String(n) : n.toFixed(1);
+  };
+  const companyLabel = dataset?.entityFilter === 'REHOLZ'
+    ? 'PT. RADIN MITRA LESTARI'
+    : (dataset?.entityFilter === 'MITRA' ? 'PT. MITRA BINAMANDIRI MAKMUR' : 'PT. MITRA BINAMANDIRI MAKMUR');
+  const scopeLabel = dataset?.scopeType === 'employee'
+    ? 'PER KARYAWAN'
+    : (dataset?.scopeType === 'department' ? 'PER DEPARTEMEN' : 'SEMUA KARYAWAN');
+  const codeHeaders = CONCLUSION_PDF_CODES.map(c => `<th class="num stf-tot-th">${escFn(c)}</th>`).join('');
+  const codebook = settings?.attendance?.codebook || DEFAULT_STAFF_CODEBOOK;
+  const legendHtml = CONCLUSION_PDF_CODES
+    .map(c => `<span><b>${c}</b> = ${escFn(codebook[c] || DEFAULT_STAFF_CODEBOOK[c] || c)}</span>`)
+    .join('');
+
+  let bodyHtml = '';
+  if (!dataset?.rows?.length) {
+    bodyHtml = `<table class="stf-print-table"><tbody><tr><td class="empty">Tidak ada data konklusi absensi pada periode dan cakupan yang dipilih.</td></tr></tbody></table>`;
+  } else if (dataset.scopeType === 'employee' && dataset.rows.length === 1) {
+    const empRow = dataset.rows[0];
+    const mbRows = empRow.monthlyBreakdown || [];
+    bodyHtml = `
+      <div style="margin:6px 0 10px;font-size:12px;">
+        <strong>${escFn(empRow.employee_name)}</strong> · NIK: <code>${escFn(empRow.employee_no)}</code> · Departemen: <strong>${escFn(empRow.department)}</strong>
+      </div>
+      <table class="stf-print-table" data-no-filter="true">
+        <thead>
+          <tr>
+            <th>No</th>
+            <th class="l">Periode</th>
+            ${codeHeaders}
+          </tr>
+        </thead>
+        <tbody>
+          ${mbRows.length ? mbRows.map((m, idx) => `
+            <tr>
+              <td>${idx + 1}</td>
+              <td class="l">${escFn(m.label)}</td>
+              ${CONCLUSION_PDF_CODES.map(c => `<td class="num stf-tot-td">${fmtNum(m.counts[c])}</td>`).join('')}
+            </tr>
+          `).join('') : `
+            <tr>
+              <td>1</td>
+              <td class="l">${escFn(periodLabel)}</td>
+              ${CONCLUSION_PDF_CODES.map(c => `<td class="num stf-tot-td">${fmtNum(empRow.counts[c])}</td>`).join('')}
+            </tr>
+          `}
+        </tbody>
+        <tfoot>
+          <tr>
+            <th colspan="2" class="l">TOTAL KONKLUSI</th>
+            ${CONCLUSION_PDF_CODES.map(c => `<th class="num">${fmtNum(empRow.counts[c])}</th>`).join('')}
+          </tr>
+        </tfoot>
+      </table>
+    `;
+  } else if (dataset.scopeType === 'department') {
+    const rekapDeptHtml = dataset.departments.length > 1 ? `
+      <table class="stf-print-table" data-no-filter="true" style="margin-bottom:12px">
+        <thead>
+          <tr>
+            <th>No</th>
+            <th class="l">Departemen</th>
+            <th class="num">Karyawan</th>
+            ${codeHeaders}
+          </tr>
+        </thead>
+        <tbody>
+          ${dataset.departments.map((d, idx) => `
+            <tr>
+              <td>${idx + 1}</td>
+              <td class="l"><b>${escFn(d.department)}</b></td>
+              <td class="num">${d.rows.length}</td>
+              ${CONCLUSION_PDF_CODES.map(c => `<td class="num stf-tot-td">${fmtNum(d.totals[c])}</td>`).join('')}
+            </tr>
+          `).join('')}
+        </tbody>
+        <tfoot>
+          <tr>
+            <th colspan="2" class="l">GRAND TOTAL</th>
+            <th class="num">${dataset.rows.length}</th>
+            ${CONCLUSION_PDF_CODES.map(c => `<th class="num">${fmtNum(dataset.grandTotals[c])}</th>`).join('')}
+          </tr>
+        </tfoot>
+      </table>
+    ` : '';
+
+    const deptDetailsHtml = dataset.departments.map(d => `
+      <div style="margin-top:10px;">
+        <div style="font-weight:700;font-size:11px;margin-bottom:4px;">DEPARTEMEN: ${escFn(d.department)} (${d.rows.length} karyawan)</div>
+        <table class="stf-print-table" data-no-filter="true">
+          <thead>
+            <tr>
+              <th>No</th>
+              <th class="l">Nama</th>
+              <th>NIK</th>
+              ${codeHeaders}
+            </tr>
+          </thead>
+          <tbody>
+            ${d.rows.map((r, idx) => `
+              <tr>
+                <td>${idx + 1}</td>
+                <td class="l"><b>${escFn(r.employee_name)}</b></td>
+                <td class="nowrap"><code>${escFn(r.employee_no)}</code></td>
+                ${CONCLUSION_PDF_CODES.map(c => `<td class="num stf-tot-td">${fmtNum(r.counts[c])}</td>`).join('')}
+              </tr>
+            `).join('')}
+          </tbody>
+          <tfoot>
+            <tr>
+              <th colspan="3" class="l">SUBTOTAL ${escFn(d.department)}</th>
+              ${CONCLUSION_PDF_CODES.map(c => `<th class="num">${fmtNum(d.totals[c])}</th>`).join('')}
+            </tr>
+          </tfoot>
+        </table>
+      </div>
+    `).join('');
+    bodyHtml = `${rekapDeptHtml}${deptDetailsHtml}`;
+  } else {
+    bodyHtml = `
+      <table class="stf-print-table" data-no-filter="true">
+        <thead>
+          <tr>
+            <th>No</th>
+            <th class="l">Nama</th>
+            <th>NIK</th>
+            <th class="l">Departemen</th>
+            ${codeHeaders}
+          </tr>
+        </thead>
+        <tbody>
+          ${dataset.rows.map((r, idx) => `
+            <tr>
+              <td>${idx + 1}</td>
+              <td class="l"><b>${escFn(r.employee_name)}</b></td>
+              <td class="nowrap"><code>${escFn(r.employee_no)}</code></td>
+              <td class="l">${escFn(r.department)}</td>
+              ${CONCLUSION_PDF_CODES.map(c => `<td class="num stf-tot-td">${fmtNum(r.counts[c])}</td>`).join('')}
+            </tr>
+          `).join('')}
+        </tbody>
+        <tfoot>
+          <tr>
+            <th colspan="4" class="l">GRAND TOTAL (${dataset.rows.length} karyawan)</th>
+            ${CONCLUSION_PDF_CODES.map(c => `<th class="num">${fmtNum(dataset.grandTotals[c])}</th>`).join('')}
+          </tr>
+        </tfoot>
+      </table>
+    `;
+  }
+
+  return `
+    <div class="stf-pdf-sheet pkwt-print-sheet">
+      <div class="drv-pdf-header">
+        <div>${escFn(companyLabel)}</div>
+        <div>DAILY ATTENDANCE CONCLUSION (${escFn(scopeLabel)})</div>
+        <div class="drv-pdf-header-line"><span class="drv-pdf-header-lbl">PERIODE</span>: ${escFn(periodLabel)}</div>
+      </div>
+      ${bodyHtml}
+      <div class="stf-print-legend">${legendHtml}</div>
+      ${signatoriesHtml || ''}
+    </div>
+  `;
+}
+
 export async function renderStaffReportsView(host, ctx, options = {}) {
   const forcedMode = options?.mode === 'absensi' || options?.mode === 'uang_makan' || options?.mode === 'holiday_duty'
     ? options.mode
@@ -1687,11 +2140,15 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
         const raw = JSON.parse(localStorage.getItem('hrga_demo_employee_assistance_v1') || '[]');
         return Array.isArray(raw) ? raw : [];
       }
-      const { data, error } = await ctx.supabase
-        .from('employee_assistance_records')
-        .select('employee_no,norm_nik,period_key,follow_ups,status');
-      if (error || !Array.isArray(data)) return [];
-      return data;
+      const qRes = await withTimeoutRace(
+        ctx.supabase
+          .from('employee_assistance_records')
+          .select('employee_no,norm_nik,period_key,follow_ups,status'),
+        12000,
+        { data: null, error: { message: 'Timeout' } }
+      );
+      if (qRes?.error || !Array.isArray(qRes?.data)) return [];
+      return qRes.data;
     } catch {
       return [];
     }
@@ -1710,7 +2167,8 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
       ? callStaffMealRpc(ctx.supabase, { anchorDate: bootMealAnchor, endDate: bootMealEndDate, entity: entityFilterBoot })
       : callStaffComputedRpc(ctx.supabase, { startDate: bootAbsWin.startDate, endDate: bootAbsWin.endDate, entity: entityFilterBoot, mode: 'report' });
 
-    const [loadedState, loadedAssistance] = await Promise.all([
+    const [, loadedState, loadedAssistance] = await Promise.all([
+      ensureLiveEmployeesLoaded(ctx).catch(() => []),
       loadOpsState(ctx, false, { domain: 'settings' }),
       loadAssistanceRecordsSafe(),
       prefetchTask
@@ -1718,7 +2176,8 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
     state = loadedState;
     assistanceRecords = loadedAssistance;
   } else {
-    const [loadedState, loadedAssistance] = await Promise.all([
+    const [, loadedState, loadedAssistance] = await Promise.all([
+      ensureLiveEmployeesLoaded(ctx).catch(() => []),
       loadOpsState(ctx, false, { domain: 'attendance' }),
       loadAssistanceRecordsSafe()
     ]);
@@ -1857,7 +2316,91 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
       const memoKey = `HIST|${periodKey}|${entityFilter}|${query}`;
       if (absReportMemo.has(memoKey)) return absReportMemo.get(memoKey);
 
-      const allRecaps = await loadMonthlyAttendanceRecaps(ctx, { year: repYearNum, month: repMonthNum });
+      let allRecaps = await loadMonthlyAttendanceRecaps(ctx, { year: repYearNum, month: repMonthNum });
+      let fetchError = allRecaps?._fetchError || '';
+
+      if (!allRecaps.length && !fetchError && !ctx.isDemoMode) {
+        const pullRes = await pullAndSaveMonthlyRecapsFromHrms(ctx, {
+          year: repYearNum,
+          months: [repMonthNum]
+        }).catch(() => null);
+        if (pullRes?.ok && pullRes.rows?.length) {
+          allRecaps = await loadMonthlyAttendanceRecaps(ctx, { year: repYearNum, month: repMonthNum, force: true });
+          fetchError = allRecaps?._fetchError || '';
+        }
+      }
+
+      // If no HRMS monthly recap rows exist for this historical month, check if daily WS punches/computed exist
+      if (!allRecaps.length && useLiveRpc) {
+        const [rpcData, reholzRes] = await Promise.all([
+          callStaffComputedRpc(ctx.supabase, {
+            startDate: absWin.startDate,
+            endDate: absWin.endDate,
+            entity: entityFilter,
+            mode: 'report'
+          }),
+          state?.settings?.reholz?.enabled !== false && (!entityFilter || entityFilter === 'ALL' || entityFilter === 'REHOLZ')
+            ? enrichOpsStateWithReholzLive(state, ctx, { startDate: absWin.startDate, endDate: absWin.endDate })
+            : Promise.resolve({ ok: false, events: [] })
+        ]);
+        const hasDailyContent = Boolean(
+          rpcData &&
+          Array.isArray(rpcData.summaries) &&
+          rpcData.summaries.some(s =>
+            Array.isArray(s?.days) && s.days.some(d => d?.code && d.code !== '-' && d.code !== '—')
+          )
+        ) || Boolean(reholzRes?.events?.length);
+
+        if (hasDailyContent && rpcData && Array.isArray(rpcData.summaries)) {
+          const dailyHistComputed = {
+            window: { ...absWin, ...(rpcData.window || {}) },
+            summaries: rpcData.summaries
+          };
+          overlayReholzLiveOntoComputed(dailyHistComputed, reholzRes?.events || [], state.settings);
+          const hasKnownDirectory = getAllKnownEmployees(ctx).length > 0;
+          const activeStaffNiks = hasKnownDirectory
+            ? new Set(getStaffEmployeesList(ctx, state.settings, entityFilter, true, { reportKey: 'attendance' }).map(e => compactNik(e.employee_no)))
+            : null;
+          const activeSummaries = dailyHistComputed.summaries.filter(r => {
+            if (activeStaffNiks && !activeStaffNiks.has(compactNik(r.employee_no))) return false;
+            return !isEmployeeExcludedFromReport({ employee_no: r.employee_no, full_name: r.employee_name }, state.settings, 'attendance');
+          });
+          const filteredSummaries = query
+            ? activeSummaries.filter(r =>
+                String(r.employee_name || '').toLowerCase().includes(query) ||
+                String(r.employee_no || '').toLowerCase().includes(query) ||
+                String(r.department || '').toLowerCase().includes(query)
+              )
+            : activeSummaries;
+          const computedVal = { window: dailyHistComputed.window, summaries: filteredSummaries };
+          const absTotalsVal = {};
+          totalCols.forEach(c => {
+            absTotalsVal[c] = filteredSummaries.reduce((s, r) => s + Number(r.counts?.[c] || 0), 0);
+          });
+          const summaryTotalsVal = { PG: 0, TOT_PG: 0, TOT_L: 0, H: 0, TOTAL_POT: 0, POT: 0, TOTAL: 0 };
+          const discByNikVal = summarizeAssistanceDisciplinaryCountsByNik(assistanceRecords, { startDate: computedVal.window.startDate, endDate: computedVal.window.endDate });
+          const discTotalsVal = emptyDiscCounts();
+          filteredSummaries.forEach(r => {
+            const sm = computeStaffReportSummaryMetrics(r.counts, state.settings);
+            summaryTotalsVal.TOT_PG = Math.round((summaryTotalsVal.TOT_PG + sm.TOT_PG) * 100) / 100;
+            summaryTotalsVal.PG = summaryTotalsVal.TOT_PG;
+            summaryTotalsVal.TOT_L = Math.round((summaryTotalsVal.TOT_L + sm.TOT_L) * 100) / 100;
+            summaryTotalsVal.H = Math.round((summaryTotalsVal.H + sm.H) * 100) / 100;
+            summaryTotalsVal.TOTAL_POT = Math.round((summaryTotalsVal.TOTAL_POT + sm.TOTAL_POT) * 100) / 100;
+            summaryTotalsVal.POT = summaryTotalsVal.TOTAL_POT;
+            summaryTotalsVal.TOTAL = Math.round((summaryTotalsVal.TOTAL + sm.TOTAL) * 100) / 100;
+            const dc = discByNikVal.get(compactNik(r.employee_no)) || emptyDiscCounts();
+            discTotalsVal.teguranLisan += dc.teguranLisan;
+            discTotalsVal.sp1 += dc.sp1;
+            discTotalsVal.sp2 += dc.sp2;
+            discTotalsVal.sp3 += dc.sp3;
+          });
+          const dailyHistVal = { computed: computedVal, absTotals: absTotalsVal, summaryTotals: summaryTotalsVal, discByNik: discByNikVal, discTotals: discTotalsVal };
+          absReportMemo.set(memoKey, dailyHistVal);
+          return dailyHistVal;
+        }
+      }
+
       const empByNik = new Map(
         getAllKnownEmployees(ctx).map(e => [compactNik(e?.employee_no || ''), e])
       );
@@ -1890,18 +2433,11 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
         })
         .sort((a, b) => String(a.employee_name || '').localeCompare(String(b.employee_name || ''), 'id'));
 
-      const recapCodes = ['S', 'I', 'A', 'T', 'PA', 'CT', 'PC', 'L', 'DS'];
-      const totals = {
-        S: monthRecaps.reduce((s, r) => s + Number(r.s_days || 0), 0),
-        I: monthRecaps.reduce((s, r) => s + Number(r.i_days || 0), 0),
-        A: monthRecaps.reduce((s, r) => s + Number(r.a_days || 0), 0),
-        T: monthRecaps.reduce((s, r) => s + Number(r.t_days || 0), 0),
-        PA: monthRecaps.reduce((s, r) => s + Number(r.pa_days || 0), 0),
-        CT: monthRecaps.reduce((s, r) => s + Number(r.ct_days || 0), 0),
-        PC: monthRecaps.reduce((s, r) => s + Number(r.pc_days || 0), 0),
-        L: monthRecaps.reduce((s, r) => s + Number(r.l_days || 0), 0),
-        DS: monthRecaps.reduce((s, r) => s + Number(r.ds_days || 0), 0)
-      };
+      const recapCodes = [...CONCLUSION_PDF_CODES];
+      const totals = emptyTwelveCodeCounts();
+      for (const r of monthRecaps) {
+        addTwelveCounts(totals, normalizeRecapRowTwelveCodes(r), 1);
+      }
       const summaryTotals = { PG: 0, TOT_PG: 0, TOT_L: 0, H: 0, TOTAL_POT: 0, POT: 0, TOTAL: 0 };
       const histStart = `${repYearNum}-${String(repMonthNum).padStart(2, '0')}-01`;
       const histLastDay = new Date(repYearNum, repMonthNum, 0).getDate();
@@ -1934,9 +2470,12 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
         discByNik,
         discTotals,
         computed: null,
-        absTotals: totals
+        absTotals: totals,
+        fetchError
       };
-      absReportMemo.set(memoKey, val);
+      if (!fetchError && monthRecaps.length > 0) {
+        absReportMemo.set(memoKey, val);
+      }
       return val;
     };
 
@@ -1948,6 +2487,7 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
       if (absReportMemo.has(memoKey)) return absReportMemo.get(memoKey);
 
       let fullComputed = null;
+      let reholzWarn = '';
       if (useLiveRpc) {
         const [rpcData, reholzRes] = await Promise.all([
           callStaffComputedRpc(ctx.supabase, {
@@ -1966,8 +2506,9 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
             summaries: rpcData.summaries
           };
           overlayReholzLiveOntoComputed(fullComputed, reholzRes?.events || [], state.settings);
-          if ((state?.settings?.reholz?.readerEmployeeId || state?.settings?.reholz?.readerEmail) && (state?.settings?.reholz?.readerPin || state?.settings?.reholz?.readerPassword) && (reholzRes?.authError || reholzRes?.error)) {
-            showInlineBanner(host, `Reholz: ${reholzRes.authError || reholzRes.error}`, 'err');
+          if (reholzRes?.authError || reholzRes?.error) {
+            reholzWarn = `Reholz: ${reholzRes.authError || reholzRes.error}`;
+            showInlineBanner(host, reholzWarn, 'err');
           }
         }
       }
@@ -2011,8 +2552,10 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
           discTotalsVal.sp2 += dc.sp2;
           discTotalsVal.sp3 += dc.sp3;
         });
-        const val = { computed: computedVal, absTotals: absTotalsVal, summaryTotals: summaryTotalsVal, discByNik: discByNikVal, discTotals: discTotalsVal };
-        absReportMemo.set(memoKey, val);
+        const val = { computed: computedVal, absTotals: absTotalsVal, summaryTotals: summaryTotalsVal, discByNik: discByNikVal, discTotals: discTotalsVal, reholzWarn };
+        if (!reholzWarn) {
+          absReportMemo.set(memoKey, val);
+        }
         return val;
       }
 
@@ -2055,8 +2598,17 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
         discTotalsFallback.sp2 += dc.sp2;
         discTotalsFallback.sp3 += dc.sp3;
       });
-      const val = { computed: computedFallback, absTotals: absTotalsFallback, summaryTotals: summaryTotalsFallback, discByNik: discByNikFallback, discTotals: discTotalsFallback };
-      absReportMemo.set(memoKey, val);
+      const val = {
+        computed: computedFallback,
+        absTotals: absTotalsFallback,
+        summaryTotals: summaryTotalsFallback,
+        discByNik: discByNikFallback,
+        discTotals: discTotalsFallback,
+        fetchError: state?._fetchError || ''
+      };
+      if (!state?._fetchError) {
+        absReportMemo.set(memoKey, val);
+      }
       return val;
     };
 
@@ -2065,6 +2617,7 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
       if (mealReportMemo.has(memoKey)) return mealReportMemo.get(memoKey);
 
       let fullMeal = null;
+      let reholzWarn = '';
       if (useLiveRpc) {
         const [mealData, reholzMealRes] = await Promise.all([
           callStaffMealRpc(ctx.supabase, {
@@ -2093,8 +2646,9 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
           }, state.settings);
           overlayReholzLiveOntoMeal(fullMeal, reholzMealRes?.events || [], state.settings);
         }
-        if ((state?.settings?.reholz?.readerEmployeeId || state?.settings?.reholz?.readerEmail) && (state?.settings?.reholz?.readerPin || state?.settings?.reholz?.readerPassword) && (reholzMealRes?.authError || reholzMealRes?.error)) {
-          showInlineBanner(host, `Reholz: ${reholzMealRes.authError || reholzMealRes.error}`, 'err');
+        if (reholzMealRes?.authError || reholzMealRes?.error) {
+          reholzWarn = `Reholz: ${reholzMealRes.authError || reholzMealRes.error}`;
+          showInlineBanner(host, reholzWarn, 'err');
         }
       }
 
@@ -2156,8 +2710,10 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
           };
         }
         const groupedMealVal = groupMealReportByDepartment(effMeal);
-        const val = { mealRep: effMeal, groupedMeal: groupedMealVal };
-        mealReportMemo.set(memoKey, val);
+        const val = { mealRep: effMeal, groupedMeal: groupedMealVal, reholzWarn };
+        if (!reholzWarn) {
+          mealReportMemo.set(memoKey, val);
+        }
         return val;
       }
 
@@ -2180,8 +2736,10 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
         settings: state.settings
       });
       const groupedMealFallback = groupMealReportByDepartment(mealRepFallback);
-      const val = { mealRep: mealRepFallback, groupedMeal: groupedMealFallback };
-      mealReportMemo.set(memoKey, val);
+      const val = { mealRep: mealRepFallback, groupedMeal: groupedMealFallback, fetchError: state?._fetchError || '' };
+      if (!state?._fetchError) {
+        mealReportMemo.set(memoKey, val);
+      }
       return val;
     };
 
@@ -2194,6 +2752,9 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
     const absCtx = activeCard === 'absensi' ? await loadBackendAbsensi() : null;
     const mealCtx = activeCard === 'uang_makan' ? await loadBackendMeal() : null;
     if (paintSeq !== reportPaintSeq) return;
+    if (absCtx?.fetchError || mealCtx?.fetchError) {
+      showInlineBanner(host, absCtx?.fetchError || mealCtx?.fetchError, 'error');
+    }
 
     const getComputedAbsensi = () => absCtx || absReportMemo.get(`${periodKey}|${entityFilter}|${query}`);
     const getComputedMeal = () => mealCtx || mealReportMemo.get(`${mealAnchor}|${mealEndDate}|${entityFilter}|${query}`);
@@ -2568,9 +3129,12 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
       const discByNik = hCtx.discByNik || new Map();
       const discTotals = hCtx.discTotals || emptyDiscCounts();
       const cls = forPrint ? 'stf-print-table' : 'stf-matrix-table';
+      const emptyLabel = hCtx.fetchError
+        ? `Gagal mengambil data (${hCtx.fetchError}).`
+        : `Belum ada data rekap absensi untuk bulan ${hCtx.monthLabel || periodKey}.`;
       const emptyMsg = rows.length
         ? ''
-        : `<tr><td colspan="${14 + endCols.length}" class="empty">Belum ada data rekap absensi untuk bulan ${esc(hCtx.monthLabel || periodKey)}.</td></tr>`;
+        : `<tr><td colspan="${17 + endCols.length}" class="empty">${esc(emptyLabel)}</td></tr>`;
       return `
         <table class="${cls}" data-no-filter="true">
           <thead>
@@ -2579,15 +3143,7 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
               <th class="l">Nama</th>
               <th>NIK</th>
               <th class="l">Departemen</th>
-              <th class="num stf-tot-th">S</th>
-              <th class="num stf-tot-th">I</th>
-              <th class="num stf-tot-th">A</th>
-              <th class="num stf-tot-th">T</th>
-              <th class="num stf-tot-th">PA</th>
-              <th class="num stf-tot-th">CT</th>
-              <th class="num stf-tot-th">PC</th>
-              <th class="num stf-tot-th">L</th>
-              <th class="num stf-tot-th">DS</th>
+              ${CONCLUSION_PDF_CODES.map(c => `<th class="num stf-tot-th">${esc(c)}</th>`).join('')}
               <th class="l">Keterangan</th>
               ${endCols.map(c => `<th class="num stf-tot-th stf-summary-end-th" title="${esc(summaryHeaderTooltip(c))}">${esc(c.label)}</th>`).join('')}
             </tr>
@@ -2596,21 +3152,14 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
             ${rows.length ? rows.map((r, idx) => {
               const sm = computeStaffReportSummaryMetrics(r, state.settings);
               const dc = discByNik.get(compactNik(r.employee_no)) || emptyDiscCounts();
+              const nc = normalizeRecapRowTwelveCodes(r);
               return `
               <tr>
                 <td>${idx + 1}</td>
                 <td class="l"><b>${esc(r.employee_name)}</b></td>
                 <td class="nowrap"><code>${esc(r.employee_no)}</code></td>
                 <td class="l">${esc(r.department || '-')}</td>
-                <td class="num stf-tot-td">${r.s_days || 0}</td>
-                <td class="num stf-tot-td">${r.i_days || 0}</td>
-                <td class="num stf-tot-td">${r.a_days || 0}</td>
-                <td class="num stf-tot-td">${r.t_days || 0}</td>
-                <td class="num stf-tot-td">${r.pa_days || 0}</td>
-                <td class="num stf-tot-td">${r.ct_days || 0}</td>
-                <td class="num stf-tot-td">${r.pc_days || 0}</td>
-                <td class="num stf-tot-td">${r.l_days || 0}</td>
-                <td class="num stf-tot-td">${r.ds_days || 0}</td>
+                ${CONCLUSION_PDF_CODES.map(c => `<td class="num stf-tot-td">${nc[c] || 0}</td>`).join('')}
                 <td class="l">${esc(r.keterangan || '-')}</td>
                 ${endCols.map(c => c.isDisc
                   ? `<td class="num stf-tot-td stf-summary-end-td">${dc[c.key] || 0}</td>`
@@ -2623,15 +3172,7 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
             <tfoot>
               <tr>
                 <th colspan="4" class="l">TOTAL (${rows.length} karyawan)</th>
-                <th class="num">${totals.S || 0}</th>
-                <th class="num">${totals.I || 0}</th>
-                <th class="num">${totals.A || 0}</th>
-                <th class="num">${totals.T || 0}</th>
-                <th class="num">${totals.PA || 0}</th>
-                <th class="num">${totals.CT || 0}</th>
-                <th class="num">${totals.PC || 0}</th>
-                <th class="num">${totals.L || 0}</th>
-                <th class="num">${totals.DS || 0}</th>
+                ${CONCLUSION_PDF_CODES.map(c => `<th class="num">${totals[c] || 0}</th>`).join('')}
                 <th></th>
                 ${endCols.map(c => `<th class="num stf-summary-end-td">${c.isDisc ? (discTotals[c.key] || 0) : esc(formatReportMetricNumber(sumTotals[c.key] || 0))}</th>`).join('')}
               </tr>
@@ -2681,7 +3222,7 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
     const printSlot = host.querySelector('#ops-srep-print-slot');
     if (printSlot) {
       printSlot.innerHTML = activeCard === 'absensi'
-        ? `${!isHistoricalView && canPostAtt ? '<button type="button" class="btn btn-secondary" id="ops-srep-post-hrms">Post ke HRMS</button>' : ''}<button type="button" class="btn btn-primary" id="ops-srep-print">Cetak / PDF</button>`
+        ? `${!isHistoricalView && canPostAtt ? '<button type="button" class="btn btn-secondary" id="ops-srep-post-hrms">Post ke HRMS</button>' : ''}${isHistoricalView ? '<button type="button" class="btn btn-secondary" id="ops-srep-pull-hrms">↻ Tarik Rekap HRMS</button>' : ''}<button type="button" class="btn btn-secondary" id="ops-srep-conclusion-pdf">Report PDF</button><button type="button" class="btn btn-primary" id="ops-srep-print">Cetak / PDF</button>`
         : `<button type="button" class="btn btn-primary" id="ops-srep-print-dept">Print Per Departemen</button>
            <button type="button" class="btn btn-primary" id="ops-srep-print-global">Print Global</button>`;
     }
@@ -3002,24 +3543,17 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
     if (activeCard === 'absensi') {
       if (isHistoricalMonthly) {
         const aoa = [
-          ['No', 'Nama', 'NIK', 'Departemen', 'S', 'I', 'A', 'T', 'PA', 'CT', 'PC', 'L', 'DS', 'Keterangan', ...endCols.map(c => c.label)],
+          ['No', 'Nama', 'NIK', 'Departemen', ...CONCLUSION_PDF_CODES, 'Keterangan', ...endCols.map(c => c.label)],
           ...(monthlyRows || []).map((r, i) => {
             const sm = computeStaffReportSummaryMetrics(r, state.settings);
             const dc = discByNik.get(compactNik(r.employee_no)) || emptyDiscCounts();
+            const nc = normalizeRecapRowTwelveCodes(r);
             return [
               i + 1,
               r.employee_name,
               r.employee_no,
               r.department || '-',
-              r.s_days || 0,
-              r.i_days || 0,
-              r.a_days || 0,
-              r.t_days || 0,
-              r.pa_days || 0,
-              r.ct_days || 0,
-              r.pc_days || 0,
-              r.l_days || 0,
-              r.ds_days || 0,
+              ...CONCLUSION_PDF_CODES.map(c => nc[c] || 0),
               r.keterangan || '',
               ...endCols.map(c => (c.isDisc ? (dc[c.key] || 0) : (sm[c.key] ?? 0)))
             ];
@@ -3204,6 +3738,335 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
       }
       return;
     }
+    const pullHrmsBtn = event.target.closest('#ops-srep-pull-hrms');
+    if (pullHrmsBtn) {
+      if (pullHrmsBtn.disabled) return;
+      const pk = host.dataset.staffRepPeriod || periodKey;
+      const [pullYearStr, pullMonthStr] = String(pk).split('-');
+      const pullYear = Number(pullYearStr) || 2026;
+      const pullMonth = Number(pullMonthStr) || 1;
+      const origTxt = pullHrmsBtn.textContent;
+      pullHrmsBtn.disabled = true;
+      pullHrmsBtn.textContent = 'Menarik HRMS…';
+      try {
+        const res = await pullAndSaveMonthlyRecapsFromHrms(ctx, {
+          year: pullYear,
+          months: [pullMonth],
+          force: true
+        });
+        if (!res?.ok) {
+          showInlineBanner(host, res?.error || 'Gagal menarik rekap absensi dari HRMS.', 'error');
+        } else {
+          absReportMemo.clear();
+          invalidatePaWorkspaceCaches();
+          await paintStaffReportResults();
+          showInlineBanner(host, `Rekap HRMS ${PA_MONTH_NAMES_DISPLAY[pullMonth - 1] || pullMonth} ${pullYear} (${res.count || 0} karyawan) diperbarui.`, 'ok');
+        }
+      } catch (err) {
+        showInlineBanner(host, formatAppError(err, 'Gagal menarik rekap absensi dari HRMS.'), 'error');
+      } finally {
+        if (pullHrmsBtn.isConnected) {
+          pullHrmsBtn.disabled = false;
+          pullHrmsBtn.textContent = origTxt;
+        }
+      }
+      return;
+    }
+
+    if (event.target.closest('#ops-srep-conclusion-pdf')) {
+      const curPeriod = host.dataset.staffRepPeriod || periodKey || getStaffPayrollPeriodKeyForDate(getLocalTodayIso(), state.settings);
+      const curWin = getStaffPayrollPeriodWindow(curPeriod, state.settings);
+      const curYear = Number(curPeriod.slice(0, 4)) || 2026;
+      const curEntity = host.dataset.staffRepEntity || 'ALL';
+      const allKnownEmps = getStaffEmployeesList(ctx, state.settings, 'ALL', true, { reportKey: 'attendance' })
+        .sort((a, b) => String(a.full_name || '').localeCompare(String(b.full_name || ''), 'id'));
+      const deptNames = [...new Set(allKnownEmps.map(e => String(e.department || '').trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'id'));
+
+      const { modal, close: closePdfModal } = mountOpsModal({
+        id: 'ops-srep-conclusion-pdf-modal',
+        closeSelectors: ['#concl-pdf-close', '#concl-pdf-cancel'],
+        html: `
+          <section class="employee-modal-card" style="max-width:520px" role="dialog" aria-modal="true" aria-labelledby="concl-pdf-title">
+            <div class="employee-modal-head">
+              <div><h2 id="concl-pdf-title">Report PDF Konklusi Absensi</h2></div>
+              <button type="button" class="modal-close" id="concl-pdf-close" aria-label="Tutup">&times;</button>
+            </div>
+            <form id="concl-pdf-form" class="ops-stack" autocomplete="off">
+              <div class="ops-form-grid" style="grid-template-columns:repeat(2,minmax(0,1fr))">
+                <label class="ops-field"><span>Periode</span>
+                  <select id="concl-pdf-mode" class="select">
+                    <option value="monthly" selected>Bulanan</option>
+                    <option value="yearly">Tahunan</option>
+                    <option value="custom">Custom Tanggal</option>
+                  </select>
+                </label>
+                <label class="ops-field"><span>Perusahaan</span>
+                  <select id="concl-pdf-entity" class="select">
+                    ${buildEntitySelectOptionsHtml(curEntity)}
+                  </select>
+                </label>
+              </div>
+              <div id="concl-pdf-slot-monthly">
+                <label class="ops-field"><span>Bulan</span>
+                  <input id="concl-pdf-month" type="month" class="input" value="${esc(curPeriod)}">
+                </label>
+              </div>
+              <div id="concl-pdf-slot-yearly" class="hidden">
+                <label class="ops-field"><span>Tahun</span>
+                  <input id="concl-pdf-year" type="number" min="2020" max="2099" class="input" value="${curYear}">
+                </label>
+              </div>
+              <div id="concl-pdf-slot-custom" class="hidden">
+                <div class="ops-form-grid" style="grid-template-columns:repeat(2,minmax(0,1fr))">
+                  <label class="ops-field"><span>Dari Tanggal</span>
+                    <input id="concl-pdf-from" type="date" class="input" value="${esc(curWin.startDate)}">
+                  </label>
+                  <label class="ops-field"><span>Sampai Tanggal</span>
+                    <input id="concl-pdf-to" type="date" class="input" value="${esc(curWin.endDate)}">
+                  </label>
+                </div>
+              </div>
+              <label class="ops-field"><span>Cakupan Laporan</span>
+                <select id="concl-pdf-scope" class="select">
+                  <option value="all" selected>Semua Karyawan</option>
+                  <option value="department">Per Departemen</option>
+                  <option value="employee">Per Orang</option>
+                </select>
+              </label>
+              <div id="concl-pdf-slot-dept" class="hidden">
+                <label class="ops-field"><span>Departemen</span>
+                  <select id="concl-pdf-dept" class="select">
+                    <option value="ALL">Semua Departemen (${deptNames.length})</option>
+                    ${deptNames.map(d => `<option value="${esc(d)}">${esc(d)}</option>`).join('')}
+                  </select>
+                </label>
+              </div>
+              <div id="concl-pdf-slot-emp" class="hidden">
+                <label class="ops-field"><span>Karyawan</span>
+                  <select id="concl-pdf-emp" class="select">
+                    ${allKnownEmps.map(e => `<option value="${esc(e.employee_no)}">${esc(e.full_name)} (${esc(e.employee_no)}) — ${esc(e.department || '-')}</option>`).join('')}
+                  </select>
+                </label>
+              </div>
+              <div id="concl-pdf-err" class="form-error"></div>
+              <div class="employee-modal-actions" style="justify-content:flex-end;gap:8px;margin-top:6px">
+                <button type="button" class="btn btn-secondary" id="concl-pdf-cancel">Batal</button>
+                <button type="submit" class="btn btn-primary" id="concl-pdf-submit">Buat Report PDF</button>
+              </div>
+            </form>
+          </section>
+        `
+      });
+
+      const modeSel = modal.querySelector('#concl-pdf-mode');
+      const scopeSel = modal.querySelector('#concl-pdf-scope');
+      const toggleModeSlots = () => {
+        const m = modeSel?.value || 'monthly';
+        modal.querySelector('#concl-pdf-slot-monthly')?.classList.toggle('hidden', m !== 'monthly');
+        modal.querySelector('#concl-pdf-slot-yearly')?.classList.toggle('hidden', m !== 'yearly');
+        modal.querySelector('#concl-pdf-slot-custom')?.classList.toggle('hidden', m !== 'custom');
+      };
+      const toggleScopeSlots = () => {
+        const sc = scopeSel?.value || 'all';
+        modal.querySelector('#concl-pdf-slot-dept')?.classList.toggle('hidden', sc !== 'department');
+        modal.querySelector('#concl-pdf-slot-emp')?.classList.toggle('hidden', sc !== 'employee');
+      };
+      modeSel?.addEventListener('change', toggleModeSlots);
+      scopeSel?.addEventListener('change', toggleScopeSlots);
+
+      modal.querySelector('#concl-pdf-form')?.addEventListener('submit', async ev => {
+        ev.preventDefault();
+        const errBox = modal.querySelector('#concl-pdf-err');
+        const submitBtn = modal.querySelector('#concl-pdf-submit');
+        if (errBox) errBox.textContent = '';
+
+        const pMode = modeSel?.value || 'monthly';
+        const pEntity = modal.querySelector('#concl-pdf-entity')?.value || 'ALL';
+        const pScope = scopeSel?.value || 'all';
+        const pScopeVal = pScope === 'department'
+          ? (modal.querySelector('#concl-pdf-dept')?.value || 'ALL')
+          : (pScope === 'employee' ? (modal.querySelector('#concl-pdf-emp')?.value || '') : '');
+
+        let pStart = '';
+        let pEnd = '';
+        let pKey = '';
+        let pYear = curYear;
+        let pLabel = '';
+
+        if (pMode === 'monthly') {
+          pKey = modal.querySelector('#concl-pdf-month')?.value || curPeriod;
+          if (!/^\d{4}-\d{2}$/.test(pKey)) {
+            if (errBox) errBox.textContent = 'Pilih bulan terlebih dahulu.';
+            return;
+          }
+          const w = getStaffPayrollPeriodWindow(pKey, state.settings);
+          pYear = Number(pKey.slice(0, 4));
+          const pMo = Number(pKey.slice(5, 7));
+          pStart = w.startDate;
+          pEnd = w.endDate;
+          const isHistM = pYear < 2026 || (pYear === 2026 && pMo <= 11);
+          pLabel = isHistM
+            ? `${PA_MONTH_NAMES_DISPLAY[pMo - 1] || pMo} ${pYear}`
+            : `${PA_MONTH_NAMES_DISPLAY[pMo - 1] || pMo} ${pYear} (${formatDmyDash(pStart)} s/d ${formatDmyDash(pEnd)})`;
+        } else if (pMode === 'yearly') {
+          pYear = Number(modal.querySelector('#concl-pdf-year')?.value || curYear);
+          if (!Number.isFinite(pYear) || pYear < 2020 || pYear > 2099) {
+            if (errBox) errBox.textContent = 'Masukkan tahun yang valid.';
+            return;
+          }
+          pStart = `${pYear}-01-01`;
+          pEnd = `${pYear + 1}-01-05`;
+          pLabel = `Tahun ${pYear}`;
+        } else {
+          pStart = modal.querySelector('#concl-pdf-from')?.value || '';
+          pEnd = modal.querySelector('#concl-pdf-to')?.value || '';
+          if (!pStart || !pEnd || pEnd < pStart) {
+            if (errBox) errBox.textContent = 'Tanggal akhir harus sama atau setelah tanggal awal.';
+            return;
+          }
+          pYear = Number(pStart.slice(0, 4));
+          pLabel = `${formatDmyDash(pStart)} s/d ${formatDmyDash(pEnd)}`;
+        }
+
+        if (pScope === 'employee' && !pScopeVal) {
+          if (errBox) errBox.textContent = 'Pilih karyawan terlebih dahulu.';
+          return;
+        }
+
+        const prevTxt = submitBtn?.textContent || 'Buat Report PDF';
+        if (submitBtn) {
+          submitBtn.disabled = true;
+          submitBtn.textContent = 'Menyusun PDF…';
+        }
+        try {
+          const yearsSet = new Set();
+          for (let y = Number(pStart.slice(0, 4)); y <= Number(pEnd.slice(0, 4)); y++) {
+            yearsSet.add(y);
+          }
+          const recapsPerYear = await Promise.all([...yearsSet].map(async yr => {
+            let list = await loadMonthlyAttendanceRecaps(ctx, { year: yr });
+            if (!list.length && !ctx.isDemoMode) {
+              const pulled = await pullAndSaveMonthlyRecapsFromHrms(ctx, { year: yr }).catch(() => null);
+              if (pulled?.ok && pulled.rows?.length) {
+                list = await loadMonthlyAttendanceRecaps(ctx, { year: yr, force: true });
+              }
+            }
+            return list;
+          }));
+          const allRecapsCombined = recapsPerYear.flat();
+          const recapMonthsSet = new Set(allRecapsCombined.map(r => `${r.year}-${String(r.month).padStart(2, '0')}`));
+
+          const periodKeysToCheck = pMode === 'monthly'
+            ? [pKey]
+            : (pMode === 'yearly'
+                ? Array.from({ length: 12 }, (_, idx) => `${pYear}-${String(idx + 1).padStart(2, '0')}`)
+                : listMonthKeysBetween(pStart, pEnd));
+          const dailyWindowsToFetch = [];
+          for (const mk of periodKeysToCheck) {
+            const yrN = Number(mk.slice(0, 4));
+            const moN = Number(mk.slice(5, 7));
+            const isPre = yrN < 2026 || (yrN === 2026 && moN <= 11);
+            if (!isPre || !recapMonthsSet.has(mk)) {
+              const w = getStaffPayrollPeriodWindow(mk, state.settings);
+              if (pMode !== 'custom' || summarizeOverlapDays(w.startDate, w.endDate, pStart, pEnd) > 0) {
+                dailyWindowsToFetch.push({ mk, win: w });
+              }
+            }
+          }
+
+          const dailyComputedWindows = [];
+          if (dailyWindowsToFetch.length) {
+            if (useLiveRpc) {
+              const minDailyStart = dailyWindowsToFetch[0].win.startDate;
+              const maxDailyEnd = dailyWindowsToFetch[dailyWindowsToFetch.length - 1].win.endDate;
+              const [rpcPayloads, reholzRes] = await Promise.all([
+                Promise.all(dailyWindowsToFetch.map(({ win: w }) =>
+                  callStaffComputedRpc(ctx.supabase, {
+                    startDate: w.startDate,
+                    endDate: w.endDate,
+                    entity: pEntity,
+                    mode: 'report'
+                  }).catch(() => null)
+                )),
+                state?.settings?.reholz?.enabled !== false && (!pEntity || pEntity === 'ALL' || pEntity === 'REHOLZ')
+                  ? enrichOpsStateWithReholzLive(state, ctx, { startDate: minDailyStart, endDate: maxDailyEnd }).catch(() => ({ ok: false, events: [] }))
+                  : Promise.resolve({ ok: false, events: [] })
+              ]);
+              for (const payload of rpcPayloads) {
+                if (payload && Array.isArray(payload.summaries)) {
+                  const cloned = {
+                    ...payload,
+                    summaries: payload.summaries.map(s => ({ ...s, days: Array.isArray(s.days) ? s.days.map(d => ({ ...d })) : [], counts: { ...(s.counts || {}) } }))
+                  };
+                  if (reholzRes?.events?.length) {
+                    overlayReholzLiveOntoComputed(cloned, reholzRes.events, state.settings);
+                  }
+                  dailyComputedWindows.push(cloned);
+                }
+              }
+            } else {
+              if (!ctx.isDemoMode && !isOpsDomainLoaded('attendance')) {
+                state = await loadOpsState(ctx, false, { domain: 'attendance' });
+              }
+              for (const { mk } of dailyWindowsToFetch) {
+                dailyComputedWindows.push(processStaffAttendancePeriod({
+                  periodKey: mk,
+                  employees: getStaffEmployeesList(ctx, state.settings, pEntity, true, { reportKey: 'attendance' }),
+                  rawEvents: state.rawEvents,
+                  calendarDays: state.calendarDays,
+                  holidaySchedules: state.conditionalHolidays,
+                  leaveBalances: state.cutiBalances,
+                  existingReviews: state.staffReviews,
+                  mealOverrides: state.staffMealOverrides || [],
+                  settings: state.settings
+                }));
+              }
+            }
+          }
+
+          const dataset = buildConclusionReportDataset({
+            periodMode: pMode,
+            startDate: pStart,
+            endDate: pEnd,
+            periodKey: pKey,
+            year: pYear,
+            scopeType: pScope,
+            scopeValue: pScopeVal,
+            entityFilter: pEntity,
+            monthlyRecaps: allRecapsCombined,
+            dailyComputedWindows,
+            employees: getAllKnownEmployees(ctx),
+            settings: state.settings
+          });
+
+          const { openDomPrintPreview, renderTwoSignatoriesHtml } = await loadDriverReportsModule();
+          const stfSig = state.settings.driver.signatories.staffReport || state.settings.driver.signatories.summary;
+          const loc = state.settings.driver.reportLocationLabel || 'PASURUAN';
+          const signDateLabel = pEnd ? formatDmyDash(pEnd) : pLabel;
+          const pagesHtml = buildConclusionReportPdfHtml({
+            dataset,
+            periodLabel: pLabel,
+            settings: state.settings,
+            signatoriesHtml: renderTwoSignatoriesHtml(stfSig, loc, signDateLabel)
+          });
+          closePdfModal();
+          openDomPrintPreview({
+            title: `Daily Attendance Conclusion — ${pLabel}`,
+            pagesHtml,
+            landscape: true
+          });
+        } catch (err) {
+          if (errBox) errBox.textContent = formatAppError(err, 'Gagal menyusun Report PDF.');
+        } finally {
+          if (submitBtn && submitBtn.isConnected) {
+            submitBtn.disabled = false;
+            submitBtn.textContent = prevTxt;
+          }
+        }
+      });
+      return;
+    }
+
     if (event.target.closest('#ops-srep-print')) {
       const { openDomPrintPreview, renderTwoSignatoriesHtml } = await loadDriverReportsModule();
       const stfSig = state.settings.driver.signatories.staffReport || state.settings.driver.signatories.summary;

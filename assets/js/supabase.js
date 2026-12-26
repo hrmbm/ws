@@ -114,7 +114,7 @@ export function getReholzClient() {
   return _reholzClient;
 }
 
-export async function callReholzReadRpc(fnName, params = {}) {
+export async function callReholzReadRpc(fnName, params = {}, { timeoutMs = 12000 } = {}) {
   const clean = String(fnName || '').trim();
   if (!REHOLZ_ALLOWED_RPCS.has(clean)) {
     throw new Error(`ReHolz database bersifat READ-ONLY (RPC "${clean}" dilarang).`);
@@ -123,7 +123,29 @@ export async function callReholzReadRpc(fnName, params = {}) {
   if (!client) {
     return { data: null, error: { message: 'Konfigurasi Reholz tidak tersedia.' } };
   }
-  return client.rpc(clean, params);
+  const ms = Number(timeoutMs);
+  if (!Number.isFinite(ms) || ms <= 0) {
+    try {
+      return await client.rpc(clean, params);
+    } catch (err) {
+      return { data: null, error: { message: err?.message || 'Gagal membaca data Reholz.', isNetworkError: true } };
+    }
+  }
+  let timer = null;
+  try {
+    const rpcPromise = Promise.resolve(client.rpc(clean, params)).catch(err => ({
+      data: null,
+      error: { message: err?.message || 'Gagal membaca data Reholz.', isNetworkError: true }
+    }));
+    const timeoutPromise = new Promise(resolve => {
+      timer = setTimeout(() => {
+        resolve({ data: null, error: { message: 'Koneksi ke Reholz melebihi batas waktu.', isTimeout: true } });
+      }, ms);
+    });
+    return await Promise.race([rpcPromise, timeoutPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 export function requireSupabase() {

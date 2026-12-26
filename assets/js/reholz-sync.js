@@ -194,7 +194,14 @@ function fingerprintCredentials(employeeId = '', pin = '') {
   return `${employeeId.toUpperCase()}|${(h >>> 0).toString(16)}`;
 }
 
-async function ensureReholzPinSession(reholzSettings = {}, { force = false } = {}) {
+function isTransientReholzRpcError(errObj = null) {
+  if (!errObj) return false;
+  if (errObj.isTimeout || errObj.isNetworkError) return true;
+  const msg = String(errObj.message || errObj || '').toLowerCase();
+  return /timeout|batas waktu|network|fetch|abort|failed to fetch|econn|502|503|504/.test(msg);
+}
+
+async function ensureReholzPinSession(reholzSettings = {}, { force = false, rpcFn = null } = {}) {
   const { employeeId, pin } = getReholzReaderCredentials(reholzSettings);
   if (!employeeId || !pin) {
     return { ok: false, authenticated: false, token: '', error: 'NIK dan PIN reader Reholz belum lengkap.' };
@@ -204,27 +211,33 @@ async function ensureReholzPinSession(reholzSettings = {}, { force = false } = {
   if (!force && reholzSessionToken && reholzSessionCredKey === credKey && now < reholzSessionExpiresAt) {
     return { ok: true, authenticated: true, token: reholzSessionToken, error: '' };
   }
-  // Avoid auto-locking Reholz account (5 failed attempts = 5 min lockout)
+  // Avoid auto-locking Reholz account on repeated bad credentials (only locked on explicit auth rejection, never transient network errors)
   if (!force && reholzFailedAuthKey === credKey) {
-    return { ok: false, authenticated: false, token: '', error: reholzFailedAuthError || 'Login NIK/PIN Reholz gagal.' };
+    return { ok: false, authenticated: false, token: '', error: reholzFailedAuthError || 'Login NIK/PIN Reholz gagal.', isCredentialFailure: true };
   }
   try {
     const ua = typeof navigator !== 'undefined' ? String(navigator.userAgent || '').slice(0, 180) : 'hrga-ws-reader';
-    const res = await callReholzReadRpc('login_pin', {
+    const loginParams = {
       p_employee_id: employeeId,
       p_pin: pin,
       p_device_id: 'hrga-ws-reader',
       p_user_agent: ua
-    });
+    };
+    const res = typeof rpcFn === 'function'
+      ? await rpcFn('login_pin', loginParams)
+      : await callReholzReadRpc('login_pin', loginParams);
     const payload = res?.data;
     if (res?.error || !payload?.success || !payload?.token) {
       reholzSessionToken = '';
       reholzSessionCredKey = '';
       reholzSessionExpiresAt = 0;
+      const transient = isTransientReholzRpcError(res?.error) && !payload;
       const msg = payload?.message || res?.error?.message || 'Login NIK/PIN Reholz gagal.';
-      reholzFailedAuthKey = credKey;
-      reholzFailedAuthError = msg;
-      return { ok: false, authenticated: false, token: '', error: msg };
+      if (!transient && (payload?.success === false || /pin|nik|password|kunci|lock|salah|invalid/i.test(msg))) {
+        reholzFailedAuthKey = credKey;
+        reholzFailedAuthError = msg;
+      }
+      return { ok: false, authenticated: false, token: '', error: msg, transient };
     }
     reholzSessionToken = String(payload.token);
     reholzSessionCredKey = credKey;
@@ -243,9 +256,8 @@ async function ensureReholzPinSession(reholzSettings = {}, { force = false } = {
     reholzSessionCredKey = '';
     reholzSessionExpiresAt = 0;
     const msg = err?.message || 'Gagal autentikasi Reholz.';
-    reholzFailedAuthKey = credKey;
-    reholzFailedAuthError = msg;
-    return { ok: false, authenticated: false, token: '', error: msg };
+    // Network/thrown exception is transient — never lock credentials permanently for the session
+    return { ok: false, authenticated: false, token: '', error: msg, transient: true };
   }
 }
 
@@ -493,7 +505,8 @@ export async function fetchReholzLiveAttendanceBundle({
   employees = [],
   reholzSettings = {},
   settings = null,
-  force = false
+  force = false,
+  rpcFn = null
 } = {}) {
   if (!isReholzConfigured || reholzSettings?.enabled === false) {
     return { ok: false, events: [], karyawan: [], pengajuanCuti: [], pendingTracking: [], settingsRows: [], fromCache: false };
@@ -538,7 +551,7 @@ export async function fetchReholzLiveAttendanceBundle({
   }
 
   const runBundleFetch = async () => {
-    const authState = await ensureReholzPinSession(reholzSettings, { force });
+    const authState = await ensureReholzPinSession(reholzSettings, { force, rpcFn });
     if (!authState.authenticated || !authState.token) {
       return {
         ok: false,
@@ -548,7 +561,7 @@ export async function fetchReholzLiveAttendanceBundle({
         pendingTracking: [],
         settingsRows: [],
         fromCache: false,
-        authError: authState.error || 'Login NIK/PIN Reholz gagal.',
+        authError: authState.transient ? '' : (authState.error || 'Login NIK/PIN Reholz gagal.'),
         error: authState.error || 'Login NIK/PIN Reholz gagal.'
       };
     }
@@ -594,24 +607,28 @@ export async function fetchReholzLiveAttendanceBundle({
     // Strictly whitelisted read-only SECURITY DEFINER RPCs (only fetch uncached slices)
     const dirPromise = useDirCache
       ? Promise.resolve({ __cached: true, rows: cachedDir.rows })
-      : callReholzReadRpc('hr_get_employee_directory', { p_token: token });
+      : (typeof rpcFn === 'function'
+          ? rpcFn('hr_get_employee_directory', { p_token: token })
+          : callReholzReadRpc('hr_get_employee_directory', { p_token: token }));
     const monPromise = cachedMonRows
       ? Promise.resolve({ __cached: true, rows: cachedMonRows })
-      : callReholzReadRpc('hr_get_attendance_monitoring', {
-          p_token: token,
-          p_start_date: effStart,
-          p_end_date: effEnd
-        });
+      : (typeof rpcFn === 'function'
+          ? rpcFn('hr_get_attendance_monitoring', { p_token: token, p_start_date: effStart, p_end_date: effEnd })
+          : callReholzReadRpc('hr_get_attendance_monitoring', { p_token: token, p_start_date: effStart, p_end_date: effEnd }));
     const pendingPromise = usePendingCache
       ? Promise.resolve({ __cached: true, rows: cachedPending.rows })
-      : callReholzReadRpc('hr_get_pending_approval_tracking', { p_token: token });
+      : (typeof rpcFn === 'function'
+          ? rpcFn('hr_get_pending_approval_tracking', { p_token: token })
+          : callReholzReadRpc('hr_get_pending_approval_tracking', { p_token: token }));
     const leavePromises = years.map(yr => {
       const lk = `${credKey}|${yr}`;
       const cLeave = !force ? reholzLeaveCache.get(lk) : null;
       if (cLeave && (ts - cLeave.savedAt) < REHOLZ_LEAVE_TTL_MS) {
         return Promise.resolve({ __cached: true, rows: cLeave.rows });
       }
-      return callReholzReadRpc('hr_get_leave_list_v2', { p_token: token, p_year: yr });
+      return typeof rpcFn === 'function'
+        ? rpcFn('hr_get_leave_list_v2', { p_token: token, p_year: yr })
+        : callReholzReadRpc('hr_get_leave_list_v2', { p_token: token, p_year: yr });
     });
 
     const [dirRes, monRes, pendingRes, ...leaveResList] = await Promise.allSettled([

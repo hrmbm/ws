@@ -1530,21 +1530,31 @@ export async function renderDriverReportsView(host, ctx, helpers) {
   const isSingleReportMode = Boolean(forcedMode);
   const forceRefresh = host.dataset.drvForceRefresh === '1';
   delete host.dataset.drvForceRefresh;
-  const state = await loadOpsState(ctx, forceRefresh);
+  const state = await loadOpsState(ctx, forceRefresh, { domain: 'driver' });
 
   if (!ctx.isDemoMode && ctx.supabase && (!state.driverChecksheetOverrides || forceRefresh)) {
     try {
-      const { data: csRow } = await ctx.supabase
-        .from('portal_settings')
-        .select('value')
-        .eq('key', DRIVER_CHECKSHEET_OVERRIDES_KEY)
-        .maybeSingle();
+      const csPromise = Promise.resolve(
+        ctx.supabase
+          .from('portal_settings')
+          .select('value')
+          .eq('key', DRIVER_CHECKSHEET_OVERRIDES_KEY)
+          .maybeSingle()
+      ).catch(() => null);
+      const csRowRes = await Promise.race([
+        csPromise,
+        new Promise(resolve => setTimeout(() => resolve(null), 10000))
+      ]);
+      const csRow = csRowRes?.data;
       state.driverChecksheetOverrides = csRow?.value && typeof csRow.value === 'object' ? csRow.value : (state.driverChecksheetOverrides || {});
     } catch {
       state.driverChecksheetOverrides = state.driverChecksheetOverrides || {};
     }
   } else {
     state.driverChecksheetOverrides = state.driverChecksheetOverrides || {};
+  }
+  if (state?._fetchError && typeof showInlineBanner === 'function') {
+    showInlineBanner(host, state._fetchError, 'error');
   }
 
   const allEmployees = getAllKnownEmployees(ctx);

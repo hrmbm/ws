@@ -29,6 +29,10 @@ import {
   DEMO_OPS_STORAGE_KEY,
   normalizeOpsSettings,
   callStaffComputedRpc,
+  hydrateStaffComputedRpcPayload,
+  overlayReholzLiveOntoComputed,
+  fetchReholzLiveAttendanceBundle,
+  pullAndSaveMonthlyRecapsFromHrms,
   loadMonthlyAttendanceRecaps,
   loadPerformanceAppraisals,
   savePerformanceAppraisal,
@@ -194,14 +198,41 @@ async function loadScopedEmployeesAndPa(force = false) {
 
   evaluatorMappings = loadedMappings || { byDept: {}, byEmployeeNik: {} };
   monthlyRecaps = Array.isArray(recapsRes) ? recapsRes : [];
+  if (!monthlyRecaps.length && useLiveRpc) {
+    const pulled = await pullAndSaveMonthlyRecapsFromHrms(
+      { isDemoMode, supabase, profile: currentProfile },
+      { year: selectedYear, force }
+    ).catch(() => null);
+    if (pulled?.ok && pulled.rows?.length) {
+      monthlyRecaps = pulled.rows;
+    }
+  }
   decRowByNik = new Map();
-  const decRows = Array.isArray(decRpcRes?.summaries)
+  let decRows = Array.isArray(decRpcRes?.summaries)
     ? decRpcRes.summaries
     : (Array.isArray(decRpcRes?.rows)
         ? decRpcRes.rows
         : (Array.isArray(decRpcRes?.data?.summaries)
             ? decRpcRes.data.summaries
             : (Array.isArray(decRpcRes?.data?.rows) ? decRpcRes.data.rows : [])));
+  if (decRows.length) {
+    const decPayload = { window: { ...decWindow, ...(decRpcRes?.window || {}) }, summaries: decRows };
+    hydrateStaffComputedRpcPayload(decPayload, opsSettingsFull, null);
+    if (useLiveRpc && opsSettingsFull?.reholz?.enabled !== false) {
+      const rhRes = await fetchReholzLiveAttendanceBundle({
+        startDate: decWindow.startDate,
+        endDate: decWindow.endDate,
+        employees: allEmployees,
+        reholzSettings: opsSettingsFull.reholz || {},
+        settings: opsSettingsFull,
+        force
+      }).catch(() => ({ ok: false, events: [] }));
+      if (Array.isArray(rhRes?.events) && rhRes.events.length) {
+        overlayReholzLiveOntoComputed(decPayload, rhRes.events, opsSettingsFull);
+      }
+    }
+    decRows = decPayload.summaries;
+  }
   for (const r of decRows) {
     const nk = compactNik(r?.employee_no || r?.norm_nik || '');
     if (nk) decRowByNik.set(nk, r);

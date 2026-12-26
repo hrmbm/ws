@@ -112,4 +112,30 @@
 - [x] **CP-66.4**: **Kamus & Pemetaan Kode Kehadiran** disatukan secara bersih di Settings Tab `Cuti & Kode Absensi` (`assets/js/views/ops-settings-views.js`, tanpa teks panduan tambahan maupun kartu duplikat) dan `Performance Appraisal` dipindahkan ke `Reports` tepat di bawah `Holiday Duty` (`index.html`, `assets/js/workspace-logic.js`).
 - [x] **CP-66.5**: `tests/phase66.test.mjs` ditambahkan dan `tests/phase59.test.mjs` diselaraskan; seluruh suite `node --test tests/*.test.mjs` (`32/32` lulus), `compile_applet`, dan `lint_applet` terverifikasi bersih.
 
+---
+
+## Phase 67: Kelengkapan Data Historis Daily Attendance, PDF Konklusi Fleksibel, Perbaikan Kalkulasi PA, & Keandalan/Kecepatan Semua Report
+
+### Audit Root Cause (Sebelum Perbaikan)
+1. **Bulan Historis Sebelum WS Launch (`< 2026-12`) Kosong di `Daily Attendance Conclusion`**:
+   - `MONTHLY_RECAP_SLIM_COLS` di `ops-core.js` menghilangkan `h_days`, `ci_days`, dan `pg_days`, serta belum ada fallback `.select('*')` jika query kolom spesifik gagal; hasil kosong/error langsung di-cache selama 3 menit (`monthlyRecapsCache`).
+   - Backend `/api/hrms/pull-attendance` (`getAbsensi`) dan `saveMonthlyAttendanceRecaps` sudah tersedia, namun belum pernah dipanggil oleh klien di `ops-staff-views.js` maupun `ops-core.js`; tabel historis & ekspor hanya menampilkan 9 kode (kurang `H`, `P`, `CI`).
+   - Jika data harian (`attendance_raw_events`) sebenarnya ada di WS untuk bulan historis, `loadHistoricalMonthlyAbsensi` langsung mengabaikannya tanpa memeriksa `callStaffComputedRpc`.
+2. **Perhitungan `Performance Appraisal` Tidak Akurat**:
+   - Ketika `monthlyRecaps` Jan–Nov gagal/kosong, `normMonths` menyusut menjadi `1` (hanya Desember) sehingga keterlambatan/izin Desember dinilai berlebihan (`aspect_6 = 1`).
+   - Jalur RPC `loadPaWorkspaceBundle` tidak menjalankan `hydrateStaffComputedRpcPayload` (`ITB → I`, aturan Settings) maupun `overlayReholzLiveOntoComputed` pada `decemberRows`, dan tidak memiliki fallback `portal_settings` / HRMS pull jika `monthlyRecaps` kosong.
+   - `fetchCompiledPaDataset` memanggil `getAllKnownEmployees(ctx)` secara sinkron tanpa memastikan `ensureLiveEmployeesLoaded(ctx)` selesai.
+3. **Semua Report Lambat & Sering Gagal Mengambil Data**:
+   - `safeRpcCall`, `callReholzReadRpc`, dan query Supabase belum memiliki batas waktu (*timeout*), membuat report menggantung saat jaringan/ReHolz lambat.
+   - Error jaringan/timeout pada `ensureReholzPinSession` mengunci `reholzFailedAuthKey` sepanjang sesi halaman.
+   - Cache kosong/gagal tersimpan di `monthlyRecapsCache`, `paRecordsCache`, `absReportMemo`, dan `mealReportMemo`, serta fallback `attendance_raw_events` terpotong pada `.limit(2500)`.
+
+### Micro-Checkpoints Phase 67
+- [x] **CP-67.1**: Perbaiki `loadMonthlyAttendanceRecaps` (12 kode lengkap incl. `h_days`/`ci_days`/`pg_days`/`p_days`, fallback `select('*')`, tanpa cache error), tambahkan `pullAndSaveMonthlyRecapsFromHrms`, perbaiki `loadHistoricalMonthlyAbsensi` (auto/manual tarik HRMS `↻ Tarik Rekap HRMS` + fallback data harian WS), dan tampilkan seluruh 12 kode (`H, S, I, A, T, PA, P, CT, CI, PC, L, DS`) di tabel & ekspor historis.
+- [x] **CP-67.2**: Perbaiki akurasi `Performance Appraisal` di `ops-core.js`, `pa-logic.js`, `ops-pa-views.js`, dan `pa-portal.js` (hidrasi `hydrateStaffComputedRpcPayload` & overlay ReHolz pada `decemberRows`, sinkron `ensureLiveEmployeesLoaded`, fallback `portal_settings` + HRMS pull, konsistensi `months_covered` & `p_days`).
+- [x] **CP-67.3**: Tambahkan timeout terukur (`12–15s`) & ketahanan kegagalan jaringan di `supabase.js`, `reholz-sync.js`, `ops-core.js`, `ops-staff-views.js`, dan `driver-reports.js` (paginasi `attendance_raw_events`, cegah cache kosong/error di `monthlyRecapsCache`/`paRecordsCache`/`absReportMemo`/`mealReportMemo`, cegah lockout ReHolz akibat timeout, banner error bersih).
+- [x] **CP-67.4**: Tambahkan modal **Report PDF** fleksibel di `Daily Attendance Conclusion` (`ops-staff-views.js`, UI bersih tanpa teks panduan): pilih periode (`Bulanan`, `Tahunan`, `Custom Tanggal`) dan cakupan (`Semua Karyawan`, `Per Departemen`, `Per Orang`), dengan konklusi penuh 12 kode (`H, S, I, A, T, PA, P, CT, CI, PC, L, DS`) & pratinjau cetak PDF.
+- [x] **CP-67.5**: Tambahkan `tests/phase67.test.mjs`, jalankan `node --test tests/*.test.mjs` (`38/38` lulus), `compile_applet`, dan `lint_applet`, serta perbarui status final di `PROGRESS.md`.
+
+
 

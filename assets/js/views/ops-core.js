@@ -59,11 +59,18 @@ import {
 import {
   HRMS_CONNECTOR_SETTINGS_KEY,
   DEMO_HRMS_CONNECTOR_KEY,
-  normalizeHrmsConnectorConfig
+  normalizeHrmsConnectorConfig,
+  callHrmsCloudRelayEndpoint
 } from '../hrms-sync-logic.js?v=20261124-hrga-workspace-22';
+import {
+  SUPABASE_URL,
+  SUPABASE_PUBLISHABLE_KEY
+} from '../config.js?v=20261124-hrga-workspace-22';
+import { isConfigured as isSupabaseConfigured } from '../supabase.js?v=20261124-hrga-workspace-22';
 import {
   PA_EVALUATOR_MAPPINGS_KEY,
   DEMO_PA_EVALUATOR_MAPPINGS_KEY,
+  PA_MONTH_NAMES_ID,
   normalizeMonthlyRecapList,
   normalizePaEvaluatorMappings,
   buildPaRecordSummary
@@ -704,16 +711,40 @@ export function hydrateStaffMealRpcPayload(data, settings = null, lewatHariMap =
   return data;
 }
 
-export function safeRpcCall(sb, fnName, params) {
+const DEFAULT_RPC_TIMEOUT_MS = 15000;
+
+export async function withTimeoutRace(promiseOrFn, timeoutMs = DEFAULT_RPC_TIMEOUT_MS, timeoutValue = null) {
+  const targetPromise = typeof promiseOrFn === 'function' ? Promise.resolve().then(promiseOrFn) : Promise.resolve(promiseOrFn);
+  const ms = Number(timeoutMs);
+  if (!Number.isFinite(ms) || ms <= 0) {
+    return targetPromise.catch(() => timeoutValue);
+  }
+  let timer = null;
+  try {
+    const safePromise = targetPromise.catch(() => timeoutValue);
+    const timeoutPromise = new Promise(resolve => {
+      timer = setTimeout(() => resolve(timeoutValue), ms);
+    });
+    return await Promise.race([safePromise, timeoutPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export function safeRpcCall(sb, fnName, params, { timeoutMs = DEFAULT_RPC_TIMEOUT_MS } = {}) {
   if (!sb || typeof sb.rpc !== 'function') return Promise.resolve(null);
   try {
-    return Promise.resolve(sb.rpc(fnName, params)).then(res => res, () => null);
+    return withTimeoutRace(
+      sb.rpc(fnName, params),
+      timeoutMs,
+      { data: null, error: { message: `Permintaan ${fnName} melebihi batas waktu.`, isTimeout: true } }
+    );
   } catch {
     return Promise.resolve(null);
   }
 }
 
-export async function callStaffComputedRpc(sb, { startDate, endDate, entity = 'ALL', mode = 'full', force = false } = {}) {
+export async function callStaffComputedRpc(sb, { startDate, endDate, entity = 'ALL', mode = 'full', force = false, timeoutMs = DEFAULT_RPC_TIMEOUT_MS } = {}) {
   if (!sb || typeof sb.rpc !== 'function' || !startDate || !endDate) return null;
   const normEntity = entity || 'ALL';
   const normMode = mode || 'full';
@@ -724,13 +755,13 @@ export async function callStaffComputedRpc(sb, { startDate, endDate, entity = 'A
       p_end_date: endDate,
       p_entity: normEntity,
       p_mode: normMode
-    });
+    }, { timeoutMs });
     if (rpcRes?.error && isMissingOpsRpcError(rpcRes.error)) {
       rpcRes = await safeRpcCall(sb, 'get_staff_attendance_computed_rpc', {
         p_start_date: startDate,
         p_end_date: endDate,
         p_entity: normEntity
-      });
+      }, { timeoutMs });
     }
     if (!rpcRes?.error && rpcRes?.data && Array.isArray(rpcRes.data.summaries)) {
       const ver = String(rpcRes.data.version || '');
@@ -744,7 +775,7 @@ export async function callStaffComputedRpc(sb, { startDate, endDate, entity = 'A
   }, { force });
 }
 
-export async function callStaffMealRpc(sb, { anchorDate, endDate = '', entity = 'ALL', force = false } = {}) {
+export async function callStaffMealRpc(sb, { anchorDate, endDate = '', entity = 'ALL', force = false, timeoutMs = DEFAULT_RPC_TIMEOUT_MS } = {}) {
   if (!sb || typeof sb.rpc !== 'function' || !anchorDate) return null;
   const normEntity = entity || 'ALL';
   const cleanEnd = /^\d{4}-\d{2}-\d{2}$/.test(String(endDate || '').trim()) ? String(endDate).trim() : '';
@@ -754,7 +785,7 @@ export async function callStaffMealRpc(sb, { anchorDate, endDate = '', entity = 
       p_anchor_date: anchorDate,
       p_entity: normEntity,
       p_end_date: cleanEnd || null
-    });
+    }, { timeoutMs });
     if (!rpcRes?.error && rpcRes?.data && Array.isArray(rpcRes.data.rows)) {
       const winStart = rpcRes.data.window?.startDate || '';
       const winEnd = rpcRes.data.window?.endDate || '';
@@ -1470,6 +1501,31 @@ export async function fetchStationeryPeriodikBundleRpc(sb, monthKey = null, hori
   }
 }
 
+async function fetchPagedRawEvents(sb, cutoffIso, maxRows = 10000) {
+  const all = [];
+  const pageSize = 1000;
+  try {
+    for (let offset = 0; offset < maxRows; offset += pageSize) {
+      let evQuery = sb.from('attendance_raw_events').select('*');
+      if (typeof evQuery.gte === 'function') evQuery = evQuery.gte('work_date', cutoffIso);
+      if (typeof evQuery.order === 'function') evQuery = evQuery.order('work_date', { ascending: false });
+      const canRange = typeof evQuery.range === 'function';
+      if (canRange) {
+        evQuery = evQuery.range(offset, offset + pageSize - 1);
+      } else if (typeof evQuery.limit === 'function') {
+        evQuery = evQuery.limit(2500);
+      }
+      const res = await withTimeoutRace(evQuery, DEFAULT_RPC_TIMEOUT_MS, { data: null, error: { message: 'Timeout rawEvents' } });
+      if (res?.error || !Array.isArray(res?.data) || !res.data.length) break;
+      all.push(...res.data);
+      if (!canRange || res.data.length < pageSize) break;
+    }
+    return { data: all, error: null };
+  } catch (err) {
+    return { data: all.length ? all : null, error: err };
+  }
+}
+
 export async function fetchFreshLiveOpsState(sb, domain = 'all', baseState = null, { onProgress = null } = {}) {
   const targetDomain = normalizeOpsDomainKey(domain);
   const loadedTargets = expandOpsDomainTargets(targetDomain);
@@ -1482,7 +1538,7 @@ export async function fetchFreshLiveOpsState(sb, domain = 'all', baseState = nul
   try {
     onProgress?.(52, 'Memuat data operasional...');
     if (typeof sb.rpc === 'function') {
-      const rpcRes = await sb.rpc('list_ops_domain_bundle', { p_domain: targetDomain, p_days_back: daysBack });
+      const rpcRes = await safeRpcCall(sb, 'list_ops_domain_bundle', { p_domain: targetDomain, p_days_back: daysBack }, { timeoutMs: 18000 });
       if (!rpcRes?.error && rpcRes?.data && typeof rpcRes.data === 'object') {
         const bundle = rpcRes.data;
         onProgress?.(86, 'Menyusun data operasional...');
@@ -1513,6 +1569,7 @@ export async function fetchFreshLiveOpsState(sb, domain = 'all', baseState = nul
             : mergeMaterialMeta(state.stationeryItems, materialMeta, stkMod);
         }
         if (Array.isArray(bundle.stationeryMovements)) state.stationeryMovements = bundle.stationeryMovements;
+        state._fetchError = '';
         onProgress?.(94, 'Menampilkan halaman...');
         return { state, loadedTargets };
       }
@@ -1529,7 +1586,7 @@ export async function fetchFreshLiveOpsState(sb, domain = 'all', baseState = nul
     const needStationery = targetDomain === 'all' || targetDomain === 'stationery';
 
     const queryPlan = [];
-    const runTask = (slotName, promise) => queryPlan.push([slotName, promise]);
+    const runTask = (slotName, promise) => queryPlan.push([slotName, withTimeoutRace(promise, DEFAULT_RPC_TIMEOUT_MS, { data: null, error: { message: `Timeout ${slotName}`, isTimeout: true } })]);
 
     runTask('settings', sb.from('portal_settings').select('key,value').in('key', [
       OPS_SETTINGS_KEY,
@@ -1545,10 +1602,7 @@ export async function fetchFreshLiveOpsState(sb, domain = 'all', baseState = nul
 
     if (needCalendar) {
       runTask('calendarDays', sb.from('attendance_calendar_days').select('*').order('cal_date', { ascending: true }));
-      const evQuery = sb.from('attendance_raw_events').select('*');
-      runTask('rawEvents', (typeof evQuery.gte === 'function' ? evQuery.gte('work_date', cutoffIso) : evQuery)
-        .order('work_date', { ascending: false })
-        .limit(2500));
+      queryPlan.push(['rawEvents', fetchPagedRawEvents(sb, cutoffIso, 10000)]);
     } else if (needUploadSlim) {
       runTask('uploadBatches', sb.from('attendance_upload_batches').select('*').order('created_at', { ascending: false }).limit(30));
       const excQuery = sb.from('attendance_raw_events').select('*');
@@ -1590,8 +1644,11 @@ export async function fetchFreshLiveOpsState(sb, domain = 'all', baseState = nul
       onProgress?.(55 + Math.round((settledCount / totalTasks) * 35), 'Memuat data...');
     })));
     const results = Object.create(null);
+    const failedSlots = [];
     queryPlan.forEach(([name], i) => {
-      results[name] = settled[i]?.status === 'fulfilled' ? settled[i].value : null;
+      const val = settled[i]?.status === 'fulfilled' ? settled[i].value : null;
+      results[name] = val;
+      if (!val || val.error) failedSlots.push(name);
     });
 
     const materialMeta = applyOpsSettingsRows(state, results.settings?.data, readStoredMaterialMeta());
@@ -1601,7 +1658,7 @@ export async function fetchFreshLiveOpsState(sb, domain = 'all', baseState = nul
     const trunc = { ...(state._truncated || {}) };
     if (Array.isArray(results.rawEvents?.data)) {
       state.rawEvents = results.rawEvents.data;
-      trunc.rawEvents = Boolean(needCalendar && results.rawEvents.data.length >= 2500);
+      trunc.rawEvents = Boolean(needCalendar && results.rawEvents.data.length >= 10000);
       if (needCalendar) state.rawEventStats = null;
     }
     if (Array.isArray(results.staffReviews?.data)) state.staffReviews = results.staffReviews.data;
@@ -1623,8 +1680,12 @@ export async function fetchFreshLiveOpsState(sb, domain = 'all', baseState = nul
     if (Object.values(trunc).some(Boolean)) state._truncated = trunc;
     if (Array.isArray(results.driverReconciliations?.data)) state.driverReconciliations = results.driverReconciliations.data;
     if (Array.isArray(results.staffMealOverrides?.data)) state.staffMealOverrides = results.staffMealOverrides.data;
+    state._fetchError = failedSlots.length === queryPlan.length
+      ? 'Gagal mengambil data operasional dari server.'
+      : '';
     onProgress?.(94, 'Menampilkan halaman...');
   } catch (err) {
+    state._fetchError = err?.message || 'Gagal memuat data operasional.';
     console.warn('Operational schema check fallback:', err?.message || err);
   }
   return { state, loadedTargets };
@@ -2278,6 +2339,7 @@ let paRecordsCache = new Map();
 let paRecordsInflight = new Map();
 let paBundleCache = new Map();
 let paBundleInflight = new Map();
+const hrmsRecapAutoPullAttempted = new Set();
 
 export function invalidatePaWorkspaceCaches() {
   monthlyRecapsCache.clear();
@@ -2286,11 +2348,19 @@ export function invalidatePaWorkspaceCaches() {
   paRecordsInflight.clear();
   paBundleCache.clear();
   paBundleInflight.clear();
+  hrmsRecapAutoPullAttempted.clear();
 }
 
-const MONTHLY_RECAP_SLIM_COLS = 'year,month,norm_nik,employee_no,employee_name,department,company_entity,s_days,i_days,a_days,t_days,pa_days,ct_days,pc_days,l_days,ds_days,keterangan';
+const MONTHLY_RECAP_SLIM_COLS = 'year,month,norm_nik,employee_no,employee_name,department,company_entity,h_days,s_days,i_days,a_days,t_days,pa_days,p_days,ct_days,ci_days,pc_days,l_days,ds_days,pg_days,keterangan';
 
-export async function loadMonthlyAttendanceRecaps(ctx, { year = 2026, month = null, force = false } = {}) {
+function attachFetchErrorMeta(arr, errMsg) {
+  if (Array.isArray(arr) && errMsg) {
+    Object.defineProperty(arr, '_fetchError', { value: String(errMsg), enumerable: false, configurable: true });
+  }
+  return arr;
+}
+
+export async function loadMonthlyAttendanceRecaps(ctx, { year = 2026, month = null, force = false, timeoutMs = DEFAULT_RPC_TIMEOUT_MS } = {}) {
   const numYear = Number(year) || 2026;
   const numMonth = Number.isFinite(Number(month)) && Number(month) >= 1 && Number(month) <= 12 ? Number(month) : null;
   const isDemo = Boolean(ctx?.isDemoMode || !ctx?.supabase);
@@ -2323,13 +2393,18 @@ export async function loadMonthlyAttendanceRecaps(ctx, { year = 2026, month = nu
 
   const task = (async () => {
     const merged = [];
-    try {
+    let tableOk = false;
+    let settingsOk = false;
+    let lastError = '';
+
+    const runTablePagedQuery = async cols => {
+      const rows = [];
       const pageSize = 1000;
       let offset = 0;
       while (true) {
         let query = ctx.supabase
           .from('staff_attendance_monthly_recaps')
-          .select(MONTHLY_RECAP_SLIM_COLS)
+          .select(cols)
           .eq('year', numYear);
         if (numMonth && typeof query?.eq === 'function') {
           query = query.eq('month', numMonth);
@@ -2342,35 +2417,164 @@ export async function loadMonthlyAttendanceRecaps(ctx, { year = 2026, month = nu
         if (canRange) {
           query = query.range(offset, offset + pageSize - 1);
         }
-        const res = await query;
-        if (res?.error || !Array.isArray(res?.data) || !res.data.length) break;
-        merged.push(...res.data);
+        const res = await withTimeoutRace(query, timeoutMs, { data: null, error: { message: 'Timeout membaca rekap absensi.', isTimeout: true } });
+        if (res?.error) {
+          return { ok: false, rows, error: res.error };
+        }
+        if (!Array.isArray(res?.data)) {
+          return { ok: false, rows, error: { message: 'Respon rekap absensi tidak valid.' } };
+        }
+        if (!res.data.length) break;
+        rows.push(...res.data);
         if (!canRange || res.data.length < pageSize) break;
         offset += pageSize;
       }
-    } catch {}
+      return { ok: true, rows, error: null };
+    };
+
+    try {
+      let tRes = await runTablePagedQuery(MONTHLY_RECAP_SLIM_COLS);
+      if (!tRes.ok && tRes.error && !tRes.error.isTimeout) {
+        // Fallback to select('*') when slim column list mismatches DB schema (e.g., p_days absent)
+        tRes = await runTablePagedQuery('*');
+      }
+      if (tRes.ok) {
+        tableOk = true;
+        merged.push(...tRes.rows);
+      } else if (tRes.error?.message) {
+        lastError = tRes.error.message;
+      }
+    } catch (err) {
+      lastError = err?.message || 'Gagal membaca tabel rekap absensi.';
+    }
+
     if (!merged.length) {
       try {
-        const { data } = await ctx.supabase
-          .from('portal_settings')
-          .select('value')
-          .eq('key', STAFF_MONTHLY_RECAPS_KEY)
-          .maybeSingle();
-        if (Array.isArray(data?.value)) {
-          merged.push(...data.value);
+        const sRes = await withTimeoutRace(
+          ctx.supabase
+            .from('portal_settings')
+            .select('value')
+            .eq('key', STAFF_MONTHLY_RECAPS_KEY)
+            .maybeSingle(),
+          timeoutMs,
+          { data: null, error: { message: 'Timeout membaca fallback rekap absensi.' } }
+        );
+        if (!sRes?.error) {
+          settingsOk = true;
+          if (Array.isArray(sRes?.data?.value)) {
+            merged.push(...sRes.data.value);
+          }
+        } else if (!lastError && sRes.error?.message) {
+          lastError = sRes.error.message;
         }
-      } catch {}
+      } catch (err) {
+        if (!lastError) lastError = err?.message || 'Gagal membaca cadangan rekap absensi.';
+      }
     }
+
     const list = normalizeMonthlyRecapList(merged).filter(
       r => r.year === numYear && (!numMonth || Number(r.month) === numMonth)
     );
-    monthlyRecapsCache.set(cacheKey, { sb: ctx.supabase, data: list, at: Date.now() });
+    if (tableOk || settingsOk || list.length > 0) {
+      monthlyRecapsCache.set(cacheKey, { sb: ctx.supabase, data: list, at: Date.now() });
+    } else if (lastError) {
+      attachFetchErrorMeta(list, lastError);
+    }
     return list;
   })().finally(() => {
     monthlyRecapsInflight.delete(cacheKey);
   });
   monthlyRecapsInflight.set(cacheKey, { sb: ctx.supabase, promise: task });
   return task;
+}
+
+export async function pullAndSaveMonthlyRecapsFromHrms(ctx, {
+  year = 2026,
+  months = null,
+  hrmsConfig = null,
+  force = false,
+  callRelayFn = callHrmsCloudRelayEndpoint
+} = {}) {
+  const numYear = Number(year) || 2026;
+  const monthList = Array.isArray(months) && months.length
+    ? months.map(m => (typeof m === 'number' ? PA_MONTH_NAMES_ID[m - 1] : String(m || '').trim().toUpperCase())).filter(Boolean)
+    : [];
+  const attemptKey = `${numYear}|${monthList.join(',') || 'ALL'}`;
+  if (!force && hrmsRecapAutoPullAttempted.has(attemptKey)) {
+    return { ok: false, skipped: true, count: 0, rows: [] };
+  }
+
+  let rawCfg = hrmsConfig || opsStateCache?.hrmsConfig || null;
+  if (!rawCfg && typeof ctx?.getHrmsConfig === 'function') {
+    rawCfg = await Promise.resolve(ctx.getHrmsConfig()).catch(() => null);
+  }
+  if (!rawCfg && !ctx?.isDemoMode && ctx?.supabase) {
+    try {
+      const sRes = await withTimeoutRace(
+        ctx.supabase.from('portal_settings').select('value').eq('key', HRMS_CONNECTOR_SETTINGS_KEY).maybeSingle(),
+        8000,
+        null
+      );
+      if (sRes?.data?.value) rawCfg = sRes.data.value;
+    } catch {}
+  }
+  if (!rawCfg) rawCfg = readStoredDemoHrmsConfig();
+  const cfg = normalizeHrmsConnectorConfig(rawCfg || {});
+  if (!cfg.webAppUrl) {
+    return { ok: false, skipped: true, count: 0, rows: [], error: 'URL HRMS belum dikonfigurasi.' };
+  }
+  hrmsRecapAutoPullAttempted.add(attemptKey);
+
+  try {
+    const res = await withTimeoutRace(
+      callRelayFn({
+        proxyPath: 'api/hrms/pull-attendance',
+        action: 'pull_attendance',
+        webAppUrl: cfg.webAppUrl,
+        payload: {
+          action: 'hrms_sync_pull_attendance',
+          email: cfg.email || '',
+          password: cfg.password || '',
+          year: String(numYear),
+          ...(monthList.length ? { months: monthList } : {})
+        },
+        supabaseClient: ctx?.supabase || null,
+        supabaseUrl: SUPABASE_URL,
+        supabaseAnonKey: SUPABASE_PUBLISHABLE_KEY,
+        isSupabaseConfigured,
+        baseHref: typeof import.meta?.url === 'string' ? new URL('../../../', import.meta.url).href : ''
+      }),
+      25000,
+      { ok: false, error: 'Tarik rekap HRMS melebihi batas waktu.' }
+    );
+
+    if (!res?.ok) {
+      return { ok: false, count: 0, rows: [], error: res?.error || 'Gagal menarik rekap absensi dari HRMS.' };
+    }
+    const rawRows = Array.isArray(res.rows)
+      ? res.rows
+      : (Array.isArray(res.entries) ? res.entries : (Array.isArray(res.data) ? res.data : []));
+    const empByNik = new Map(
+      getAllKnownEmployees(ctx).map(e => [compactNik(e?.employee_no || ''), e])
+    );
+    const normalized = normalizeMonthlyRecapList(rawRows, { year: numYear, source: 'hrms_getAbsensi' }).map(r => {
+      const emp = empByNik.get(compactNik(r.norm_nik || r.employee_no || ''));
+      return emp
+        ? {
+            ...r,
+            employee_name: emp.full_name || r.employee_name,
+            department: emp.department || r.department,
+            company_entity: normalizeCompanyEntity(emp.company_entity || r.company_entity || 'MITRA')
+          }
+        : r;
+    });
+    if (normalized.length) {
+      await saveMonthlyAttendanceRecaps(ctx, normalized);
+    }
+    return { ok: true, count: normalized.length, rows: normalized, byMonth: res.byMonth || {} };
+  } catch (err) {
+    return { ok: false, count: 0, rows: [], error: err?.message || 'Gagal menarik rekap absensi dari HRMS.' };
+  }
 }
 
 export async function saveMonthlyAttendanceRecaps(ctx, rawRows = []) {
@@ -2523,6 +2727,7 @@ export async function loadPerformanceAppraisals(ctx, { year = 2026, evaluatorMap
   const task = (async () => {
     let rows = [];
     let tableReadOk = false;
+    let settingsReadOk = false;
     try {
       const pageSize = 1000;
       let offset = 0;
@@ -2536,7 +2741,7 @@ export async function loadPerformanceAppraisals(ctx, { year = 2026, evaluatorMap
         if (canRange) {
           query = query.range(offset, offset + pageSize - 1);
         }
-        const res = await query;
+        const res = await withTimeoutRace(query, DEFAULT_RPC_TIMEOUT_MS, { data: null, error: { message: 'Timeout PA' } });
         if (res?.error || !Array.isArray(res?.data)) break;
         tableReadOk = true;
         if (!res.data.length) break;
@@ -2547,24 +2752,33 @@ export async function loadPerformanceAppraisals(ctx, { year = 2026, evaluatorMap
     } catch {}
     if (!tableReadOk || !rows.length) {
       try {
-        const { data } = await ctx.supabase
-          .from('portal_settings')
-          .select('value')
-          .eq('key', PA_RECORDS_SETTINGS_KEY)
-          .maybeSingle();
-        if (Array.isArray(data?.value) && data.value.length) {
-          const map = new Map();
-          for (const r of [...data.value, ...rows]) {
-            if (Number(r?.appraisal_year || 2026) !== numYear) continue;
-            const k = `${r.appraisal_year}|${compactNik(r.norm_nik || r.employee_no || '')}`;
-            if (k) map.set(k, r);
+        const sRes = await withTimeoutRace(
+          ctx.supabase
+            .from('portal_settings')
+            .select('value')
+            .eq('key', PA_RECORDS_SETTINGS_KEY)
+            .maybeSingle(),
+          DEFAULT_RPC_TIMEOUT_MS,
+          null
+        );
+        if (sRes && !sRes.error) {
+          settingsReadOk = true;
+          if (Array.isArray(sRes.data?.value) && sRes.data.value.length) {
+            const map = new Map();
+            for (const r of [...sRes.data.value, ...rows]) {
+              if (Number(r?.appraisal_year || 2026) !== numYear) continue;
+              const k = `${r.appraisal_year}|${compactNik(r.norm_nik || r.employee_no || '')}`;
+              if (k) map.set(k, r);
+            }
+            rows = [...map.values()];
           }
-          rows = [...map.values()];
         }
       } catch {}
     }
     const summarized = rows.map(r => buildPaRecordSummary(r, null, null, null, paSettings));
-    paRecordsCache.set(cacheKey, { sb: ctx.supabase, raw: rows, summarized, at: Date.now() });
+    if (tableReadOk || settingsReadOk || rows.length > 0) {
+      paRecordsCache.set(cacheKey, { sb: ctx.supabase, raw: rows, summarized, at: Date.now() });
+    }
     return rows;
   })().finally(() => {
     paRecordsInflight.delete(cacheKey);
@@ -2575,6 +2789,44 @@ export async function loadPerformanceAppraisals(ctx, { year = 2026, evaluatorMap
   return (evaluatorMappings || paSettings)
     ? rawRows.map(r => buildPaRecordSummary(r, null, null, evaluatorMappings, paSettings))
     : (paRecordsCache.get(cacheKey)?.summarized || rawRows.map(r => buildPaRecordSummary(r, null, null, null, paSettings)));
+}
+
+async function hydrateAndOverlayPaDecemberRows(ctx, rawDecRows = [], decWindow = {}, opsSettings = DEFAULT_OPS_SETTINGS, { force = false, reholzEvents = null } = {}) {
+  const rows = Array.isArray(rawDecRows) ? rawDecRows.map(r => ({
+    ...r,
+    days: Array.isArray(r?.days) ? r.days.map(d => ({ ...d })) : [],
+    counts: r?.counts && typeof r.counts === 'object' ? { ...r.counts } : {}
+  })) : [];
+  if (!rows.length) return rows;
+
+  const calHolidays = (opsStateCache?.calendarDays || [])
+    .filter(c => c?.cal_date && (c.day_type === 'HOLIDAY' || c.day_type === 'CUTI_BERSAMA'))
+    .map(c => c.cal_date);
+  const payload = {
+    window: {
+      ...decWindow,
+      holidayDates: [...new Set([...(Array.isArray(decWindow?.holidayDates) ? decWindow.holidayDates : []), ...calHolidays])]
+    },
+    summaries: rows
+  };
+  hydrateStaffComputedRpcPayload(payload, opsSettings, null);
+
+  let rhEvents = Array.isArray(reholzEvents) ? reholzEvents : null;
+  if (!rhEvents && opsSettings?.reholz?.enabled !== false && decWindow?.startDate && decWindow?.endDate) {
+    const rhRes = await fetchReholzLiveAttendanceBundle({
+      startDate: decWindow.startDate,
+      endDate: decWindow.endDate,
+      employees: getAllKnownEmployees(ctx),
+      reholzSettings: opsSettings.reholz || {},
+      settings: opsSettings,
+      force
+    }).catch(() => ({ ok: false, events: [] }));
+    rhEvents = Array.isArray(rhRes?.events) ? rhRes.events : [];
+  }
+  if (rhEvents?.length) {
+    overlayReholzLiveOntoComputed(payload, rhEvents, opsSettings);
+  }
+  return payload.summaries;
 }
 
 export async function loadPaWorkspaceBundle(ctx, { year = 2026, force = false } = {}) {
@@ -2592,16 +2844,32 @@ export async function loadPaWorkspaceBundle(ctx, { year = 2026, force = false } 
     }
 
     const task = (async () => {
-      const rpcRes = await safeRpcCall(ctx.supabase, 'get_pa_workspace_bundle_rpc', { p_year: numYear });
+      const rpcRes = await safeRpcCall(ctx.supabase, 'get_pa_workspace_bundle_rpc', { p_year: numYear }, { timeoutMs: 15000 });
       if (!rpcRes?.error && rpcRes?.data && typeof rpcRes.data === 'object' && Array.isArray(rpcRes.data.monthlyRecaps)) {
         const raw = rpcRes.data;
         const evaluatorMappings = normalizePaEvaluatorMappings(raw.evaluatorMappings || {});
         const opsSettings = normalizeOpsSettings(raw.opsSettings || {});
         const paSettings = opsSettings.pa;
-        const monthlyRecaps = normalizeMonthlyRecapList(raw.monthlyRecaps).filter(r => r.year === numYear);
+        let monthlyRecaps = normalizeMonthlyRecapList(raw.monthlyRecaps).filter(r => r.year === numYear);
+        if (!monthlyRecaps.length) {
+          monthlyRecaps = await loadMonthlyAttendanceRecaps(ctx, { year: numYear, force });
+        }
+        if (!monthlyRecaps.length && !ctx?.isDemoMode) {
+          const pulled = await pullAndSaveMonthlyRecapsFromHrms(ctx, { year: numYear, hrmsConfig: raw.hrmsConfig || opsStateCache?.hrmsConfig, force });
+          if (pulled?.ok && pulled.rows?.length) {
+            monthlyRecaps = pulled.rows;
+          }
+        }
         const paRaw = Array.isArray(raw.paRecords) ? raw.paRecords : [];
         const paRecords = paRaw.map(r => buildPaRecordSummary(r, null, null, evaluatorMappings, paSettings));
-        const decemberRows = Array.isArray(raw.decemberRows) ? raw.decemberRows : [];
+        const decWindow = getStaffPayrollPeriodWindow(`${numYear}-12`, opsSettings);
+        const decemberRows = await hydrateAndOverlayPaDecemberRows(
+          ctx,
+          Array.isArray(raw.decemberRows) ? raw.decemberRows : [],
+          decWindow,
+          opsSettings,
+          { force }
+        );
         const assistanceRecords = Array.isArray(raw.assistanceRecords) ? raw.assistanceRecords : [];
         const bundle = { evaluatorMappings, monthlyRecaps, paRecords, decemberRows, assistanceRecords, opsSettings, source: 'rpc' };
 
@@ -2638,17 +2906,17 @@ export async function loadPaWorkspaceBundle(ctx, { year = 2026, force = false } 
     } catch {}
   } else {
     try {
-      const [{ data: setRow }, { data: eaRows }] = await Promise.all([
-        ctx.supabase.from('portal_settings').select('value').eq('key', OPS_SETTINGS_KEY).maybeSingle(),
-        ctx.supabase.from('employee_assistance_records').select('*').neq('status', 'dismissed')
+      const [setRes, eaRes] = await Promise.all([
+        withTimeoutRace(ctx.supabase.from('portal_settings').select('value').eq('key', OPS_SETTINGS_KEY).maybeSingle(), DEFAULT_RPC_TIMEOUT_MS, null),
+        withTimeoutRace(ctx.supabase.from('employee_assistance_records').select('*').neq('status', 'dismissed'), DEFAULT_RPC_TIMEOUT_MS, null)
       ]);
-      if (setRow?.value) opsSettings = normalizeOpsSettings(setRow.value);
-      if (Array.isArray(eaRows)) assistanceRecords = eaRows;
+      if (setRes?.data?.value) opsSettings = normalizeOpsSettings(setRes.data.value);
+      if (Array.isArray(eaRes?.data)) assistanceRecords = eaRes.data;
     } catch {}
   }
 
   const decWindow = getStaffPayrollPeriodWindow(`${numYear}-12`, opsSettings);
-  const [evaluatorMappings, monthlyRecaps, paRecords, decRpcRes] = await Promise.all([
+  const [evaluatorMappings, loadedRecaps, paRecords, decRpcRes] = await Promise.all([
     loadPaEvaluatorMappings(ctx, force),
     loadMonthlyAttendanceRecaps(ctx, { year: numYear, force }),
     loadPerformanceAppraisals(ctx, { year: numYear, paSettings: opsSettings.pa, force }),
@@ -2662,11 +2930,25 @@ export async function loadPaWorkspaceBundle(ctx, { year = 2026, force = false } 
         })).then(r => r, () => null)
       : Promise.resolve(null)
   ]);
-  const decemberRows = Array.isArray(decRpcRes?.summaries)
+  let monthlyRecaps = Array.isArray(loadedRecaps) ? loadedRecaps : [];
+  if (!monthlyRecaps.length && !ctx?.isDemoMode) {
+    const pulled = await pullAndSaveMonthlyRecapsFromHrms(ctx, { year: numYear, force });
+    if (pulled?.ok && pulled.rows?.length) {
+      monthlyRecaps = pulled.rows;
+    }
+  }
+  const rawDecRows = Array.isArray(decRpcRes?.summaries)
     ? decRpcRes.summaries
     : (Array.isArray(decRpcRes?.rows)
       ? decRpcRes.rows
       : (Array.isArray(decRpcRes?.data?.rows) ? decRpcRes.data.rows : []));
+  const decemberRows = await hydrateAndOverlayPaDecemberRows(
+    ctx,
+    rawDecRows,
+    { ...decWindow, ...(decRpcRes?.window || {}) },
+    opsSettings,
+    { force }
+  );
   return { evaluatorMappings, monthlyRecaps, paRecords, decemberRows, assistanceRecords, opsSettings, source: 'fallback' };
 }
 

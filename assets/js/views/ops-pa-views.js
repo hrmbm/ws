@@ -760,7 +760,7 @@ async function fetchCompiledPaDataset(ctx, year) {
   const assistanceRecords = Array.isArray(bundle?.assistanceRecords) ? bundle.assistanceRecords : [];
   const paSettings = bundle?.opsSettings?.pa || state?.settings?.pa || null;
   if (!decRows.length && !state?.rawEvents?.length && !ctx.isDemoMode) {
-    state = await loadOpsState(ctx, false, { domain: 'attendance' }).catch(() => state);
+    state = await loadOpsState(ctx, false, { domain: 'attendance', includeRawEvents: true }).catch(() => state);
     const effCfg = bundle?.opsSettings || state?.settings || null;
     if (effCfg?.reholz?.enabled !== false && state) {
       const decWin = getStaffPayrollPeriodWindow(`${year}-12`, effCfg);

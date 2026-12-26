@@ -24,6 +24,14 @@ import {
 import {
   formatStaffMealCellBadge
 } from './ops-settings-logic.js?v=20261124-hrga-workspace-22';
+import {
+  enqueueOutboxMutation,
+  flushOutboxQueue,
+  getOutboxConflict,
+  resolveOutboxConflictOverwrite,
+  dismissOutboxConflict,
+  loadOutboxQueue
+} from './outbox.js?v=20261124-hrga-workspace-22';
 
 function esc(v) {
   return String(v ?? '')
@@ -1087,9 +1095,16 @@ function buildSingleChecksheetCardHtml(cs, settings, { forPrint = true } = {}) {
       </div>
   ` : '';
 
+  const csNk = compactNik(cs.driver?.employee_no || '');
+  const csYm = cs.periodWindow?.monthKey || '';
+  const csConflict = (!forPrint && csNk && csYm) ? getOutboxConflict(`drv_cs::${csNk}::${csYm}`) : null;
+  const csConflictHtml = csConflict
+    ? ` <button type="button" class="ops-cell-conflict" data-cs-conflict-key="${esc(csConflict.opKey)}" title="Konflik perubahan Time Checksheet — klik untuk selesaikan" aria-label="Konflik Time Checksheet">!</button>`
+    : '';
+
   return `
     <div class="cs-sheet-box${forPrint ? '' : ' is-interactive'}"${forPrint ? '' : ` data-cs-nik="${esc(cs.driver.employee_no)}" tabindex="0" role="button" title="Klik untuk edit Time Checksheet"`}>
-      <div class="cs-sheet-title">TIME CHECKSHEET SOPIR${!forPrint && cs.hasManualOverrides ? ' <span class="cs-edited-dot">· Manual</span>' : ''}</div>
+      <div class="cs-sheet-title">TIME CHECKSHEET SOPIR${!forPrint && cs.hasManualOverrides ? ' <span class="cs-edited-dot">· Manual</span>' : ''}${csConflictHtml}</div>
       <div class="cs-sheet-meta">
         <div><span>NAMA SOPIR</span>: ${esc(cs.driver.full_name)}</div>
         <div><span>PERIODE</span>: ${esc(cs.periodWindow.checksheetLabel)}</div>
@@ -1536,21 +1551,48 @@ export async function renderDriverReportsView(host, ctx, helpers) {
   const state = await loadOpsState(ctx, forceRefresh, { domain: 'driver' });
   if (typeof ctx?.isNavCurrent === 'function' && !ctx.isNavCurrent()) return;
 
+  await loadOutboxQueue().catch(() => []);
   if (!ctx.isDemoMode && ctx.supabase && state.driverChecksheetOverrides == null) {
+    const csPrefix = `${DRIVER_CHECKSHEET_OVERRIDES_KEY}::`;
     try {
-      const csPromise = Promise.resolve(
-        ctx.supabase
-          .from('portal_settings')
-          .select('value')
-          .eq('key', DRIVER_CHECKSHEET_OVERRIDES_KEY)
-          .maybeSingle()
-      ).catch(() => null);
-      const csRowRes = await Promise.race([
-        csPromise,
-        new Promise(resolve => setTimeout(() => resolve(null), 10000))
+      const legacyQ = ctx.supabase
+        .from('portal_settings')
+        .select('key,value,updated_at')
+        .eq('key', DRIVER_CHECKSHEET_OVERRIDES_KEY)
+        .maybeSingle();
+      const monthQ = ctx.supabase.from('portal_settings').select('key,value,updated_at');
+      const monthPromise = typeof monthQ?.like === 'function'
+        ? Promise.resolve(monthQ.like('key', `${csPrefix}%`)).catch(() => null)
+        : Promise.resolve(null);
+      const [csRowRes, csMonthsRes] = await Promise.race([
+        Promise.all([Promise.resolve(legacyQ).catch(() => null), monthPromise]),
+        new Promise(resolve => setTimeout(() => resolve([null, null]), 10000))
       ]);
-      const csRow = csRowRes?.data;
-      state.driverChecksheetOverrides = csRow?.value && typeof csRow.value === 'object' ? csRow.value : (state.driverChecksheetOverrides || {});
+      const merged = {};
+      if (!state._settingsUpdatedAt || typeof state._settingsUpdatedAt !== 'object') {
+        state._settingsUpdatedAt = {};
+      }
+      const mergeInto = src => {
+        if (!src || typeof src !== 'object') return;
+        for (const [empNik, dtMap] of Object.entries(src)) {
+          if (!empNik || !dtMap || typeof dtMap !== 'object') continue;
+          if (!merged[empNik]) merged[empNik] = {};
+          for (const [dk, slotObj] of Object.entries(dtMap)) {
+            if (dk && slotObj && typeof slotObj === 'object' && Object.keys(slotObj).length) {
+              merged[empNik][dk] = { ...(merged[empNik][dk] || {}), ...slotObj };
+            }
+          }
+        }
+      };
+      if (csRowRes?.data?.value) {
+        if (csRowRes.data.key && csRowRes.data.updated_at) state._settingsUpdatedAt[csRowRes.data.key] = String(csRowRes.data.updated_at);
+        mergeInto(csRowRes.data.value);
+      }
+      for (const row of Array.isArray(csMonthsRes?.data) ? csMonthsRes.data : []) {
+        if (row?.key && row?.updated_at) state._settingsUpdatedAt[row.key] = String(row.updated_at);
+        if (row?.value) mergeInto(row.value);
+      }
+      state.driverChecksheetOverrides = merged;
     } catch {
       state.driverChecksheetOverrides = state.driverChecksheetOverrides || {};
     }
@@ -2046,7 +2088,7 @@ export async function renderDriverReportsView(host, ctx, helpers) {
     btn.disabled = true;
     btn.textContent = 'Memuat...';
     try {
-      invalidateDriverPayrollCache?.({ evictIdb: true });
+      invalidateDriverPayrollCache?.({ periodKeys: [monthKey, win.periodKey], evictIdb: true });
       invalidateOpsDomain?.('driver');
       invalidateOpsStateCache?.();
       host.dataset.drvForceRefresh = '1';
@@ -2092,6 +2134,7 @@ export async function renderDriverReportsView(host, ctx, helpers) {
       settings: state.settings,
       existingEmpOverrides: state.driverChecksheetOverrides?.[nk] || state.driverChecksheetOverrides?.[targetCs.driver.employee_no] || {},
       onSave: async nextEmpOv => {
+        const prevEmpOv = JSON.parse(JSON.stringify(state.driverChecksheetOverrides?.[nk] || state.driverChecksheetOverrides?.[targetCs.driver.employee_no] || {}));
         const nextAll = { ...(state.driverChecksheetOverrides || {}) };
         const cleanedEmpOv = {};
         for (const [dKey, slotObj] of Object.entries(nextEmpOv || {})) {
@@ -2105,16 +2148,52 @@ export async function renderDriverReportsView(host, ctx, helpers) {
           delete nextAll[nk];
         }
         state.driverChecksheetOverrides = nextAll;
+
+        const affectedMonths = new Set([monthKey]);
+        for (const dKey of [...Object.keys(prevEmpOv), ...Object.keys(cleanedEmpOv)]) {
+          const ym = String(dKey || '').slice(0, 7);
+          if (/^\d{4}-\d{2}$/.test(ym)) affectedMonths.add(ym);
+        }
+
+        const extractEmpMonthSubset = (empOv, ym) => {
+          const prefix = `${ym}-`;
+          const sub = {};
+          for (const [dk, slotObj] of Object.entries(empOv || {})) {
+            if (dk.startsWith(prefix) && slotObj && typeof slotObj === 'object' && Object.keys(slotObj).length) {
+              sub[dk] = slotObj;
+            }
+          }
+          return sub;
+        };
+
         if (ctx.isDemoMode || !ctx.supabase) {
           saveDemoOpsState(state);
         } else {
-          const { error } = await savePortalSettingsBatch(ctx.supabase, [{ key: DRIVER_CHECKSHEET_OVERRIDES_KEY, value: nextAll }]);
-          if (error) throw error;
+          const csPrefix = `${DRIVER_CHECKSHEET_OVERRIDES_KEY}::`;
+          for (const ym of affectedMonths) {
+            const settingKey = `${csPrefix}${ym}`;
+            await enqueueOutboxMutation({
+              entityType: 'driver_checksheet_month',
+              opKey: `drv_cs::${nk}::${ym}`,
+              periodKey: ym,
+              table: 'portal_settings',
+              op: 'upsert_setting_month',
+              payload: {
+                key: settingKey,
+                ym,
+                nik: nk,
+                baseEmpOv: extractEmpMonthSubset(prevEmpOv, ym),
+                nextEmpOv: extractEmpMonthSubset(cleanedEmpOv, ym)
+              },
+              baseUpdatedAt: String(state._settingsUpdatedAt?.[settingKey] || ''),
+              cellMeta: { nik: targetCs.driver.employee_no, driverName: targetCs.driver.full_name, monthKey: ym }
+            });
+          }
           if (typeof syncOpsStateCache === 'function') syncOpsStateCache(state, ctx);
           else invalidateOpsStateCache?.();
+          void flushOutboxQueue(ctx);
         }
-        invalidateDriverPayrollCache?.({ evictIdb: true });
-        broadcastCacheInvalidation?.(['driver', 'driver_payroll'], 'driver-checksheet-save');
+        invalidateDriverPayrollCache?.({ periodKeys: [...affectedMonths], evictIdb: true });
         await applyPeriodOrCardUpdate();
         showInlineBanner(host, `Time Checksheet ${targetCs.driver.full_name} berhasil diperbarui. Alokasi Driver Cost Summary ikut disesuaikan.`, 'ok');
       }
@@ -2205,11 +2284,90 @@ export async function renderDriverReportsView(host, ctx, helpers) {
       return;
     }
 
+    const csConflictBtn = e.target.closest('.ops-cell-conflict[data-cs-conflict-key]');
+    if (csConflictBtn) {
+      e.stopPropagation();
+      const conflictKey = csConflictBtn.dataset.csConflictKey;
+      const conflict = getOutboxConflict(conflictKey);
+      if (conflict) {
+        host.querySelector('#drv-cs-conflict-bar')?.remove();
+        const stackEl = host.querySelector('.ops-stack') || host;
+        const drvName = conflict.cellMeta?.driverName || conflict.cellMeta?.nik || '';
+        const cellsDesc = (conflict.cellConflicts || []).slice(0, 3).map(c => `${c.dateKey} (${c.localVal || '-'} vs ${c.serverVal || '-'})`).join(', ');
+        const bar = document.createElement('div');
+        bar.id = 'drv-cs-conflict-bar';
+        bar.className = 'ops-flash-banner ops-flash-error';
+        bar.innerHTML = `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+            <span><b>Konflik Checksheet ${esc(drvName)}:</b> ${esc(cellsDesc || 'Diubah admin lain di server')}</span>
+            <div class="ops-actions">
+              <button type="button" class="btn btn-sm btn-primary" data-cs-resolve="overwrite">Pakai Perubahan Saya</button>
+              <button type="button" class="btn btn-sm btn-secondary" data-cs-resolve="server">Pakai Data Server</button>
+            </div>
+          </div>
+        `;
+        stackEl.prepend(bar);
+        bar.querySelector('[data-cs-resolve="overwrite"]')?.addEventListener('click', async () => {
+          bar.remove();
+          await resolveOutboxConflictOverwrite(conflictKey, ctx);
+          await applyPeriodOrCardUpdate();
+          showInlineBanner(host, `Perubahan Checksheet ${drvName} diterapkan ke server.`, 'ok');
+        });
+        bar.querySelector('[data-cs-resolve="server"]')?.addEventListener('click', async () => {
+          bar.remove();
+          const ym = String(conflict.localPayload?.ym || '');
+          const nk = compactNik(conflict.localPayload?.nik || '');
+          const servMap = conflict.serverRow?.value || {};
+          if (ym && nk) {
+            const nextAll = { ...(state.driverChecksheetOverrides || {}) };
+            const curEmp = { ...(nextAll[nk] || {}) };
+            const ymPrefix = `${ym}-`;
+            for (const dk of Object.keys(curEmp)) {
+              if (dk.startsWith(ymPrefix)) delete curEmp[dk];
+            }
+            const servKey = Object.keys(servMap).find(k => compactNik(k) === nk);
+            if (servKey && servMap[servKey]) {
+              for (const [dk, slotObj] of Object.entries(servMap[servKey])) {
+                if (dk.startsWith(ymPrefix)) curEmp[dk] = slotObj;
+              }
+            }
+            if (Object.keys(curEmp).length) nextAll[nk] = curEmp;
+            else delete nextAll[nk];
+            state.driverChecksheetOverrides = nextAll;
+            syncOpsStateCache?.(state, ctx);
+          }
+          await dismissOutboxConflict(conflictKey);
+          invalidateDriverPayrollCache?.({ periodKeys: ym ? [ym] : null, evictIdb: true });
+          await applyPeriodOrCardUpdate();
+          showInlineBanner(host, `Menggunakan Checksheet server untuk ${drvName}.`, 'ok');
+        });
+      }
+      return;
+    }
+
     const csCard = e.target.closest('.cs-sheet-box.is-interactive');
     if (csCard?.dataset?.csNik) {
       handleOpenChecksheetCard(csCard.dataset.csNik);
     }
   });
+
+  if (typeof window !== 'undefined') {
+    const onOutboxCsSync = () => {
+      if (!host.isConnected) {
+        window.removeEventListener('ops:outbox-updated', onOutboxCsSync);
+        return;
+      }
+      if (activeCard === 'checksheet') {
+        const gridSlot = host.querySelector('#drv-cs-grid-slot');
+        if (gridSlot) {
+          gridSlot.innerHTML = getShownChecksheets(payroll)
+            .map(c => buildSingleChecksheetCardHtml(c, state.settings, { forPrint: false }))
+            .join('');
+        }
+      }
+    };
+    window.addEventListener('ops:outbox-updated', onOutboxCsSync);
+  }
 
   mainSlot?.addEventListener('keydown', e => {
     if (e.key !== 'Enter' && e.key !== ' ') return;

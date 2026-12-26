@@ -16,6 +16,7 @@ import {
   compactNik,
   normKey,
   consolidateCrossSourceEvents,
+  shiftMonthKey,
   getStaffPayrollPeriodWindow,
   getStaffPayrollPeriodKeyForDate,
   isEmployeeExcludedFromAttendance,
@@ -53,12 +54,21 @@ import {
   cacheGet,
   swrCacheGet,
   cacheSet,
+  cacheSetMany,
+  cacheGetMany,
   cacheDelete,
+  cacheDeleteMany,
   cacheDeleteByPrefix,
   stableHashString,
   broadcastCacheInvalidation,
   subscribeCacheInvalidation,
   OPS_WATERMARK_DOMAINS,
+  OPS_PERIOD_MANIFEST_IDB_KEY,
+  makePeriodRevisionKey,
+  normalizePeriodManifest,
+  extractPeriodManifestFromWatermarks,
+  diffPeriodManifest,
+  isPeriodColdCandidate,
   computeDomainWatermarkSig,
   diffOpsWatermarks,
   createSwrResourceStore,
@@ -83,6 +93,20 @@ import {
   normalizePaEvaluatorMappings,
   buildPaRecordSummary
 } from '../pa-logic.js?v=20261124-hrga-workspace-22';
+import {
+  loadOutboxQueue,
+  enqueueOutboxMutation,
+  flushOutboxQueue,
+  startOutboxAutoFlush,
+  applyPendingOutboxOverlaysToState,
+  applyOutboxToStaffComputed,
+  applyOutboxToStaffMeal,
+  getOutboxConflictsSync,
+  getOutboxConflict,
+  dismissOutboxConflict,
+  resolveOutboxConflictOverwrite,
+  isOutboxNetworkError
+} from '../outbox.js?v=20261124-hrga-workspace-22';
 
 // Heavy domain chunks (~251 KB combined) lazy-loaded only when their views or actions are opened
 let _seedModP = null;
@@ -149,6 +173,7 @@ export const DEMO_OPS_STORAGE_KEY = 'hrga_demo_ops_v3';
 export const OPS_SETTINGS_KEY = 'hrga_ops_settings_v1';
 export const DRIVER_ADJUSTMENTS_KEY = 'hrga_driver_adjustments_v1';
 export const DRIVER_CHECKSHEET_OVERRIDES_KEY = 'hrga_driver_checksheet_overrides_v1';
+export const DRIVER_CHECKSHEET_OVERRIDES_PREFIX = 'hrga_driver_checksheet_overrides_v1::';
 export const STATIONERY_PLAN_MANUAL_KEY = 'hrga_atk_purchase_plan_manual_v1';
 export const STATIONERY_PR_DRAFTS_KEY = 'hrga_atk_pr_drafts_v1';
 export const STATIONERY_STOCK_DRAFTS_KEY = 'hrga_atk_stock_drafts_v1';
@@ -159,6 +184,7 @@ export const PA_RECORDS_SETTINGS_KEY = 'hrga_pa_records_v1';
 export { PA_EVALUATOR_MAPPINGS_KEY, DEMO_PA_EVALUATOR_MAPPINGS_KEY, normalizeOpsSettings };
 export const ATK_STOCK_CLEANUP_KEY = 'hrga_atk_stock_reset_v22';
 export const OPS_STATE_IDB_KEY = 'ops_state_snapshot';
+export const OPS_PART_PREFIX = 'ops_part::';
 export const OPS_WATERMARKS_IDB_KEY = 'ops_watermarks_v1';
 export const OPS_WARM_HINT_KEY = 'hrga_ops_warm_v1';
 export const OPS_STATE_TTL_MS = 120000;
@@ -246,8 +272,13 @@ let opsStateMutationEpoch = 0;
 let opsWatermarksCache = null;
 let opsWatermarksAt = 0;
 let opsWatermarksInflight = null;
+let opsPeriodManifestCache = null;
+let opsPeriodManifestAt = 0;
+let opsPeriodManifestInflight = null;
 let opsSettingsSigMemoKey = null;
 let opsSettingsSigMemoVal = '';
+let opsCalcSettingsSigMemoKey = null;
+let opsCalcSettingsSigMemoVal = '';
 
 export function getOpsStateCache() {
   return opsStateCache;
@@ -268,8 +299,163 @@ export function getSettingsSig(settings = null) {
   return sig;
 }
 
+export function splitDriverChecksheetOverridesByMonth(overrides = {}) {
+  const byMonth = new Map();
+  if (!overrides || typeof overrides !== 'object') return byMonth;
+  for (const [nik, dateMap] of Object.entries(overrides)) {
+    if (!nik || !dateMap || typeof dateMap !== 'object') continue;
+    for (const [dateKey, slotObj] of Object.entries(dateMap)) {
+      if (!dateKey || !slotObj || typeof slotObj !== 'object' || !Object.keys(slotObj).length) continue;
+      const m = String(dateKey).slice(0, 7);
+      const monthKey = /^\d{4}-\d{2}$/.test(m) ? m : 'undated';
+      let bucket = byMonth.get(monthKey);
+      if (!bucket) {
+        bucket = {};
+        byMonth.set(monthKey, bucket);
+      }
+      if (!bucket[nik]) bucket[nik] = {};
+      bucket[nik][dateKey] = slotObj;
+    }
+  }
+  return byMonth;
+}
+
+export function mergeDriverChecksheetOverrideMaps(...maps) {
+  const out = {};
+  for (const src of maps) {
+    if (!src || typeof src !== 'object') continue;
+    for (const [nik, dateMap] of Object.entries(src)) {
+      if (!nik || !dateMap || typeof dateMap !== 'object') continue;
+      if (!out[nik]) out[nik] = {};
+      for (const [dateKey, slotObj] of Object.entries(dateMap)) {
+        if (!dateKey || !slotObj || typeof slotObj !== 'object') continue;
+        if (Object.keys(slotObj).length) {
+          out[nik][dateKey] = { ...(out[nik][dateKey] || {}), ...slotObj };
+        }
+      }
+    }
+  }
+  return out;
+}
+
+export function getStaffCalcSettingsSig(settings = null) {
+  const norm = normalizeOpsSettings(settings || getCachedOpsSettings() || {});
+  return stableHashString({
+    attendance: norm.attendance,
+    cuti: norm.cuti,
+    reholz: {
+      enabled: norm.reholz?.enabled !== false
+    }
+  });
+}
+
+export function getDriverCalcSettingsSig(settings = null) {
+  const norm = normalizeOpsSettings(settings || getCachedOpsSettings() || {});
+  const drv = norm.driver || {};
+  return stableHashString({
+    attendanceDriverExempt: norm.attendance?.exemptDriverLateFlag,
+    attendanceCutoff: { start: norm.attendance?.cutoffStartDay, end: norm.attendance?.cutoffEndDay },
+    requiredPositionKeyword: drv.requiredPositionKeyword,
+    excludedDriverNames: drv.excludedDriverNames,
+    defaultMonthlyWage: drv.defaultMonthlyWage,
+    workingDayDivisor: drv.workingDayDivisor,
+    defaultDailyWage: drv.defaultDailyWage,
+    normalWorkHours: drv.normalWorkHours,
+    weekdayNormalHours: drv.weekdayNormalHours,
+    saturdayNormalHours: drv.saturdayNormalHours,
+    normalFloorUnitHours: drv.normalFloorUnitHours,
+    overtimeRoundStepHours: drv.overtimeRoundStepHours,
+    overtimeBreakThresholdHours: drv.overtimeBreakThresholdHours,
+    overtimeBreakDeductionHours: drv.overtimeBreakDeductionHours,
+    bpjsDefaultAmount: drv.bpjsDefaultAmount,
+    bpjsPeriodRule: drv.bpjsPeriodRule,
+    claimDailyBase: drv.claimDailyBase,
+    claimHoursDivisor: drv.claimHoursDivisor,
+    bkkFeeRate: drv.bkkFeeRate,
+    pphFeeRate: drv.pphFeeRate,
+    extraWeekdayHalfHourIncrement: drv.extraWeekdayHalfHourIncrement,
+    extraHolidayHalfHourIncrement: drv.extraHolidayHalfHourIncrement,
+    driverMealEnabled: drv.driverMealEnabled,
+    driverMealAmount: drv.driverMealAmount,
+    driverMealExcludeHolidays: drv.driverMealExcludeHolidays,
+    driverMealExcludeSaturday: drv.driverMealExcludeSaturday,
+    driverMealAllowSinglePunch: drv.driverMealAllowSinglePunch,
+    driverEkstraMealEnabled: drv.driverEkstraMealEnabled,
+    plottingOptions: drv.plottingOptions,
+    sections: drv.sections,
+    checksheetCodes: drv.checksheetCodes,
+    weekdayOvertimeTariff: drv.weekdayOvertimeTariff,
+    holidayOvertimeTariff: drv.holidayOvertimeTariff
+  });
+}
+
+export function getPaCalcSettingsSig(settings = null) {
+  const norm = normalizeOpsSettings(settings || getCachedOpsSettings() || {});
+  return stableHashString({
+    pa: norm.pa,
+    reportTotals: {
+      includeHInReportTotals: norm.attendance?.includeHInReportTotals,
+      staffReportTotalColumns: norm.attendance?.staffReportTotalColumns,
+      reportPotMultiplier: norm.attendance?.reportPotMultiplier,
+      reportPotPgMultiplier: norm.attendance?.reportPotPgMultiplier,
+      reportExclusions: norm.attendance?.reportExclusions?.attendance || []
+    }
+  });
+}
+
+export function getStationeryCalcSettingsSig(settings = null) {
+  const norm = normalizeOpsSettings(settings || getCachedOpsSettings() || {});
+  const { prConfig: _omitPr, ...calcStk } = norm.stationery || {};
+  return stableHashString(calcStk);
+}
+
+export function getCalcSettingsSig(settings = null) {
+  const target = settings || getCachedOpsSettings();
+  if (target === opsCalcSettingsSigMemoKey && opsCalcSettingsSigMemoVal) {
+    return opsCalcSettingsSigMemoVal;
+  }
+  const sig = stableHashString({
+    staff: getStaffCalcSettingsSig(target),
+    driver: getDriverCalcSettingsSig(target),
+    pa: getPaCalcSettingsSig(target),
+    stationery: getStationeryCalcSettingsSig(target)
+  });
+  opsCalcSettingsSigMemoKey = target;
+  opsCalcSettingsSigMemoVal = sig;
+  return sig;
+}
+
 export function getLastOpsWatermarks() {
   return opsWatermarksCache;
+}
+
+export function getLastOpsPeriodManifest() {
+  return opsPeriodManifestCache;
+}
+
+export function getPeriodManifestEntry(domain = '', periodKey = 'global', manifest = opsPeriodManifestCache) {
+  const revs = manifest?.revisions || opsPeriodManifestCache?.revisions || null;
+  if (!revs || typeof revs !== 'object') return null;
+  return revs[makePeriodRevisionKey(domain, periodKey)] || null;
+}
+
+export function getDomainPeriodRev(domain = '', periodKey = 'global', manifest = opsPeriodManifestCache) {
+  const targetManifest = manifest || opsPeriodManifestCache;
+  const entry = getPeriodManifestEntry(domain, periodKey, targetManifest);
+  const globalEntry = getPeriodManifestEntry(domain, 'global', targetManifest);
+  if (entry || globalEntry) {
+    const eRev = entry ? `${entry.rev}:${entry.is_posted ? 1 : 0}:${entry.updated_at || ''}` : '0';
+    const gRev = globalEntry ? `${globalEntry.rev}:${globalEntry.updated_at || ''}` : '0';
+    return `m:${eRev}|g:${gRev}`;
+  }
+  return '';
+}
+
+export function isDomainPeriodCold(domain = '', periodKey = '', manifest = opsPeriodManifestCache) {
+  return isPeriodColdCandidate(periodKey, {
+    todayIso: getLocalTodayIso(),
+    manifestEntry: getPeriodManifestEntry(domain, periodKey, manifest)
+  });
 }
 
 export function getDomainWatermarkSig(domain = 'settings', wm = opsWatermarksCache) {
@@ -292,6 +478,12 @@ export async function fetchOpsWatermarks(sb, { force = false, timeoutMs = 8000 }
         opsWatermarksCache = res.data;
         opsWatermarksAt = Date.now();
         cacheSet(OPS_WATERMARKS_IDB_KEY, res.data).catch(() => {});
+        const embeddedManifest = extractPeriodManifestFromWatermarks(res.data);
+        if (embeddedManifest) {
+          opsPeriodManifestCache = embeddedManifest;
+          opsPeriodManifestAt = Date.now();
+          cacheSet(OPS_PERIOD_MANIFEST_IDB_KEY, embeddedManifest).catch(() => {});
+        }
         return opsWatermarksCache;
       }
     } catch {}
@@ -300,6 +492,50 @@ export async function fetchOpsWatermarks(sb, { force = false, timeoutMs = 8000 }
     opsWatermarksInflight = null;
   });
   return opsWatermarksInflight;
+}
+
+export async function fetchOpsPeriodManifest(sb, { force = false, timeoutMs = 8000, watermarks = null, probeRpc = false } = {}) {
+  const wm = watermarks || opsWatermarksCache;
+  const embedded = extractPeriodManifestFromWatermarks(wm);
+  if (embedded && !force) {
+    opsPeriodManifestCache = embedded;
+    opsPeriodManifestAt = Date.now();
+    cacheSet(OPS_PERIOD_MANIFEST_IDB_KEY, embedded).catch(() => {});
+    return opsPeriodManifestCache;
+  }
+  if (!sb || typeof sb.rpc !== 'function') return opsPeriodManifestCache;
+  if (!force && opsPeriodManifestCache && (Date.now() - opsPeriodManifestAt) < OPS_WATERMARK_MIN_TTL_MS) {
+    return opsPeriodManifestCache;
+  }
+  // Only invoke get_ops_period_revisions_rpc when server advertises support (via watermark.period_revisions) or probeRpc is explicitly set (prevents live HTTP 404 when SQL migration is pending)
+  const serverSupportsManifestRpc = Boolean(probeRpc || (wm && Object.prototype.hasOwnProperty.call(wm, 'period_revisions')));
+  if (!serverSupportsManifestRpc) {
+    if (embedded) {
+      opsPeriodManifestCache = embedded;
+      opsPeriodManifestAt = Date.now();
+    }
+    return opsPeriodManifestCache;
+  }
+  if (!force && opsPeriodManifestInflight) return opsPeriodManifestInflight;
+  opsPeriodManifestInflight = (async () => {
+    try {
+      const res = await safeRpcCall(sb, 'get_ops_period_revisions_rpc', {}, { timeoutMs });
+      if (!res?.error && res?.data && typeof res.data === 'object') {
+        opsPeriodManifestCache = normalizePeriodManifest({ ...res.data, source: 'rpc' });
+        opsPeriodManifestAt = Date.now();
+        cacheSet(OPS_PERIOD_MANIFEST_IDB_KEY, opsPeriodManifestCache).catch(() => {});
+        return opsPeriodManifestCache;
+      }
+    } catch {}
+    if (embedded) {
+      opsPeriodManifestCache = embedded;
+      opsPeriodManifestAt = Date.now();
+    }
+    return opsPeriodManifestCache;
+  })().finally(() => {
+    opsPeriodManifestInflight = null;
+  });
+  return opsPeriodManifestInflight;
 }
 
 export function hasWarmOpsCache() {
@@ -344,15 +580,426 @@ export function bumpOpsDataRevision() {
 
 function buildOpsStateIdbMeta(state = null) {
   return {
-    sliceRev: 2,
+    sliceRev: 3,
     watermarkSig: getDomainWatermarkSig('settings'),
-    settingsSig: getSettingsSig(state?.settings)
+    settingsSig: getCalcSettingsSig(state?.settings)
   };
 }
 
+function groupRowsByMonthPartition(rows = [], dateFieldCandidates = ['work_date']) {
+  const buckets = new Map();
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (!row || typeof row !== 'object') continue;
+    let rawDate = '';
+    for (const f of dateFieldCandidates) {
+      if (row[f]) {
+        rawDate = String(row[f]);
+        break;
+      }
+    }
+    const m = rawDate.slice(0, 7);
+    const monthKey = /^\d{4}-\d{2}$/.test(m) ? m : 'undated';
+    let list = buckets.get(monthKey);
+    if (!list) {
+      list = [];
+      buckets.set(monthKey, list);
+    }
+    list.push(row);
+  }
+  return buckets;
+}
+
+export async function persistRawEventPartitions(rows = []) {
+  if (typeof indexedDB === 'undefined' || !Array.isArray(rows) || !rows.length) return [];
+  const buckets = groupRowsByMonthPartition(rows, ['work_date']);
+  const meta = buildOpsStateIdbMeta(opsStateCache);
+  const entries = [];
+  const months = [];
+  for (const [m, list] of buckets.entries()) {
+    months.push(m);
+    entries.push({ key: `${OPS_PART_PREFIX}raw_events::${m}`, value: list, meta });
+  }
+  if (entries.length) {
+    await cacheSetMany(entries).catch(() => {});
+  }
+  return months.sort();
+}
+
+export async function persistOpsStatePartitions(state, { loadedDomains = null, rawEventMonths = null } = {}) {
+  if (!state || typeof state !== 'object' || typeof indexedDB === 'undefined') return;
+  const meta = buildOpsStateIdbMeta(state);
+  const domainsArr = Array.isArray(loadedDomains)
+    ? [...new Set(loadedDomains)]
+    : (Array.isArray(state._loadedDomains) ? [...new Set(state._loadedDomains)] : [...opsStateLoadedDomains]);
+  const domainSet = new Set(domainsArr);
+  const entries = [];
+
+  const drvSchedBuckets = (domainSet.has('driver') || domainSet.has('driver_schedule'))
+    ? groupRowsByMonthPartition(state.driverSchedules || [], ['work_date'])
+    : new Map();
+  const drvScheduleMonths = drvSchedBuckets.size
+    ? [...drvSchedBuckets.keys()].sort()
+    : (Array.isArray(state._driverScheduleMonths) ? state._driverScheduleMonths : []);
+
+  const stkMoveBuckets = domainSet.has('stationery')
+    ? groupRowsByMonthPartition(state.stationeryMovements || [], ['tx_date', 'created_at'])
+    : new Map();
+  const stationeryMoveMonths = stkMoveBuckets.size
+    ? [...stkMoveBuckets.keys()].sort()
+    : (Array.isArray(state._stationeryMoveMonths) ? state._stationeryMoveMonths : []);
+
+  const csBuckets = (domainSet.has('driver') || domainSet.has('driver_schedule') || domainSet.has('settings'))
+    ? splitDriverChecksheetOverridesByMonth(state.driverChecksheetOverrides || {})
+    : new Map();
+  const driverChecksheetMonths = csBuckets.size
+    ? [...csBuckets.keys()].sort()
+    : (Array.isArray(state._driverChecksheetMonths) ? state._driverChecksheetMonths : []);
+
+  let savedRawMonths = Array.isArray(rawEventMonths)
+    ? [...new Set(rawEventMonths)]
+    : (Array.isArray(state._rawEventMonths) ? [...new Set(state._rawEventMonths)] : []);
+  if (Array.isArray(state.rawEvents) && state.rawEvents.length > 0 && (state._rawEventsIncluded || domainSet.has('attendance_upload'))) {
+    const rawBuckets = groupRowsByMonthPartition(state.rawEvents, ['work_date']);
+    const monthSet = new Set(savedRawMonths);
+    for (const [m, list] of rawBuckets.entries()) {
+      monthSet.add(m);
+      entries.push({ key: `${OPS_PART_PREFIX}raw_events::${m}`, value: list, meta });
+    }
+    savedRawMonths = [...monthSet].sort();
+  }
+  state._driverScheduleMonths = drvScheduleMonths;
+  state._driverChecksheetMonths = driverChecksheetMonths;
+  state._stationeryMoveMonths = stationeryMoveMonths;
+  state._rawEventMonths = savedRawMonths;
+
+  entries.push({
+    key: `${OPS_PART_PREFIX}meta`,
+    value: {
+      _loadedDomains: domainsArr,
+      _truncated: state._truncated || null,
+      rawEventStats: state.rawEventStats || null,
+      driverScheduleMonths: drvScheduleMonths,
+      driverChecksheetMonths,
+      stationeryMoveMonths,
+      rawEventMonths: savedRawMonths,
+      savedAt: Date.now()
+    },
+    meta
+  });
+
+  if (domainSet.has('settings') || state.settings) {
+    entries.push({
+      key: `${OPS_PART_PREFIX}settings`,
+      value: {
+        settings: state.settings,
+        hrmsConfig: state.hrmsConfig || readStoredDemoHrmsConfig(),
+        settingsUpdatedAt: (state._settingsUpdatedAt && typeof state._settingsUpdatedAt === 'object') ? state._settingsUpdatedAt : {}
+      },
+      meta
+    });
+  }
+
+  if (domainSet.has('attendance') || domainSet.has('driver') || (Array.isArray(state.calendarDays) && state.calendarDays.length)) {
+    entries.push({
+      key: `${OPS_PART_PREFIX}calendar`,
+      value: {
+        calendarDays: Array.isArray(state.calendarDays) ? state.calendarDays : [],
+        conditionalHolidays: Array.isArray(state.conditionalHolidays) ? state.conditionalHolidays : []
+      },
+      meta
+    });
+  }
+
+  if (domainSet.has('attendance') || domainSet.has('attendance_upload')) {
+    entries.push({
+      key: `${OPS_PART_PREFIX}attendance_meta`,
+      value: {
+        uploadBatches: Array.isArray(state.uploadBatches) ? state.uploadBatches : [],
+        staffReviews: Array.isArray(state.staffReviews) ? state.staffReviews : [],
+        staffMealOverrides: Array.isArray(state.staffMealOverrides) ? state.staffMealOverrides : [],
+        cutiBalances: Array.isArray(state.cutiBalances) ? state.cutiBalances : []
+      },
+      meta
+    });
+  }
+
+  if (domainSet.has('driver') || domainSet.has('driver_schedule')) {
+    entries.push({
+      key: `${OPS_PART_PREFIX}driver_meta`,
+      value: {
+        driverReconciliations: Array.isArray(state.driverReconciliations) ? state.driverReconciliations : [],
+        driverAdjustments: state.driverAdjustments || { kurangGajiByDriver: {} }
+      },
+      meta
+    });
+    for (const [m, list] of drvSchedBuckets.entries()) {
+      entries.push({ key: `${OPS_PART_PREFIX}driver_schedules::${m}`, value: list, meta });
+    }
+    for (const [m, bucketObj] of csBuckets.entries()) {
+      entries.push({ key: `${OPS_PART_PREFIX}drv_checksheet::${m}`, value: bucketObj, meta });
+    }
+  }
+
+  if (domainSet.has('stationery')) {
+    entries.push({
+      key: `${OPS_PART_PREFIX}stationery_master`,
+      value: {
+        stationeryItems: Array.isArray(state.stationeryItems) ? state.stationeryItems : [],
+        stationeryDepartments: Array.isArray(state.stationeryDepartments) ? state.stationeryDepartments : [],
+        stationeryPlanManual: state.stationeryPlanManual || {},
+        stationeryPrDrafts: Array.isArray(state.stationeryPrDrafts) ? state.stationeryPrDrafts : [],
+        stationeryStockDrafts: Array.isArray(state.stationeryStockDrafts) ? state.stationeryStockDrafts : []
+      },
+      meta
+    });
+    for (const [m, list] of stkMoveBuckets.entries()) {
+      entries.push({ key: `${OPS_PART_PREFIX}stationery_moves::${m}`, value: list, meta });
+    }
+  }
+
+  await cacheSetMany(entries).catch(() => {});
+  // Purge legacy monolithic 2.1 MB snapshot if present
+  cacheDelete(OPS_STATE_IDB_KEY).catch(() => {});
+}
+
+async function readOpsStatePartitionsFromIdb(requiredTargets = [], { baseState = null, includeRawEvents = false } = {}) {
+  if (typeof indexedDB === 'undefined') return null;
+  const metaEntry = await cacheGet(`${OPS_PART_PREFIX}meta`, { maxAgeMs: OPS_STATE_IDB_MAX_AGE_MS }).catch(() => null);
+  const metaVal = metaEntry?.value;
+  if (!metaVal || typeof metaVal !== 'object') return null;
+  const storedDomains = Array.isArray(metaVal._loadedDomains) ? metaVal._loadedDomains : [];
+  const storedSet = new Set(storedDomains);
+  const reqTargets = Array.isArray(requiredTargets) && requiredTargets.length ? requiredTargets : ['settings'];
+  if (!reqTargets.every(d => storedSet.has(d))) return null;
+
+  const needAtt = reqTargets.includes('attendance') || reqTargets.includes('attendance_upload');
+  const needDrv = reqTargets.includes('driver') || reqTargets.includes('driver_schedule');
+  const needStk = reqTargets.includes('stationery');
+  const needCal = needAtt || needDrv || storedSet.has('attendance') || storedSet.has('driver');
+
+  const keysToFetch = [`${OPS_PART_PREFIX}settings`];
+  if (needCal) keysToFetch.push(`${OPS_PART_PREFIX}calendar`);
+  if (needAtt) keysToFetch.push(`${OPS_PART_PREFIX}attendance_meta`);
+  const drvMonths = Array.isArray(metaVal.driverScheduleMonths) ? metaVal.driverScheduleMonths : [];
+  const csMonths = Array.isArray(metaVal.driverChecksheetMonths) ? metaVal.driverChecksheetMonths : [];
+  if (needDrv) {
+    keysToFetch.push(`${OPS_PART_PREFIX}driver_meta`);
+    for (const m of drvMonths) keysToFetch.push(`${OPS_PART_PREFIX}driver_schedules::${m}`);
+    for (const m of csMonths) keysToFetch.push(`${OPS_PART_PREFIX}drv_checksheet::${m}`);
+  }
+  const stkMonths = Array.isArray(metaVal.stationeryMoveMonths) ? metaVal.stationeryMoveMonths : [];
+  if (needStk) {
+    keysToFetch.push(`${OPS_PART_PREFIX}stationery_master`);
+    for (const m of stkMonths) keysToFetch.push(`${OPS_PART_PREFIX}stationery_moves::${m}`);
+  }
+  const rawMonths = Array.isArray(metaVal.rawEventMonths) ? metaVal.rawEventMonths : [];
+  if (includeRawEvents) {
+    for (const m of rawMonths) keysToFetch.push(`${OPS_PART_PREFIX}raw_events::${m}`);
+  }
+
+  const fetched = await cacheGetMany(keysToFetch, { maxAgeMs: OPS_STATE_IDB_MAX_AGE_MS }).catch(() => null);
+  if (!fetched || typeof fetched !== 'object') return null;
+  const setEntry = fetched[`${OPS_PART_PREFIX}settings`]?.value;
+  if (!setEntry?.settings) return null;
+
+  const nextState = baseState && typeof baseState === 'object' ? { ...baseState } : buildEmptyLiveOpsState();
+  nextState.settings = normalizeOpsSettings(setEntry.settings);
+  if (setEntry.hrmsConfig) nextState.hrmsConfig = normalizeHrmsConnectorConfig(setEntry.hrmsConfig);
+  if (setEntry.settingsUpdatedAt && typeof setEntry.settingsUpdatedAt === 'object') {
+    nextState._settingsUpdatedAt = { ...(nextState._settingsUpdatedAt || {}), ...setEntry.settingsUpdatedAt };
+  }
+  if (metaVal._truncated) nextState._truncated = metaVal._truncated;
+  if (metaVal.rawEventStats) nextState.rawEventStats = metaVal.rawEventStats;
+  nextState._driverScheduleMonths = drvMonths;
+  nextState._driverChecksheetMonths = csMonths;
+  nextState._stationeryMoveMonths = stkMonths;
+  nextState._rawEventMonths = rawMonths;
+
+  const calVal = fetched[`${OPS_PART_PREFIX}calendar`]?.value;
+  if (calVal) {
+    if (Array.isArray(calVal.calendarDays)) nextState.calendarDays = calVal.calendarDays;
+    if (Array.isArray(calVal.conditionalHolidays)) nextState.conditionalHolidays = calVal.conditionalHolidays;
+  }
+
+  if (needAtt) {
+    const attVal = fetched[`${OPS_PART_PREFIX}attendance_meta`]?.value;
+    if (!attVal) return null;
+    if (Array.isArray(attVal.uploadBatches)) nextState.uploadBatches = attVal.uploadBatches;
+    if (Array.isArray(attVal.staffReviews)) nextState.staffReviews = attVal.staffReviews;
+    if (Array.isArray(attVal.staffMealOverrides)) nextState.staffMealOverrides = attVal.staffMealOverrides;
+    if (Array.isArray(attVal.cutiBalances)) nextState.cutiBalances = attVal.cutiBalances;
+  }
+
+  if (needDrv) {
+    const drvVal = fetched[`${OPS_PART_PREFIX}driver_meta`]?.value;
+    if (!drvVal) return null;
+    if (Array.isArray(drvVal.driverReconciliations)) nextState.driverReconciliations = drvVal.driverReconciliations;
+    if (drvVal.driverAdjustments) nextState.driverAdjustments = drvVal.driverAdjustments;
+    const csParts = [];
+    if (drvVal.driverChecksheetOverrides && typeof drvVal.driverChecksheetOverrides === 'object') {
+      csParts.push(drvVal.driverChecksheetOverrides);
+    }
+    for (const m of csMonths) {
+      const part = fetched[`${OPS_PART_PREFIX}drv_checksheet::${m}`]?.value;
+      if (part && typeof part === 'object') csParts.push(part);
+    }
+    nextState.driverChecksheetOverrides = mergeDriverChecksheetOverrideMaps(...csParts);
+    const mergedScheds = [];
+    for (const m of drvMonths) {
+      const part = fetched[`${OPS_PART_PREFIX}driver_schedules::${m}`]?.value;
+      if (Array.isArray(part)) mergedScheds.push(...part);
+    }
+    nextState.driverSchedules = mergedScheds;
+  }
+
+  if (needStk) {
+    const stkVal = fetched[`${OPS_PART_PREFIX}stationery_master`]?.value;
+    if (!stkVal) return null;
+    if (Array.isArray(stkVal.stationeryItems)) nextState.stationeryItems = stkVal.stationeryItems;
+    if (Array.isArray(stkVal.stationeryDepartments)) nextState.stationeryDepartments = stkVal.stationeryDepartments;
+    if (stkVal.stationeryPlanManual) nextState.stationeryPlanManual = stkVal.stationeryPlanManual;
+    if (Array.isArray(stkVal.stationeryPrDrafts)) nextState.stationeryPrDrafts = stkVal.stationeryPrDrafts;
+    if (Array.isArray(stkVal.stationeryStockDrafts)) nextState.stationeryStockDrafts = stkVal.stationeryStockDrafts;
+    const mergedMoves = [];
+    for (const m of stkMonths) {
+      const part = fetched[`${OPS_PART_PREFIX}stationery_moves::${m}`]?.value;
+      if (Array.isArray(part)) mergedMoves.push(...part);
+    }
+    nextState.stationeryMovements = mergedMoves;
+  }
+
+  if (includeRawEvents) {
+    const mergedRaw = [];
+    for (const m of rawMonths) {
+      const part = fetched[`${OPS_PART_PREFIX}raw_events::${m}`]?.value;
+      if (Array.isArray(part)) mergedRaw.push(...part);
+    }
+    nextState.rawEvents = mergedRaw;
+    nextState._rawEventsIncluded = true;
+  } else {
+    nextState.rawEvents = [];
+    nextState._rawEventsIncluded = false;
+  }
+
+  return {
+    state: nextState,
+    loadedDomains: storedDomains,
+    savedAt: metaEntry.savedAt || metaVal.savedAt || Date.now(),
+    stale: Boolean(metaEntry.stale)
+  };
+}
+
+let _opsPartitionPersistTimer = null;
 export function scheduleOpsStateIdbPersist(state) {
   markOpsWarmHint(true);
-  opsStateIdbWriter.schedule(OPS_STATE_IDB_KEY, state, buildOpsStateIdbMeta(state));
+  void buildOpsStateIdbMeta(state);
+  if (_opsPartitionPersistTimer) clearTimeout(_opsPartitionPersistTimer);
+  _opsPartitionPersistTimer = setTimeout(() => {
+    _opsPartitionPersistTimer = null;
+    void persistOpsStatePartitions(state);
+  }, 260);
+}
+
+function listYearMonthsInRange(startDate = '', endDate = '') {
+  const s = String(startDate || '').slice(0, 7);
+  const e = String(endDate || startDate || '').slice(0, 7);
+  if (!/^\d{4}-\d{2}$/.test(s)) return [];
+  const out = [];
+  let [y, m] = s.split('-').map(Number);
+  const [ey, em] = /^\d{4}-\d{2}$/.test(e) ? e.split('-').map(Number) : [y, m];
+  for (let guard = 0; guard < 24 && (y < ey || (y === ey && m <= em)); guard++) {
+    out.push(`${y}-${String(m).padStart(2, '0')}`);
+    m += 1;
+    if (m > 12) { m = 1; y += 1; }
+  }
+  return out;
+}
+
+export async function loadRawEventsOnDemand(ctx, {
+  state = null,
+  months = [],
+  startDate = '',
+  endDate = '',
+  attachToState = false,
+  force = false
+} = {}) {
+  const targetState = state || opsStateCache;
+  const monthSet = new Set(
+    (Array.isArray(months) ? months : [months])
+      .map(m => String(m || '').slice(0, 7))
+      .filter(m => /^\d{4}-\d{2}$/.test(m))
+  );
+  for (const m of listYearMonthsInRange(startDate, endDate)) monthSet.add(m);
+  if (!monthSet.size) monthSet.add(getLocalCurrentMonthKey());
+  const sortedMonths = [...monthSet].sort();
+
+  if (ctx?.isDemoMode || !ctx?.supabase) {
+    const src = Array.isArray(targetState?.rawEvents) ? targetState.rawEvents : [];
+    return src.filter(ev => {
+      const wd = String(ev?.work_date || '').slice(0, 10);
+      if (startDate && wd && wd < startDate) return false;
+      if (endDate && wd && wd > endDate) return false;
+      return sortedMonths.includes(wd.slice(0, 7));
+    });
+  }
+
+  const loadedByMonth = new Map();
+  const missingMonths = [];
+  if (!force && typeof indexedDB !== 'undefined') {
+    const keys = sortedMonths.map(m => `${OPS_PART_PREFIX}raw_events::${m}`);
+    const idbRes = await cacheGetMany(keys, { maxAgeMs: OPS_STATE_IDB_MAX_AGE_MS }).catch(() => null);
+    for (const m of sortedMonths) {
+      const hit = idbRes && typeof idbRes === 'object' ? idbRes[`${OPS_PART_PREFIX}raw_events::${m}`] : null;
+      if (hit && Array.isArray(hit.value) && !hit.stale) {
+        loadedByMonth.set(m, hit.value);
+      } else {
+        missingMonths.push(m);
+      }
+    }
+  } else {
+    missingMonths.push(...sortedMonths);
+  }
+
+  if (missingMonths.length) {
+    const minM = missingMonths[0];
+    const maxM = missingMonths[missingMonths.length - 1];
+    const [ey, em] = maxM.split('-').map(Number);
+    const lastDay = new Date(Date.UTC(ey, em, 0)).getUTCDate();
+    const minIso = startDate && startDate.slice(0, 7) === minM ? startDate : `${minM}-01`;
+    const maxIso = endDate && endDate.slice(0, 7) === maxM ? endDate : `${maxM}-${String(lastDay).padStart(2, '0')}`;
+    const fetched = await fetchPagedRawEventsRange(ctx.supabase, minIso, maxIso, 5000);
+    if (Array.isArray(fetched.data)) {
+      const buckets = groupRowsByMonthPartition(fetched.data, ['work_date']);
+      for (const m of missingMonths) {
+        const list = buckets.get(m) || [];
+        loadedByMonth.set(m, list);
+      }
+      if (fetched.data.length) {
+        void persistRawEventPartitions(fetched.data);
+      }
+    }
+  }
+
+  const combined = [];
+  for (const m of sortedMonths) {
+    const list = loadedByMonth.get(m);
+    if (Array.isArray(list)) combined.push(...list);
+  }
+  const filtered = (startDate || endDate)
+    ? combined.filter(ev => {
+        const wd = String(ev?.work_date || '').slice(0, 10);
+        if (startDate && wd < startDate) return false;
+        if (endDate && wd > endDate) return false;
+        return true;
+      })
+    : combined;
+
+  if (attachToState && targetState && typeof targetState === 'object') {
+    const merged = mergeAttendanceEventLists(Array.isArray(targetState.rawEvents) ? targetState.rawEvents : [], filtered);
+    targetState.rawEvents = merged;
+    targetState._rawEventsIncluded = true;
+  }
+  return filtered;
 }
 
 const STAFF_RPC_TTL_MS = 180000;
@@ -542,16 +1189,90 @@ export const driverPayrollStore = createSwrResourceStore({
   maxRamEntries: 24
 });
 
-export function invalidateStaffRpcCaches() {
-  staffCompStore.clear({ evictIdb: true });
-  staffMealStore.clear({ evictIdb: true });
+function resolveTargetPeriodWindow(periodKey = '', settings = null) {
+  const pk = String(periodKey || '').trim();
+  if (/^\d{4}-\d{2}$/.test(pk)) {
+    return getStaffPayrollPeriodWindow(pk, settings || getCachedOpsSettings());
+  }
+  return null;
+}
+
+export function staffCacheKeyMatchesPeriods(cacheKey = '', periodKeys = [], settings = null) {
+  const list = (Array.isArray(periodKeys) ? periodKeys : [periodKeys]).map(x => String(x || '').trim()).filter(Boolean);
+  if (!list.length) return true;
+  const parts = String(cacheKey || '').split('|');
+  const first = parts[0] || '';
+  const second = parts[1] || '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(first)) {
+    const startDt = first;
+    const endDt = /^\d{4}-\d{2}-\d{2}$/.test(second) ? second : startDt;
+    for (const pk of list) {
+      if (/^\d{4}-\d{2}-\d{2}$/.test(pk)) {
+        if (pk >= startDt && pk <= endDt) return true;
+        continue;
+      }
+      const win = resolveTargetPeriodWindow(pk, settings);
+      if (win && startDt <= win.endDate && endDt >= win.startDate) return true;
+    }
+    return false;
+  }
+  return list.some(pk => cacheKey.includes(pk));
+}
+
+export function driverCacheKeyMatchesPeriods(cacheKey = '', periodKeys = []) {
+  const list = (Array.isArray(periodKeys) ? periodKeys : [periodKeys]).map(x => String(x || '').trim()).filter(Boolean);
+  if (!list.length) return true;
+  const parts = String(cacheKey || '').split('|');
+  const ym = parts[1] || '';
+  const half = parts[2] || '';
+  return list.some(pk => {
+    const normPk = pk.trim();
+    if (/^\d{4}-\d{2}$/.test(normPk)) return ym === normPk;
+    const m = normPk.match(/^(\d{4}-\d{2})[-|](P1|P2|FULL)$/i);
+    if (m) return ym === m[1] && half.toUpperCase() === m[2].toUpperCase();
+    return cacheKey.includes(normPk);
+  });
+}
+
+export function invalidateStaffRpcCaches({ periodKeys = null, evictIdb = true, preserveCold = false } = {}) {
+  const targets = Array.isArray(periodKeys) ? periodKeys.filter(Boolean) : (periodKeys ? [periodKeys] : null);
+  const effSettings = getCachedOpsSettings();
+  const isTargetKey = k => {
+    if (targets && targets.length && !staffCacheKeyMatchesPeriods(k, targets, effSettings)) return false;
+    if (preserveCold) {
+      const parts = String(k || '').split('|');
+      const endDt = /^\d{4}-\d{2}-\d{2}$/.test(parts[1] || '') ? parts[1] : parts[0];
+      if (/^\d{4}-\d{2}-\d{2}$/.test(endDt)) {
+        const pk = getStaffPayrollPeriodKeyForDate(endDt, effSettings);
+        if (isDomainPeriodCold('staff_comp', pk)) return false;
+      }
+    }
+    return true;
+  };
+  if (targets && targets.length || preserveCold) {
+    staffCompStore.invalidate(isTargetKey, { evictIdb });
+    staffMealStore.invalidate(isTargetKey, { evictIdb });
+  } else {
+    staffCompStore.clear({ evictIdb });
+    staffMealStore.clear({ evictIdb });
+  }
   lewatHariStore.clear();
   bumpOpsDataRevision();
 }
 
-export function invalidateStaffReportAndMealCaches() {
-  staffCompStore.invalidate(k => !k.endsWith('|manage'), { evictIdb: true });
-  staffMealStore.clear({ evictIdb: true });
+export function invalidateStaffReportAndMealCaches({ periodKeys = null, evictIdb = true } = {}) {
+  const targets = Array.isArray(periodKeys) ? periodKeys.filter(Boolean) : (periodKeys ? [periodKeys] : null);
+  const effSettings = getCachedOpsSettings();
+  staffCompStore.invalidate(k => {
+    if (k.endsWith('|manage')) return false;
+    if (targets && targets.length) return staffCacheKeyMatchesPeriods(k, targets, effSettings);
+    return true;
+  }, { evictIdb });
+  if (targets && targets.length) {
+    staffMealStore.invalidate(k => staffCacheKeyMatchesPeriods(k, targets, effSettings), { evictIdb });
+  } else {
+    staffMealStore.clear({ evictIdb });
+  }
   lewatHariStore.clear();
   bumpOpsDataRevision();
 }
@@ -565,21 +1286,68 @@ export function invalidateAssistanceCache({ evictIdb = true, broadcast = false }
   }
 }
 
-export function invalidateDriverPayrollCache({ evictIdb = true, broadcast = false } = {}) {
-  driverPayrollStore.clear({ evictIdb });
+export function invalidateDriverPayrollCache({ evictIdb = true, broadcast = false, periodKeys = null, periodKey = '', preserveCold = false } = {}) {
+  const list = Array.isArray(periodKeys) ? periodKeys : (periodKey ? [periodKey] : []);
+  const cleanTargets = list.map(x => String(x || '').trim()).filter(Boolean);
+  if (cleanTargets.length || preserveCold) {
+    driverPayrollStore.invalidate(k => {
+      if (cleanTargets.length && !driverCacheKeyMatchesPeriods(k, cleanTargets)) return false;
+      if (preserveCold) {
+        const parts = String(k || '').split('|');
+        if (parts[1] && parts[2] && isDomainPeriodCold('driver_payroll', `${parts[1]}|${parts[2]}`)) return false;
+      }
+      return true;
+    }, { evictIdb });
+  } else {
+    driverPayrollStore.clear({ evictIdb });
+  }
   bumpOpsDataRevision();
   if (broadcast) {
     broadcastCacheInvalidation(['driver', 'driver_payroll'], 'driver-payroll');
   }
 }
 
-export function computeDriverPayrollDataSig(state = {}, eligibleDrivers = []) {
-  const sch = Array.isArray(state?.driverSchedules) ? state.driverSchedules : [];
-  const rec = Array.isArray(state?.driverReconciliations) ? state.driverReconciliations : [];
+function scopeChecksheetOverridesByMonth(ov = {}, monthKey = '') {
+  if (!monthKey) return ov;
+  const prefix = `${String(monthKey).slice(0, 7)}-`;
+  const scoped = {};
+  for (const [nik, dateMap] of Object.entries(ov || {})) {
+    if (!dateMap || typeof dateMap !== 'object') continue;
+    const matchedDates = {};
+    for (const [dKey, val] of Object.entries(dateMap)) {
+      if (String(dKey).startsWith(prefix)) matchedDates[dKey] = val;
+    }
+    if (Object.keys(matchedDates).length) scoped[nik] = matchedDates;
+  }
+  return scoped;
+}
+
+function scopeDriverAdjustmentsByPeriod(adj = {}, monthKey = '', halfPeriod = '') {
+  if (!monthKey) return adj;
+  const out = {};
+  const ym = String(monthKey).slice(0, 7);
+  const pTag = halfPeriod ? `${ym}-${halfPeriod}` : ym;
+  if (adj && typeof adj === 'object') {
+    if (adj[pTag]) out[pTag] = adj[pTag];
+    if (adj[`${ym}|${halfPeriod}`]) out[`${ym}|${halfPeriod}`] = adj[`${ym}|${halfPeriod}`];
+    if (adj[ym]) out[ym] = adj[ym];
+    if (adj.kurangGajiByDriver) out.kurangGajiByDriver = adj.kurangGajiByDriver;
+  }
+  return out;
+}
+
+export function computeDriverPayrollDataSig(state = {}, eligibleDrivers = [], { excludeRawLen = false, monthKey = '', halfPeriod = '' } = {}) {
+  const schAll = Array.isArray(state?.driverSchedules) ? state.driverSchedules : [];
+  const recAll = Array.isArray(state?.driverReconciliations) ? state.driverReconciliations : [];
   const raw = Array.isArray(state?.rawEvents) ? state.rawEvents : [];
   const cal = Array.isArray(state?.calendarDays) ? state.calendarDays : [];
-  const ov = state?.driverChecksheetOverrides && typeof state.driverChecksheetOverrides === 'object' ? state.driverChecksheetOverrides : {};
-  const adj = state?.driverAdjustments && typeof state.driverAdjustments === 'object' ? state.driverAdjustments : {};
+  const rawOv = state?.driverChecksheetOverrides && typeof state.driverChecksheetOverrides === 'object' ? state.driverChecksheetOverrides : {};
+  const rawAdj = state?.driverAdjustments && typeof state.driverAdjustments === 'object' ? state.driverAdjustments : {};
+  const ym = monthKey ? String(monthKey).slice(0, 7) : '';
+  const sch = ym ? schAll.filter(r => String(r?.work_date || '').startsWith(ym)) : schAll;
+  const rec = ym ? recAll.filter(r => String(r?.work_date || '').startsWith(ym)) : recAll;
+  const ov = ym ? scopeChecksheetOverridesByMonth(rawOv, ym) : rawOv;
+  const adj = ym ? scopeDriverAdjustmentsByPeriod(rawAdj, ym, halfPeriod) : rawAdj;
   const latestRecTs = rec.reduce((max, r) => {
     const ts = String(r?.updated_at || '');
     return ts > max ? ts : max;
@@ -590,7 +1358,7 @@ export function computeDriverPayrollDataSig(state = {}, eligibleDrivers = []) {
     latestSchId,
     recLen: rec.length,
     latestRecTs,
-    rawLen: raw.length,
+    rawLen: excludeRawLen ? (state?.rawEventStats?.rawEventCount ?? 'wm') : raw.length,
     calLen: cal.length,
     drvLen: Array.isArray(eligibleDrivers) ? eligibleDrivers.length : 0,
     ov,
@@ -608,18 +1376,30 @@ export async function getOrComputeDriverPayrollCached(ctx, state, {
   onBackgroundUpdate = null
 } = {}) {
   if (typeof calculateDriverPayrollPeriod !== 'function') return null;
-  const runCalc = () => calculateDriverPayrollPeriod({
-    monthKey,
-    halfPeriod,
-    drivers: eligibleDrivers,
-    schedules: state?.driverSchedules || [],
-    rawEvents: state?.rawEvents || [],
-    reconciliations: state?.driverReconciliations || [],
-    adjustmentsByPeriod: state?.driverAdjustments,
-    checksheetOverrides: state?.driverChecksheetOverrides || {},
-    calendarDays: state?.calendarDays || [],
-    settings: state?.settings
-  });
+  const runCalc = async () => {
+    let scopedRaw = Array.isArray(state?.rawEvents) && state.rawEvents.length ? state.rawEvents : [];
+    if (!scopedRaw.length && !ctx?.isDemoMode && ctx?.supabase && monthKey) {
+      const nextMonth = shiftMonthKey(monthKey, 1);
+      scopedRaw = await loadRawEventsOnDemand(ctx, {
+        state,
+        months: halfPeriod === 'P1' ? [monthKey] : [monthKey, nextMonth],
+        attachToState: false,
+        force
+      }).catch(() => []);
+    }
+    return calculateDriverPayrollPeriod({
+      monthKey,
+      halfPeriod,
+      drivers: eligibleDrivers,
+      schedules: state?.driverSchedules || [],
+      rawEvents: scopedRaw,
+      reconciliations: state?.driverReconciliations || [],
+      adjustmentsByPeriod: state?.driverAdjustments,
+      checksheetOverrides: state?.driverChecksheetOverrides || {},
+      calendarDays: state?.calendarDays || [],
+      settings: state?.settings
+    });
+  };
   const modeTag = (ctx?.isDemoMode || !ctx?.supabase) ? 'demo' : 'live';
   const drvSig = stableHashString(
     (Array.isArray(eligibleDrivers) ? eligibleDrivers : [])
@@ -629,16 +1409,29 @@ export async function getOrComputeDriverPayrollCached(ctx, state, {
       .join(',')
   );
   const key = `${modeTag}|${monthKey}|${halfPeriod}|${drvSig}`;
-  const dataSig = computeDriverPayrollDataSig(state, eligibleDrivers);
+  const targetPk = `${monthKey}|${halfPeriod}`;
+  const periodRev = modeTag === 'live'
+    ? (getDomainPeriodRev('driver_payroll', targetPk) || getDomainPeriodRev('driver_payroll', monthKey))
+    : '';
+  const coldImmutable = modeTag === 'live'
+    ? (isDomainPeriodCold('driver_payroll', targetPk) || isDomainPeriodCold('driver_payroll', monthKey))
+    : false;
   const wmPart = modeTag === 'live' ? getDomainWatermarkSig('driver_payroll') : '';
+  const dataSig = computeDriverPayrollDataSig(state, eligibleDrivers, {
+    excludeRawLen: modeTag === 'live' && (Boolean(wmPart) || coldImmutable),
+    monthKey,
+    halfPeriod
+  });
   const watermarkSig = `${wmPart}|${dataSig}`;
-  const settingsSig = getSettingsSig(state?.settings);
+  const settingsSig = getDriverCalcSettingsSig(state?.settings);
 
   return driverPayrollStore.getOrFetch(key, runCalc, {
     force,
     watermarkSig,
     settingsSig,
-    strictWatermark: true,
+    periodRev,
+    coldImmutable,
+    strictWatermark: !coldImmutable,
     onBackgroundUpdate,
     shouldPersist: val => Boolean(val && Array.isArray(val.summaryRows))
   });
@@ -1162,12 +1955,58 @@ export function safeRpcCall(sb, fnName, params, { timeoutMs = DEFAULT_RPC_TIMEOU
   }
 }
 
+let _lastOpsOutboxCtx = null;
+
+async function handleOutboxFlushedBatch({ ctx: flushCtx, tables = [], periodKeys = [], flushedItems = [] } = {}) {
+  const effCtx = flushCtx || _lastOpsOutboxCtx;
+  const tblSet = new Set(tables || []);
+  const pKeys = Array.isArray(periodKeys) && periodKeys.length ? periodKeys : null;
+  if (opsStateCache && effCtx) {
+    for (const it of flushedItems || []) {
+      if (it?.table === 'portal_settings' && it?.op === 'upsert_setting_month' && it?.mergedMonthMap && it?.payload?.ym) {
+        const merged = mergeDriverChecksheetOverrideMaps(opsStateCache.driverChecksheetOverrides || {}, it.mergedMonthMap);
+        opsStateCache.driverChecksheetOverrides = merged;
+        if (it.payload.key && it.updatedAt) {
+          if (!opsStateCache._settingsUpdatedAt || typeof opsStateCache._settingsUpdatedAt !== 'object') {
+            opsStateCache._settingsUpdatedAt = {};
+          }
+          opsStateCache._settingsUpdatedAt[it.payload.key] = String(it.updatedAt);
+        }
+      }
+    }
+    syncOpsStateCache(opsStateCache, effCtx);
+  }
+  if (tblSet.has('staff_attendance_reviews') || tblSet.has('staff_meal_overrides')) {
+    invalidateStaffRpcCaches({ periodKeys: pKeys, evictIdb: true });
+    if (tblSet.has('staff_attendance_reviews')) {
+      invalidatePaWorkspaceCaches({ evictIdb: true });
+    }
+    broadcastCacheInvalidation(['staff_comp', 'staff_meal', ...(tblSet.has('staff_attendance_reviews') ? ['pa'] : [])], 'outbox-flush');
+  }
+  if (tblSet.has('portal_settings')) {
+    invalidateDriverPayrollCache({ periodKeys: pKeys, evictIdb: true });
+    broadcastCacheInvalidation(['driver', 'driver_payroll'], 'outbox-flush-driver');
+  }
+}
+
+export function initOpsOutboxAutoFlush(getCtxFn = null) {
+  const effGetter = typeof getCtxFn === 'function' ? getCtxFn : () => _lastOpsOutboxCtx;
+  return startOutboxAutoFlush(effGetter, { onAfterFlush: handleOutboxFlushedBatch });
+}
+
 export async function callStaffComputedRpc(sb, { startDate, endDate, entity = 'ALL', mode = 'full', force = false, timeoutMs = DEFAULT_RPC_TIMEOUT_MS, onBackgroundUpdate = null } = {}) {
   if (!sb || typeof sb.rpc !== 'function' || !startDate || !endDate) return null;
+  await loadOutboxQueue().catch(() => []);
   const normEntity = entity || 'ALL';
   const normMode = mode || 'full';
   const key = `${startDate}|${endDate}|${normEntity}|${normMode}`;
-  return staffCompStore.getOrFetch(key, async () => {
+  const effSettings = getCachedOpsSettings();
+  const startPk = getStaffPayrollPeriodKeyForDate(startDate, effSettings);
+  const endPk = getStaffPayrollPeriodKeyForDate(endDate, effSettings);
+  const targetPk = (startPk === endPk || normMode === 'report') ? endPk : '';
+  const periodRev = targetPk ? getDomainPeriodRev('staff_comp', targetPk) : '';
+  const coldImmutable = Boolean(targetPk && normMode === 'report' && isDomainPeriodCold('staff_comp', targetPk));
+  const res = await staffCompStore.getOrFetch(key, async () => {
     let rpcRes = await safeRpcCall(sb, 'get_staff_attendance_computed_rpc', {
       p_start_date: startDate,
       p_end_date: endDate,
@@ -1193,18 +2032,26 @@ export async function callStaffComputedRpc(sb, { startDate, endDate, entity = 'A
   }, {
     force,
     watermarkSig: getDomainWatermarkSig('staff_comp'),
-    settingsSig: getSettingsSig(),
+    settingsSig: getStaffCalcSettingsSig(effSettings),
+    periodRev,
+    coldImmutable,
     onBackgroundUpdate,
     shouldPersist: val => Boolean(val && Array.isArray(val.summaries))
   });
+  return res ? applyOutboxToStaffComputed(res) : null;
 }
 
 export async function callStaffMealRpc(sb, { anchorDate, endDate = '', entity = 'ALL', force = false, timeoutMs = DEFAULT_RPC_TIMEOUT_MS, onBackgroundUpdate = null } = {}) {
   if (!sb || typeof sb.rpc !== 'function' || !anchorDate) return null;
+  await loadOutboxQueue().catch(() => []);
   const normEntity = entity || 'ALL';
   const cleanEnd = /^\d{4}-\d{2}-\d{2}$/.test(String(endDate || '').trim()) ? String(endDate).trim() : '';
   const key = `${anchorDate}|${cleanEnd}|${normEntity}`;
-  return staffMealStore.getOrFetch(key, async () => {
+  const effSettings = getCachedOpsSettings();
+  const mealPk = getStaffPayrollPeriodKeyForDate(cleanEnd || anchorDate, effSettings);
+  const periodRev = mealPk ? getDomainPeriodRev('staff_meal', mealPk) : '';
+  const coldImmutable = Boolean(mealPk && isDomainPeriodCold('staff_meal', mealPk));
+  const res = await staffMealStore.getOrFetch(key, async () => {
     const rpcRes = await safeRpcCall(sb, 'get_staff_meal_report_rpc', {
       p_anchor_date: anchorDate,
       p_entity: normEntity,
@@ -1224,14 +2071,21 @@ export async function callStaffMealRpc(sb, { anchorDate, endDate = '', entity = 
   }, {
     force,
     watermarkSig: getDomainWatermarkSig('staff_meal'),
-    settingsSig: getSettingsSig(),
+    settingsSig: getStaffCalcSettingsSig(effSettings),
+    periodRev,
+    coldImmutable,
     onBackgroundUpdate,
     shouldPersist: val => Boolean(val && Array.isArray(val.rows))
   });
+  return res ? applyOutboxToStaffMeal(res, getCachedOpsSettings()) : null;
 }
 
 export function invalidateOpsStateCache() {
   opsStateMutationEpoch += 1;
+  if (_opsPartitionPersistTimer) {
+    clearTimeout(_opsPartitionPersistTimer);
+    _opsPartitionPersistTimer = null;
+  }
   opsStateIdbWriter.cancel();
   opsStateCache = null;
   opsStateCacheAt = 0;
@@ -1241,18 +2095,24 @@ export function invalidateOpsStateCache() {
   opsStateRevalidatePromise = null;
   opsWatermarksCache = null;
   opsWatermarksAt = 0;
+  opsPeriodManifestCache = null;
+  opsPeriodManifestAt = 0;
   opsSettingsSigMemoKey = null;
   opsSettingsSigMemoVal = '';
+  opsCalcSettingsSigMemoKey = null;
+  opsCalcSettingsSigMemoVal = '';
   markOpsWarmHint(false);
   invalidateStaffRpcCaches();
   invalidateAssistanceCache({ evictIdb: true, broadcast: false });
   invalidateDriverPayrollCache({ evictIdb: true, broadcast: false });
   invalidatePaWorkspaceCaches();
   cacheDelete(OPS_STATE_IDB_KEY).catch(() => {});
+  cacheDeleteByPrefix('ops_part::').catch(() => {});
   cacheDelete(OPS_WATERMARKS_IDB_KEY).catch(() => {});
+  cacheDelete(OPS_PERIOD_MANIFEST_IDB_KEY).catch(() => {});
 }
 
-export function invalidateOpsDomain(domains = [], { broadcast = true } = {}) {
+export function invalidateOpsDomain(domains = [], { broadcast = true, periodKeys = null, preserveCold = false } = {}) {
   opsStateMutationEpoch += 1;
   const list = Array.isArray(domains) ? domains : [domains];
   const expanded = new Set(list.flatMap(d => expandOpsDomainTargets(d)));
@@ -1268,13 +2128,13 @@ export function invalidateOpsDomain(domains = [], { broadcast = true } = {}) {
     opsStateCache._loadedDomains = [...opsStateLoadedDomains];
   }
   if (expanded.has('attendance') || expanded.has('attendance_upload') || expanded.has('settings')) {
-    invalidateStaffRpcCaches();
+    invalidateStaffRpcCaches({ periodKeys, preserveCold, evictIdb: true });
     assistanceBundleStore.clear({ evictIdb: true });
   } else {
     bumpOpsDataRevision();
   }
   if (expanded.has('driver') || expanded.has('driver_schedule') || expanded.has('settings')) {
-    driverPayrollStore.clear({ evictIdb: true });
+    invalidateDriverPayrollCache({ periodKeys, preserveCold, evictIdb: true, broadcast: false });
   }
   if (list.includes('assistance') || list.includes('settings')) {
     assistanceStore.clear({ evictIdb: true });
@@ -1288,31 +2148,35 @@ export function invalidateOpsDomain(domains = [], { broadcast = true } = {}) {
   }
 }
 
-export function invalidateOpsTables(tables = [], { broadcast = true } = {}) {
+export function invalidateOpsTables(tables = [], { broadcast = true, periodKeys = null, preserveCold = false } = {}) {
   const set = new Set(Array.isArray(tables) ? tables : [tables]);
   let touched = false;
   const broadcastDomains = [];
   if (set.has('staff_attendance_reviews')) {
-    invalidateStaffReportAndMealCaches();
+    invalidateStaffReportAndMealCaches({ periodKeys });
     opsStateLoadedDomains.delete('attendance');
     broadcastDomains.push('staff_comp', 'staff_meal');
     touched = true;
   }
   if (set.has('staff_meal_overrides')) {
-    staffMealStore.clear();
+    if (Array.isArray(periodKeys) && periodKeys.length) {
+      staffMealStore.invalidate(k => staffCacheKeyMatchesPeriods(k, periodKeys, getCachedOpsSettings()), { evictIdb: true });
+    } else {
+      staffMealStore.clear();
+    }
     opsStateLoadedDomains.delete('attendance');
     broadcastDomains.push('staff_meal');
     touched = true;
   }
   if (set.has('attendance_upload_batches') || set.has('attendance_raw_events')) {
-    invalidateStaffRpcCaches();
+    invalidateStaffRpcCaches({ periodKeys, preserveCold });
     opsStateLoadedDomains.delete('attendance');
     opsStateLoadedDomains.delete('attendance_upload');
     broadcastDomains.push('attendance', 'staff_comp', 'staff_meal');
     touched = true;
   }
   if (set.has('ops_settings') || set.has('portal_settings')) {
-    invalidateOpsDomain(['settings', 'attendance', 'driver', 'stationery'], { broadcast: false });
+    invalidateOpsDomain(['settings', 'attendance', 'driver', 'stationery'], { broadcast: false, periodKeys, preserveCold });
     broadcastDomains.push('settings', 'attendance', 'driver', 'stationery', 'pa');
     touched = true;
   }
@@ -1322,7 +2186,7 @@ export function invalidateOpsTables(tables = [], { broadcast = true } = {}) {
     touched = true;
   }
   if (set.has('driver_schedules') || set.has('driver_daily_schedules') || set.has('driver_attendance_reconciliations') || set.has('driver_vehicle_daily_logs')) {
-    invalidateOpsDomain('driver', { broadcast: false });
+    invalidateOpsDomain('driver', { broadcast: false, periodKeys, preserveCold });
     broadcastDomains.push('driver', 'driver_payroll');
     touched = true;
   }
@@ -1358,48 +2222,117 @@ const DOMAIN_TO_STATE_TARGETS = {
   attendance: ['attendance']
 };
 
+function keyMatchesManifestPeriod(key = '', periodKey = '', domain = '') {
+  const k = String(key || '');
+  const pk = String(periodKey || '').trim();
+  if (!pk || pk === 'global' || pk === 'settings' || pk === 'master') return true;
+  if (domain === 'staff_comp' || domain === 'staff_meal') {
+    return staffCacheKeyMatchesPeriods(k, [pk], getCachedOpsSettings());
+  }
+  if (domain === 'driver_payroll') {
+    return driverCacheKeyMatchesPeriods(k, [pk]);
+  }
+  if (k.includes(pk)) return true;
+  const ym = pk.slice(0, 7);
+  if (/^\d{4}-\d{2}$/.test(ym) && k.includes(ym)) return true;
+  if (/^\d{4}$/.test(pk) && k.includes(`|${pk}`)) return true;
+  return false;
+}
+
+function invalidateStoreByManifestPeriods(store, domain, changedPeriods = []) {
+  const domEntries = (changedPeriods || []).filter(c => c.domain === domain);
+  const hasServerManifestPeriods = domEntries.length > 0 && !domEntries.some(c => c.period_key === 'global' || c.period_key === 'settings');
+  if (hasServerManifestPeriods) {
+    store.invalidate(k => domEntries.some(c => keyMatchesManifestPeriod(k, c.period_key, domain)), { evictIdb: true });
+    return true;
+  }
+  return false;
+}
+
 export async function reconcileOpsWithWatermarks(ctx, { force = false } = {}) {
   if (!ctx?.supabase || ctx?.isDemoMode || typeof ctx.supabase.rpc !== 'function') {
-    return { changedDomains: [], watermarks: null };
+    return { changedDomains: [], changedPeriods: [], watermarks: null, manifest: null };
   }
   const prevWm = opsWatermarksCache || (await cacheGet(OPS_WATERMARKS_IDB_KEY, { maxAgeMs: 7 * 24 * 60 * 60 * 1000 }).catch(() => null))?.value || null;
+  const prevManifest = opsPeriodManifestCache || (await cacheGet(OPS_PERIOD_MANIFEST_IDB_KEY, { maxAgeMs: 7 * 24 * 60 * 60 * 1000 }).catch(() => null))?.value || null;
   const nextWm = await fetchOpsWatermarks(ctx.supabase, { force });
-  if (!nextWm) return { changedDomains: [], watermarks: prevWm };
+  const nextManifest = extractPeriodManifestFromWatermarks(nextWm) || await fetchOpsPeriodManifest(ctx.supabase, { force, watermarks: nextWm });
+  if (!nextWm) return { changedDomains: [], changedPeriods: [], watermarks: prevWm, manifest: prevManifest };
   if (!prevWm) {
-    return { changedDomains: [], watermarks: nextWm, initialized: true };
+    return { changedDomains: [], changedPeriods: [], watermarks: nextWm, manifest: nextManifest, initialized: true };
   }
+  const changedPeriods = (prevManifest && nextManifest) ? diffPeriodManifest(prevManifest, nextManifest) : [];
   const changedDomains = diffOpsWatermarks(prevWm, nextWm);
-  if (!changedDomains.length) {
-    return { changedDomains: [], watermarks: nextWm };
+  if (!changedDomains.length && !changedPeriods.length) {
+    return { changedDomains: [], changedPeriods: [], watermarks: nextWm, manifest: nextManifest };
   }
   for (const dom of changedDomains) {
     if (dom === 'settings') {
       opsStateLoadedDomains.delete('settings');
-      staffCompStore.clear({ evictIdb: true });
-      staffMealStore.clear({ evictIdb: true });
-      assistanceStore.clear({ evictIdb: true });
-      assistanceBundleStore.clear({ evictIdb: true });
-      driverPayrollStore.clear({ evictIdb: true });
-      paBundleCache.clear();
-      cacheDeleteByPrefix('swr_pa_').catch(() => {});
-      cacheDeleteByPrefix('swr_drv_').catch(() => {});
+      const prevSet = opsStateCache?.settings || DEFAULT_OPS_SETTINGS;
+      const calcKeyChanged = prevWm?.settings?.keys?.hrga_ops_settings_v1 !== nextWm?.settings?.keys?.hrga_ops_settings_v1;
+      if (calcKeyChanged) {
+        // Keep COLD periods intact unless the calc settings signature actually differs when settings are reloaded
+        invalidateStaffRpcCaches({ preserveCold: true, evictIdb: true });
+        invalidateDriverPayrollCache({ preserveCold: true, evictIdb: true, broadcast: false });
+        assistanceStore.clear({ evictIdb: true });
+        assistanceBundleStore.clear({ evictIdb: true });
+        paBundleCache.clear();
+        void getCalcSettingsSig(prevSet);
+      } else {
+        if (!invalidateStoreByManifestPeriods(driverPayrollStore, 'driver_payroll', changedPeriods)) {
+          invalidateDriverPayrollCache({ preserveCold: true, evictIdb: true, broadcast: false });
+        }
+      }
     } else if (dom === 'staff_comp') {
-      staffCompStore.clear({ evictIdb: true });
+      if (!invalidateStoreByManifestPeriods(staffCompStore, 'staff_comp', changedPeriods)) {
+        invalidateStaffRpcCaches({ preserveCold: true, evictIdb: true });
+      }
       assistanceBundleStore.clear({ evictIdb: true });
       opsStateLoadedDomains.delete('attendance');
     } else if (dom === 'staff_meal') {
-      staffMealStore.clear({ evictIdb: true });
+      if (!invalidateStoreByManifestPeriods(staffMealStore, 'staff_meal', changedPeriods)) {
+        staffMealStore.invalidate(k => {
+          const parts = String(k || '').split('|');
+          const refDt = /^\d{4}-\d{2}-\d{2}$/.test(parts[1] || '') ? parts[1] : parts[0];
+          const pk = /^\d{4}-\d{2}-\d{2}$/.test(refDt) ? getStaffPayrollPeriodKeyForDate(refDt, getCachedOpsSettings()) : '';
+          return !pk || !isDomainPeriodCold('staff_meal', pk);
+        }, { evictIdb: true });
+      }
       opsStateLoadedDomains.delete('attendance');
     } else if (dom === 'monthly_recaps') {
-      monthlyRecapsCache.clear();
-      cacheDeleteByPrefix('swr_recaps::').catch(() => {});
+      const recEntries = changedPeriods.filter(c => c.domain === 'monthly_recaps');
+      if (recEntries.length) {
+        for (const k of [...monthlyRecapsCache.keys()]) {
+          if (recEntries.some(c => keyMatchesManifestPeriod(k, c.period_key, 'monthly_recaps'))) {
+            monthlyRecapsCache.delete(k);
+            cacheDelete(`swr_recaps::${k}`).catch(() => {});
+          }
+        }
+      } else {
+        monthlyRecapsCache.clear();
+        cacheDeleteByPrefix('swr_recaps::').catch(() => {});
+      }
     } else if (dom === 'driver_payroll') {
       opsStateLoadedDomains.delete('driver');
-      driverPayrollStore.clear({ evictIdb: true });
-      cacheDeleteByPrefix('swr_drv_').catch(() => {});
+      if (!invalidateStoreByManifestPeriods(driverPayrollStore, 'driver_payroll', changedPeriods)) {
+        invalidateDriverPayrollCache({ preserveCold: true, evictIdb: true, broadcast: false });
+      }
     } else if (dom === 'pa') {
-      invalidatePaWorkspaceCaches();
-      cacheDeleteByPrefix('swr_pa_').catch(() => {});
+      const paEntries = changedPeriods.filter(c => c.domain === 'pa');
+      if (paEntries.length && !paEntries.some(c => c.period_key === 'settings' || c.period_key === 'global')) {
+        for (const c of paEntries) {
+          const yr = String(c.period_key || '').slice(0, 4);
+          if (/^\d{4}$/.test(yr)) {
+            paRecordsCache.delete(`live|${yr}`);
+            paBundleCache.delete(`live|${yr}`);
+            cacheDeleteByPrefix(`swr_pa_bundle::live|${yr}`).catch(() => {});
+          }
+        }
+      } else {
+        invalidatePaWorkspaceCaches();
+        cacheDeleteByPrefix('swr_pa_').catch(() => {});
+      }
     } else if (dom === 'stationery') {
       opsStateLoadedDomains.delete('stationery');
     } else if (dom === 'assistance') {
@@ -1417,27 +2350,33 @@ export async function reconcileOpsWithWatermarks(ctx, { force = false } = {}) {
     }
   }
   bumpOpsDataRevision();
-  return { changedDomains, prevWm, nextWm, watermarks: nextWm };
+  return { changedDomains, changedPeriods, prevWm, nextWm, watermarks: nextWm, prevManifest, nextManifest, manifest: nextManifest };
 }
 
 subscribeCacheInvalidation(msg => {
   const domains = Array.isArray(msg?.domains) ? msg.domains : [];
   if (!domains.length) return;
   const set = new Set(domains);
+  const periodKeys = Array.isArray(msg?.periodKeys) ? msg.periodKeys : null;
   if (set.has('settings') || set.has('attendance')) {
-    invalidateOpsDomain([...set].filter(d => OPS_ALL_DOMAINS.includes(d) || d === 'settings' || d === 'attendance'), { broadcast: false });
+    invalidateOpsDomain([...set].filter(d => OPS_ALL_DOMAINS.includes(d) || d === 'settings' || d === 'attendance'), { broadcast: false, periodKeys });
   }
   if (set.has('staff_comp')) {
-    staffCompStore.clear({ evictIdb: true });
+    invalidateStaffRpcCaches({ periodKeys, evictIdb: true });
     assistanceBundleStore.clear({ evictIdb: true });
   }
-  if (set.has('staff_meal')) staffMealStore.clear({ evictIdb: true });
+  if (set.has('staff_meal')) {
+    if (periodKeys && periodKeys.length) {
+      staffMealStore.invalidate(k => staffCacheKeyMatchesPeriods(k, periodKeys, getCachedOpsSettings()), { evictIdb: true });
+    } else {
+      staffMealStore.clear({ evictIdb: true });
+    }
+  }
   if (set.has('monthly_recaps')) monthlyRecapsCache.clear();
   if (set.has('pa')) invalidatePaWorkspaceCaches();
   if (set.has('driver') || set.has('driver_payroll')) {
     opsStateLoadedDomains.delete('driver');
-    driverPayrollStore.clear({ evictIdb: true });
-    cacheDeleteByPrefix('swr_drv_').catch(() => {});
+    invalidateDriverPayrollCache({ evictIdb: true, broadcast: false, periodKeys });
   }
   if (set.has('stationery')) opsStateLoadedDomains.delete('stationery');
   if (set.has('assistance')) {
@@ -2026,6 +2965,9 @@ export function applyOpsSettingsRows(state, settingsRows, materialMeta) {
     const opsRow = settingsRows.find(r => r.key === OPS_SETTINGS_KEY);
     const adjRow = settingsRows.find(r => r.key === DRIVER_ADJUSTMENTS_KEY);
     const csOvRow = settingsRows.find(r => r.key === DRIVER_CHECKSHEET_OVERRIDES_KEY);
+    const csMonthRows = settingsRows
+      .filter(r => String(r?.key || '').startsWith(DRIVER_CHECKSHEET_OVERRIDES_PREFIX) && r?.value && typeof r.value === 'object')
+      .sort((a, b) => String(a.key).localeCompare(String(b.key)));
     const deptRow = settingsRows.find(r => r.key === STATIONERY_DEPTS_KEY);
     const planRow = settingsRows.find(r => r.key === STATIONERY_PLAN_MANUAL_KEY);
     const draftsRow = settingsRows.find(r => r.key === STATIONERY_PR_DRAFTS_KEY);
@@ -2034,7 +2976,20 @@ export function applyOpsSettingsRows(state, settingsRows, materialMeta) {
     const hrmsRow = settingsRows.find(r => r.key === HRMS_CONNECTOR_SETTINGS_KEY);
     if (opsRow?.value) state.settings = normalizeOpsSettings(opsRow.value);
     if (adjRow?.value && typeof adjRow.value === 'object') state.driverAdjustments = adjRow.value;
-    if (csOvRow?.value && typeof csOvRow.value === 'object') state.driverChecksheetOverrides = csOvRow.value;
+    if ((csOvRow?.value && typeof csOvRow.value === 'object') || csMonthRows.length) {
+      const mergedCs = mergeDriverChecksheetOverrideMaps(
+        csOvRow?.value && typeof csOvRow.value === 'object' ? csOvRow.value : null,
+        ...csMonthRows.map(r => r.value)
+      );
+      state.driverChecksheetOverrides = mergedCs;
+      state._driverChecksheetMonths = [...splitDriverChecksheetOverridesByMonth(mergedCs).keys()].sort();
+    }
+    if (!state._settingsUpdatedAt || typeof state._settingsUpdatedAt !== 'object') {
+      state._settingsUpdatedAt = {};
+    }
+    for (const r of settingsRows) {
+      if (r?.key && r?.updated_at) state._settingsUpdatedAt[r.key] = String(r.updated_at);
+    }
     if (Array.isArray(deptRow?.value)) deptRows = deptRow.value;
     if (planRow?.value && typeof planRow.value === 'object') state.stationeryPlanManual = planRow.value;
     if (Array.isArray(draftsRow?.value)) state.stationeryPrDrafts = draftsRow.value;
@@ -2083,13 +3038,14 @@ export async function fetchStationeryPeriodikBundleRpc(sb, monthKey = null, hori
   }
 }
 
-async function fetchPagedRawEvents(sb, cutoffIso, maxRows = 10000) {
+async function fetchPagedRawEventsRange(sb, minDate = '', maxDate = '', maxRows = 10000) {
   const all = [];
   const pageSize = 1000;
   try {
     for (let offset = 0; offset < maxRows; offset += pageSize) {
       let evQuery = sb.from('attendance_raw_events').select('*');
-      if (typeof evQuery.gte === 'function') evQuery = evQuery.gte('work_date', cutoffIso);
+      if (minDate && typeof evQuery.gte === 'function') evQuery = evQuery.gte('work_date', minDate);
+      if (maxDate && typeof evQuery.lte === 'function') evQuery = evQuery.lte('work_date', maxDate);
       if (typeof evQuery.order === 'function') evQuery = evQuery.order('work_date', { ascending: false });
       const canRange = typeof evQuery.range === 'function';
       if (canRange) {
@@ -2108,7 +3064,11 @@ async function fetchPagedRawEvents(sb, cutoffIso, maxRows = 10000) {
   }
 }
 
-export async function fetchFreshLiveOpsState(sb, domain = 'all', baseState = null, { onProgress = null } = {}) {
+async function fetchPagedRawEvents(sb, cutoffIso, maxRows = 10000) {
+  return fetchPagedRawEventsRange(sb, cutoffIso, '', maxRows);
+}
+
+export async function fetchFreshLiveOpsState(sb, domain = 'all', baseState = null, { onProgress = null, includeRawEvents = false } = {}) {
   const targetDomain = normalizeOpsDomainKey(domain);
   const loadedTargets = expandOpsDomainTargets(targetDomain);
   const state = baseState && typeof baseState === 'object' ? { ...baseState } : buildEmptyLiveOpsState();
@@ -2127,7 +3087,21 @@ export async function fetchFreshLiveOpsState(sb, domain = 'all', baseState = nul
         const materialMeta = applyOpsSettingsRows(state, bundle.settingsRows, readStoredMaterialMeta());
         if (Array.isArray(bundle.calendarDays)) state.calendarDays = bundle.calendarDays;
         if (Array.isArray(bundle.uploadBatches)) state.uploadBatches = bundle.uploadBatches;
-        if (Array.isArray(bundle.rawEvents)) state.rawEvents = bundle.rawEvents;
+        if (Array.isArray(bundle.rawEvents)) {
+          if (bundle.rawEvents.length) {
+            const rawMonths = await persistRawEventPartitions(bundle.rawEvents);
+            if (rawMonths.length) {
+              state._rawEventMonths = [...new Set([...(state._rawEventMonths || []), ...rawMonths])].sort();
+            }
+          }
+          if (includeRawEvents || targetDomain === 'attendance_upload') {
+            state.rawEvents = bundle.rawEvents;
+            state._rawEventsIncluded = true;
+          } else {
+            state.rawEvents = [];
+            state._rawEventsIncluded = false;
+          }
+        }
         if (bundle.rawEventStats && typeof bundle.rawEventStats === 'object') {
           state.rawEventStats = bundle.rawEventStats;
         } else if (bundle.rawEventCount !== undefined || bundle.readyEventCount !== undefined) {
@@ -2170,7 +3144,7 @@ export async function fetchFreshLiveOpsState(sb, domain = 'all', baseState = nul
     const queryPlan = [];
     const runTask = (slotName, promise) => queryPlan.push([slotName, withTimeoutRace(promise, DEFAULT_RPC_TIMEOUT_MS, { data: null, error: { message: `Timeout ${slotName}`, isTimeout: true } })]);
 
-    runTask('settings', sb.from('portal_settings').select('key,value').in('key', [
+    runTask('settings', sb.from('portal_settings').select('key,value,updated_at').in('key', [
       OPS_SETTINGS_KEY,
       DRIVER_ADJUSTMENTS_KEY,
       DRIVER_CHECKSHEET_OVERRIDES_KEY,
@@ -2181,6 +3155,12 @@ export async function fetchFreshLiveOpsState(sb, domain = 'all', baseState = nul
       STATIONERY_MATERIAL_META_KEY,
       HRMS_CONNECTOR_SETTINGS_KEY
     ]));
+    if (needDriver || targetDomain === 'settings' || targetDomain === 'all') {
+      const csMonthQ = sb.from('portal_settings').select('key,value,updated_at');
+      if (typeof csMonthQ.like === 'function') {
+        runTask('checksheetMonthlySettings', csMonthQ.like('key', `${DRIVER_CHECKSHEET_OVERRIDES_PREFIX}%`));
+      }
+    }
 
     if (needCalendar) {
       runTask('calendarDays', sb.from('attendance_calendar_days').select('*').order('cal_date', { ascending: true }));
@@ -2233,13 +3213,29 @@ export async function fetchFreshLiveOpsState(sb, domain = 'all', baseState = nul
       if (!val || val.error) failedSlots.push(name);
     });
 
-    const materialMeta = applyOpsSettingsRows(state, results.settings?.data, readStoredMaterialMeta());
+    const combinedSettingsRows = [
+      ...(Array.isArray(results.settings?.data) ? results.settings.data : []),
+      ...(Array.isArray(results.checksheetMonthlySettings?.data) ? results.checksheetMonthlySettings.data : [])
+    ];
+    const materialMeta = applyOpsSettingsRows(state, combinedSettingsRows, readStoredMaterialMeta());
 
     if (Array.isArray(results.calendarDays?.data)) state.calendarDays = results.calendarDays.data;
     if (Array.isArray(results.uploadBatches?.data)) state.uploadBatches = results.uploadBatches.data;
     const trunc = { ...(state._truncated || {}) };
     if (Array.isArray(results.rawEvents?.data)) {
-      state.rawEvents = results.rawEvents.data;
+      if (results.rawEvents.data.length) {
+        const rawMonths = await persistRawEventPartitions(results.rawEvents.data);
+        if (rawMonths.length) {
+          state._rawEventMonths = [...new Set([...(state._rawEventMonths || []), ...rawMonths])].sort();
+        }
+      }
+      if (includeRawEvents || needUploadSlim) {
+        state.rawEvents = results.rawEvents.data;
+        state._rawEventsIncluded = true;
+      } else {
+        state.rawEvents = [];
+        state._rawEventsIncluded = false;
+      }
       trunc.rawEvents = Boolean(needCalendar && results.rawEvents.data.length >= 10000);
       if (needCalendar) state.rawEventStats = null;
     }
@@ -2273,12 +3269,12 @@ export async function fetchFreshLiveOpsState(sb, domain = 'all', baseState = nul
   return { state, loadedTargets };
 }
 
-export function triggerOpsBackgroundRevalidate(sb, modeKey, domain = 'all') {
+export function triggerOpsBackgroundRevalidate(sb, modeKey, domain = 'all', { includeRawEvents = false } = {}) {
   if (opsStateRevalidatePromise || opsStateInflight.size > 0 || !sb) return;
   const targetDomain = normalizeOpsDomainKey(domain);
   const startEpoch = opsStateMutationEpoch;
-  opsStateRevalidatePromise = fetchFreshLiveOpsState(sb, targetDomain, opsStateCache)
-    .then(({ state: fresh, loadedTargets }) => {
+  opsStateRevalidatePromise = fetchFreshLiveOpsState(sb, targetDomain, opsStateCache, { includeRawEvents })
+    .then(async ({ state: fresh, loadedTargets }) => {
       if (startEpoch !== opsStateMutationEpoch) return opsStateCache;
       opsStateCache = fresh;
       opsStateCacheAt = Date.now();
@@ -2286,7 +3282,7 @@ export function triggerOpsBackgroundRevalidate(sb, modeKey, domain = 'all') {
       loadedTargets.forEach(d => opsStateLoadedDomains.add(d));
       fresh._loadedDomains = [...opsStateLoadedDomains];
       bumpOpsDataRevision();
-      cacheSet(OPS_STATE_IDB_KEY, fresh, buildOpsStateIdbMeta(fresh)).catch(() => {});
+      await persistOpsStatePartitions(fresh, { loadedDomains: [...opsStateLoadedDomains] });
       return fresh;
     })
     .catch(() => null)
@@ -2296,15 +3292,21 @@ export function triggerOpsBackgroundRevalidate(sb, modeKey, domain = 'all') {
 }
 
 export async function loadOpsState(ctx, force = false, options = {}) {
+  if (ctx && typeof ctx === 'object') {
+    _lastOpsOutboxCtx = ctx;
+    if (!ctx.isDemoMode && ctx.supabase) void initOpsOutboxAutoFlush(() => _lastOpsOutboxCtx);
+  }
   const domain = normalizeOpsDomainKey(options?.domain || 'all');
+  const includeRawEvents = Boolean(options?.includeRawEvents || domain === 'attendance_upload');
   const requiredTargets = expandOpsDomainTargets(domain);
   const modeKey = ctx.isDemoMode ? 'demo' : (ctx.supabase ? 'live' : 'fallback');
-  const hasAllDomainsLoaded = () => requiredTargets.every(d => opsStateLoadedDomains.has(d));
+  const hasAllDomainsLoaded = () => requiredTargets.every(d => opsStateLoadedDomains.has(d)) && (!includeRawEvents || opsStateCache?._rawEventsIncluded);
   const onProgress = typeof options?.onProgress === 'function' ? options.onProgress : ctx?.reportLoadProgress;
 
   if (!force && opsStateCache && opsStateCacheMode === modeKey && hasAllDomainsLoaded()) {
+    await applyPendingOutboxOverlaysToState(opsStateCache).catch(() => {});
     if ((Date.now() - opsStateCacheAt) >= OPS_STATE_TTL_MS && modeKey === 'live') {
-      triggerOpsBackgroundRevalidate(ctx.supabase, modeKey, domain);
+      triggerOpsBackgroundRevalidate(ctx.supabase, modeKey, domain, { includeRawEvents });
     }
     onProgress?.(92, 'Menampilkan data...');
     return opsStateCache;
@@ -2319,7 +3321,8 @@ export async function loadOpsState(ctx, force = false, options = {}) {
     onProgress?.(92, 'Menampilkan data...');
     return demoState;
   }
-  const inflight = opsStateInflight.get(domain) || opsStateInflight.get('all');
+  const inflightKey = includeRawEvents ? `${domain}::raw` : domain;
+  const inflight = opsStateInflight.get(inflightKey) || opsStateInflight.get('all');
   if (!force && inflight) {
     onProgress?.(60, 'Menyinkronkan data...');
     const res = await inflight;
@@ -2329,31 +3332,41 @@ export async function loadOpsState(ctx, force = false, options = {}) {
   const sb = ctx.supabase;
   const startEpoch = opsStateMutationEpoch;
   const fetchTask = (async () => {
-    if (!force && !opsStateCache) {
+    if (!force) {
       onProgress?.(44, 'Memeriksa cache lokal...');
-      const idb = await cacheGet(OPS_STATE_IDB_KEY, { maxAgeMs: OPS_STATE_IDB_MAX_AGE_MS }).catch(() => null);
-      if (startEpoch !== opsStateMutationEpoch && opsStateCache) return opsStateCache;
-      if (idb?.value && typeof idb.value === 'object' && idb.value.settings) {
-        opsStateCache = idb.value;
-        opsStateCacheAt = idb.savedAt || Date.now();
+      const partHit = await readOpsStatePartitionsFromIdb(requiredTargets, {
+        baseState: opsStateCache,
+        includeRawEvents
+      }).catch(() => null);
+      if (startEpoch !== opsStateMutationEpoch && opsStateCache && hasAllDomainsLoaded()) {
+        await applyPendingOutboxOverlaysToState(opsStateCache).catch(() => {});
+        return opsStateCache;
+      }
+      if (partHit?.state) {
+        await applyPendingOutboxOverlaysToState(partHit.state).catch(() => {});
+        opsStateCache = partHit.state;
+        opsStateCacheAt = partHit.savedAt || Date.now();
         opsStateCacheMode = modeKey;
-        const storedDomains = Array.isArray(idb.value._loadedDomains) && idb.value._loadedDomains.length
-          ? idb.value._loadedDomains
-          : OPS_ALL_DOMAINS;
-        opsStateLoadedDomains = new Set(storedDomains);
+        partHit.loadedDomains.forEach(d => opsStateLoadedDomains.add(d));
+        opsStateCache._loadedDomains = [...opsStateLoadedDomains];
         if (hasAllDomainsLoaded()) {
-          if (idb.stale || (Date.now() - opsStateCacheAt) >= OPS_STATE_TTL_MS) {
-            triggerOpsBackgroundRevalidate(sb, modeKey, domain);
+          if (partHit.stale || (Date.now() - opsStateCacheAt) >= OPS_STATE_TTL_MS) {
+            triggerOpsBackgroundRevalidate(sb, modeKey, domain, { includeRawEvents });
           }
           onProgress?.(92, 'Menampilkan dari cache...');
           return opsStateCache;
         }
+      } else {
+        // Opportunistically clean up legacy monolithic ops_state_snapshot key
+        cacheDelete(OPS_STATE_IDB_KEY).catch(() => {});
       }
     }
-    const { state, loadedTargets } = await fetchFreshLiveOpsState(sb, domain, opsStateCache, { onProgress });
-    if (startEpoch !== opsStateMutationEpoch && opsStateCache) {
+    const { state, loadedTargets } = await fetchFreshLiveOpsState(sb, domain, opsStateCache, { onProgress, includeRawEvents });
+    if (startEpoch !== opsStateMutationEpoch && opsStateCache && hasAllDomainsLoaded()) {
+      await applyPendingOutboxOverlaysToState(opsStateCache).catch(() => {});
       return opsStateCache;
     }
+    await applyPendingOutboxOverlaysToState(state).catch(() => {});
     opsStateCache = state;
     opsStateCacheAt = Date.now();
     opsStateCacheMode = modeKey;
@@ -2361,16 +3374,16 @@ export async function loadOpsState(ctx, force = false, options = {}) {
     state._loadedDomains = [...opsStateLoadedDomains];
     bumpOpsDataRevision();
     markOpsWarmHint(true);
-    cacheSet(OPS_STATE_IDB_KEY, state, buildOpsStateIdbMeta(state)).catch(() => {});
+    void persistOpsStatePartitions(state, { loadedDomains: [...opsStateLoadedDomains] });
     return state;
   })();
 
   const trackedPromise = fetchTask.finally(() => {
-    if (opsStateInflight.get(domain) === trackedPromise) {
-      opsStateInflight.delete(domain);
+    if (opsStateInflight.get(inflightKey) === trackedPromise) {
+      opsStateInflight.delete(inflightKey);
     }
   });
-  opsStateInflight.set(domain, trackedPromise);
+  opsStateInflight.set(inflightKey, trackedPromise);
   return trackedPromise;
 }
 
@@ -2532,7 +3545,7 @@ export function getStaffCodeClass(code) {
   return STAFF_CODE_CLASS_MAP[code] || 'stf-code-muted';
 }
 
-export async function enrichOpsStateWithReholzLive(state, ctx, { startDate = '', endDate = '', force = false } = {}) {
+export async function enrichOpsStateWithReholzLive(state, ctx, { startDate = '', endDate = '', force = false, mergeIntoStateRawEvents = false } = {}) {
   if (!state || typeof state !== 'object') return { ok: false, addedCount: 0, events: [], error: '', authError: '' };
   const reholzCfg = state.settings?.reholz || {};
   if (reholzCfg.enabled === false) return { ok: false, addedCount: 0, events: [], error: '', authError: '' };
@@ -2549,8 +3562,10 @@ export async function enrichOpsStateWithReholzLive(state, ctx, { startDate = '',
   if (!res?.ok || !Array.isArray(res.events) || !res.events.length) {
     return { ok: Boolean(res?.ok), addedCount: 0, events: [], error: errMsg, authError: res?.authError || '' };
   }
-  const prevEvents = Array.isArray(state.rawEvents) ? state.rawEvents : [];
-  state.rawEvents = mergeAttendanceEventLists(prevEvents, res.events);
+  if (mergeIntoStateRawEvents || state._rawEventsIncluded) {
+    const prevEvents = Array.isArray(state.rawEvents) ? state.rawEvents : [];
+    state.rawEvents = mergeAttendanceEventLists(prevEvents, res.events);
+  }
   return { ok: true, addedCount: res.events.length, events: res.events, error: errMsg, authError: '' };
 }
 
@@ -2848,7 +3863,7 @@ export async function getDashboardModuleSummary(ctx) {
     { getEligibleDrivers, reconcileDriverSchedulesAndAttendance },
     { buildPurchasePlanSuggestions }
   ] = await Promise.all([
-    loadOpsState(ctx),
+    loadOpsState(ctx, false, { domain: 'all', includeRawEvents: true }),
     loadDriverLogicModule(),
     loadStationeryLogicModule()
   ]);
@@ -2965,13 +3980,16 @@ export async function loadMonthlyAttendanceRecaps(ctx, { year = 2026, month = nu
   }
   const fullYearKey = `live|${numYear}`;
   const cacheKey = numMonth ? `live|${numYear}|${numMonth}` : fullYearKey;
+  const targetPk = numMonth ? `${numYear}-${String(numMonth).padStart(2, '0')}` : String(numYear);
+  const expectedPeriodRev = getDomainPeriodRev('monthly_recaps', targetPk);
+  const coldImmutable = isDomainPeriodCold('monthly_recaps', targetPk);
   if (!force) {
     const fullCached = monthlyRecapsCache.get(fullYearKey);
-    if (fullCached && fullCached.sb === ctx.supabase && Date.now() - fullCached.at < STAFF_RPC_TTL_MS) {
+    if (fullCached && fullCached.sb === ctx.supabase && (coldImmutable || (Date.now() - fullCached.at < STAFF_RPC_TTL_MS))) {
       return numMonth ? fullCached.data.filter(r => Number(r.month) === numMonth) : fullCached.data;
     }
     const cached = monthlyRecapsCache.get(cacheKey);
-    if (cached && cached.sb === ctx.supabase && Date.now() - cached.at < STAFF_RPC_TTL_MS) {
+    if (cached && cached.sb === ctx.supabase && (coldImmutable || (Date.now() - cached.at < STAFF_RPC_TTL_MS))) {
       return cached.data;
     }
     if (typeof indexedDB !== 'undefined') {
@@ -2980,11 +3998,13 @@ export async function loadMonthlyAttendanceRecaps(ctx, { year = 2026, month = nu
         swrFreshMs: STAFF_RPC_TTL_MS,
         expectedSliceRev: 2,
         expectedWatermarkSig: getDomainWatermarkSig('monthly_recaps'),
-        expectedSettingsSig: getSettingsSig()
+        expectedSettingsSig: getStaffCalcSettingsSig(),
+        expectedPeriodRev,
+        coldImmutable
       }).catch(() => null);
       if (idbHit && Array.isArray(idbHit.value) && idbHit.value.length) {
         monthlyRecapsCache.set(cacheKey, { sb: ctx.supabase, data: idbHit.value, at: idbHit.savedAt || Date.now() });
-        if ((idbHit.stale || idbHit.serverMismatch) && !monthlyRecapsInflight.has(cacheKey)) {
+        if (!idbHit.coldHit && (idbHit.stale || idbHit.serverMismatch) && !monthlyRecapsInflight.has(cacheKey)) {
           void loadMonthlyAttendanceRecaps(ctx, { year: numYear, month: numMonth, force: true, timeoutMs }).catch(() => []);
         }
         return idbHit.value;
@@ -3091,7 +4111,9 @@ export async function loadMonthlyAttendanceRecaps(ctx, { year = 2026, month = nu
         void cacheSet(`swr_recaps::${cacheKey}`, list, {
           sliceRev: 2,
           watermarkSig: getDomainWatermarkSig('monthly_recaps'),
-          settingsSig: getSettingsSig()
+          settingsSig: getStaffCalcSettingsSig(),
+          periodRev: expectedPeriodRev,
+          isPosted: Boolean(coldImmutable)
         }).catch(() => {});
       }
     } else if (lastError) {
@@ -3454,8 +4476,11 @@ export async function loadPaWorkspaceBundle(ctx, { year = 2026, force = false } 
   const isLiveRpc = !ctx?.isDemoMode && typeof ctx?.supabase?.rpc === 'function';
   if (isLiveRpc) {
     const cacheKey = `live|${numYear}`;
+    const expectedPeriodRev = getDomainPeriodRev('pa', String(numYear));
+    const coldImmutable = isDomainPeriodCold('pa', String(numYear));
+    const expectedPaSetSig = getPaCalcSettingsSig();
     const cached = paBundleCache.get(cacheKey);
-    if (!force && cached && cached.sb === ctx.supabase && Date.now() - cached.at < STAFF_RPC_TTL_MS) {
+    if (!force && cached && cached.sb === ctx.supabase && (coldImmutable || (Date.now() - cached.at < STAFF_RPC_TTL_MS))) {
       return cached.data;
     }
     if (!force && typeof indexedDB !== 'undefined') {
@@ -3464,11 +4489,13 @@ export async function loadPaWorkspaceBundle(ctx, { year = 2026, force = false } 
         swrFreshMs: STAFF_RPC_TTL_MS,
         expectedSliceRev: 2,
         expectedWatermarkSig: getDomainWatermarkSig('pa'),
-        expectedSettingsSig: getSettingsSig()
+        expectedSettingsSig: expectedPaSetSig,
+        expectedPeriodRev,
+        coldImmutable
       }).catch(() => null);
       if (idbBundle?.value && Array.isArray(idbBundle.value.monthlyRecaps)) {
         paBundleCache.set(cacheKey, { sb: ctx.supabase, data: idbBundle.value, at: idbBundle.savedAt || Date.now() });
-        if ((idbBundle.stale || idbBundle.serverMismatch) && !paBundleInflight.has(cacheKey)) {
+        if (!idbBundle.coldHit && (idbBundle.stale || idbBundle.serverMismatch) && !paBundleInflight.has(cacheKey)) {
           void loadPaWorkspaceBundle(ctx, { year: numYear, force: true }).catch(() => null);
         }
         return idbBundle.value;
@@ -3535,7 +4562,9 @@ export async function loadPaWorkspaceBundle(ctx, { year = 2026, force = false } 
           void cacheSet(`swr_pa_bundle::${cacheKey}`, idbBundlePayload, {
             sliceRev: 2,
             watermarkSig: getDomainWatermarkSig('pa'),
-            settingsSig: getSettingsSig(opsSettings)
+            settingsSig: getPaCalcSettingsSig(opsSettings),
+            periodRev: expectedPeriodRev,
+            isPosted: Boolean(coldImmutable)
           }).catch(() => {});
         }
         return bundle;
@@ -3721,6 +4750,14 @@ export {
   isEmployeeExcludedFromAttendance,
   isEmployeeExcludedFromReport,
   broadcastCacheInvalidation,
-  subscribeCacheInvalidation
+  subscribeCacheInvalidation,
+  enqueueOutboxMutation,
+  flushOutboxQueue,
+  loadOutboxQueue,
+  getOutboxConflictsSync,
+  getOutboxConflict,
+  dismissOutboxConflict,
+  resolveOutboxConflictOverwrite,
+  isOutboxNetworkError
 };
 

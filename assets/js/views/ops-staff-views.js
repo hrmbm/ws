@@ -70,6 +70,7 @@ import {
 } from '../pa-logic.js?v=20261124-hrga-workspace-22';
 import {
   loadOpsState,
+  loadRawEventsOnDemand,
   isOpsDomainLoaded,
   getCachedOpsSettings,
   readStoredDemoHrmsConfig,
@@ -106,7 +107,13 @@ import {
   esc,
   fmtIdr,
   showInlineBanner,
-  exportSheetXlsx
+  exportSheetXlsx,
+  enqueueOutboxMutation,
+  flushOutboxQueue,
+  loadOutboxQueue,
+  getOutboxConflict,
+  resolveOutboxConflictOverwrite,
+  dismissOutboxConflict
 } from './ops-core.js?v=20261124-hrga-workspace-22';
 import { broadcastCacheInvalidation } from '../data-store.js?v=20261124-hrga-workspace-22';
 
@@ -139,6 +146,7 @@ export async function renderStaffManagementView(host, ctx) {
   if (useLiveRpc) {
     const [loadedState] = await Promise.all([
       loadOpsState(ctx, false, { domain: 'settings' }),
+      loadOutboxQueue().catch(() => []),
       callStaffComputedRpc(ctx.supabase, {
         startDate: dateFrom,
         endDate: dateTo,
@@ -233,12 +241,16 @@ export async function renderStaffManagementView(host, ctx) {
     if (seq !== staffComputeSeq) return;
 
     if (!nextComputed) {
-      if (!ctx.isDemoMode && !isOpsDomainLoaded('attendance')) {
-        state = await loadOpsState(ctx, false, { domain: 'attendance' });
+      if (!ctx.isDemoMode && (!isOpsDomainLoaded('attendance') || !state?._rawEventsIncluded)) {
+        state = await loadOpsState(ctx, false, { domain: 'attendance', includeRawEvents: true });
+        if (seq !== staffComputeSeq) return;
+      }
+      if (!ctx.isDemoMode && !(state.rawEvents || []).length) {
+        await loadRawEventsOnDemand(ctx, { state, startDate: dateFrom, endDate: dateTo, attachToState: true });
         if (seq !== staffComputeSeq) return;
       }
       if (state?.settings?.reholz?.enabled !== false && (!entityFilter || entityFilter === 'ALL' || entityFilter === 'REHOLZ')) {
-        await enrichOpsStateWithReholzLive(state, ctx, { startDate: dateFrom, endDate: dateTo });
+        await enrichOpsStateWithReholzLive(state, ctx, { startDate: dateFrom, endDate: dateTo, mergeIntoStateRawEvents: true });
         if (seq !== staffComputeSeq) return;
       }
       const startPk = getStaffPayrollPeriodKeyForDate(dateFrom, state.settings);
@@ -298,8 +310,12 @@ export async function renderStaffManagementView(host, ctx) {
     summaryByNik = new Map(computed.summaries.map(s => [compactNik(s.employee_no), s]));
     dayLookup = {};
     const needsRawFallback = computed.summaries.some(sum => (sum.days || []).some(d => d && d.code !== '-' && !('uploaded_check_in' in d)));
-    if (needsRawFallback && !ctx.isDemoMode && !isOpsDomainLoaded('attendance')) {
-      state = await loadOpsState(ctx, false, { domain: 'attendance' });
+    if (needsRawFallback && !ctx.isDemoMode && (!isOpsDomainLoaded('attendance') || !state?._rawEventsIncluded)) {
+      state = await loadOpsState(ctx, false, { domain: 'attendance', includeRawEvents: true });
+      if (seq !== staffComputeSeq) return;
+    }
+    if (needsRawFallback && !ctx.isDemoMode && !(state.rawEvents || []).length) {
+      await loadRawEventsOnDemand(ctx, { state, startDate: dateFrom, endDate: dateTo, attachToState: true });
       if (seq !== staffComputeSeq) return;
     }
     const fallbackRawMap = needsRawFallback ? getRawEventByKey() : null;
@@ -523,32 +539,40 @@ export async function renderStaffManagementView(host, ctx) {
   };
 
   const renderRowStatusHtml = (nik, isConfirmed, workDate = '', dayCode = '') => {
-    const editKey = workDate ? `${compactNik(nik)}|${workDate}` : '';
+    const nk = compactNik(nik);
+    const editKey = workDate ? `${nk}|${workDate}` : '';
+    const conflict = workDate
+      ? (getOutboxConflict(`rev::${nk}::${workDate}`) || getOutboxConflict(`meal::${nk}::${workDate}`))
+      : null;
+    const conflictBadge = conflict
+      ? `<button type="button" class="ops-cell-conflict" data-conflict-key="${esc(conflict.opKey)}" title="Konflik sinkronisasi — klik untuk selesaikan" aria-label="Konflik sinkronisasi">!</button>`
+      : '';
     const isDirty = Boolean(editKey && pendingEditsByKey.has(editKey));
     if (isDirty) {
       const unsavePart = (isConfirmed && isSuperAdmin)
         ? ` <button type="button" class="btn btn-sm btn-secondary ops-rev-unsave" data-nik="${esc(nik)}" title="Kembalikan ke Perlu Penyesuaian HR">Unsave</button>`
         : '';
-      return `<div class="ops-rev-actions"><span class="pill gold ops-rev-dirty-badge">Siap Simpan</span>${unsavePart}</div>`;
+      return `<div class="ops-rev-actions"><span class="pill gold ops-rev-dirty-badge">Siap Simpan</span>${unsavePart}${conflictBadge}</div>`;
     }
     if (dayCode === 'MENUNGGU_PERSETUJUAN' && !isConfirmed) {
-      return '<span class="pill gold" title="Menunggu persetujuan di Reholz">⏳ Menunggu Persetujuan</span>';
+      return `<div class="ops-rev-actions"><span class="pill gold" title="Menunggu persetujuan di Reholz">⏳ Menunggu Persetujuan</span>${conflictBadge}</div>`;
     }
     if (isConfirmed) {
       if (!isSuperAdmin) {
-        return '<span class="pill green">Tersimpan</span>';
+        return `<div class="ops-rev-actions"><span class="pill green">Tersimpan</span>${conflictBadge}</div>`;
       }
       return `
         <div class="ops-rev-actions">
           <span class="pill green">Tersimpan</span>
           <button type="button" class="btn btn-sm btn-secondary ops-rev-unsave" data-nik="${esc(nik)}" title="Kembalikan ke Perlu Penyesuaian HR">Unsave</button>
+          ${conflictBadge}
         </div>
       `;
     }
     if (dayCode === 'PERLU_PEMERIKSAAN_HR') {
-      return '<span class="pill danger">Perlu Penyesuaian</span>';
+      return `<div class="ops-rev-actions"><span class="pill danger">Perlu Penyesuaian</span>${conflictBadge}</div>`;
     }
-    return '<span class="pill muted">Otomatis</span>';
+    return `<div class="ops-rev-actions"><span class="pill muted">Otomatis</span>${conflictBadge}</div>`;
   };
 
   const renderPunchEditorHtml = (nik, empName, dInfo, readOnly, pendingOverride = null) => {
@@ -1238,10 +1262,94 @@ export async function renderStaffManagementView(host, ctx) {
     } else {
       mealOvMap.delete(`${nk}|${workDate}`);
     }
-    invalidateStaffReportAndMealCaches();
+    invalidateStaffReportAndMealCaches({ evictIdb: Boolean(ctx.isDemoMode) });
+  };
+
+  const openCellConflictPrompt = conflictKey => {
+    const conflict = getOutboxConflict(conflictKey);
+    if (!conflict) return;
+    host.querySelector('#ops-staff-conflict-bar')?.remove();
+    const stackEl = host.querySelector('.ops-stack') || host;
+    const empLabel = conflict.cellMeta?.employeeName || conflict.cellMeta?.nik || conflict.localPayload?.employee_no || '';
+    const dtLabel = conflict.cellMeta?.workDate ? formatDmyDash(conflict.cellMeta.workDate) : (conflict.localPayload?.work_date || '');
+    const servRow = conflict.serverRow;
+    const servDesc = servRow
+      ? (conflict.table === 'staff_meal_overrides'
+          ? (servRow.eligible ? 'Dapat UM' : 'Tidak Dapat UM')
+          : `${servRow.final_code || '-'} (${String(servRow.check_in_time || '').slice(0, 5) || '--:--'}–${String(servRow.check_out_time || '').slice(0, 5) || '--:--'})`)
+      : (conflict.errorMessage || 'Diubah admin lain');
+    const localDesc = conflict.table === 'staff_meal_overrides'
+      ? (conflict.localPayload?.eligible ? 'Dapat UM' : 'Tidak Dapat UM')
+      : `${conflict.localPayload?.final_code || '-'} (${String(conflict.localPayload?.check_in_time || '').slice(0, 5) || '--:--'}–${String(conflict.localPayload?.check_out_time || '').slice(0, 5) || '--:--'})`;
+    const bar = document.createElement('div');
+    bar.id = 'ops-staff-conflict-bar';
+    bar.className = 'ops-flash-banner ops-flash-error';
+    bar.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+        <span><b>Konflik ${esc(empLabel)} (${esc(dtLabel)}):</b> Perubahan Anda [<b>${esc(localDesc)}</b>] vs Server [<b>${esc(servDesc)}</b>]</span>
+        <div class="ops-actions">
+          <button type="button" class="btn btn-sm btn-primary" data-conflict-resolve="overwrite">Pakai Perubahan Saya</button>
+          <button type="button" class="btn btn-sm btn-secondary" data-conflict-resolve="server">Pakai Data Server</button>
+        </div>
+      </div>
+    `;
+    stackEl.prepend(bar);
+    bar.querySelector('[data-conflict-resolve="overwrite"]')?.addEventListener('click', async () => {
+      bar.remove();
+      await resolveOutboxConflictOverwrite(conflictKey, ctx);
+      const nk = compactNik(conflict.localPayload?.employee_no || '');
+      const wd = String(conflict.localPayload?.work_date || '').slice(0, 10);
+      const tr = [...(staffTbody?.querySelectorAll('tr[data-staff-nik]') || [])].find(r => compactNik(r.dataset.staffNik) === nk);
+      if (tr && wd) syncRowCellsForDate(tr, tr.dataset.staffNik, wd);
+      showInlineBanner(host, `Perubahan Anda untuk ${empLabel} (${dtLabel}) diterapkan ke server.`, 'ok');
+    });
+    bar.querySelector('[data-conflict-resolve="server"]')?.addEventListener('click', async () => {
+      bar.remove();
+      const nk = compactNik(conflict.localPayload?.employee_no || '');
+      const wd = String(conflict.localPayload?.work_date || '').slice(0, 10);
+      if (servRow && conflict.table === 'staff_attendance_reviews') {
+        const idx = state.staffReviews.findIndex(r => compactNik(r.employee_no) === nk && r.work_date === wd);
+        if (idx >= 0) state.staffReviews[idx] = servRow;
+        else state.staffReviews.push(servRow);
+        updateRowSummaryState({
+          nik: servRow.employee_no,
+          workDate: wd,
+          nextCode: servRow.final_code,
+          checkIn: servRow.check_in_time || '',
+          checkOut: servRow.check_out_time || '',
+          isConfirmed: Boolean(servRow.is_confirmed),
+          isLewatHari: isLewatHariReason(servRow.reason),
+          mealRow: mealOvMap.get(`${nk}|${wd}`) || null,
+          reasonText: servRow.reason || ''
+        });
+      } else if (servRow && conflict.table === 'staff_meal_overrides') {
+        state.staffMealOverrides = (state.staffMealOverrides || []).filter(m => !(compactNik(m.employee_no) === nk && m.work_date === wd));
+        state.staffMealOverrides.push(servRow);
+        const curDay = dayLookup[nk]?.[wd] || {};
+        updateRowSummaryState({
+          nik: servRow.employee_no,
+          workDate: wd,
+          nextCode: curDay.code || '',
+          isConfirmed: Boolean(curDay.is_confirmed),
+          mealRow: servRow,
+          reasonText: servRow.reason || ''
+        });
+      }
+      await dismissOutboxConflict(conflictKey);
+      syncOpsStateCache(state, ctx);
+      const tr = [...(staffTbody?.querySelectorAll('tr[data-staff-nik]') || [])].find(r => compactNik(r.dataset.staffNik) === nk);
+      if (tr && wd) syncRowCellsForDate(tr, tr.dataset.staffNik, wd);
+      updateKpiCards();
+      showInlineBanner(host, `Menggunakan data server untuk ${empLabel} (${dtLabel}).`, 'ok');
+    });
   };
 
   staffTbody?.addEventListener('click', async e => {
+    const conflictBtn = e.target.closest('.ops-cell-conflict[data-conflict-key]');
+    if (conflictBtn) {
+      openCellConflictPrompt(conflictBtn.dataset.conflictKey);
+      return;
+    }
     const unsaveBtn = e.target.closest('.ops-rev-unsave');
     if (!unsaveBtn || !isSuperAdmin || unsaveBtn.disabled) return;
     const nik = unsaveBtn.dataset.nik;
@@ -1249,14 +1357,18 @@ export async function renderStaffManagementView(host, ctx) {
     const workDate = tr?.querySelector('.ops-rev-date')?.value;
     if (!nik || !workDate) return;
 
-    unsaveBtn.disabled = true;
-    const origLabel = unsaveBtn.textContent;
-    unsaveBtn.textContent = 'Mengembalikan…';
+    const nk = compactNik(nik);
+    const prevRevRow = (state.staffReviews || []).find(r => compactNik(r.employee_no) === nk && r.work_date === workDate) || null;
+    const prevMealRow = (state.staffMealOverrides || []).find(m => compactNik(m.employee_no) === nk && m.work_date === workDate) || null;
+    const baseRevUpdatedAt = String(prevRevRow?.updated_at || prevRevRow?.confirmed_at || '');
+    const baseMealUpdatedAt = String(prevMealRow?.updated_at || '');
 
-    const revId = `rev-${compactNik(nik)}-${workDate}`;
-    const prevRec = dayLookup[compactNik(nik)]?.[workDate] || {};
+    const revId = `rev-${nk}-${workDate}`;
+    const prevRec = dayLookup[nk]?.[workDate] || {};
     const prevWasPc = normalizeStaffAttendanceCode(prevRec.code || '', { settings: state.settings }) === 'PC';
-    const rawEv = (state.rawEvents || []).length ? getRawEventByKey().get(`${compactNik(nik)}|${workDate}`) : null;
+    const rawEv = (state.rawEvents || []).length ? getRawEventByKey().get(`${nk}|${workDate}`) : null;
+    const empObj = empByNik.get(nk) || summaryByNik.get(nk);
+    const dispName = empObj?.full_name || empObj?.employee_name || nik;
     const revReset = {
       id: revId,
       period_key: getStaffPayrollPeriodKeyForDate(workDate, state.settings),
@@ -1272,12 +1384,12 @@ export async function renderStaffManagementView(host, ctx) {
     };
 
     const applyUnsaveInMemory = () => {
-      pendingEditsByKey.delete(`${compactNik(nik)}|${workDate}`);
-      const idx = state.staffReviews.findIndex(r => compactNik(r.employee_no) === compactNik(nik) && r.work_date === workDate);
+      pendingEditsByKey.delete(`${nk}|${workDate}`);
+      const idx = state.staffReviews.findIndex(r => compactNik(r.employee_no) === nk && r.work_date === workDate);
       if (idx >= 0) state.staffReviews[idx] = revReset;
       else state.staffReviews.push(revReset);
       state.staffMealOverrides = (state.staffMealOverrides || []).filter(
-        m => !(compactNik(m.employee_no) === compactNik(nik) && m.work_date === workDate)
+        m => !(compactNik(m.employee_no) === nk && m.work_date === workDate)
       );
       updateRowSummaryState({
         nik,
@@ -1291,57 +1403,61 @@ export async function renderStaffManagementView(host, ctx) {
       });
     };
 
+    // Optimistic 0 ms update
+    applyUnsaveInMemory();
     if (ctx.isDemoMode) {
-      applyUnsaveInMemory();
       saveDemoOpsState(state);
     } else {
-      const { error } = await ctx.supabase.from('staff_attendance_reviews').upsert(revReset, { onConflict: 'employee_no,work_date' });
-      if (error) {
-        unsaveBtn.disabled = false;
-        unsaveBtn.textContent = origLabel;
-        const msg = formatAppError(error);
-        void recordWorkspaceActivity(ctx, {
-          module: 'staff',
-          action: 'unsave_attendance_review',
-          status: 'failed',
-          target_type: 'staff_attendance_reviews',
-          target_id: `${nik}|${workDate}`,
-          summary: `Gagal membuka kunci absensi ${nik} (${workDate})`,
-          error_message: msg
+      await enqueueOutboxMutation({
+        entityType: 'staff_review',
+        opKey: `rev::${nk}::${workDate}`,
+        periodKey: revReset.period_key,
+        table: 'staff_attendance_reviews',
+        op: 'upsert',
+        payload: revReset,
+        baseUpdatedAt: baseRevUpdatedAt,
+        cellMeta: { nik, employeeName: dispName, workDate }
+      });
+      if (prevMealRow) {
+        await enqueueOutboxMutation({
+          entityType: 'staff_meal',
+          opKey: `meal::${nk}::${workDate}`,
+          periodKey: revReset.period_key,
+          table: 'staff_meal_overrides',
+          op: 'delete',
+          payload: { id: prevMealRow.id || `meal-${nk}-${workDate}`, employee_no: nik, work_date: workDate },
+          baseUpdatedAt: baseMealUpdatedAt,
+          cellMeta: { nik, employeeName: dispName, workDate }
         });
-        showInlineBanner(host, `Gagal membatalkan simpan absensi: ${msg}`, 'error');
-        return;
       }
-      await ctx.supabase.from('staff_meal_overrides').delete().eq('employee_no', nik).eq('work_date', workDate);
-      applyUnsaveInMemory();
       syncOpsStateCache(state, ctx);
-      broadcastCacheInvalidation(['staff_comp', 'staff_meal', 'pa'], 'staff-unsave');
+      invalidateStaffRpcCaches({ periodKeys: [revReset.period_key], evictIdb: false });
+      invalidatePaWorkspaceCaches({ evictIdb: false });
+      void flushOutboxQueue(ctx);
     }
     if (prevWasPc) {
-      const pcRes = await syncPcLeaveAdjustmentsBatch(ctx, state, [{ nik, workDate, action: 'remove' }]);
-      if (pcRes?.updatedRows?.length) {
-        void queueAnnualLeaveDeltaToHrms({
-          changedRecords: pcRes.updatedRows,
-          reason: 'pc_attendance_remove',
-          action: 'pc_leave_sync',
-          changeDetails: { nik, workDate, op: 'remove' },
-          hrmsConfig: state.hrmsConfig || readStoredDemoHrmsConfig() || {},
-          supabaseClient: ctx?.supabase || null,
-          supabaseUrl: SUPABASE_URL,
-          supabaseAnonKey: SUPABASE_PUBLISHABLE_KEY,
-          isSupabaseConfigured,
-          actor: ctx?.profile || null
-        });
-      }
+      void syncPcLeaveAdjustmentsBatch(ctx, state, [{ nik, workDate, action: 'remove' }]).then(pcRes => {
+        if (pcRes?.updatedRows?.length) {
+          void queueAnnualLeaveDeltaToHrms({
+            changedRecords: pcRes.updatedRows,
+            reason: 'pc_attendance_remove',
+            action: 'pc_leave_sync',
+            changeDetails: { nik, workDate, op: 'remove' },
+            hrmsConfig: state.hrmsConfig || readStoredDemoHrmsConfig() || {},
+            supabaseClient: ctx?.supabase || null,
+            supabaseUrl: SUPABASE_URL,
+            supabaseAnonKey: SUPABASE_PUBLISHABLE_KEY,
+            isSupabaseConfigured,
+            actor: ctx?.profile || null
+          });
+        }
+      }).catch(() => {});
     }
 
     updateKpiCards();
     syncBulkSaveButton();
 
     const activeSt = host.dataset.staffStatus || 'PENDING';
-    const nk = compactNik(nik);
-    const empObj = empByNik.get(nk) || summaryByNik.get(nk);
-    const dispName = empObj?.full_name || empObj?.employee_name || nik;
     if (activeSt === 'CONFIRMED' && tr) {
       setTimeout(() => {
         tr.remove();
@@ -1501,63 +1617,24 @@ export async function renderStaffManagementView(host, ctx) {
       return;
     }
 
-    bulkBtn.disabled = true;
-    bulkBtn.classList.add('is-loading');
-    bulkBtn.innerHTML = `<span class="ops-btn-spinner" aria-hidden="true"></span>Menyimpan (${reviewsToSave.length})…`;
+    const existingRevTsMap = new Map(
+      (state.staffReviews || []).map(r => [`${compactNik(r.employee_no || '')}|${r.work_date}`, String(r.updated_at || r.confirmed_at || '')])
+    );
+    const existingMealMap = new Map(
+      (state.staffMealOverrides || []).map(m => [`${compactNik(m.employee_no || '')}|${m.work_date}`, m])
+    );
 
-    if (!ctx.isDemoMode) {
-      for (let i = 0; i < reviewsToSave.length; i += 100) {
-        const chunk = reviewsToSave.slice(i, i + 100);
-        const { error } = await ctx.supabase.from('staff_attendance_reviews').upsert(chunk, { onConflict: 'employee_no,work_date' });
-        if (error) {
-          bulkBtn.classList.remove('is-loading');
-          lastBulkCount = -1;
-          syncBulkSaveButton();
-          const msg = formatAppError(error);
-          void recordWorkspaceActivity(ctx, {
-            module: 'staff',
-            action: 'save_attendance_reviews',
-            status: 'failed',
-            target_type: 'staff_attendance_reviews',
-            summary: `Gagal menyimpan ${reviewsToSave.length} penyesuaian absensi staff`,
-            error_message: msg
-          });
-          showInlineBanner(host, `Gagal menyimpan penyesuaian massal: ${msg}`, 'error');
-          return;
-        }
-      }
-      for (let i = 0; i < mealRowsToSave.length; i += 100) {
-        const chunk = mealRowsToSave.slice(i, i + 100);
-        const { error } = await ctx.supabase.from('staff_meal_overrides').upsert(chunk, { onConflict: 'employee_no,work_date' });
-        if (error) {
-          bulkBtn.classList.remove('is-loading');
-          lastBulkCount = -1;
-          syncBulkSaveButton();
-          const msg = formatAppError(error);
-          void recordWorkspaceActivity(ctx, {
-            module: 'staff',
-            action: 'save_attendance_reviews',
-            status: 'failed',
-            target_type: 'staff_meal_overrides',
-            summary: `Absensi tersimpan (${reviewsToSave.length}), namun gagal menyimpan penyesuaian uang makan`,
-            error_message: msg
-          });
-          showInlineBanner(host, `Absensi tersimpan, namun sebagian uang makan gagal disimpan: ${msg}`, 'error');
-          return;
-        }
-      }
-      if (mealRowsToDelete.length) {
-        await Promise.all(
-          mealRowsToDelete.map(d =>
-            ctx.supabase.from('staff_meal_overrides').delete().eq('employee_no', d.employee_no).eq('work_date', d.work_date)
-          )
-        ).catch(() => {});
-      }
-    }
-
+    const outboxOps = [];
     for (const item of normalizedEntries) {
       const { entry, rev, mealRow, manualIn, manualOut, finalCode, isLewatHariEntry } = item;
       const nk = compactNik(entry.nik);
+      const cellKey = `${nk}|${entry.workDate}`;
+      const empObj = empByNik.get(nk) || summaryByNik.get(nk);
+      const dispName = empObj?.full_name || empObj?.employee_name || entry.nik;
+      const baseRevUpdatedAt = existingRevTsMap.get(cellKey) || '';
+      const prevMealRow = existingMealMap.get(cellKey) || null;
+      const baseMealUpdatedAt = String(prevMealRow?.updated_at || '');
+
       const idx = state.staffReviews.findIndex(r => compactNik(r.employee_no) === nk && r.work_date === entry.workDate);
       if (idx >= 0) state.staffReviews[idx] = rev;
       else state.staffReviews.push(rev);
@@ -1578,34 +1655,78 @@ export async function renderStaffManagementView(host, ctx) {
         mealRow,
         reasonText: rev.reason
       });
-      pendingEditsByKey.delete(`${nk}|${entry.workDate}`);
-    }
+      pendingEditsByKey.delete(cellKey);
 
-    if (pcLeaveChanges.length) {
-      const pcRes = await syncPcLeaveAdjustmentsBatch(ctx, state, pcLeaveChanges);
-      if (pcRes?.updatedRows?.length) {
-        void queueAnnualLeaveDeltaToHrms({
-          changedRecords: pcRes.updatedRows,
-          reason: 'pc_attendance_sync',
-          action: 'pc_leave_sync',
-          changeDetails: { count: pcLeaveChanges.length },
-          hrmsConfig: state.hrmsConfig || readStoredDemoHrmsConfig() || {},
-          supabaseClient: ctx?.supabase || null,
-          supabaseUrl: SUPABASE_URL,
-          supabaseAnonKey: SUPABASE_PUBLISHABLE_KEY,
-          isSupabaseConfigured,
-          actor: ctx?.profile || null
+      if (!ctx.isDemoMode) {
+        outboxOps.push({
+          entityType: 'staff_review',
+          opKey: `rev::${nk}::${entry.workDate}`,
+          periodKey: rev.period_key,
+          table: 'staff_attendance_reviews',
+          op: 'upsert',
+          payload: rev,
+          baseUpdatedAt: baseRevUpdatedAt,
+          cellMeta: { nik: entry.nik, employeeName: dispName, workDate: entry.workDate }
         });
+        if (mealRow) {
+          outboxOps.push({
+            entityType: 'staff_meal',
+            opKey: `meal::${nk}::${entry.workDate}`,
+            periodKey: rev.period_key,
+            table: 'staff_meal_overrides',
+            op: 'upsert',
+            payload: mealRow,
+            baseUpdatedAt: baseMealUpdatedAt,
+            cellMeta: { nik: entry.nik, employeeName: dispName, workDate: entry.workDate }
+          });
+        } else if (prevMealRow) {
+          outboxOps.push({
+            entityType: 'staff_meal',
+            opKey: `meal::${nk}::${entry.workDate}`,
+            periodKey: rev.period_key,
+            table: 'staff_meal_overrides',
+            op: 'delete',
+            payload: { id: prevMealRow.id || `meal-${nk}-${entry.workDate}`, employee_no: entry.nik, work_date: entry.workDate },
+            baseUpdatedAt: baseMealUpdatedAt,
+            cellMeta: { nik: entry.nik, employeeName: dispName, workDate: entry.workDate }
+          });
+        }
       }
     }
 
-    if (ctx.isDemoMode) saveDemoOpsState(state);
-    else {
-      syncOpsStateCache(state, ctx);
-      broadcastCacheInvalidation(['staff_comp', 'staff_meal', 'pa'], 'staff-save');
+    if (pcLeaveChanges.length) {
+      void syncPcLeaveAdjustmentsBatch(ctx, state, pcLeaveChanges).then(pcRes => {
+        if (pcRes?.updatedRows?.length) {
+          void queueAnnualLeaveDeltaToHrms({
+            changedRecords: pcRes.updatedRows,
+            reason: 'pc_attendance_sync',
+            action: 'pc_leave_sync',
+            changeDetails: { count: pcLeaveChanges.length },
+            hrmsConfig: state.hrmsConfig || readStoredDemoHrmsConfig() || {},
+            supabaseClient: ctx?.supabase || null,
+            supabaseUrl: SUPABASE_URL,
+            supabaseAnonKey: SUPABASE_PUBLISHABLE_KEY,
+            isSupabaseConfigured,
+            actor: ctx?.profile || null
+          });
+        }
+      }).catch(() => {});
     }
-    invalidateStaffRpcCaches();
-    invalidatePaWorkspaceCaches();
+
+    const savedPeriodKeys = [...new Set(reviewsToSave.map(r => r.period_key).filter(Boolean))];
+    if (ctx.isDemoMode) {
+      saveDemoOpsState(state);
+      invalidateStaffRpcCaches({ periodKeys: savedPeriodKeys.length ? savedPeriodKeys : null, evictIdb: true });
+      invalidatePaWorkspaceCaches({ evictIdb: true });
+    } else {
+      for (const opItem of outboxOps) {
+        await enqueueOutboxMutation(opItem);
+      }
+      syncOpsStateCache(state, ctx);
+      invalidateStaffRpcCaches({ periodKeys: savedPeriodKeys.length ? savedPeriodKeys : null, evictIdb: false });
+      invalidatePaWorkspaceCaches({ evictIdb: false });
+      void flushOutboxQueue(ctx);
+    }
 
     bulkBtn.classList.remove('is-loading');
     lastBulkCount = -1;
@@ -1674,6 +1795,25 @@ export async function renderStaffManagementView(host, ctx) {
     });
     showInlineBanner(host, `Berhasil menyimpan ${reviewsToSave.length} penyesuaian absensi staff.`, 'ok');
   });
+
+  if (typeof window !== 'undefined') {
+    const onOutboxSync = () => {
+      if (!host.isConnected) {
+        window.removeEventListener('ops:outbox-updated', onOutboxSync);
+        return;
+      }
+      staffTbody?.querySelectorAll('tr[data-staff-nik]').forEach(tr => {
+        const nik = tr.dataset.staffNik || '';
+        const wd = tr.querySelector('.ops-rev-date')?.value || '';
+        const dInfo = dayLookup[compactNik(nik)]?.[wd];
+        const cell = tr.querySelector('.ops-rev-action-cell');
+        if (dInfo && cell) {
+          cell.innerHTML = renderRowStatusHtml(nik, Boolean(dInfo.is_confirmed), wd, dInfo.code);
+        }
+      });
+    };
+    window.addEventListener('ops:outbox-updated', onOutboxSync);
+  }
 }
 
 export const CONCLUSION_PDF_CODES = ['H', 'S', 'I', 'A', 'T', 'PA', 'P', 'CT', 'CI', 'PC', 'L', 'DS'];
@@ -2560,11 +2700,14 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
         return val;
       }
 
-      if (!ctx.isDemoMode && !isOpsDomainLoaded('attendance')) {
-        state = await loadOpsState(ctx, false, { domain: 'attendance' });
+      if (!ctx.isDemoMode && (!isOpsDomainLoaded('attendance') || !state?._rawEventsIncluded)) {
+        state = await loadOpsState(ctx, false, { domain: 'attendance', includeRawEvents: true });
+      }
+      if (!ctx.isDemoMode && !(state.rawEvents || []).length) {
+        await loadRawEventsOnDemand(ctx, { state, startDate: absWin.startDate, endDate: absWin.endDate, attachToState: true });
       }
       if (state?.settings?.reholz?.enabled !== false && (!entityFilter || entityFilter === 'ALL' || entityFilter === 'REHOLZ')) {
-        await enrichOpsStateWithReholzLive(state, ctx, { startDate: absWin.startDate, endDate: absWin.endDate });
+        await enrichOpsStateWithReholzLive(state, ctx, { startDate: absWin.startDate, endDate: absWin.endDate, mergeIntoStateRawEvents: true });
       }
       const computedFallback = processStaffAttendancePeriod({
         periodKey,
@@ -2731,11 +2874,14 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
         return val;
       }
 
-      if (!ctx.isDemoMode && !isOpsDomainLoaded('attendance')) {
-        state = await loadOpsState(ctx, false, { domain: 'attendance' });
+      if (!ctx.isDemoMode && (!isOpsDomainLoaded('attendance') || !state?._rawEventsIncluded)) {
+        state = await loadOpsState(ctx, false, { domain: 'attendance', includeRawEvents: true });
+      }
+      if (!ctx.isDemoMode && !(state.rawEvents || []).length) {
+        await loadRawEventsOnDemand(ctx, { state, startDate: mealWin.startDate, endDate: mealWin.endDate, attachToState: true });
       }
       if (state?.settings?.reholz?.enabled !== false && (!entityFilter || entityFilter === 'ALL' || entityFilter === 'REHOLZ')) {
-        await enrichOpsStateWithReholzLive(state, ctx, { startDate: mealWin.startDate, endDate: mealWin.endDate });
+        await enrichOpsStateWithReholzLive(state, ctx, { startDate: mealWin.startDate, endDate: mealWin.endDate, mergeIntoStateRawEvents: true });
       }
       const mealRepFallback = processStaffMealAllowanceReport({
         anchorDateIso: mealAnchor,
@@ -4049,8 +4195,11 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
                 }
               }
             } else {
-              if (!ctx.isDemoMode && !isOpsDomainLoaded('attendance')) {
-                state = await loadOpsState(ctx, false, { domain: 'attendance' });
+              if (!ctx.isDemoMode && (!isOpsDomainLoaded('attendance') || !state?._rawEventsIncluded)) {
+                state = await loadOpsState(ctx, false, { domain: 'attendance', includeRawEvents: true });
+              }
+              if (!ctx.isDemoMode && !(state.rawEvents || []).length) {
+                await loadRawEventsOnDemand(ctx, { state, startDate: pStart, endDate: pEnd, attachToState: true });
               }
               for (const { mk } of dailyWindowsToFetch) {
                 dailyComputedWindows.push(processStaffAttendancePeriod({

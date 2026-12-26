@@ -36,7 +36,7 @@ import {
   buildStage1WhatsAppFinalInterviewPayload,
   extractLeadQaAnswers
 } from '../workspace-logic.js?v=20261124-hrga-workspace-22';
-import { normalizeSalaryTier } from '../contract-logic.js?v=20261124-hrga-workspace-22';
+import { normalizeSalaryTier, resolveStoredPkwtType } from '../contract-logic.js?v=20261124-hrga-workspace-22';
 import { DEFAULT_VACANCIES, normalizeDistrictToken, recalculateLeadScore } from '../vacancy-logic.js?v=20261124-hrga-workspace-22';
 
 const STAGE1_GEOCODE_CACHE_KEY = 'hrga_stage1_geocode_cache_v1';

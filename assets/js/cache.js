@@ -130,6 +130,8 @@ export async function swrCacheGet(key, {
   expectedSliceRev = null,
   expectedWatermarkSig = '',
   expectedSettingsSig = '',
+  expectedPeriodRev = '',
+  coldImmutable = false,
   checkAssetVersion = true,
   strictWatermark = false
 } = {}) {
@@ -156,29 +158,35 @@ export async function swrCacheGet(key, {
           resolve(null);
           return;
         }
-        const ageMs = Date.now() - Number(entry.savedAt || 0);
-        if (maxAgeMs && ageMs > maxAgeMs) {
-          void cacheDelete(key);
-          resolve(null);
-          return;
-        }
-        const watermarkMismatch = Boolean(expectedWatermarkSig && entry.watermarkSig && entry.watermarkSig !== expectedWatermarkSig);
+        const hasPeriodRevCheck = Boolean(expectedPeriodRev);
+        const periodRevMismatch = Boolean(hasPeriodRevCheck && String(entry.periodRev || '') !== String(expectedPeriodRev));
         const settingsMismatch = Boolean(expectedSettingsSig && entry.settingsSig && entry.settingsSig !== expectedSettingsSig);
-        if (strictWatermark && (watermarkMismatch || settingsMismatch)) {
+        const isLockedColdHit = Boolean(coldImmutable && (!hasPeriodRevCheck || !periodRevMismatch) && !settingsMismatch);
+        const ageMs = Date.now() - Number(entry.savedAt || 0);
+        if (!isLockedColdHit && maxAgeMs && ageMs > maxAgeMs) {
           void cacheDelete(key);
           resolve(null);
           return;
         }
-        const ageStale = Boolean(swrFreshMs && ageMs > swrFreshMs);
+        const watermarkMismatch = Boolean(!isLockedColdHit && expectedWatermarkSig && entry.watermarkSig && entry.watermarkSig !== expectedWatermarkSig);
+        if (strictWatermark && (watermarkMismatch || settingsMismatch || periodRevMismatch)) {
+          void cacheDelete(key);
+          resolve(null);
+          return;
+        }
+        const ageStale = !isLockedColdHit && Boolean(swrFreshMs && ageMs > swrFreshMs);
         resolve({
           value: entry.value,
-          stale: ageStale || watermarkMismatch || settingsMismatch,
-          serverMismatch: watermarkMismatch || settingsMismatch,
+          stale: !isLockedColdHit && (ageStale || watermarkMismatch || settingsMismatch || periodRevMismatch),
+          serverMismatch: periodRevMismatch || watermarkMismatch || settingsMismatch,
           watermarkMismatch,
           settingsMismatch,
+          periodRevMismatch,
+          coldHit: isLockedColdHit,
           savedAt: entry.savedAt,
           watermarkSig: entry.watermarkSig || '',
           settingsSig: entry.settingsSig || '',
+          periodRev: entry.periodRev || '',
           sliceRev: entry.sliceRev ?? 1
         });
       };
@@ -206,6 +214,10 @@ export async function cacheSet(key, value, meta = null) {
         if (meta.sliceRev !== undefined) record.sliceRev = meta.sliceRev;
         if (meta.watermarkSig) record.watermarkSig = String(meta.watermarkSig);
         if (meta.settingsSig) record.settingsSig = String(meta.settingsSig);
+        if (meta.periodRev !== undefined && meta.periodRev !== null && meta.periodRev !== '') {
+          record.periodRev = String(meta.periodRev);
+        }
+        if (meta.isPosted !== undefined) record.isPosted = Boolean(meta.isPosted);
       }
       tx.objectStore(STORE_NAME).put(record, key);
       tx.oncomplete = () => resolve(true);
@@ -313,6 +325,10 @@ export async function cacheSetMany(entries = []) {
           if (meta.sliceRev !== undefined) record.sliceRev = meta.sliceRev;
           if (meta.watermarkSig) record.watermarkSig = String(meta.watermarkSig);
           if (meta.settingsSig) record.settingsSig = String(meta.settingsSig);
+          if (meta.periodRev !== undefined && meta.periodRev !== null && meta.periodRev !== '') {
+            record.periodRev = String(meta.periodRev);
+          }
+          if (meta.isPosted !== undefined) record.isPosted = Boolean(meta.isPosted);
         }
         store.put(record, key);
       }

@@ -14,6 +14,8 @@ import {
 import {
   swrCacheGet,
   cacheSet,
+  cacheGetMany,
+  cacheSetMany,
   cacheDeleteByPrefix
 } from './data-store.js?v=20261124-hrga-workspace-22';
 
@@ -22,6 +24,7 @@ const REHOLZ_DIR_TTL_MS = 5 * 60 * 1000;
 const REHOLZ_PENDING_TTL_MS = 2 * 60 * 1000;
 const REHOLZ_LEAVE_TTL_MS = 5 * 60 * 1000;
 const REHOLZ_IDB_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const REHOLZ_FINALIZED_IDB_MAX_AGE_MS = 365 * 24 * 60 * 60 * 1000;
 const REHOLZ_IDB_PREFIX = 'swr_reholz::';
 const REHOLZ_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const reholzWindowCache = new Map();
@@ -35,6 +38,7 @@ const reholzLeaveCache = new Map();
 const reholzLeaveInflight = new Map();
 const reholzMonitoringCache = new Map();
 const reholzMonitoringInflight = new Map();
+const reholzDayCache = new Map();
 let reholzSessionToken = '';
 let reholzSessionCredKey = '';
 let reholzSessionExpiresAt = 0;
@@ -506,6 +510,102 @@ function resolveDefaultDateWindow(startDate = '', endDate = '') {
   return { effStart, effEnd };
 }
 
+export function enumerateIsoDates(startDate = '', endDate = '') {
+  const s = cleanIsoDate(startDate);
+  const e = cleanIsoDate(endDate);
+  if (!s || !e || s > e) return [];
+  const out = [];
+  let cur = new Date(`${s}T00:00:00Z`);
+  const end = new Date(`${e}T00:00:00Z`);
+  for (let guard = 0; guard < 410 && cur <= end; guard++) {
+    out.push(cur.toISOString().slice(0, 10));
+    cur.setUTCDate(cur.getUTCDate() + 1);
+  }
+  return out;
+}
+
+function getCredDayMap(credKey = '') {
+  let map = reholzDayCache.get(credKey);
+  if (!map) {
+    map = new Map();
+    reholzDayCache.set(credKey, map);
+  }
+  return map;
+}
+
+export function collectPendingDates(leaveRows = [], pendingRows = []) {
+  const dates = new Set();
+  for (const lr of leaveRows || []) {
+    if (!lr || typeof lr !== 'object') continue;
+    if (isRejectedStatus(lr.cancel_status || '') || isRejectedStatus(lr.status_atasan || '') || isRejectedStatus(lr.status_hr || '') || isRejectedStatus(lr.status || '')) {
+      continue;
+    }
+    if (!isReholzPendingApprovalRecord(lr)) continue;
+    const s = cleanIsoDate(lr.tanggal_mulai || lr.start_date || lr.tanggal || '');
+    const e = cleanIsoDate(lr.tanggal_selesai || lr.end_date || s) || s;
+    for (const d of enumerateIsoDates(s, e)) dates.add(d);
+  }
+  for (const pr of pendingRows || []) {
+    if (!pr || typeof pr !== 'object') continue;
+    const s = cleanIsoDate(pr.date || pr.tanggal || pr.work_date || pr.tanggal_mulai || pr.start_date || '');
+    const e = cleanIsoDate(pr.tanggal_selesai || pr.end_date || s) || s;
+    for (const d of enumerateIsoDates(s, e)) dates.add(d);
+  }
+  return dates;
+}
+
+export function isReholzDayFinalized(dayRecords = [], dateIso = '', todayIso = '', { pendingDates = null } = {}) {
+  const iso = cleanIsoDate(dateIso);
+  if (!iso) return false;
+  const refToday = cleanIsoDate(todayIso) || new Date().toISOString().slice(0, 10);
+  if (iso >= refToday) return false;
+  if (pendingDates && typeof pendingDates.has === 'function' && pendingDates.has(iso)) {
+    return false;
+  }
+  const diffDays = Math.round((new Date(`${refToday}T00:00:00Z`) - new Date(`${iso}T00:00:00Z`)) / 86400000);
+  if (!Array.isArray(dayRecords) || !dayRecords.length) {
+    return diffDays >= 2;
+  }
+
+  const empPunchState = new Map();
+  for (let i = 0; i < dayRecords.length; i++) {
+    const rec = dayRecords[i];
+    if (!rec || typeof rec !== 'object') continue;
+    if (isRejectedStatus(rec.status_approval || '')) continue;
+    const isApproved = isReholzApprovedRecord(rec);
+    const isPending = !isApproved && isReholzPendingApprovalRecord(rec);
+    if (isPending) return false;
+
+    const cand = extractReholzCandidateToken(rec, null, { isLeaveRecord: false });
+    if (cand.mapped === 'MENUNGGU_PERSETUJUAN') return false;
+
+    const empKey = compactNik(rec.employee_id || rec.nik || rec.karyawan_id || '')
+      || normKey(rec.employee_name || rec.nama || '')
+      || `row_${i}`;
+    let st = empPunchState.get(empKey);
+    if (!st) {
+      st = { hasIn: false, hasOut: false, hasExplicitCode: false };
+      empPunchState.set(empKey, st);
+    }
+    const punchTime = cleanTimeVal(rec.time || rec.jam || '');
+    const typeUp = normKey(rec.type || rec.tipe || '');
+    const isIn = /CLOCK\s*IN|MASUK|^IN$/.test(typeUp);
+    const isOut = /CLOCK\s*OUT|PULANG|^OUT$/.test(typeUp);
+    if (isIn && punchTime) st.hasIn = true;
+    if (isOut && punchTime) st.hasOut = true;
+    if (cand.kind === 'code' && cand.mapped && cand.mapped !== 'H' && cand.mapped !== 'MENUNGGU_PERSETUJUAN') {
+      st.hasExplicitCode = true;
+    }
+  }
+
+  for (const st of empPunchState.values()) {
+    if ((st.hasIn || st.hasOut) && st.hasIn !== st.hasOut && !st.hasExplicitCode) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function remapReholzCachedEvents(events = [], settings = null) {
   if (!settings || !Array.isArray(events) || !events.length) return events;
   return events.map(ev => {
@@ -529,7 +629,8 @@ export async function fetchReholzLiveAttendanceBundle({
   reholzSettings = {},
   settings = null,
   force = false,
-  rpcFn = null
+  rpcFn = null,
+  todayIso = ''
 } = {}) {
   if (!isReholzConfigured || reholzSettings?.enabled === false) {
     return { ok: false, events: [], karyawan: [], pengajuanCuti: [], pendingTracking: [], settingsRows: [], fromCache: false };
@@ -538,19 +639,21 @@ export async function fetchReholzLiveAttendanceBundle({
     return { ok: false, events: [], karyawan: [], pengajuanCuti: [], pendingTracking: [], settingsRows: [], fromCache: false };
   }
 
+  const effToday = cleanIsoDate(todayIso) || new Date().toISOString().slice(0, 10);
+  const currentYear = Number(effToday.slice(0, 4)) || new Date().getUTCFullYear();
   const { effStart, effEnd } = resolveDefaultDateWindow(startDate, endDate);
   const { employeeId, pin } = getReholzReaderCredentials(reholzSettings);
   const credKey = fingerprintCredentials(employeeId, pin);
   const cacheKey = `${effStart}|${effEnd}|${credKey}`;
   const now = Date.now();
   const cached = reholzWindowCache.get(cacheKey);
-  if (!force && cached && (now - cached.savedAt) < REHOLZ_CACHE_TTL_MS) {
+  if (!force && cached && (cached.allDaysFinalized && effEnd < effToday || (now - cached.savedAt) < REHOLZ_CACHE_TTL_MS)) {
     return { ...cached.value, events: remapReholzCachedEvents(cached.value.events, settings), fromCache: true };
   }
   // Superset window reuse: if an already-cached fresh bundle covers [effStart, effEnd], slice events in memory
   if (!force) {
     for (const [k, entry] of reholzWindowCache.entries()) {
-      if ((now - entry.savedAt) >= REHOLZ_CACHE_TTL_MS) continue;
+      if (!(entry.allDaysFinalized && effEnd < effToday) && (now - entry.savedAt) >= REHOLZ_CACHE_TTL_MS) continue;
       const parts = k.split('|');
       const kStart = parts[0];
       const kEnd = parts[1];
@@ -625,13 +728,50 @@ export async function fetchReholzLiveAttendanceBundle({
     const effPending = cachedPending || (idbPendingEntry?.value ? { savedAt: idbPendingEntry.savedAt || ts, rows: idbPendingEntry.value } : null);
     const usePendingCache = Boolean(effPending && (ts - effPending.savedAt) < REHOLZ_PENDING_TTL_MS);
 
+    // Per-day narrow monitoring cache: COLD finalized past days (< effToday with complete punches & no pending) are never refetched
+    const allDates = enumerateIsoDates(effStart, effEnd);
+    const dayMap = getCredDayMap(credKey);
+    if (!force && !rpcFn && allDates.length) {
+      const missingRamDates = allDates.filter(d => !dayMap.has(d));
+      if (missingRamDates.length) {
+        const idbKeys = missingRamDates.map(d => `${REHOLZ_IDB_PREFIX}day::${credKey}::${d}`);
+        const idbDays = await cacheGetMany(idbKeys, { maxAgeMs: REHOLZ_FINALIZED_IDB_MAX_AGE_MS }).catch(() => ({}));
+        for (const d of missingRamDates) {
+          const hit = idbDays?.[`${REHOLZ_IDB_PREFIX}day::${credKey}::${d}`];
+          if (hit?.value && Array.isArray(hit.value.records)) {
+            const isFin = Boolean(hit.value.finalized) && d < effToday;
+            if (isFin || (ts - Number(hit.savedAt || 0)) < REHOLZ_IDB_MAX_AGE_MS) {
+              dayMap.set(d, {
+                savedAt: Number(hit.savedAt || 0),
+                finalized: isFin,
+                records: hit.value.records
+              });
+            }
+          }
+        }
+      }
+    }
+
+    const dirtyDates = [];
+    for (const d of allDates) {
+      const entry = !force ? dayMap.get(d) : null;
+      if (entry && entry.finalized && d < effToday) continue;
+      if (entry && !entry.finalized && (ts - entry.savedAt) < REHOLZ_CACHE_TTL_MS) continue;
+      dirtyDates.push(d);
+    }
+    const dirtySet = new Set(dirtyDates);
+    const dirtyStart = dirtyDates.length ? dirtyDates[0] : '';
+    const dirtyEnd = dirtyDates.length ? dirtyDates[dirtyDates.length - 1] : '';
+
     let cachedMonRows = null;
-    if (!force) {
+    if (!dirtyDates.length) {
+      cachedMonRows = allDates.flatMap(d => dayMap.get(d)?.records || []);
+    } else if (!force) {
       for (const entry of reholzMonitoringCache.get(credKey) || []) {
-        if ((ts - entry.savedAt) < REHOLZ_CACHE_TTL_MS && entry.start <= effStart && entry.end >= effEnd) {
+        if ((ts - entry.savedAt) < REHOLZ_CACHE_TTL_MS && entry.start <= dirtyStart && entry.end >= dirtyEnd) {
           cachedMonRows = entry.rows.filter(rec => {
             const wd = cleanIsoDate(rec?.date || rec?.tanggal || rec?.work_date || '');
-            return wd >= effStart && wd <= effEnd;
+            return wd >= dirtyStart && wd <= dirtyEnd;
           });
           break;
         }
@@ -663,32 +803,34 @@ export async function fetchReholzLiveAttendanceBundle({
       return p;
     };
 
-    // Strictly whitelisted read-only SECURITY DEFINER RPCs (only fetch uncached slices, deduplicated inflight)
+    // Strictly whitelisted read-only SECURITY DEFINER RPCs (only fetch uncached/dirty slices, deduplicated inflight)
     const dirPromise = useDirCache
       ? Promise.resolve({ __cached: true, rows: effDir.rows })
       : callDedupRpc(reholzDirInflight, credKey, 'hr_get_employee_directory', { p_token: token });
-    const monKey = `${credKey}|${effStart}|${effEnd}`;
-    const monPromise = cachedMonRows
+    const monKey = `${credKey}|${dirtyStart || effStart}|${dirtyEnd || effEnd}`;
+    const monPromise = cachedMonRows !== null
       ? Promise.resolve({ __cached: true, rows: cachedMonRows })
-      : callDedupRpc(reholzMonitoringInflight, monKey, 'hr_get_attendance_monitoring', { p_token: token, p_start_date: effStart, p_end_date: effEnd });
+      : callDedupRpc(reholzMonitoringInflight, monKey, 'hr_get_attendance_monitoring', { p_token: token, p_start_date: dirtyStart, p_end_date: dirtyEnd });
     const pendingPromise = usePendingCache
       ? Promise.resolve({ __cached: true, rows: effPending.rows })
       : callDedupRpc(reholzPendingInflight, credKey, 'hr_get_pending_approval_tracking', { p_token: token });
     const leavePromises = await Promise.all(years.map(async yr => {
       const lk = `${credKey}|${yr}`;
+      const isColdLeaveYear = yr < currentYear;
       let cLeave = !force ? reholzLeaveCache.get(lk) : null;
       if (!force && !cLeave && !rpcFn) {
         const idbL = await swrCacheGet(`${REHOLZ_IDB_PREFIX}leave::${lk}`, {
-          maxAgeMs: REHOLZ_IDB_MAX_AGE_MS,
+          maxAgeMs: isColdLeaveYear ? REHOLZ_FINALIZED_IDB_MAX_AGE_MS : REHOLZ_IDB_MAX_AGE_MS,
           swrFreshMs: REHOLZ_LEAVE_TTL_MS,
+          coldImmutable: isColdLeaveYear,
           expectedSliceRev: 1
         }).catch(() => null);
         if (idbL?.value && Array.isArray(idbL.value)) {
-          cLeave = { savedAt: idbL.savedAt || ts, rows: idbL.value };
+          cLeave = { savedAt: idbL.savedAt || ts, rows: idbL.value, cold: isColdLeaveYear };
           reholzLeaveCache.set(lk, cLeave);
         }
       }
-      if (cLeave && (ts - cLeave.savedAt) < REHOLZ_LEAVE_TTL_MS) {
+      if (cLeave && (isColdLeaveYear || (ts - cLeave.savedAt) < REHOLZ_LEAVE_TTL_MS)) {
         return { __cached: true, rows: cLeave.rows };
       }
       return callDedupRpc(reholzLeaveInflight, lk, 'hr_get_leave_list_v2', { p_token: token, p_year: yr });
@@ -729,24 +871,68 @@ export async function fetchReholzLiveAttendanceBundle({
       reholzPendingCache.set(credKey, { savedAt: doneAt, rows: pendParsed.rows });
       if (!rpcFn) void cacheSet(`${REHOLZ_IDB_PREFIX}pending::${credKey}`, pendParsed.rows, { sliceRev: 1 }).catch(() => {});
     }
-    if (!monParsed.cached && !monParsed.error) {
-      const list = (reholzMonitoringCache.get(credKey) || []).filter(e => (doneAt - e.savedAt) < REHOLZ_CACHE_TTL_MS && !(e.start === effStart && e.end === effEnd));
-      list.unshift({ start: effStart, end: effEnd, savedAt: doneAt, rows: monParsed.rows });
-      if (list.length > 6) list.length = 6;
-      reholzMonitoringCache.set(credKey, list);
+
+    const karyawan = dirParsed.rows;
+    const pendingTracking = pendParsed.rows;
+    const pengajuanCuti = leaveParsedList.flatMap(x => x.rows);
+    const pendingDates = collectPendingDates(pengajuanCuti, pendingTracking);
+
+    if (!monParsed.error && dirtyStart && dirtyEnd) {
+      if (!monParsed.cached) {
+        const list = (reholzMonitoringCache.get(credKey) || []).filter(e => (doneAt - e.savedAt) < REHOLZ_CACHE_TTL_MS && !(e.start === dirtyStart && e.end === dirtyEnd));
+        list.unshift({ start: dirtyStart, end: dirtyEnd, savedAt: doneAt, rows: monParsed.rows });
+        if (list.length > 6) list.length = 6;
+        reholzMonitoringCache.set(credKey, list);
+      }
+
+      const recsByDate = new Map();
+      for (const rec of monParsed.rows || []) {
+        const wd = cleanIsoDate(rec?.date || rec?.tanggal || rec?.work_date || '');
+        if (!wd) continue;
+        let bucket = recsByDate.get(wd);
+        if (!bucket) {
+          bucket = [];
+          recsByDate.set(wd, bucket);
+        }
+        bucket.push(rec);
+      }
+      const idbDayBatch = [];
+      for (const d of enumerateIsoDates(dirtyStart, dirtyEnd)) {
+        if (!force && !dirtySet.has(d) && dayMap.get(d)?.finalized) continue;
+        const dayRecs = recsByDate.get(d) || [];
+        const fin = isReholzDayFinalized(dayRecs, d, effToday, { pendingDates });
+        dayMap.set(d, { savedAt: doneAt, finalized: fin, records: dayRecs });
+        if (!monParsed.cached && !rpcFn) {
+          idbDayBatch.push({
+            key: `${REHOLZ_IDB_PREFIX}day::${credKey}::${d}`,
+            value: { date: d, finalized: fin, records: dayRecs },
+            meta: { sliceRev: 2, isPosted: fin }
+          });
+        }
+      }
+      if (idbDayBatch.length && !rpcFn) {
+        void cacheSetMany(idbDayBatch).catch(() => {});
+      }
     }
+
     leaveParsedList.forEach((lp, idx) => {
       if (!lp.cached && !lp.error) {
-        const lk = `${credKey}|${years[idx]}`;
-        reholzLeaveCache.set(lk, { savedAt: doneAt, rows: lp.rows });
-        if (!rpcFn) void cacheSet(`${REHOLZ_IDB_PREFIX}leave::${lk}`, lp.rows, { sliceRev: 1 }).catch(() => {});
+        const yr = years[idx];
+        const lk = `${credKey}|${yr}`;
+        const isColdLeaveYear = yr < currentYear;
+        reholzLeaveCache.set(lk, { savedAt: doneAt, rows: lp.rows, cold: isColdLeaveYear });
+        if (!rpcFn) void cacheSet(`${REHOLZ_IDB_PREFIX}leave::${lk}`, lp.rows, { sliceRev: 1, isPosted: isColdLeaveYear }).catch(() => {});
       }
     });
 
-    const karyawan = dirParsed.rows;
-    const monitoringRecords = monParsed.rows;
-    const pendingTracking = pendParsed.rows;
-    const pengajuanCuti = leaveParsedList.flatMap(x => x.rows);
+    const monitoringRecords = dirtyDates.length && !monParsed.error
+      ? allDates.flatMap(d => dayMap.get(d)?.records || [])
+      : (!dirtyDates.length ? cachedMonRows : monParsed.rows);
+    const allDaysFinalized = Boolean(
+      allDates.length > 0 &&
+      effEnd < effToday &&
+      allDates.every(d => dayMap.get(d)?.finalized && !pendingDates.has(d))
+    );
 
     const queryErrors = [
       dirParsed.error && `employee_directory: ${dirParsed.error}`,
@@ -783,19 +969,21 @@ export async function fetchReholzLiveAttendanceBundle({
       pengajuanCuti,
       pendingTracking,
       settingsRows: [],
+      allDaysFinalized,
       fromCache: Boolean(dirParsed.cached && monParsed.cached && pendParsed.cached && leaveParsedList.every(x => x.cached)),
       ...(queryErrors.length ? { queryErrors, error: queryErrors.join('; ') } : {})
     };
     if (!queryErrors.length) {
-      reholzWindowCache.set(cacheKey, { savedAt: Date.now(), value });
+      reholzWindowCache.set(cacheKey, { savedAt: Date.now(), allDaysFinalized, value });
       if (!rpcFn && value.ok) {
         const slimWindow = {
           ok: value.ok,
           events: value.events,
           settingsRows: [],
+          allDaysFinalized,
           fromCache: true
         };
-        void cacheSet(`${REHOLZ_IDB_PREFIX}win::${cacheKey}`, slimWindow, { sliceRev: 2 }).catch(() => {});
+        void cacheSet(`${REHOLZ_IDB_PREFIX}win::${cacheKey}`, slimWindow, { sliceRev: 2, isPosted: allDaysFinalized }).catch(() => {});
       }
     }
     return value;
@@ -803,13 +991,19 @@ export async function fetchReholzLiveAttendanceBundle({
 
   if (!force && !rpcFn) {
     const idbHit = await swrCacheGet(`${REHOLZ_IDB_PREFIX}win::${cacheKey}`, {
-      maxAgeMs: REHOLZ_IDB_MAX_AGE_MS,
+      maxAgeMs: effEnd < effToday ? REHOLZ_FINALIZED_IDB_MAX_AGE_MS : REHOLZ_IDB_MAX_AGE_MS,
       swrFreshMs: REHOLZ_CACHE_TTL_MS,
+      coldImmutable: false,
       expectedSliceRev: 2
     }).catch(() => null);
     if (idbHit?.value?.ok && Array.isArray(idbHit.value.events)) {
-      reholzWindowCache.set(cacheKey, { savedAt: idbHit.savedAt || Date.now(), value: idbHit.value });
-      if (idbHit.stale && !reholzWindowInflight.has(cacheKey)) {
+      const isColdWindowHit = Boolean(idbHit.value.allDaysFinalized && effEnd < effToday);
+      reholzWindowCache.set(cacheKey, {
+        savedAt: idbHit.savedAt || Date.now(),
+        allDaysFinalized: isColdWindowHit,
+        value: idbHit.value
+      });
+      if (idbHit.stale && !isColdWindowHit && !reholzWindowInflight.has(cacheKey)) {
         const bgPromise = runBundleFetch().finally(() => {
           if (reholzWindowInflight.get(cacheKey) === bgPromise) {
             reholzWindowInflight.delete(cacheKey);
@@ -822,7 +1016,8 @@ export async function fetchReholzLiveAttendanceBundle({
         ...idbHit.value,
         events: remapReholzCachedEvents(idbHit.value.events, settings),
         fromCache: true,
-        fromIdb: true
+        fromIdb: true,
+        coldHit: isColdWindowHit
       };
     }
   }
@@ -879,6 +1074,7 @@ export function invalidateReholzSyncCache({ evictIdb = true } = {}) {
   reholzLeaveInflight.clear();
   reholzMonitoringCache.clear();
   reholzMonitoringInflight.clear();
+  reholzDayCache.clear();
   reholzSessionToken = '';
   reholzSessionCredKey = '';
   reholzSessionExpiresAt = 0;

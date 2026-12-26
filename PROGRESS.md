@@ -255,3 +255,54 @@
 | Unit & Regression Tests (`node --test tests/*.test.mjs`) | `42/42` pass | **`47/47` pass** | Termasuk `tests/phase69.test.mjs` |
 | Asset Version Stamp (`scripts/stamp-version.mjs`) | — | `20261124-hrga-workspace-22-b3603dba54` | Tersinkronisasi |
 
+---
+
+## Phase 70: Arsitektur Data Temperature (`COLD` / `WARM` / `HOT`), Per-Period Manifest, Split Snapshot, Narrow ReHolz, & Offline-First Outbox Queue
+
+### Audit & Klasifikasi (Sesuai `/DATA_TEMPERATURE_PLAN.md`)
+1. **Belum Ada Manifest Revisi Per-Periode (`period_key`)**: Watermark masih per tabel penuh sehingga 1 perubahan di bulan aktif (`2026-12`) membuat cache bulan lampau yang sudah `COLD` (tutup buku) ikut dianggap basi.
+2. **`ops_state_snapshot` Monolitik (`2,194,684` bytes / ~2.14 MB)**: Satu key IDB memuat seluruh domain (`settings`, `calendar`, `rawEvents`, `staffReviews`, `driverSchedules`, `stationeryItems`, `stationeryMovements`, dll.) sekaligus, padahal layar Report hanya butuh ringkasan dan tidak butuh `rawEvents` mentah di RAM.
+3. **Invalidasi Global & Sensitivitas Settings Non-Kalkulasi**: `ops-core.js` dan `ops-settings-views.js` memanggil `.clear({ evictIdb: true })` secara global serta memasukkan field display (`driver.signatories`, `stationery.prConfig`, `reportLocationLabel`) ke `settingsSig`, sehingga edit nama penanda tangan menghapus cache `COLD` laporan berbulan-bulan. `hrga_driver_checksheet_overrides_v1` juga masih berupa 1 JSON tunggal.
+4. **ReHolz Masih Refetch Rentang Tanggal Final**: ReHolz (`qfnlnaaamgbdfpapalvc`, read-only) menyimpan `swr_reholz::win::*` per window dan me-refetch ulang tanggal lampau yang sudah lengkap & approved saat jendela bergeser.
+5. **Belum Ada Optimistic UI + IndexedDB Outbox Queue (`HOT`)**: Edit pada `staff_attendance_reviews`, `staff_meal_overrides`, dan `hrga_driver_checksheet_overrides_v1` masih menunggu roundtrip jaringan tanpa antrean persisten tahan reload maupun deteksi konflik per sel.
+
+### Benchmark BEFORE Phase 70 (Live Supabase `Admin` / `324751`)
+
+| Skenario / Metrik | BEFORE (Live Phase 69) | Catatan |
+|---|---:|---|
+| `ops_state_snapshot` IDB size | **`2,194,684 B`** (~2.14 MB) | 1 blob monolitik memuat `rawEvents` + semua domain |
+| Total IndexedDB (19 keys setelah jelajah menu utama) | **`5,330,713 B`** (~5.21 MB) | Termasuk `ops_state_snapshot` 2.14 MB, `swr_pa_bundle` 958 KB, `swr_drv_payroll` 1,019 KB |
+| `rawEvents` di RAM saat buka Report | **Full array dimuat eager** | Di-parse & disimpan ulang pada `ops_state_snapshot` |
+| Login + boot -> 8 view utama (`attendanceReport`..`opsSettings`) | Login `6,852 ms` · Views `2,227–3,386 ms` | ReHolz `10` req (`dir:2, mon:2, pending:2, leave:3`), WS `24` req |
+| Edit `signatories` di Settings | Invalidasi penuh (`clear({ evictIdb: true })`) | `settingsSig` menyertakan seluruh `ops_settings` |
+| Edit sel `Attendance Management` / `Meal` / `Checksheet` saat offline | Gagal / bergantung jaringan langsung | Belum ada `outbox_queue` persisten di IDB & konflik per sel |
+| Console / Page Errors & HTTP >= 400 | `0` error / `0` HTTP >= 400 | baseline bersih |
+
+### Micro-Checkpoints Phase 70
+
+- [x] **CP-70.1 — Manifest Revisi Per-Periode (`period_key`)**: Migrasi SQL non-destruktif (`database/migrations/20261226_phase70_period_revisions_manifest.sql` -> `ops_period_revisions`, trigger per-periode, `get_ops_period_revisions_rpc`, & `mark_ops_period_posted_rpc`) + pembaca manifest ringan + fallback zero-404 di `data-store.js` & `ops-core.js`.
+- [x] **CP-70.2 — Pecah `ops_state_snapshot`**: Ganti 1 blob `2.14 MB` menjadi key IDB terpartisi per domain & bulan (`ops_part::settings`, `calendar`, `raw_events::YYYY-MM` on-demand, `driver_schedules::YYYY-MM`, `stationery_master`, `stationery_moves::YYYY-MM`, dll.); Report tidak memuat `rawEvents` ke RAM kecuali on-demand detail/upload/rekonsiliasi.
+- [x] **CP-70.3 — Snapshot `COLD` & Invalidasi Granular**: Pengecekan manifest `rev` per `period_key` (0 KB fetch & 0 ms recompute saat `local.rev === server.rev`; ganti hanya `period_key` yang berubah), pisahkan `getCalcSettingsSig` dari settings non-kalkulasi (`signatories`, `prConfig`), & partisi `hrga_driver_checksheet_overrides_v1` per `monthKey` (`47/47` test pass).
+- [x] **CP-70.4 — Narrow Fetch ReHolz (Read-Only)**: Persist hasil monitoring per tanggal (`swr_reholz::day::*`) & cuti per tahun (`isPosted` tahun lampau) di IDB (`reholz-sync.js`); hentikan refetch untuk tanggal lampau yang sudah final (punch lengkap + tanpa pending approval), dan tarik hanya rentang tanggal `dirty`/pending di background non-blocking (`47/47` test pass).
+- [x] **CP-70.5 — Offline-First Optimistic UI + Outbox Queue (`HOT`)**: Tambah `assets/js/outbox.js` (`outbox_queue` persisten di IDB, flush serial/batched dengan exponential retry, tahan `page.reload()`, cek `base_updated_at`/`base_rev` & indikator konflik per sel tanpa menimpa admin lain) untuk `staff_attendance_reviews`, `staff_meal_overrides`, dan `hrga_driver_checksheet_overrides_v1`.
+- [x] **CP-70.6 — Verifikasi Live, Tests, Stamp & Benchmark**: Tambah `tests/phase70.test.mjs`, jalankan `node --test` (`52/52` pass), `stamp-version.mjs` (`20261124-hrga-workspace-22-9b48448766`), uji live `Admin` / `324751` + `/pa/` + offline/queued outbox & reload via `playwright-cli` (`0` console/page error, `0` HTTP >= 400), perbaikan CSS `.ops-actions > .searchable-select` pada toolbar Driver's Time Checksheets, catat benchmark AFTER di `PROGRESS.md`, `compile_applet` + `lint_applet`.
+
+### Benchmark AFTER vs BEFORE Phase 70 (Live Supabase `Admin` / `324751`)
+
+| Skenario / Metrik | BEFORE (Live Phase 69) | AFTER (Live Phase 70) | Perubahan / Catatan |
+|---|---:|---:|---|
+| `ops_state_snapshot` IDB blob | **`2,194,684 B`** (~2.14 MB) | **Dihapus (`hasLegacySnapshot: false`)** | Diganti `11` partisi `ops_part::*` (`raw_events::YYYY-MM` terpisah on-demand) |
+| IDB setelah hanya buka `attendanceReport` | Memuat blob monolitik `2.14 MB` + `rawEvents` | **`26,786 B`** (`5` key, **`0`** `raw_events`) | **`-98.8%`** beban IDB saat membuka Report; `rawFetchedOnReport: false` |
+| Total IDB setelah jelajah seluruh menu utama | `5,330,713 B` (`19` key) | `ops_part::*` `2,198,497 B` (`raw_events::2026-12` `1,579,870 B` on-demand, `31` `swr_reholz::day::*`) | Partisi per domain & bulan + cache monitoring ReHolz per tanggal |
+| Warm reload `attendanceReport` | Re-fetch ReHolz + WS | **`2,759 ms`**, WS **`2`** req, ReHolz **`0`** req | `get_ops_watermarks_rpc` HTTP `200`, `0` 404 (guard zero-404 aktif) |
+| ReHolz requests (cold / warm views / reload) | `10` req (`dir:2, mon:2, pending:2, leave:3`) | **`6`–`10`** req cold (read-only), **`0`** req saat switch 8 menu & warm reload | `31` cache harian `swr_reholz::day::*` aktif; `0` operasi tulis |
+| Login + boot & navigasi 8 view utama | Login `6,852 ms` · Views `2,227–3,386 ms` | Login **`6,752 ms`** · `attendanceReport` `2,438 ms`, view lain **`1,212–1,901 ms`** (`ws: 0–1, rh: 0`) | Stabil tanpa blocking ReHolz & tanpa view bleeding |
+| Portal `/pa/` live session (`Admin` / `324751`) | `172` staff, `0` error | **`172` staff**, **`0` console/page error**, **`0` HTTP >= 400** | WS `11` req, ReHolz `0` req |
+| Offline Outbox Queue (`HOT`) & Conflict Detection | Belum ada | Enqueue → conflict captured (`TEST_CONFLICT`) + network item tetap queued (`TEST_RELOAD`) → **tahan `page.reload()`** | `ops_outbox_queue_v1` & `ops_outbox_conflicts_v1` terverifikasi & dibersihkan |
+| Driver's Time Checksheets filter toolbar | `.searchable-select` melebar 100%, `× ▾` terlempar ke kanan | `.ops-actions > .searchable-select` sejajar inline dengan `Print Time Checksheet` | Diperbaiki di `assets/css/workspace.css` & terverifikasi screenshot |
+| Console / Page Errors & HTTP >= 400 | `0` / `0` | **`0` console/page error, `0` HTTP >= 400** | Seluruh view, reload, & `/pa/` bersih |
+| Unit & Regression Tests (`node --test tests/*.test.mjs`) | `47/47` pass | **`52/52` pass** | Termasuk `tests/phase70.test.mjs` |
+| Asset Version Stamp (`scripts/stamp-version.mjs`) | `20261124-hrga-workspace-22-b3603dba54` | **`20261124-hrga-workspace-22-7ddab61d5f`** | Tersinkronisasi |
+
+> **Audit & Penerapan Migrasi SQL Live (Selesai)**: Seluruh 6 file di `database/migrations/` telah diaudit terhadap live Supabase (`osjikdsebniwnzancsjl`): Phase 59/62/63/65/68 sudah terpasang, dan `20261226_phase70_period_revisions_manifest.sql` telah diperkeras lalu diterapkan langsung (`24` baris awal `ops_period_revisions`, `27` trigger aktif termasuk statement-level transition-table triggers pada tabel bulk). Lima potensi kontradiksi telah diperbaiki sekaligus: (1) `list_ops_domain_bundle` kini menyertakan `hrga_driver_checksheet_overrides_v1::%` dan `updated_at`, (2) data legacy `KT190403` (`2026-12-17`) dipindahkan lossless ke `::2026-12` dan key legacy dikosongkan ke `{}` agar slot yang dihapus tidak muncul kembali, (3) trigger `updated_at` otomatis ditambahkan di DB + `outbox.js` / `ops-core.js` kini menyinkronkan `_settingsUpdatedAt` pasca-flush, (4) trigger tabel volume tinggi (`attendance_raw_events`, `staff_attendance_reviews`, `staff_attendance_monthly_recaps`, `stationery_movements`) ditingkatkan ke statement-level agar batch upload hanya menaikkan `rev` sekali per periode, dan (5) hak `EXECUTE` dari `PUBLIC`/`anon` dicabut pada RPC admin serta helper internal. Terverifikasi live (`Admin` / `324751`): `get_ops_watermarks_rpc` mengembalikan `period_revisions` (`24` entri, HTTP `200`), `list_ops_domain_bundle` memuat `::2026-12` + `updated_at`, `ACHMAD FAUZI` (`KT190403`) menampilkan `I` pada tanggal `17` (`INDOOR: 1`), `attendanceReport` merender `163` baris, `0` console/page error, `0` HTTP `>= 400`, dan `52/52` unit test lulus. ReHolz tetap read-only.
+

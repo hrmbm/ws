@@ -544,7 +544,7 @@ export async function renderDriverScheduleView(host, ctx) {
 
 export async function renderDriverManagementView(host, ctx) {
   const [state, { getEligibleDrivers, reconcileDriverSchedulesAndAttendance, computeDriverDayMetrics }] = await Promise.all([
-    loadOpsState(ctx, false, { domain: 'driver' }),
+    loadOpsState(ctx, false, { domain: 'driver', includeRawEvents: true }),
     loadDriverLogicModule()
   ]);
   const allEmployees = getAllKnownEmployees(ctx);

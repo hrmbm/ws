@@ -17,7 +17,8 @@ export {
   fetchStationeryPeriodikBundleRpc,
   preloadOpsState,
   chunkPunchesByEmpDate,
-  getDashboardModuleSummary
+  getDashboardModuleSummary,
+  initOpsOutboxAutoFlush
 } from './views/ops-core.js?v=20261124-hrga-workspace-22';
 
 export { evaluateStaffArrivalStatus } from './attendance-logic.js?v=20261124-hrga-workspace-22';

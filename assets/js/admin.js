@@ -3630,7 +3630,11 @@ async function loadView(view, forceRefresh = false) {
         if (navSeq !== activeNavSeq) return mod;
         advanceWorkspaceProgress(52, navSeq);
         if (forceRefresh) mod?.invalidateOpsDomain?.(resolveOpsDomainForView(view));
-        else void mod?.preloadOpsState?.(opsCtx, { domain: resolveOpsDomainForView(view), view });
+        else void mod?.preloadOpsState?.(opsCtx, {
+          domain: resolveOpsDomainForView(view),
+          view,
+          includeRawEvents: view === 'attendanceUpload' || view === 'attendanceDriverManagement'
+        });
         return mod;
       }).catch(() => null)
     : null;
@@ -3865,6 +3869,7 @@ async function openAdmin(session, { fromSessionRestore = false } = {}) {
     await loadView(activeView, false);
     verifyAdminAccessInBackground(session);
     scheduleIdleOpsPrewarm();
+    void loadOpsViewsModule().then(mod => mod?.initOpsOutboxAutoFlush?.(() => buildOpsCtx(activeNavSeq))).catch(() => {});
     return;
   }
 
@@ -3906,6 +3911,7 @@ async function openAdmin(session, { fromSessionRestore = false } = {}) {
   realtimeInvalidator.resume(targetView);
   await loadView(targetView, false);
   scheduleIdleOpsPrewarm();
+  void loadOpsViewsModule().then(mod => mod?.initOpsOutboxAutoFlush?.(() => buildOpsCtx(activeNavSeq))).catch(() => {});
 }
 
 $('#toggle-pin-visibility')?.addEventListener('click', () => {

@@ -2,7 +2,8 @@
 import {
   compactNik,
   addMinutesToScheduleCutoff,
-  buildDefaultReholzSurabayaMealExceptions
+  buildDefaultReholzSurabayaMealExceptions,
+  getStaffPayrollPeriodKeyForDate
 } from '../attendance-logic.js?v=20261124-hrga-workspace-22';
 import {
   normalizeCompanyEntity,
@@ -80,6 +81,12 @@ import {
   invalidateOpsStateCache,
   invalidateOpsDomain,
   invalidateStaffRpcCaches,
+  invalidateDriverPayrollCache,
+  invalidatePaWorkspaceCaches,
+  getStaffCalcSettingsSig,
+  getDriverCalcSettingsSig,
+  getPaCalcSettingsSig,
+  getStationeryCalcSettingsSig,
   saveDemoOpsState,
   syncOpsStateCache,
   getAllKnownEmployees,
@@ -89,8 +96,9 @@ import {
   loadPaEvaluatorMappings,
   savePaEvaluatorMappings,
   invalidatePaEvaluatorMappingsCache,
-  invalidatePaWorkspaceCaches,
-  bindDebouncedInput
+  bindDebouncedInput,
+  enqueueOutboxMutation,
+  flushOutboxQueue
 } from './ops-core.js?v=20261124-hrga-workspace-22';
 import {
   cacheDeleteByPrefix,
@@ -2515,7 +2523,7 @@ export async function renderOpsSettingsView(host, ctx) {
     tbody.appendChild(tr);
   });
 
-  // Meal override actions
+  // Meal override actions (Optimistic 0ms + Outbox Queue)
   host.querySelector('#meal-ov-add')?.addEventListener('click', async () => {
     const empSel = host.querySelector('#meal-ov-emp');
     const nik = empSel?.value;
@@ -2527,8 +2535,11 @@ export async function renderOpsSettingsView(host, ctx) {
       showInlineBanner(host, 'Pilih karyawan dan tanggal untuk adjust uang makan.', 'error');
       return;
     }
+    const nk = compactNik(nik);
+    const existingRow = (state.staffMealOverrides || []).find(x => compactNik(x.employee_no) === nk && x.work_date === workDate) || null;
+    const baseUpdatedAt = String(existingRow?.updated_at || '');
     const row = {
-      id: `meal-${compactNik(nik)}-${workDate}`,
+      id: existingRow?.id || `meal-${nk}-${workDate}`,
       employee_no: nik,
       employee_name: empName,
       work_date: workDate,
@@ -2537,22 +2548,29 @@ export async function renderOpsSettingsView(host, ctx) {
       updated_at: new Date().toISOString()
     };
     const nextList = [...(state.staffMealOverrides || [])];
-    const idx = nextList.findIndex(x => compactNik(x.employee_no) === compactNik(nik) && x.work_date === workDate);
+    const idx = nextList.findIndex(x => compactNik(x.employee_no) === nk && x.work_date === workDate);
     if (idx >= 0) nextList[idx] = row;
     else nextList.push(row);
     state.staffMealOverrides = nextList;
-    if (ctx.isDemoMode) saveDemoOpsState(state);
-    else {
-      const { error } = await ctx.supabase.from('staff_meal_overrides').upsert(row, { onConflict: 'employee_no,work_date' });
-      if (error) {
-        const msg = formatAppError(error, 'Gagal menyimpan adjust uang makan.');
-        void recordWorkspaceActivity(ctx, { module: 'settings', action: 'save_meal_override', status: 'failed', target_id: nik, summary: `Gagal adjust uang makan ${empName}`, error_message: msg });
-        showInlineBanner(host, msg, 'error');
-        return;
-      }
+    const ovPeriodKey = getStaffPayrollPeriodKeyForDate(workDate, state.settings);
+
+    if (ctx.isDemoMode) {
+      saveDemoOpsState(state);
+      invalidateStaffRpcCaches({ periodKeys: [ovPeriodKey], evictIdb: true });
+    } else {
+      await enqueueOutboxMutation({
+        entityType: 'staff_meal',
+        opKey: `meal::${nk}::${workDate}`,
+        periodKey: ovPeriodKey,
+        table: 'staff_meal_overrides',
+        op: 'upsert',
+        payload: row,
+        baseUpdatedAt,
+        cellMeta: { nik, employeeName: empName, workDate }
+      });
       syncOpsStateCache(state, ctx);
-      invalidateStaffRpcCaches();
-      evictDependentIdbCaches(['settings', 'staff_meal']);
+      invalidateStaffRpcCaches({ periodKeys: [ovPeriodKey], evictIdb: false });
+      void flushOutboxQueue(ctx);
     }
     void recordWorkspaceActivity(ctx, {
       module: 'settings',
@@ -2569,18 +2587,28 @@ export async function renderOpsSettingsView(host, ctx) {
   host.querySelectorAll('.meal-ov-del').forEach(btn => {
     btn.addEventListener('click', async () => {
       const id = btn.dataset.id;
+      const targetRow = (state.staffMealOverrides || []).find(m => m.id === id) || null;
       state.staffMealOverrides = (state.staffMealOverrides || []).filter(m => m.id !== id);
-      if (ctx.isDemoMode) saveDemoOpsState(state);
-      else {
-        const { error } = await ctx.supabase.from('staff_meal_overrides').delete().eq('id', id);
-        if (error) {
-          void recordWorkspaceActivity(ctx, { module: 'settings', action: 'delete_meal_override', status: 'failed', target_id: id, summary: 'Gagal menghapus adjust uang makan', error_message: formatAppError(error) });
-          showInlineBanner(host, formatAppError(error, 'Gagal menghapus adjust uang makan.'), 'error');
-          return;
-        }
+      const delPeriodKeys = targetRow?.work_date ? [getStaffPayrollPeriodKeyForDate(targetRow.work_date, state.settings)] : null;
+      if (ctx.isDemoMode) {
+        saveDemoOpsState(state);
+        invalidateStaffRpcCaches({ periodKeys: delPeriodKeys, evictIdb: true });
+      } else {
+        const nk = compactNik(targetRow?.employee_no || '');
+        const wd = String(targetRow?.work_date || '');
+        await enqueueOutboxMutation({
+          entityType: 'staff_meal',
+          opKey: (nk && wd) ? `meal::${nk}::${wd}` : `meal_id::${id}`,
+          periodKey: delPeriodKeys?.[0] || 'global',
+          table: 'staff_meal_overrides',
+          op: 'delete',
+          payload: { id, employee_no: targetRow?.employee_no || '', work_date: wd },
+          baseUpdatedAt: String(targetRow?.updated_at || ''),
+          cellMeta: { nik: targetRow?.employee_no || '', employeeName: targetRow?.employee_name || '', workDate: wd }
+        });
         syncOpsStateCache(state, ctx);
-        invalidateStaffRpcCaches();
-        evictDependentIdbCaches(['settings', 'staff_meal']);
+        invalidateStaffRpcCaches({ periodKeys: delPeriodKeys, evictIdb: false });
+        void flushOutboxQueue(ctx);
       }
       void recordWorkspaceActivity(ctx, { module: 'settings', action: 'delete_meal_override', status: 'success', target_id: id, summary: `Menghapus adjust uang makan (${id})` });
       renderOpsSettingsView(host, ctx);
@@ -3201,6 +3229,17 @@ export async function renderOpsSettingsView(host, ctx) {
         pa: collectPaRubricFromForm()
       });
 
+      const prevSettings = s;
+      const staffCalcChanged = getStaffCalcSettingsSig(prevSettings) !== getStaffCalcSettingsSig(next);
+      const driverCalcChanged = getDriverCalcSettingsSig(prevSettings) !== getDriverCalcSettingsSig(next);
+      const paCalcChanged = getPaCalcSettingsSig(prevSettings) !== getPaCalcSettingsSig(next);
+      const stationeryCalcChanged = getStationeryCalcSettingsSig(prevSettings) !== getStationeryCalcSettingsSig(next);
+      const reholzCredsChanged = Boolean(
+        Boolean(prevSettings.reholz?.enabled !== false) !== Boolean(next.reholz?.enabled !== false) ||
+        String(prevSettings.reholz?.readerEmployeeId || '') !== String(next.reholz?.readerEmployeeId || '') ||
+        String(prevSettings.reholz?.readerPin || '') !== String(next.reholz?.readerPin || '')
+      );
+
       const nextHrms = collectHrmsConfigFromForm();
       state.settings = next;
       state.hrmsConfig = nextHrms;
@@ -3214,8 +3253,18 @@ export async function renderOpsSettingsView(host, ctx) {
       );
       saveStoredDepartments(state.stationeryDepartments);
       writeStoredDemoHrmsConfig(nextHrms);
-      invalidateReholzSyncCache();
-      invalidateStaffRpcCaches();
+
+      if (staffCalcChanged || reholzCredsChanged) {
+        invalidateReholzSyncCache();
+        invalidateStaffRpcCaches({ preserveCold: !staffCalcChanged, evictIdb: true });
+      }
+      if (driverCalcChanged) {
+        invalidateDriverPayrollCache({ evictIdb: true, broadcast: false });
+      }
+      if (paCalcChanged) {
+        invalidatePaWorkspaceCaches({ evictIdb: true });
+      }
+
       if (ctx.isDemoMode) {
         saveDemoOpsState(state);
       } else {
@@ -3225,11 +3274,26 @@ export async function renderOpsSettingsView(host, ctx) {
           { key: HRMS_CONNECTOR_SETTINGS_KEY, value: nextHrms }
         ]);
         if (error) throw error;
-        invalidateOpsDomain(['settings', 'attendance', 'driver']);
-        invalidatePaWorkspaceCaches();
+        const domainTargets = [];
+        if (staffCalcChanged) domainTargets.push('attendance');
+        if (driverCalcChanged) domainTargets.push('driver');
+        if (stationeryCalcChanged) domainTargets.push('stationery');
+        if (paCalcChanged) domainTargets.push('pa');
+        if (domainTargets.length) {
+          invalidateOpsDomain(domainTargets, { preserveCold: false });
+        }
         syncOpsStateCache(state, ctx);
       }
-      evictDependentIdbCaches(['settings', 'staff_comp', 'staff_meal', 'driver_payroll', 'pa', 'stationery']);
+      const evictTargets = [];
+      if (staffCalcChanged) evictTargets.push('staff_comp', 'staff_meal');
+      if (driverCalcChanged) evictTargets.push('driver_payroll');
+      if (paCalcChanged) evictTargets.push('pa');
+      if (stationeryCalcChanged) evictTargets.push('stationery');
+      if (evictTargets.length) {
+        evictDependentIdbCaches(evictTargets);
+      } else {
+        broadcastCacheInvalidation(['settings'], 'ops-settings');
+      }
       if (isCallerRoot && paConfigLoaded && paConfigDirty) {
         await commitPaScopeSave({ silentBanner: true });
       }

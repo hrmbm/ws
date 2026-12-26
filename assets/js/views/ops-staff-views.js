@@ -216,8 +216,8 @@ export async function renderStaffManagementView(host, ctx) {
           : Promise.resolve({ ok: false, events: [] })
       ]);
       if (seq !== staffComputeSeq) return;
-      if (rpcComputed && reholzRes?.events?.length) {
-        overlayReholzLiveOntoComputed(rpcComputed, reholzRes.events);
+      if (rpcComputed) {
+        overlayReholzLiveOntoComputed(rpcComputed, reholzRes?.events || [], state.settings);
       }
       if ((state?.settings?.reholz?.readerEmployeeId || state?.settings?.reholz?.readerEmail) && (state?.settings?.reholz?.readerPin || state?.settings?.reholz?.readerPassword) && (reholzRes?.authError || reholzRes?.error)) {
         showInlineBanner(host, `Reholz: ${reholzRes.authError || reholzRes.error}`, 'err');
@@ -629,7 +629,7 @@ export async function renderStaffManagementView(host, ctx) {
     const rawSelCode = pendingOverride ? pendingOverride.code : (dInfo?.isLewatHari ? 'LEWAT_HARI' : (dInfo?.code || ''));
     const effCode = rawSelCode === 'LEWAT_HARI'
       ? (effIn && effOut ? (inferCodeFromTimes(nik, workDate, effIn, effOut, { isOvernight: true }) || 'H') : 'H')
-      : normalizeStaffAttendanceCode(rawSelCode || '');
+      : normalizeStaffAttendanceCode(rawSelCode || '', { settings: state.settings });
 
     const dow = workDate ? new Date(`${workDate}T00:00:00Z`).getUTCDay() : 1;
     const isOffDay = Boolean(dInfo?.isOffDay || dow === 0 || effCode === 'OFF');
@@ -1248,7 +1248,7 @@ export async function renderStaffManagementView(host, ctx) {
 
     const revId = `rev-${compactNik(nik)}-${workDate}`;
     const prevRec = dayLookup[compactNik(nik)]?.[workDate] || {};
-    const prevWasPc = normalizeStaffAttendanceCode(prevRec.code || '') === 'PC';
+    const prevWasPc = normalizeStaffAttendanceCode(prevRec.code || '', { settings: state.settings }) === 'PC';
     const rawEv = (state.rawEvents || []).length ? getRawEventByKey().get(`${compactNik(nik)}|${workDate}`) : null;
     const revReset = {
       id: revId,
@@ -1425,7 +1425,7 @@ export async function renderStaffManagementView(host, ctx) {
           ? (inferCodeFromTimes(entry.nik, entry.workDate, manualIn, manualOut, { isOvernight: true }) || 'H')
           : 'H';
       } else {
-        finalCode = normalizeStaffAttendanceCode(entry.code || '');
+        finalCode = normalizeStaffAttendanceCode(entry.code || '', { settings: state.settings });
         const isDrvEntry = Boolean(empObj?.is_driver) || /SOPIR|DRIVER/i.test(String(empObj?.position || '')) || /SOPIR|DRIVER/i.test(String(empObj?.department || ''));
         if (!STAFF_DROPDOWN_CODES.includes(finalCode) && ((manualIn && manualOut) || isDrvEntry)) {
           finalCode = inferCodeFromTimes(entry.nik, entry.workDate, manualIn, manualOut, { allowSingle: isDrvEntry }) || (dInfo?.isOffDay ? 'OFF' : '');
@@ -1436,7 +1436,7 @@ export async function renderStaffManagementView(host, ctx) {
         continue;
       }
 
-      const prevCode = normalizeStaffAttendanceCode(dInfo.code || '');
+      const prevCode = normalizeStaffAttendanceCode(dInfo.code || '', { settings: state.settings });
       if (finalCode === 'PC' || prevCode === 'PC') {
         pcLeaveChanges.push({
           nik: entry.nik,
@@ -1965,9 +1965,7 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
             window: { ...absWin, ...(rpcData.window || {}) },
             summaries: rpcData.summaries
           };
-          if (reholzRes?.events?.length) {
-            overlayReholzLiveOntoComputed(fullComputed, reholzRes.events);
-          }
+          overlayReholzLiveOntoComputed(fullComputed, reholzRes?.events || [], state.settings);
           if ((state?.settings?.reholz?.readerEmployeeId || state?.settings?.reholz?.readerEmail) && (state?.settings?.reholz?.readerPin || state?.settings?.reholz?.readerPassword) && (reholzRes?.authError || reholzRes?.error)) {
             showInlineBanner(host, `Reholz: ${reholzRes.authError || reholzRes.error}`, 'err');
           }
@@ -2093,9 +2091,7 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
               ])]
             }
           }, state.settings);
-          if (reholzMealRes?.events?.length) {
-            overlayReholzLiveOntoMeal(fullMeal, reholzMealRes.events);
-          }
+          overlayReholzLiveOntoMeal(fullMeal, reholzMealRes?.events || [], state.settings);
         }
         if ((state?.settings?.reholz?.readerEmployeeId || state?.settings?.reholz?.readerEmail) && (state?.settings?.reholz?.readerPin || state?.settings?.reholz?.readerPassword) && (reholzMealRes?.authError || reholzMealRes?.error)) {
           showInlineBanner(host, `Reholz: ${reholzMealRes.authError || reholzMealRes.error}`, 'err');
@@ -2275,7 +2271,11 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
         const d = days[i];
         const rawCode = String(d.code || '').trim().toUpperCase();
         const isMissingMarker = !rawCode || rawCode === '-' || rawCode === '—' || rawCode === 'PERLU_PEMERIKSAAN_HR';
-        const disp = isMissingMarker ? '' : rawCode;
+        const disp = isMissingMarker
+          ? ''
+          : (rawCode === 'MENUNGGU_PERSETUJUAN'
+              ? 'MENUNGGU_PERSETUJUAN'
+              : (normalizeStaffAttendanceCode(rawCode, { isReholz: Boolean(d.source_type === 'radin_xlsx' || d.source_type === 'reholz_live') && !d.is_confirmed, settings: state.settings }) || rawCode));
         const isYellowDay = Boolean(
           d.isSunday ||
           d.isHoliday ||

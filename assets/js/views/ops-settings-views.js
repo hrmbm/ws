@@ -31,6 +31,12 @@ import {
   DEFAULT_PA_RUBRIC_CONFIG,
   DEFAULT_MEAL_TITIK_GROUPS,
   REPORT_EXCLUSION_KEYS,
+  ATTENDANCE_CODE_MAPPING_ORDER,
+  DEFAULT_ATTENDANCE_CODE_MAPPINGS,
+  REHOLZ_UNKNOWN_CODE_TARGET_OPTIONS,
+  DEFAULT_REHOLZ_UNKNOWN_CODE_TARGET,
+  getAttendanceCodeMappings,
+  normalizeAttendanceCodeMappings,
   normalizeReportExclusions,
   normalizeMealTitikGroups,
   normalizeOpsSettings,
@@ -111,6 +117,8 @@ export async function renderOpsSettingsView(host, ctx) {
     ? buildDefaultReholzSurabayaMealExceptions(employees)
     : (s.attendance.mealExceptions || []);
   const effectiveMealTitikGroups = normalizeMealTitikGroups(s.attendance.mealTitikGroups, DEFAULT_MEAL_TITIK_GROUPS);
+  const codeMappings = getAttendanceCodeMappings(s);
+  const reholzUnknownTarget = s.attendance.reholzUnknownCodeTarget || DEFAULT_REHOLZ_UNKNOWN_CODE_TARGET;
 
   const empOptions = (selectedNik = '') => {
     const normSel = compactNik(selectedNik);
@@ -714,11 +722,45 @@ export async function renderOpsSettingsView(host, ctx) {
           </div>
         </div>
         <div class="card ops-card">
-          <h3>Kamus Kode Kehadiran (${STAFF_ATTENDANCE_CODE_ORDER.length} Kode)</h3>
-          <div class="ops-form-grid" style="margin-top:10px">
-            ${STAFF_ATTENDANCE_CODE_ORDER.map(c => `
-              <label class="ops-field"><span>Kode <code>${c}</code></span><input id="set-att-cb-${c}" type="text" class="input" value="${esc(s.attendance.codebook?.[c] || DEFAULT_STAFF_CODEBOOK[c])}"></label>
-            `).join('')}
+          <div class="ops-toolbar" style="justify-content:space-between;align-items:flex-end;gap:12px;margin-bottom:10px">
+            <h3 style="margin:0">Kamus &amp; Pemetaan Kode Kehadiran (${ATTENDANCE_CODE_MAPPING_ORDER.length} Kode)</h3>
+            <label class="ops-field" style="min-width:250px;margin:0">
+              <span>Fallback Kode Reholz Tak Dikenal</span>
+              <select id="set-att-reholz-unknown" class="input">
+                ${REHOLZ_UNKNOWN_CODE_TARGET_OPTIONS.map(opt => {
+                  const lbl = opt === 'RAW' ? 'RAW (Simpan Kode Asli)' : `${opt} — ${s.attendance.codebook?.[opt] || DEFAULT_STAFF_CODEBOOK[opt] || opt}`;
+                  return `<option value="${opt}" ${reholzUnknownTarget === opt ? 'selected' : ''}>${esc(lbl)}</option>`;
+                }).join('')}
+              </select>
+            </label>
+          </div>
+          <div class="table-wrap">
+            <table class="tbl tbl-compact">
+              <thead>
+                <tr>
+                  <th style="width:160px">Kode</th>
+                  <th style="width:240px">Label</th>
+                  <th>Kode Sumber / Alias (Pisah koma)</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${ATTENDANCE_CODE_MAPPING_ORDER.map(c => {
+                  const hasCodebookInput = STAFF_ATTENDANCE_CODE_ORDER.includes(c) || c === 'OFF';
+                  const aliasVal = (codeMappings[c] || DEFAULT_ATTENDANCE_CODE_MAPPINGS[c] || []).join(', ');
+                  const placeholderVal = (DEFAULT_ATTENDANCE_CODE_MAPPINGS[c] || [c]).join(', ');
+                  return `
+                    <tr>
+                      <td class="nowrap"><code>${esc(c)}</code></td>
+                      <td>${hasCodebookInput
+                        ? `<input id="set-att-cb-${c}" type="text" class="input" value="${esc(s.attendance.codebook?.[c] || DEFAULT_STAFF_CODEBOOK[c] || c)}">`
+                        : '<span class="muted">Menunggu Persetujuan</span>'
+                      }</td>
+                      <td><input id="set-att-map-${c}" type="text" class="input" value="${esc(aliasVal)}" placeholder="${esc(placeholderVal)}"></td>
+                    </tr>
+                  `;
+                }).join('')}
+              </tbody>
+            </table>
           </div>
         </div>
         <div class="card ops-card">
@@ -2544,6 +2586,8 @@ export async function renderOpsSettingsView(host, ctx) {
 
   host.querySelector('#ops-set-reset')?.addEventListener('click', async () => {
     state.settings = normalizeOpsSettings(DEFAULT_OPS_SETTINGS);
+    invalidateReholzSyncCache();
+    invalidateStaffRpcCaches();
     if (ctx.isDemoMode) saveDemoOpsState(state);
     else {
       const { error } = await savePortalSettingsBatch(ctx.supabase, [{ key: OPS_SETTINGS_KEY, value: state.settings }]);
@@ -2553,7 +2597,7 @@ export async function renderOpsSettingsView(host, ctx) {
         showInlineBanner(host, `Gagal mereset pengaturan: ${msg}`, 'error');
         return;
       }
-      invalidateOpsDomain(['settings']);
+      invalidateOpsDomain(['settings', 'attendance', 'driver']);
       syncOpsStateCache(state, ctx);
     }
     void recordWorkspaceActivity(ctx, { module: 'settings', action: 'reset_ops_settings', status: 'success', summary: 'Mengembalikan seluruh konfigurasi System Settings ke default' });
@@ -2632,9 +2676,15 @@ export async function renderOpsSettingsView(host, ctx) {
       const prR = readSig('sig-pr-r');
 
       const codebook = {};
-      for (const c of STAFF_ATTENDANCE_CODE_ORDER) {
-        codebook[c] = host.querySelector(`#set-att-cb-${c}`)?.value?.trim() || DEFAULT_STAFF_CODEBOOK[c];
+      for (const c of [...STAFF_ATTENDANCE_CODE_ORDER, 'OFF']) {
+        codebook[c] = host.querySelector(`#set-att-cb-${c}`)?.value?.trim() || DEFAULT_STAFF_CODEBOOK[c] || c;
       }
+      const rawCodeMappings = {};
+      for (const c of ATTENDANCE_CODE_MAPPING_ORDER) {
+        rawCodeMappings[c] = host.querySelector(`#set-att-map-${c}`)?.value ?? '';
+      }
+      const codeMappings = normalizeAttendanceCodeMappings(rawCodeMappings);
+      const reholzUnknownCodeTarget = host.querySelector('#set-att-reholz-unknown')?.value || DEFAULT_REHOLZ_UNKNOWN_CODE_TARGET;
       const includeHInReportTotals = Boolean(host.querySelector('#set-att-rep-inc-h')?.checked);
       const staffReportTotalColumns = includeHInReportTotals
         ? ['H', 'S', 'I', 'A', 'T', 'PA', 'CT', 'CI', 'PC', 'L', 'DS']
@@ -2736,6 +2786,8 @@ export async function renderOpsSettingsView(host, ctx) {
           reportPotMultiplier: host.querySelector('#set-att-pot-mult')?.value ?? 0.5,
           reportPotPgMultiplier: host.querySelector('#set-att-pot-pg-mult')?.value ?? 1,
           codebook,
+          codeMappings,
+          reholzUnknownCodeTarget,
           mitraLateCutoffTime: host.querySelector('#set-att-mitra-late').value,
           radinLateCutoffTime: host.querySelector('#set-att-radin-late').value,
           workingDaysBasis: host.querySelector('#set-att-basis').value,

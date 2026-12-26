@@ -3686,13 +3686,13 @@ export const PORTAL_MENU_GROUPS = [
       { view: 'attendanceStaffLeave', label: 'Operations · Annual Leave' },
       { view: 'attendanceUpload', label: 'Operations · Attendance Upload' },
       { view: 'attendanceStaffManagement', label: 'Operations · Attendance Management' },
-      { view: 'performanceAppraisal', label: 'Operations · Performance Appraisal' },
       { view: 'employeeAssistance', label: 'Operations · Employee Asistance' },
       { view: 'attendanceReport', label: 'Reports · Daily Attendance Conclusion' },
       { view: 'mealAllowanceReport', label: 'Reports · Meal Allowance' },
       { view: 'driverChecksheetReport', label: "Reports · Driver's Time Checksheets" },
       { view: 'driverSalaryReport', label: 'Reports · Driver Cost Summary' },
-      { view: 'holidayDutyReport', label: 'Reports · Holiday Duty' }
+      { view: 'holidayDutyReport', label: 'Reports · Holiday Duty' },
+      { view: 'performanceAppraisal', label: 'Reports · Performance Appraisal' }
     ]
   },
   {

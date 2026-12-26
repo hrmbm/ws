@@ -97,7 +97,7 @@ test('Phase 59 CP-3: Auto CV Screening strictly follows Invited and HR Test with
   assert.equal(carryRow.finalInterviewCount, 1);
 });
 
-test('Phase 59 CP-4: Attendance Suite restructured into Operations (7) & Reports (5), Drivers removed', async () => {
+test('Phase 59 CP-4: Attendance Suite restructured into Operations (6) & Reports (6), Drivers removed', async () => {
   const indexHtml = readFile('index.html');
   assert.match(indexHtml, /Attendance Suite/);
   assert.match(indexHtml, /id="subgroup-operations"/);

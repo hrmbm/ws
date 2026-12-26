@@ -31,7 +31,8 @@ import {
   resolveStaffDayMealEligibility,
   resolveStaffWorkSchedule,
   countPendingStaffForSelectedDate,
-  scoreAttendanceRecordCompleteness
+  scoreAttendanceRecordCompleteness,
+  normalizeStaffAttendanceCode
 } from '../attendance-logic.js?v=20261124-hrga-workspace-22';
 import {
   fetchReholzLiveAttendanceBundle,
@@ -323,8 +324,23 @@ export async function fetchNextDayMorningPunchMap(sb, nextDates = [], employeeNo
 
 const UTC_DAY_SHORT = ['Min', 'Sen', 'Sel', 'Rab', 'Kam', 'Jum', 'Sab'];
 
+function recomputeStaffSummaryCounts(days = []) {
+  const counts = {
+    H: 0, S: 0, I: 0, A: 0, T: 0, PA: 0, P: 0,
+    CT: 0, CI: 0, PC: 0, L: 0, DS: 0, PG: 0,
+    MENUNGGU_PERSETUJUAN: 0, PENDING: 0
+  };
+  for (const d of days || []) {
+    const c = String(d?.code || '').trim().toUpperCase();
+    if (c === 'PERLU_PEMERIKSAAN_HR') counts.PENDING += 1;
+    else if (Object.prototype.hasOwnProperty.call(counts, c)) counts[c] += 1;
+  }
+  return counts;
+}
+
 export function hydrateStaffComputedRpcPayload(data, settings = null, lewatHariMap = null) {
   if (!data || typeof data !== 'object' || !Array.isArray(data.summaries)) return data;
+  const effSettings = normalizeOpsSettings(settings || getCachedOpsSettings());
   const win = data.window && typeof data.window === 'object' ? data.window : {};
   const holidaySet = new Set(Array.isArray(win.holidayDates) ? win.holidayDates : []);
   const dayMetaByDate = new Map();
@@ -374,6 +390,8 @@ export function hydrateStaffComputedRpcPayload(data, settings = null, lewatHariM
   for (const s of data.summaries) {
     if (!s || !Array.isArray(s.days)) continue;
     const nk = compactNik(s.employee_no || '');
+    const isReholzEmp = /REHOLZ|RADIN/i.test(String(s.company_entity || s.department || ''));
+    let countsDirty = false;
     for (const d of s.days) {
       if (!d || typeof d !== 'object') continue;
       const iso = String(d.work_date || '');
@@ -396,6 +414,18 @@ export function hydrateStaffComputedRpcPayload(data, settings = null, lewatHariM
       if (!('dayShort' in d)) d.dayShort = m?.dayShort ?? '';
       d.isSunday = Boolean(('isSunday' in d ? d.isSunday : false) || m?.isSunday);
       d.isHoliday = Boolean(('isHoliday' in d ? d.isHoliday : false) || m?.isHoliday || holidaySet.has(iso));
+      const rawCode = String(d.code || '').trim().toUpperCase();
+      if (rawCode && rawCode !== '-' && rawCode !== '—' && rawCode !== 'PERLU_PEMERIKSAAN_HR' && rawCode !== 'MENUNGGU_PERSETUJUAN') {
+        const isReholzRow = Boolean(d.source_type === 'radin_xlsx' || d.source_type === 'reholz_live' || isReholzEmp);
+        const normCode = normalizeStaffAttendanceCode(rawCode, {
+          isReholz: isReholzRow && !d.is_confirmed,
+          settings: effSettings
+        });
+        if (normCode && normCode !== rawCode) {
+          d.code = normCode;
+          countsDirty = true;
+        }
+      }
       d.isOffDay = Boolean(
         ('isOffDay' in d ? d.isOffDay : false) ||
         d.isSunday ||
@@ -425,6 +455,9 @@ export function hydrateStaffComputedRpcPayload(data, settings = null, lewatHariM
       }
       d.isLewatHari = isLh;
       d.isOvernight = isLh;
+    }
+    if (countsDirty && s.counts) {
+      s.counts = { ...s.counts, ...recomputeStaffSummaryCounts(s.days) };
     }
   }
   return data;
@@ -465,7 +498,7 @@ export function hydrateStaffMealRpcPayload(data, settings = null, lewatHariMap =
   let grandEkstra = 0;
   let grandCombined = 0;
 
-  const nonWorkingCodes = new Set(['S', 'I', 'A', 'CT', 'CI', 'PC', 'DS', 'L', 'OFF']);
+  const nonWorkingCodes = new Set(['S', 'I', 'A', 'CT', 'CI', 'PC', 'DS', 'PG', 'L', 'OFF']);
 
   for (const r of data.rows) {
     if (!r || typeof r !== 'object') continue;
@@ -526,7 +559,14 @@ export function hydrateStaffMealRpcPayload(data, settings = null, lewatHariMap =
         d.isLewatHari = isLewatHari;
         d.isOvernight = isLewatHari;
 
-        const codeUp = String(d.attCode || '').trim().toUpperCase();
+        const rawAttUp = String(d.attCode || '').trim().toUpperCase();
+        const isReholzMealRow = Boolean(d.source_type === 'radin_xlsx' || d.source_type === 'reholz_live' || /REHOLZ|RADIN/i.test(String(r.company_entity || r.department || '')));
+        const codeUp = (rawAttUp && rawAttUp !== '-' && rawAttUp !== '—' && rawAttUp !== 'PERLU_PEMERIKSAAN_HR' && rawAttUp !== 'MENUNGGU_PERSETUJUAN')
+          ? (normalizeStaffAttendanceCode(rawAttUp, { isReholz: isReholzMealRow && !d.manualOverride, settings: effSettings }) || rawAttUp)
+          : rawAttUp;
+        if (codeUp && codeUp !== rawAttUp) {
+          d.attCode = codeUp;
+        }
         const isSun = Boolean(d.isSunday ?? m?.isSunday);
         const isHol = Boolean(d.isHoliday || m?.isHoliday || holidaySet.has(iso));
         const isOff = Boolean(d.isOffDay || isSun || isHol || codeUp === 'OFF');
@@ -547,9 +587,9 @@ export function hydrateStaffMealRpcPayload(data, settings = null, lewatHariMap =
           d.attCode = 'OFF';
           d.reason = 'Libur';
         } else {
-          let eligible = Boolean(d.eligible);
-          let amt = Math.round(Number(d.amount ?? d.mealAmount ?? 0));
           const isAbsence = nonWorkingCodes.has(codeUp);
+          let eligible = (!d.manualOverride && isAbsence) ? false : Boolean(d.eligible);
+          let amt = (!d.manualOverride && isAbsence) ? 0 : Math.round(Number(d.amount ?? d.mealAmount ?? 0));
           const hasCompletePunch = attCfg.mealRequireCheckout === false
             ? Boolean(d.check_in || d.check_out)
             : Boolean(d.check_in && d.check_out);
@@ -1852,11 +1892,13 @@ export async function enrichOpsStateWithReholzLive(state, ctx, { startDate = '',
   if (!state || typeof state !== 'object') return { ok: false, addedCount: 0, events: [], error: '', authError: '' };
   const reholzCfg = state.settings?.reholz || {};
   if (reholzCfg.enabled === false) return { ok: false, addedCount: 0, events: [], error: '', authError: '' };
+  const effSettings = state.settings || getCachedOpsSettings();
   const res = await fetchReholzLiveAttendanceBundle({
     startDate,
     endDate,
     employees: getAllKnownEmployees(ctx),
     reholzSettings: reholzCfg,
+    settings: effSettings,
     force
   }).catch(err => ({ ok: false, events: [], error: err?.message || 'Gagal membaca data Reholz.' }));
   const errMsg = res?.authError || res?.error || '';
@@ -1868,12 +1910,11 @@ export async function enrichOpsStateWithReholzLive(state, ctx, { startDate = '',
   return { ok: true, addedCount: res.events.length, events: res.events, error: errMsg, authError: '' };
 }
 
-export function overlayReholzLiveOntoComputed(computed, reholzEvents = []) {
-  if (!computed || !Array.isArray(computed.summaries) || !Array.isArray(reholzEvents) || !reholzEvents.length) {
-    return computed;
-  }
+export function overlayReholzLiveOntoComputed(computed, reholzEvents = [], settings = null) {
+  if (!computed || !Array.isArray(computed.summaries)) return computed;
+  const effSettings = normalizeOpsSettings(settings || getCachedOpsSettings());
   const byEmpDate = new Map();
-  for (const ev of reholzEvents) {
+  for (const ev of reholzEvents || []) {
     if (!ev || !ev.work_date) continue;
     const nk = compactNik(ev.employee_no || '');
     if (!nk) continue;
@@ -1883,18 +1924,34 @@ export function overlayReholzLiveOntoComputed(computed, reholzEvents = []) {
       byEmpDate.set(key, ev);
     }
   }
-  if (!byEmpDate.size) return computed;
 
   for (const sum of computed.summaries) {
     if (!sum || !Array.isArray(sum.days)) continue;
     const nk = compactNik(sum.employee_no || '');
-    if (!nk) continue;
+    const isReholzEmp = /REHOLZ|RADIN/i.test(String(sum.company_entity || sum.department || ''));
     let touched = false;
     for (const d of sum.days) {
-      if (!d || d.is_confirmed) continue;
+      if (!d) continue;
+      const curRaw = String(d.code || '').trim().toUpperCase();
+      if (curRaw && curRaw !== '-' && curRaw !== '—' && curRaw !== 'PERLU_PEMERIKSAAN_HR' && curRaw !== 'MENUNGGU_PERSETUJUAN') {
+        const isReholzRow = Boolean(d.source_type === 'radin_xlsx' || d.source_type === 'reholz_live' || isReholzEmp);
+        const normCur = normalizeStaffAttendanceCode(curRaw, {
+          isReholz: isReholzRow && !d.is_confirmed,
+          settings: effSettings
+        });
+        if (normCur && normCur !== curRaw) {
+          d.code = normCur;
+          touched = true;
+        }
+      }
+      if (d.is_confirmed || !nk || !byEmpDate.size) continue;
       const ev = byEmpDate.get(`${nk}|${String(d.work_date || '').slice(0, 10)}`);
       if (!ev) continue;
-      const evCode = String(ev.raw_code || ev.source_status || '').trim().toUpperCase();
+      const rawEvToken = String(ev.raw_payload?.reholzRawCode || ev.raw_code || ev.source_status || '').trim().toUpperCase();
+      const evIsPending = Boolean(ev.raw_payload?.isPendingApproval || ev.raw_code === 'MENUNGGU_PERSETUJUAN' || rawEvToken === 'MENUNGGU_PERSETUJUAN');
+      const evCode = evIsPending
+        ? 'MENUNGGU_PERSETUJUAN'
+        : normalizeStaffAttendanceCode(rawEvToken, { isReholz: true, settings: effSettings });
       const dayHasStatus = Boolean(d.code && !['-', '—', 'PERLU_PEMERIKSAAN_HR'].includes(d.code));
       const dayHasPunch = Boolean(d.check_in || d.check_out);
       if (evCode === 'MENUNGGU_PERSETUJUAN' && (dayHasStatus || dayHasPunch)) {
@@ -1903,11 +1960,13 @@ export function overlayReholzLiveOntoComputed(computed, reholzEvents = []) {
       const dayScore = (d.check_in ? 4 : 0) + (d.check_out ? 4 : 0) + (d.check_in && d.check_out ? 2 : 0)
         + (dayHasStatus ? 3 : 0);
       const evScore = scoreAttendanceRecordCompleteness(ev);
-      const resolvedEvCode = (d.is_off_day && evCode === 'H') ? 'P' : evCode;
-      if ((evCode === 'MENUNGGU_PERSETUJUAN' && !dayHasStatus && !dayHasPunch) || evCode === 'P' || evScore > dayScore) {
+      const isOffDayFlag = Boolean(d.isOffDay || d.is_off_day);
+      const resolvedEvCode = (isOffDayFlag && evCode === 'H') ? 'P' : evCode;
+      const hasExplicitNonPunchReholzCode = Boolean(resolvedEvCode && resolvedEvCode !== 'H' && !dayHasPunch && ev.raw_payload?.reholzRawCode);
+      if ((evCode === 'MENUNGGU_PERSETUJUAN' && !dayHasStatus && !dayHasPunch) || evCode === 'P' || evScore > dayScore || hasExplicitNonPunchReholzCode) {
         if (!d.check_in && ev.check_in) d.check_in = ev.check_in;
         if (!d.check_out && ev.check_out) d.check_out = ev.check_out;
-        if ((evCode === 'MENUNGGU_PERSETUJUAN' && !dayHasStatus && !dayHasPunch) || resolvedEvCode === 'P' || !dayHasStatus) {
+        if ((evCode === 'MENUNGGU_PERSETUJUAN' && !dayHasStatus && !dayHasPunch) || resolvedEvCode === 'P' || !dayHasStatus || hasExplicitNonPunchReholzCode) {
           if (resolvedEvCode) d.code = resolvedEvCode;
           d.needs_review = false;
         }
@@ -1916,28 +1975,18 @@ export function overlayReholzLiveOntoComputed(computed, reholzEvents = []) {
       }
     }
     if (touched && sum.counts) {
-      const nextCounts = {
-        H: 0, S: 0, I: 0, A: 0, T: 0, PA: 0, P: 0,
-        CT: 0, CI: 0, PC: 0, L: 0, DS: 0, PG: 0,
-        MENUNGGU_PERSETUJUAN: 0, PENDING: 0
-      };
-      for (const d of sum.days) {
-        const c = String(d.code || '').toUpperCase();
-        if (c === 'PERLU_PEMERIKSAAN_HR') nextCounts.PENDING += 1;
-        else if (Object.prototype.hasOwnProperty.call(nextCounts, c)) nextCounts[c] += 1;
-      }
-      sum.counts = { ...sum.counts, ...nextCounts };
+      sum.counts = { ...sum.counts, ...recomputeStaffSummaryCounts(sum.days) };
     }
   }
   return computed;
 }
 
-export function overlayReholzLiveOntoMeal(mealReport, reholzEvents = []) {
-  if (!mealReport || !Array.isArray(mealReport.rows) || !Array.isArray(reholzEvents) || !reholzEvents.length) {
-    return mealReport;
-  }
+export function overlayReholzLiveOntoMeal(mealReport, reholzEvents = [], settings = null) {
+  if (!mealReport || !Array.isArray(mealReport.rows)) return mealReport;
+  const effSettings = normalizeOpsSettings(settings || getCachedOpsSettings());
+  const nonWorkingCodes = new Set(['S', 'I', 'A', 'CT', 'CI', 'PC', 'DS', 'PG', 'L', 'OFF']);
   const byEmpDate = new Map();
-  for (const ev of reholzEvents) {
+  for (const ev of reholzEvents || []) {
     if (!ev || !ev.work_date) continue;
     const nk = compactNik(ev.employee_no || '');
     if (!nk) continue;
@@ -1947,17 +1996,45 @@ export function overlayReholzLiveOntoMeal(mealReport, reholzEvents = []) {
       byEmpDate.set(key, ev);
     }
   }
-  if (!byEmpDate.size) return mealReport;
 
+  let anyRowTouched = false;
   for (const row of mealReport.rows) {
     if (!row || !Array.isArray(row.days)) continue;
     const nk = compactNik(row.employee_no || '');
-    if (!nk) continue;
+    const isReholzEmp = /REHOLZ|RADIN/i.test(String(row.company_entity || row.department || ''));
+    let rowTouched = false;
     for (const d of row.days) {
       if (!d || d.manualOverride) continue;
+      const rawAtt = String(d.attCode || '').trim().toUpperCase();
+      if (rawAtt && rawAtt !== '-' && rawAtt !== '—' && rawAtt !== 'PERLU_PEMERIKSAAN_HR' && rawAtt !== 'MENUNGGU_PERSETUJUAN') {
+        const isReholzRow = Boolean(d.source_type === 'radin_xlsx' || d.source_type === 'reholz_live' || isReholzEmp);
+        const normAtt = normalizeStaffAttendanceCode(rawAtt, {
+          isReholz: isReholzRow,
+          settings: effSettings
+        });
+        if (normAtt && normAtt !== rawAtt) {
+          d.attCode = normAtt;
+          if (nonWorkingCodes.has(normAtt)) {
+            d.eligible = false;
+            d.amount = 0;
+            d.mealAmount = 0;
+            d.ekstraMealAmount = 0;
+            d.overtimeMealAmount = 0;
+            d.combinedAmount = 0;
+            d.overtimeHours = 0;
+            d.ekstraUnits = 0;
+          }
+          rowTouched = true;
+        }
+      }
+      if (!nk || !byEmpDate.size) continue;
       const ev = byEmpDate.get(`${nk}|${String(d.work_date || '').slice(0, 10)}`);
       if (!ev) continue;
-      const evCode = String(ev.raw_code || ev.source_status || '').trim().toUpperCase();
+      const rawEvToken = String(ev.raw_payload?.reholzRawCode || ev.raw_code || ev.source_status || '').trim().toUpperCase();
+      const evIsPending = Boolean(ev.raw_payload?.isPendingApproval || ev.raw_code === 'MENUNGGU_PERSETUJUAN' || rawEvToken === 'MENUNGGU_PERSETUJUAN');
+      const evCode = evIsPending
+        ? 'MENUNGGU_PERSETUJUAN'
+        : normalizeStaffAttendanceCode(rawEvToken, { isReholz: true, settings: effSettings });
       const dayHasAtt = Boolean(d.attCode && !['-', '—', 'PERLU_PEMERIKSAAN_HR'].includes(d.attCode));
       const dayHasPunch = Boolean(d.check_in || d.check_out);
       if (evCode === 'MENUNGGU_PERSETUJUAN' && (dayHasAtt || dayHasPunch)) {
@@ -1966,16 +2043,74 @@ export function overlayReholzLiveOntoMeal(mealReport, reholzEvents = []) {
       const dayScore = (d.check_in ? 4 : 0) + (d.check_out ? 4 : 0) + (d.check_in && d.check_out ? 2 : 0)
         + (dayHasAtt ? 3 : 0);
       const evScore = scoreAttendanceRecordCompleteness(ev);
-      const resolvedEvCode = (d.is_off_day && evCode === 'H') ? 'P' : evCode;
-      if ((evCode === 'MENUNGGU_PERSETUJUAN' && !dayHasAtt && !dayHasPunch) || evCode === 'P' || evScore > dayScore) {
+      const isOffDayFlag = Boolean(d.isOffDay || d.is_off_day);
+      const resolvedEvCode = (isOffDayFlag && evCode === 'H') ? 'P' : evCode;
+      const hasExplicitNonPunchReholzCode = Boolean(resolvedEvCode && resolvedEvCode !== 'H' && !dayHasPunch && ev.raw_payload?.reholzRawCode);
+      if ((evCode === 'MENUNGGU_PERSETUJUAN' && !dayHasAtt && !dayHasPunch) || evCode === 'P' || evScore > dayScore || hasExplicitNonPunchReholzCode) {
         if (!d.check_in && ev.check_in) d.check_in = ev.check_in;
         if (!d.check_out && ev.check_out) d.check_out = ev.check_out;
-        if ((evCode === 'MENUNGGU_PERSETUJUAN' && !dayHasAtt && !dayHasPunch) || resolvedEvCode === 'P' || !dayHasAtt) {
-          if (resolvedEvCode) d.attCode = resolvedEvCode;
+        if ((evCode === 'MENUNGGU_PERSETUJUAN' && !dayHasAtt && !dayHasPunch) || resolvedEvCode === 'P' || !dayHasAtt || hasExplicitNonPunchReholzCode) {
+          if (resolvedEvCode) {
+            d.attCode = resolvedEvCode;
+            if (nonWorkingCodes.has(resolvedEvCode)) {
+              d.eligible = false;
+              d.amount = 0;
+              d.mealAmount = 0;
+              d.ekstraMealAmount = 0;
+              d.overtimeMealAmount = 0;
+              d.combinedAmount = 0;
+              d.overtimeHours = 0;
+              d.ekstraUnits = 0;
+            }
+          }
         }
         d.source_type = ev.source_type || 'reholz_live';
+        rowTouched = true;
       }
     }
+    if (rowTouched) {
+      anyRowTouched = true;
+      row.totalEligibleDays = row.days.filter(x => x?.eligible).length;
+      row.totalAmount = row.days.reduce((s, x) => s + Number(x?.amount ?? x?.mealAmount ?? 0), 0);
+      row.totalMealAmount = row.totalAmount;
+      row.totalEkstraMealAmount = row.days.reduce((s, x) => s + Number(x?.ekstraMealAmount ?? 0), 0);
+      row.totalOvertimeMealAmount = row.totalEkstraMealAmount;
+      row.totalCombinedAmount = row.totalAmount + row.totalEkstraMealAmount;
+    }
+  }
+  if (anyRowTouched) {
+    if (Array.isArray(mealReport.dailyTotals)) {
+      mealReport.dailyTotals = mealReport.dailyTotals.map((dt, idx) => {
+        let eligibleCount = 0;
+        let totalAmount = 0;
+        let ekstraMealCount = 0;
+        let totalEkstraMealAmount = 0;
+        let totalCombinedAmount = 0;
+        for (const r of mealReport.rows) {
+          const d = r.days?.[idx];
+          if (!d) continue;
+          if (d.eligible) eligibleCount += 1;
+          const a = Number(d.amount ?? d.mealAmount ?? 0);
+          const e = Number(d.ekstraMealAmount ?? 0);
+          totalAmount += a;
+          if (e > 0) ekstraMealCount += 1;
+          totalEkstraMealAmount += e;
+          totalCombinedAmount += Number(d.combinedAmount ?? (a + e));
+        }
+        return {
+          ...dt,
+          eligibleCount,
+          totalAmount,
+          ekstraMealCount,
+          totalEkstraMealAmount,
+          totalCombinedAmount
+        };
+      });
+    }
+    mealReport.grandTotalEligibleDays = mealReport.rows.reduce((s, r) => s + Number(r.totalEligibleDays || 0), 0);
+    mealReport.grandTotalAmount = mealReport.rows.reduce((s, r) => s + Number(r.totalAmount || 0), 0);
+    mealReport.grandTotalEkstraMealAmount = mealReport.rows.reduce((s, r) => s + Number(r.totalEkstraMealAmount || 0), 0);
+    mealReport.grandTotalCombinedAmount = mealReport.rows.reduce((s, r) => s + Number(r.totalCombinedAmount ?? r.totalAmount ?? 0), 0);
   }
   return mealReport;
 }

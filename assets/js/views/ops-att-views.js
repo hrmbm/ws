@@ -271,7 +271,7 @@ export async function submitAttendanceBatch({
     if (!u || u.is_exception) return false;
     if (u.check_in && u.check_out) return true;
     if (isAutoDayOffEvent(u)) return true;
-    const normCode = normalizeStaffAttendanceCode(u.source_status || u.raw_code || '', { isReholz: u.source_type === 'radin_xlsx' });
+    const normCode = normalizeStaffAttendanceCode(u.source_status || u.raw_code || '', { isReholz: u.source_type === 'radin_xlsx', settings: state.settings });
     return ['S', 'I', 'A', 'CT', 'CI', 'PC', 'L', 'OFF', 'DS'].includes(normCode);
   };
   const completedKeys = touchedEvents
@@ -854,7 +854,7 @@ export async function renderAttendanceUploadView(host, ctx) {
         computeFileSha256Hex(buf, file.name),
         readWorkbookSheetsFromBuffer(buf)
       ]);
-      const audit = parseAttendanceWorkbookWithAudit(sheets, { selectedSource });
+      const audit = parseAttendanceWorkbookWithAudit(sheets, { selectedSource, settings: state.settings });
       if (!audit.sourceType) {
         showInlineBanner(host, 'Format kolom file absensi tidak dikenali. Pastikan header kolom sesuai dengan format Laporan Absensi Sync, Transaksi, Presensi Mesin, atau Radin.', 'error');
         return;

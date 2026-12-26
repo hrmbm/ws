@@ -168,6 +168,124 @@ export const DEFAULT_STAFF_CODEBOOK = {
   PG: 'Potong Gaji'
 };
 
+export const ATTENDANCE_CODE_MAPPING_ORDER = [
+  'H', 'S', 'I', 'A', 'T', 'PA', 'P', 'CT', 'CI', 'PC', 'L', 'OFF', 'DS', 'PG', 'MENUNGGU_PERSETUJUAN'
+];
+
+export const REHOLZ_UNKNOWN_CODE_TARGET_OPTIONS = ['CI', 'I', 'S', 'CT', 'PG', 'A', 'PC', 'RAW'];
+
+export const DEFAULT_REHOLZ_UNKNOWN_CODE_TARGET = 'CI';
+
+export const DEFAULT_ATTENDANCE_CODE_MAPPINGS = {
+  H: ['H', 'H_LIBUR', 'HADIR', 'M', 'DL1', 'DL2', 'DL3', 'DL4', 'DLL'],
+  S: ['S', 'SDR', 'STD', 'SDR-DL1', 'SDR-DL2', 'SDR-DL3', 'SDR-DL4', 'SDR-DLL'],
+  I: ['I', 'ITB', 'BPJS'],
+  A: ['A'],
+  T: ['T'],
+  PA: ['PA'],
+  P: ['P', 'P1', 'P2', 'P3', 'P4', 'PL', 'PIKET', 'SDL P', 'SDLP', 'SDL-P', 'SDL_P', 'HOLIDAY DUTY', 'HOLIDAY_DUTY', 'HD'],
+  CT: ['CT', 'CUTI', 'CUTI TAHUNAN'],
+  CI: ['CI', 'CBA', 'CH', 'CIH', 'CIM', 'CK', 'CKA', 'CKM', 'CKTN', 'CL', 'CM', 'CMA', 'CRM', 'CTPDP', 'CTSPB', 'DLKA1', 'DLKA2', 'DLKA3', 'DLKA4', 'OTL'],
+  PC: ['PC'],
+  L: ['L', 'SDL1', 'SDL2', 'SDL3', 'SDL4', 'SDLL'],
+  OFF: ['O', 'OFF', 'LIBUR', 'DAYOFF', 'DAY OFF'],
+  DS: ['DS'],
+  PG: ['PG', 'POTONG GAJI', 'POTONG_GAJI'],
+  MENUNGGU_PERSETUJUAN: ['MENUNGGU_PERSETUJUAN', 'MENUNGGU PERSETUJUAN', 'PENDING APPROVAL', 'WAITING APPROVAL', 'WAITING', 'MENUNGGU']
+};
+
+export function normalizeAttendanceCodeToken(raw = '') {
+  return String(raw ?? '').trim().toUpperCase().replace(/\s+/g, ' ');
+}
+
+function parseMappingTokenList(val) {
+  const arr = Array.isArray(val)
+    ? val
+    : (typeof val === 'string' ? val.split(/[,;\n\r]+/) : []);
+  const out = [];
+  const seen = new Set();
+  for (const item of arr) {
+    const tok = normalizeAttendanceCodeToken(item);
+    if (!tok || tok === '-' || tok === '—' || seen.has(tok)) continue;
+    seen.add(tok);
+    out.push(tok);
+  }
+  return out;
+}
+
+export function normalizeAttendanceCodeMappings(raw = null) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const explicitKeys = new Set(
+    ATTENDANCE_CODE_MAPPING_ORDER.filter(code => src[code] !== undefined)
+  );
+  const parsedExplicit = new Map();
+  const claimed = new Set();
+
+  for (const code of ATTENDANCE_CODE_MAPPING_ORDER) {
+    if (!explicitKeys.has(code)) continue;
+    const list = [];
+    for (const tok of parseMappingTokenList(src[code])) {
+      if (claimed.has(tok)) continue;
+      claimed.add(tok);
+      list.push(tok);
+    }
+    parsedExplicit.set(code, list);
+  }
+
+  const out = {};
+  for (const code of ATTENDANCE_CODE_MAPPING_ORDER) {
+    if (explicitKeys.has(code)) {
+      out[code] = parsedExplicit.get(code) || [];
+    } else {
+      const defList = DEFAULT_ATTENDANCE_CODE_MAPPINGS[code] || [code];
+      out[code] = defList
+        .map(normalizeAttendanceCodeToken)
+        .filter(tok => tok && !claimed.has(tok));
+    }
+  }
+  return out;
+}
+
+export function getAttendanceCodeMappings(settings = null) {
+  const rawMappings = settings?.attendance?.codeMappings ?? settings?.codeMappings ?? null;
+  return normalizeAttendanceCodeMappings(rawMappings);
+}
+
+export function buildAttendanceCodeAliasLookup(settingsOrMappings = null) {
+  const isWrappedSettings = Boolean(settingsOrMappings && typeof settingsOrMappings === 'object' && 'attendance' in settingsOrMappings);
+  const rawAtt = isWrappedSettings ? settingsOrMappings.attendance : settingsOrMappings;
+  const mappings = normalizeAttendanceCodeMappings(rawAtt?.codeMappings ?? rawAtt ?? null);
+  const rawUnknown = normalizeAttendanceCodeToken(
+    rawAtt?.reholzUnknownCodeTarget ?? DEFAULT_REHOLZ_UNKNOWN_CODE_TARGET
+  );
+  const unknownReholzTarget = REHOLZ_UNKNOWN_CODE_TARGET_OPTIONS.includes(rawUnknown)
+    ? rawUnknown
+    : DEFAULT_REHOLZ_UNKNOWN_CODE_TARGET;
+
+  const aliasToCanonical = new Map();
+  const setsByCode = new Map();
+  for (const targetCode of ATTENDANCE_CODE_MAPPING_ORDER) {
+    const list = Array.isArray(mappings[targetCode]) ? mappings[targetCode] : [];
+    const set = new Set();
+    for (const tok of list) {
+      const clean = normalizeAttendanceCodeToken(tok);
+      if (!clean) continue;
+      set.add(clean);
+      if (!aliasToCanonical.has(clean)) {
+        aliasToCanonical.set(clean, targetCode);
+      }
+    }
+    setsByCode.set(targetCode, set);
+  }
+  return {
+    mappings,
+    aliasToCanonical,
+    setsByCode,
+    unknownReholzTarget
+  };
+}
+
+
 export const DEFAULT_SIGNATORIES = {
   summary: {
     leftLabel: 'DIBUAT OLEH',
@@ -512,7 +630,9 @@ export const DEFAULT_OPS_SETTINGS = {
     mealTitikGroups: structuredClone(DEFAULT_MEAL_TITIK_GROUPS),
     sourcePriority: ['mitra_transaksi', 'laporan_absensi_sync', 'mitra_presensi', 'radin_xlsx', 'reholz_live'],
     workSchedules: structuredClone(DEFAULT_WORK_SCHEDULES),
-    codebook: { ...DEFAULT_STAFF_CODEBOOK }
+    codebook: { ...DEFAULT_STAFF_CODEBOOK },
+    codeMappings: structuredClone(DEFAULT_ATTENDANCE_CODE_MAPPINGS),
+    reholzUnknownCodeTarget: DEFAULT_REHOLZ_UNKNOWN_CODE_TARGET
   },
   reholz: {
     enabled: true,
@@ -985,7 +1105,11 @@ export function normalizeOpsSettings(raw = {}) {
         ? att.sourcePriority.map(s => String(s || '').trim()).filter(Boolean)
         : [...defAtt.sourcePriority],
       workSchedules: normalizeWorkSchedules(att.workSchedules),
-      codebook: normalizedCodebook
+      codebook: normalizedCodebook,
+      codeMappings: normalizeAttendanceCodeMappings(att.codeMappings),
+      reholzUnknownCodeTarget: REHOLZ_UNKNOWN_CODE_TARGET_OPTIONS.includes(normalizeAttendanceCodeToken(att.reholzUnknownCodeTarget || ''))
+        ? normalizeAttendanceCodeToken(att.reholzUnknownCodeTarget)
+        : DEFAULT_REHOLZ_UNKNOWN_CODE_TARGET
     },
     cuti: {
       defaultAnnualQuota: Math.round(sanitizeNum(cuti.defaultAnnualQuota, defCuti.defaultAnnualQuota, 0, 60)),

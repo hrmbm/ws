@@ -91,3 +91,25 @@
 - ReHolz (`qfnlnaaamgbdfpapalvc`): tetap **100% read-only** tanpa mutasi apa pun.
 - Penyesuaian manual HR (`staff_attendance_reviews`, `staff_meal_overrides`, `driver_attendance_reconciliations`) tidak diubah/dihapus dan tetap menjadi prioritas utama.
 
+---
+
+## Phase 66: Pemetaan Kode Presensi Fleksibel di Settings, Perbaikan `ITB → I` ReHolz, & Pemindahan Performance Appraisal ke Reports
+
+### Audit Root Cause (Sebelum Perbaikan)
+1. **ReHolz `ITB` Masih Muncul Mentah di `Daily Attendance Conclusion`**:
+   - `mapReholzLiveStatusCode` di `assets/js/reholz-sync.js` mengembalikan token eksplisit non-`P`/`MENUNGGU_PERSETUJUAN` (`up`) secara mentah tanpa memanggil `normalizeReholzAttendanceCode`, sehingga `ITB` tersimpan mentah sebagai `raw_code` / `source_status` pada `reholz_live`.
+   - `overlayReholzLiveOntoComputed` & `overlayReholzLiveOntoMeal` serta `hydrateStaffComputedRpcPayload` & `hydrateStaffMealRpcPayload` di `assets/js/views/ops-core.js` juga langsung memakai `ev.raw_code || ev.source_status` atau `d.code` tanpa normalisasi melalui aturan pemetaan kode presensi; baris `sum.counts` tidak menjumlahkan `ITB` ke kolom `I` / `Tot PG`.
+   - Sel pada grid `buildAbsRowHtml` di `assets/js/views/ops-staff-views.js` menampilkan `d.code` apa adanya.
+2. **Pemetaan Kode Presensi Masih Hardcoded**:
+   - Seluruh alias kode ReHolz & upload (`ITB`/`BPJS` → `I`, `SDR`/`STD` → `S`, `CBA`/`CH`/`CK`/`CL`/`CM`/... → `CI`, `SDL1–4` → `L`, `SDL P`/`PIKET` → `P`, dll.) serta fallback kode tak dikenal ReHolz masih tertanam statis di `assets/js/attendance-logic.js` (`REHOLZ_*_CODES`), belum tersedia di `Settings` (`Cuti & Kode Absensi`) untuk diubah fleksibel.
+3. **Navigasi `Performance Appraisal`**:
+   - Item menu `performanceAppraisal` pada `index.html` dan `PORTAL_MENU_GROUPS` (`assets/js/workspace-logic.js`) masih berada di grup `Attendance Suite → Operations`, belum dipindahkan ke `Attendance Suite → Reports` tepat di bawah `Holiday Duty`.
+
+### Micro-Checkpoints Phase 66
+- [x] **CP-66.1**: Konfigurasi & normalizer `codeMappings` + `reholzUnknownCodeTarget` ditambahkan di `assets/js/ops-settings-logic.js` sehingga seluruh pemetaan kode sumber → kode kanonik (`H, S, I, A, T, PA, P, CT, CI, PC, L, OFF, DS, PG, MENUNGGU_PERSETUJUAN`) fleksibel & tersimpan di `portal_settings`.
+- [x] **CP-66.2**: `normalizeReholzAttendanceCode`, `normalizeStaffAttendanceCode`, parser, serta logika proses di `assets/js/attendance-logic.js`, `assets/js/views/ops-att-views.js`, dan `assets/js/reholz-sync.js` diperbarui agar `ITB → I` serta seluruh pemetaan Settings berlaku di `mapReholzLiveStatusCode` (tanpa mengembalikan kode mentah `ITB`), menyimpan `reholzRawCode` di `raw_payload`, dan menjaga ReHolz tetap read-only.
+- [x] **CP-66.3**: `hydrateStaffComputedRpcPayload`, `hydrateStaffMealRpcPayload`, `overlayReholzLiveOntoComputed`, `overlayReholzLiveOntoMeal` (`assets/js/views/ops-core.js`) dan `assets/js/views/ops-staff-views.js` menormalisasi kode + merekalkulasi `counts` (`I`, `Tot PG`, dll.) & uang makan sesuai pemetaan Settings, tanpa menyentuh review/override manual HR yang sudah terkonfirmasi.
+- [x] **CP-66.4**: **Kamus & Pemetaan Kode Kehadiran** disatukan secara bersih di Settings Tab `Cuti & Kode Absensi` (`assets/js/views/ops-settings-views.js`, tanpa teks panduan tambahan maupun kartu duplikat) dan `Performance Appraisal` dipindahkan ke `Reports` tepat di bawah `Holiday Duty` (`index.html`, `assets/js/workspace-logic.js`).
+- [x] **CP-66.5**: `tests/phase66.test.mjs` ditambahkan dan `tests/phase59.test.mjs` diselaraskan; seluruh suite `node --test tests/*.test.mjs` (`32/32` lulus), `compile_applet`, dan `lint_applet` terverifikasi bersih.
+
+

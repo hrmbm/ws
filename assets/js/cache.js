@@ -2,8 +2,80 @@ export const APP_BUILD = '20261124-hrga-workspace-22';
 export const CACHE_SCHEMA_VERSION = '20261210-ghp-rpc-v1';
 const DB_NAME = 'hrga-workspace-cache-db';
 const STORE_NAME = 'kv';
+const CACHE_SYNC_CHANNEL = 'hrga-cache-sync-v1';
 
 let dbPromise = null;
+let cacheSyncChannel = null;
+
+export function getRuntimeAssetVersion() {
+  try {
+    if (typeof document !== 'undefined') {
+      const meta = document.querySelector('meta[name="pk-asset-version"]')?.getAttribute('content');
+      if (meta && String(meta).trim()) return String(meta).trim();
+    }
+  } catch {}
+  return APP_BUILD;
+}
+
+export function stableHashString(input = '') {
+  const str = typeof input === 'string' ? input : JSON.stringify(input ?? '');
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch + ((i & 7) << 2);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(36)}-${(h2 >>> 0).toString(36)}`;
+}
+
+function getOrCreateCacheSyncChannel() {
+  if (typeof BroadcastChannel === 'undefined') return null;
+  if (!cacheSyncChannel) {
+    cacheSyncChannel = new BroadcastChannel(CACHE_SYNC_CHANNEL);
+    if (typeof cacheSyncChannel.unref === 'function') {
+      cacheSyncChannel.unref();
+    }
+  }
+  return cacheSyncChannel;
+}
+
+export function broadcastCacheInvalidation(domains = [], source = 'local') {
+  try {
+    const ch = getOrCreateCacheSyncChannel();
+    if (!ch) return false;
+    ch.postMessage({
+      type: 'INVALIDATE_CACHE',
+      domains: Array.isArray(domains) ? domains : [domains],
+      source,
+      at: Date.now()
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function subscribeCacheInvalidation(handler) {
+  if (typeof handler !== 'function') return () => {};
+  try {
+    const ch = getOrCreateCacheSyncChannel();
+    if (!ch) return () => {};
+    const listener = event => {
+      if (event?.data?.type === 'INVALIDATE_CACHE') {
+        try { handler(event.data); } catch {}
+      }
+    };
+    ch.addEventListener('message', listener);
+    return () => {
+      try { ch.removeEventListener('message', listener); } catch {}
+    };
+  } catch {
+    return () => {};
+  }
+}
 
 function openDb() {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
@@ -52,13 +124,90 @@ export async function cacheGet(key, { maxAgeMs = 15 * 60 * 1000 } = {}) {
   });
 }
 
-export async function cacheSet(key, value) {
+export async function swrCacheGet(key, {
+  maxAgeMs = 24 * 60 * 60 * 1000,
+  swrFreshMs = 5 * 60 * 1000,
+  expectedSliceRev = null,
+  expectedWatermarkSig = '',
+  expectedSettingsSig = '',
+  checkAssetVersion = true,
+  strictWatermark = false
+} = {}) {
+  const db = await openDb();
+  if (!db) return null;
+  const runtimeAssetVer = checkAssetVersion ? getRuntimeAssetVersion() : '';
+  return new Promise(resolve => {
+    try {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const req = tx.objectStore(STORE_NAME).get(key);
+      req.onsuccess = () => {
+        const entry = req.result;
+        if (!entry || entry.build !== APP_BUILD || entry.schema !== CACHE_SCHEMA_VERSION) {
+          resolve(null);
+          return;
+        }
+        if (checkAssetVersion && entry.assetVersion && runtimeAssetVer && entry.assetVersion !== runtimeAssetVer) {
+          void cacheDelete(key);
+          resolve(null);
+          return;
+        }
+        if (expectedSliceRev !== null && expectedSliceRev !== undefined && entry.sliceRev !== expectedSliceRev) {
+          void cacheDelete(key);
+          resolve(null);
+          return;
+        }
+        const ageMs = Date.now() - Number(entry.savedAt || 0);
+        if (maxAgeMs && ageMs > maxAgeMs) {
+          void cacheDelete(key);
+          resolve(null);
+          return;
+        }
+        const watermarkMismatch = Boolean(expectedWatermarkSig && entry.watermarkSig && entry.watermarkSig !== expectedWatermarkSig);
+        const settingsMismatch = Boolean(expectedSettingsSig && entry.settingsSig && entry.settingsSig !== expectedSettingsSig);
+        if (strictWatermark && (watermarkMismatch || settingsMismatch)) {
+          void cacheDelete(key);
+          resolve(null);
+          return;
+        }
+        const ageStale = Boolean(swrFreshMs && ageMs > swrFreshMs);
+        resolve({
+          value: entry.value,
+          stale: ageStale || watermarkMismatch || settingsMismatch,
+          serverMismatch: watermarkMismatch || settingsMismatch,
+          watermarkMismatch,
+          settingsMismatch,
+          savedAt: entry.savedAt,
+          watermarkSig: entry.watermarkSig || '',
+          settingsSig: entry.settingsSig || '',
+          sliceRev: entry.sliceRev ?? 1
+        });
+      };
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+export async function cacheSet(key, value, meta = null) {
   const db = await openDb();
   if (!db) return false;
   return new Promise(resolve => {
     try {
       const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).put({ build: APP_BUILD, schema: CACHE_SCHEMA_VERSION, savedAt: Date.now(), value }, key);
+      const record = {
+        build: APP_BUILD,
+        schema: CACHE_SCHEMA_VERSION,
+        savedAt: Date.now(),
+        value
+      };
+      if (meta && typeof meta === 'object') {
+        record.assetVersion = meta.assetVersion || getRuntimeAssetVersion();
+        if (meta.sliceRev !== undefined) record.sliceRev = meta.sliceRev;
+        if (meta.watermarkSig) record.watermarkSig = String(meta.watermarkSig);
+        if (meta.settingsSig) record.settingsSig = String(meta.settingsSig);
+      }
+      tx.objectStore(STORE_NAME).put(record, key);
       tx.oncomplete = () => resolve(true);
       tx.onerror = () => resolve(false);
     } catch {
@@ -78,6 +227,39 @@ export async function cacheDelete(key) {
       tx.onerror = () => resolve();
     } catch {
       resolve();
+    }
+  });
+}
+
+export async function cacheDeleteByPrefix(prefix = '') {
+  const cleanPrefix = String(prefix || '');
+  if (!cleanPrefix) return 0;
+  const db = await openDb();
+  if (!db) return 0;
+  return new Promise(resolve => {
+    let deleted = 0;
+    try {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      if (typeof store.openCursor === 'function') {
+        const range = (typeof IDBKeyRange !== 'undefined' && typeof IDBKeyRange.bound === 'function')
+          ? IDBKeyRange.bound(cleanPrefix, `${cleanPrefix}\uffff`)
+          : undefined;
+        const req = store.openCursor(range);
+        req.onsuccess = () => {
+          const cursor = req.result;
+          if (!cursor) return;
+          if (String(cursor.key || '').startsWith(cleanPrefix)) {
+            cursor.delete();
+            deleted += 1;
+          }
+          cursor.continue();
+        };
+      }
+      tx.oncomplete = () => resolve(deleted);
+      tx.onerror = () => resolve(deleted);
+    } catch {
+      resolve(deleted);
     }
   });
 }
@@ -124,8 +306,15 @@ export async function cacheSetMany(entries = []) {
       const tx = db.transaction(STORE_NAME, 'readwrite');
       const store = tx.objectStore(STORE_NAME);
       const savedAt = Date.now();
-      for (const { key, value } of list) {
-        store.put({ build: APP_BUILD, schema: CACHE_SCHEMA_VERSION, savedAt, value }, key);
+      for (const { key, value, meta } of list) {
+        const record = { build: APP_BUILD, schema: CACHE_SCHEMA_VERSION, savedAt, value };
+        if (meta && typeof meta === 'object') {
+          record.assetVersion = meta.assetVersion || getRuntimeAssetVersion();
+          if (meta.sliceRev !== undefined) record.sliceRev = meta.sliceRev;
+          if (meta.watermarkSig) record.watermarkSig = String(meta.watermarkSig);
+          if (meta.settingsSig) record.settingsSig = String(meta.settingsSig);
+        }
+        store.put(record, key);
       }
       tx.oncomplete = () => resolve(true);
       tx.onerror = () => resolve(false);

@@ -1292,6 +1292,7 @@ export function calculateDriverPayrollPeriod({
         const meta = mergedCs.dayMeta[dayIdx];
         const dateStr = meta?.dateStr || '';
         const dayOv = dateStr && empOv[dateStr] && typeof empOv[dateStr] === 'object' ? empOv[dateStr] : null;
+        if (!dayOv) continue;
         const dayWin = mergedCs.dayWindows?.[dayIdx] || null;
         if (!dayWin?.hasAttendance) continue;
         const existingDay = drvDayByDate.get(dateStr) || null;

@@ -15,6 +15,7 @@ function collectFiles() {
     '404.html',
     'sw.js',
     'manifest.webmanifest',
+    'pa/index.html',
     'apply/index.html',
     'form/index.html',
     'disc/index.html',

@@ -137,5 +137,121 @@
 - [x] **CP-67.4**: Tambahkan modal **Report PDF** fleksibel di `Daily Attendance Conclusion` (`ops-staff-views.js`, UI bersih tanpa teks panduan): pilih periode (`Bulanan`, `Tahunan`, `Custom Tanggal`) dan cakupan (`Semua Karyawan`, `Per Departemen`, `Per Orang`), dengan konklusi penuh 12 kode (`H, S, I, A, T, PA, P, CT, CI, PC, L, DS`) & pratinjau cetak PDF.
 - [x] **CP-67.5**: Tambahkan `tests/phase67.test.mjs`, jalankan `node --test tests/*.test.mjs` (`38/38` lulus), `compile_applet`, dan `lint_applet`, serta perbarui status final di `PROGRESS.md`.
 
+---
 
+## Phase 68: Optimasi Menyeluruh GitHub Pages + Supabase (Login, Gambar, Semua Menu, Semua Report, Settings, & SWR/IndexedDB Reconciliation)
+
+### Audit Root Cause (Sebelum Optimasi)
+1. **Service Worker (`sw.js`), Asset Versioning (`stamp-version.mjs`), & Path Bug**:
+   - `sw.js` memakai strategi *network-first* (`cache: 'no-cache'`) untuk seluruh `/assets/*.js|css` pada host produksi (GitHub Pages). Setiap reload meminta ulang 25+ modul ES ke CDN/GitHub Pages alih-alih menyajikan *cache-first / SWR* dari `APP_ASSET_CACHE` (padahal setiap deploy sudah memiliki `ASSET_VERSION` unik & auto-prune).
+   - `assets/js/views/ops-core.js` mengimpor `'/vendor/xlsx.mjs'` secara absolut (404 pada subpath `/ws/` di GitHub Pages sebelum fallback CDN).
+   - `assets/js/admin.js:461` memakai `DEMO_STAGE1_LEADS_KEY` yang tidak terdefinisi (`ReferenceError` saat `?demo=1`), dan `admin.js:3263` memiliki typo `contractWorkflowCacheLoaded = false` (seharusnya `contractWorkspaceLoaded = false`).
+2. **Gambar Belum Terkompresi WebP**:
+   - `assets/img/` memuat 8 JPEG berukuran ~680 KB (`login-architecture.jpg` 136 KB, `interior-atelier-banner.jpg` 123 KB, 6 `dash_*.jpg` 51–84 KB) tanpa varian `.webp` maupun `<picture>` fallback dan dimensi eksplisit.
+3. **Watermark Backend & Bundle Ops (`osjikdsebniwnzancsjl`)**:
+   - `get_workspace_watermarks()` hanya memantau 7 tabel rekrutmen/karyawan; belum ada RPC watermark ringan untuk tabel operasional/report/settings/kontrak/PA. Akibatnya IndexedDB & RAM cache tidak dapat mendeteksi perubahan kecil/besar dari server secara instan dan akurat.
+   - `list_ops_domain_bundle` mengambil 8 key `portal_settings` namun melewati `hrga_driver_checksheet_overrides_v1` (94 B), memaksa query tambahan terpisah setiap membuka Driver Reports.
+4. **Arsitektur SWR + IndexedDB Belum Terpadu**:
+   - Cache modul ops (`staffCompStore`, `staffMealStore`, `monthlyRecapsCache`, `paBundleCache`, `reholz-sync`, `driver-reports`, `employee_assistance_records`) hanya hidup di RAM dan hilang saat reload.
+   - `admin.js` memaksa `renderInstantOpsSkeleton()` setiap masuk menu operasional/report/settings meski data warm/IDB sudah ada, menimbulkan kedipan (*skeleton flash*).
+   - Perpindahan periode (`< Prev` / `Next >`) dan perpindahan tab (`Driver's Salary`, `Stationery`) me-render ulang header/kontrol secara penuh dan belum melakukan prefetch periode bersebelahan di waktu idle.
+5. **Login, Session Restore, & Settings Lambat**:
+   - `admin.js` memblokir tampilan shell saat `fromSessionRestore` dengan `await Promise.all([loadUserMenuPermissions, loadUserPaScopes])` meski nilai terakhir sudah ada di cache lokal, dan `pa-portal.js` belum memakai SWR/IDB untuk lookup awal.
+   - `ops-settings-views.js` merender seluruh 10 panel tab tersembunyi beserta ~25+ dropdown karyawan (`~170 option` per dropdown) sekaligus & langsung menjalankan `enhanceSearchableSelect` untuk elemen tersembunyi.
+
+### Benchmark BEFORE (Playwright Real Browser & Live SQL Audit)
+
+| Skenario / Halaman | BEFORE Waktu (ms) | Reqs | Payload / Catatan |
+|---|---:|---:|---|
+| Login Page (`/`) | 1,083 | 52 | 1,009.1 KB total (`292.3 KB` gambar JPEG/PNG) |
+| Workspace Demo (`/?demo=1`) | **FAIL** (fix `DEMO_STAGE1_LEADS_KEY` -> `boot 1,488 ms`) | — | Settings mounted `13,027` DOM nodes (`9,889` `<option>`, `12,228` di panel tersembunyi); `Attendance Report` `1,084 ms`; `< Prev` `535 ms` |
+| Portal `/pa/?demo=1` | 843 | 31 | 508.1 KB |
+| Public Pages (`/apply/`, `/form/`, `/disc/`) | 597–1,961 | 15–20 | 193–260 KB |
+| Public ReHolz (`/reholz/apply/`, `/reholz/form/`, `/reholz/disc/`) | 609–1,345 | 16–21 | 195–261 KB |
+| Supabase `portal_settings` extra query (`hrga_driver_checksheet_overrides_v1`) | +1 roundtrip | +1 | Tidak tercakup di `list_ops_domain_bundle` (padahal hanya 94 B) |
+| Unit tests baseline (`node --test tests/*.test.mjs`) | — | — | 38/38 pass |
+
+### Micro-Checkpoints Phase 68
+
+- [x] **CP-68.1**: Audit codebase, SQL `osjikdsebniwnzancsjl`, gambar, & benchmark BEFORE via Playwright; tulis rencana micro-checkpoint di `PROGRESS.md`.
+- [x] **CP-68.2**: Perbaiki `sw.js` (cache-first + SWR untuk `/assets/*.js|mjs|css` dan kontrak di produksi), `scripts/stamp-version.mjs` (ikutkan `pa/index.html`), path `xlsx.mjs` di `ops-core.js`, dan perbaiki bug `DEMO_KEYS.stage1Leads` + `contractWorkspaceLoaded` di `admin.js`.
+- [x] **CP-68.3**: Optimasi seluruh 8 aset foto besar (`assets/img/*.jpg` -> `.webp` `-42%` total, `-53%` pada hero LCP) dengan fallback `.jpg` via `<picture class="img-picture-contents">`, dimensi eksplisit, & `<link rel="preload">` WebP login.
+- [x] **CP-68.4**: Terapkan migrasi SQL WS (`database/migrations/20261226_phase68_ops_watermarks_and_bundle.sql`) pada `osjikdsebniwnzancsjl` (ReHolz tetap read-only): tambahkan `get_ops_watermarks_rpc()` + sertakan `hrga_driver_checksheet_overrides_v1` di `list_ops_domain_bundle` + 5 index laporan (`0` error).
+- [x] **CP-68.5**: Bangun mesin **Watermark-Driven SWR + IndexedDB Reconciliation** terpadu di `assets/js/cache.js` & `assets/js/data-store.js` (stamp `assetVersion + sliceRev + watermarkSig + settingsSig`, eviksi prefix saat server berubah kecil/besar, write non-blocking, & `BroadcastChannel` antar-tab).
+- [x] **CP-68.6**: Optimasi Login & Session Restore (`admin.js`, `pa-portal.js`) — hidrasi cepat izin/scope dari cache lokal + verifikasi background + idle prewarm bundle/watermark.
+- [x] **CP-68.7**: Optimasi transisi seluruh Menu (`admin.js`) — hilangkan kedipan skeleton saat data cache/IDB warm, tambah rekonsiliasi watermark ops/kontrak di background dengan guard `isUserBusyInContent()`.
+- [x] **CP-68.8**: Optimasi Settings (`ops-settings-views.js`) — lazy panel rendering per tab aktif, template tunggal opsi karyawan, lazy `enhanceSearchableSelect` saat fokus/interaksi, serta invalidasi & sinkronisasi SWR granular saat simpan.
+- [x] **CP-68.9**: Optimasi Attendance Management, Staff Reports, & ReHolz (`ops-core.js`, `ops-staff-views.js`, `reholz-sync.js`) — persistensi IDB SWR untuk `staffCompStore`, `staffMealStore`, `monthlyRecapsCache`, & cache baca ReHolz, plus prefetch periode bersebelahan (`±1` & `±7` hari) saat idle agar `< Prev` / `Next >` instan.
+- [x] **CP-68.10**: Optimasi Driver Reports & Checksheets (`driver-reports.js`, `ops-driver-views.js`, `ops-core.js`) — memo & IDB SWR (`driverPayrollStore` + watermark/settings/data signature) untuk hasil `calculateDriverPayrollPeriod`, switching subtab & filter checksheet/periode in-place tanpa teardown toolbar, serta precompute half-period sebelahnya saat idle (`23/23` test lulus).
+- [x] **CP-68.11**: Optimasi PA, Stationery, & Employee Assistance (`ops-pa-views.js`, `pa-portal.js`, `ops-stationery-views.js`, `ops-assistance-views.js`) — IDB SWR ter-watermark untuk PA & Assistance serta tab switching in-place `#ops-atk-tab-body` + memo ATK periodik.
+- [x] **CP-68.12**: Tambahkan `tests/phase68.test.mjs`, jalankan benchmark AFTER via Playwright di seluruh menu/report/settings/public pages (0 console/page errors, 0 HTTP 404), perbarui `PROGRESS.md`, bersihkan skrip `/tmp/bench*.mjs`, jalankan `node --test` (`42/42` lulus), `compile_applet`, dan `lint_applet`.
+
+### Benchmark AFTER vs BEFORE Phase 68 (Playwright Real Browser)
+
+| Skenario / Menu / Aksi | BEFORE | AFTER | Perubahan / Catatan |
+|---|---:|---:|---|
+| Login Page (`/`) | `1,083 ms` · `52` req · `1,009.1 KB` (`292.3 KB` img) | **`608 ms`** · **`25` req** · **`414.2 KB`** (**`73.5 KB`** img) | **-44%** waktu, **-52%** req, **-59%** payload, **-75%** gambar (`login-architecture.webp` + preload) |
+| Workspace Demo (`/?demo=1`) boot | `1,488 ms` (setelah fix `DEMO_STAGE1_LEADS_KEY`) | **`701 ms`** (`domInteractive 110 ms`, `DCL 178 ms`) | **-53%** waktu interaktif; seluruh 7 gambar dashboard `.webp` aktif; `0` resource > 200 ms |
+| Settings (`opsSettings`) initial DOM | `13,027` node (`9,889` `<option>`, `12,228` hidden) | **`781` node** (**`539`** `<option>`, **`0`** hidden) | **-94.0%** DOM, **-94.5%** `<option>`, **-100%** hidden panel DOM; lazy `SearchableSelect` aktif |
+| Settings lazy tab switch (`signatories` / `reportExclusions`) | Full eager mount | **`196 ms` / `130 ms`** | Mount per tab sesuai kebutuhan; simpan tetap menjaga tab yang belum di-mount |
+| Menu `Attendance Management` | — | **`55 ms`** | Tanpa skeleton flash saat cache warm |
+| Menu `Employee Assistance` | — | **`100 ms`** | `assistanceBundleStore` IDB SWR ter-watermark |
+| Menu `Driver's Salary` / `Checksheet` | — | **`103 ms` / `555 ms`** | `driverPayrollStore` IDB SWR + prefetch half-period sebelahnya |
+| Menu `Stationery` (`Input` / `Stock` / `Reports` / `Materials`) | — | **`201–243 ms`** | Memo signature + switching tab **in-place** (`5–304 ms`, header preserved `true`) |
+| Menu `Performance Appraisal` (`conclusion` → `manual`) | — | **`363 ms`** (`398 ms` tab) | Watermark sig + IDB snapshot hydration di `/pa/` |
+| `Attendance Report` warm return | `364 ms` | **`60 ms`** (**`332 ms`** via navigasi penuh) | Tanpa skeleton flash; **in-place** `< Prev` header preserved `true` |
+| `Meal Allowance Report` `< Prev` | `1,329 ms` | **`737 ms`** | Header preserved `true` + prefetch periode bersebelahan |
+| `Driver's Salary` subtabs (`kurang_gaji` / `audit`) | — | **`96 ms` / `100 ms`** | Header preserved `true` |
+| `Driver's Checksheets` filter switch | — | **`62 ms`** | Header preserved `true` |
+| Portal `/pa/?demo=1` | `843 ms` · `31` req | **`715 ms`** · `31` req | **-15%** waktu, `0` error, `0` 404 |
+| 6 Halaman Publik (`/apply/`, `/form/`, `/disc/`, `/reholz/*`) | `609–1,961 ms` | `566–2,199 ms` | Seluruhnya **`0` console error, `0` page error, `0` HTTP 404** |
+| Unit & Contract Tests (`node --test tests/*.test.mjs`) | `38/38` pass | **`42/42` pass** | Termasuk `tests/phase68.test.mjs` |
+| Asset Version Stamp (`scripts/stamp-version.mjs`) | — | `20261124-hrga-workspace-22-122ca5ca27` | Tersinkronisasi di HTML, JS, `sw.js`, `pa/index.html`, dan `version.json` |
+
+---
+
+## Phase 69: Perbaikan Live Driver Reports, Race Condition Antar-Menu, Deduplikasi ReHolz, & Kompresi/Kecepatan IndexedDB SWR Nyata
+
+### Audit Root Cause (Live Supabase `Admin` / `324751`)
+1. **Seluruh Report Driver Crash (`Cannot convert undefined or null to object`)**:
+   - `assets/js/driver-logic.js:1294-1301`: `dayOv` bernilai `null` pada tanggal tanpa override manual di `hrga_driver_checksheet_overrides_v1`, namun `if (!dayOv) continue;` hilang sebelum `Object.prototype.hasOwnProperty.call(dayOv, tr.id)`. Akibatnya `driverChecksheetReport` & `driverSalaryReport` langsung gagal total pada data live.
+2. **HTTP 400 Berulang pada `staff_attendance_monthly_recaps`**:
+   - `MONTHLY_RECAP_SLIM_COLS` di `assets/js/views/ops-core.js:2790` masih meminta kolom `p_days` yang tidak ada di tabel live `staff_attendance_monthly_recaps`.
+3. **View Bleeding / Race Condition Saat Pindah Menu**:
+   - `opsCtx` (`buildOpsCtx` di `admin.js`) tidak menyediakan `isNavCurrent()`, sehingga ketika user berpindah menu saat fetch asinkron belum selesai, hasil render lama menimpa DOM menu baru (contoh: body `Daily Attendance Conclusion` menimpa header `Meal Allowance Report`, `Employee Assistance` menimpa `Stock Movement Input`).
+4. **Badai Request Duplikat ReHolz (`11–17` request per menu)**:
+   - `assets/js/reholz-sync.js` belum memiliki inflight mutex untuk `login_pin`, `hr_get_employee_directory`, `hr_get_pending_approval_tracking`, `hr_get_leave_list_v2`, dan `hr_get_attendance_monitoring`, belum menyimpan `pending` & `monitoring` ke IDB, serta menduplikasi `karyawan` (55 KB) & `pengajuanCuti` (24 KB) ke dalam setiap key `swr_reholz::win::*`.
+5. **IndexedDB Membengkak (`~10.8 MB`) & Report Memblokir Paint Awal**:
+   - `swr_staff_comp::*` menyimpan `~2.1 MB` per periode (`22` field per sel harian, mayoritas default kosong/`false`/`0` & duplikat `dayMeta`).
+   - `swr_pa_bundle::live|2026` menyimpan `~3.0 MB` (`decemberRows` `2.1 MB`).
+   - `ops_state_snapshot` (`2.14 MB`, `rawEvents` `1.54 MB`) belum diberi `watermarkSig`/`settingsSig`/`assetVersion`.
+   - `renderStaffReportsView` menunggu ReHolz (`~1 MB`) selesai sebelum menampilkan tabel report dari cache/IDB.
+
+### Micro-Checkpoints Phase 69
+- [x] **CP-69.1**: Perbaiki crash `driver-logic.js:1295` (`if (!dayOv) continue;` + guard defensif), hapus `p_days` dari `MONTHLY_RECAP_SLIM_COLS` di `ops-core.js`, dan tambahkan unit regression test.
+- [x] **CP-69.2**: Tambahkan `ctx.isNavCurrent()` di `buildOpsCtx` (`admin.js`) serta guard sebelum setiap write DOM asinkron pada `ops-staff-views.js`, `driver-reports.js`, `ops-pa-views.js`, `ops-settings-views.js`, `ops-assistance-views.js`, dan `ops-stationery-views.js`.
+- [x] **CP-69.3**: Deduplikasi inflight semua RPC ReHolz (`login_pin`, `dir`, `pending`, `leave`, `monitoring`) di `reholz-sync.js`, persist `pending` ke IDB, dan hilangkan duplikasi `karyawan`/`pengajuanCuti` dari `swr_reholz::win::*`.
+- [x] **CP-69.4**: Kompres payload IDB (`compact/hydrate` untuk `swr_staff_comp`, `swr_staff_meal`, dan `decemberRows` di `swr_pa_bundle`), beri metadata watermark/assetVersion pada `ops_state_snapshot`, share key `driverPayrollStore` berdasarkan hash ID driver terurut (tanpa duplikasi `driverChecksheet` vs `driverSalary`), dan hentikan blocking paint awal pada Reports saat data IDB/RPC lokal sudah siap (overlay ReHolz inkremental di background).
+- [x] **CP-69.5**: Verifikasi menyeluruh pada **live Supabase (`Admin` / `324751`)** via `playwright-cli` (cold, warm, & reload IDB test), catat benchmark BEFORE vs AFTER, verifikasi `/pa/`, bersihkan file sementara `/tmp/`, jalankan `node --test` (`47/47`), `stamp-version.mjs`, `restart_dev_server`, `compile_applet`, & `lint_applet`.
+
+### Benchmark BEFORE vs AFTER Phase 69 (Live Supabase `Admin` / `324751`)
+
+| Skenario / Resource | BEFORE | AFTER | Perubahan / Catatan |
+|---|---:|---:|---|
+| `driverChecksheetReport` | Crash `TypeError: Cannot convert undefined or null to object` (`0` rows) | Cold **`1,216 ms`** · Warm reload **`540 ms`** (`147` rows, `7` checksheet) | Fix `if (!dayOv) continue;` di `driver-logic.js:1295` |
+| `driverSalaryReport` | Crash `TypeError: Cannot convert undefined or null to object` (`0` rows) | Switch **`280 ms`** · Warm reload **`≤ 254 ms`** (`7` rows, `0` req) | Berbagi key `driverPayrollStore` berdasarkan hash ID driver |
+| `attendanceReport` | Tercemar error driver + HTTP 400 `p_days` + blocking ReHolz | Cold paint **`1,558 ms`** · Warm reload **`1,117 ms`** (`0` req) | `ctx.isNavCurrent()` + paint WS duluan, overlay ReHolz background |
+| `mealAllowanceReport` | Tercemar error driver + blocking ReHolz | Cold paint **`1,140 ms`** (`146` rows) | Hapus `loadEmployeeAssistanceRecords` yang tidak perlu |
+| `performanceAppraisal` | IDB `~3.0 MB` (`decemberRows.days`) | Warm reload **`2,703 ms`** (`172` rows, `0` req) · IDB **`935 KB`** | Strip `.days` hanya saat persist ke IDB (**-69%**) |
+| `attendanceStaffManagement` | HTTP 400 `p_days` | Cold **`667 ms`** · Warm reload **`318 ms`** (`0` req) | Hapus kolom `p_days` dari `MONTHLY_RECAP_SLIM_COLS` |
+| Menu lain (`employeeAssistance`, `stationery*`, `opsSettings`, `employees`) | View bleeding saat pindah tab | **`137–283 ms`** (`0–1` req) | Seluruhnya guarded `ctx.isNavCurrent()` |
+| `swr_staff_comp::2026-12-06\|2027-01-05\|ALL\|report` | `2,088 KB` | **`137 KB`** | **-93.4%** kompresi sel lossless |
+| `swr_staff_meal::2026-12-18\|\|ALL` / `2026-12-26\|\|ALL` | `445 KB` / `426 KB` | **`212 KB`** / **`114 KB`** | **-52%** / **-73%** kompresi lossless |
+| `swr_drv_payroll` (P1 + P2) | `1,990 KB` (`4` key duplikat) | **`995 KB`** (`2` key bersama) | **-50%** deduplikasi key berbasis hash ID driver |
+| `swr_reholz::win::2026-12-25\|2026-12-31` | `99 KB` | **`17 KB`** | **-83%** tanpa duplikasi `karyawan`/`pengajuanCuti` |
+| Total IDB (12 menu aktif + reload) | `~10.8 MB` | **`~5.17 MB`** (estimasi pasca-dedup `driverPayrollStore`) | **-52%**; semua snapshot diberi `watermarkSig` & `assetVersion` |
+| Portal `/pa/` live login (`Admin` / `324751`) | — | **`172` staff**, **`0` error**, **`0` HTTP >= 400** | Terverifikasi live |
+| Console / Page Errors & HTTP >= 400 (seluruh view) | Crash `TypeError` + HTTP 400 `p_days` | **`0` console/page error, `0` HTTP >= 400** | Bersih di 12 menu cold, reload, & `/pa/` |
+| Unit & Regression Tests (`node --test tests/*.test.mjs`) | `42/42` pass | **`47/47` pass** | Termasuk `tests/phase69.test.mjs` |
+| Asset Version Stamp (`scripts/stamp-version.mjs`) | — | `20261124-hrga-workspace-22-b3603dba54` | Tersinkronisasi |
 

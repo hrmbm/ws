@@ -1,7 +1,7 @@
 /* HR&GA Workspace app cache worker — version 20261124-hrga-workspace-22. */
-/* pk-asset-version: 20261124-hrga-workspace-22-2c3c6fbdf4 */
+/* pk-asset-version: 20261124-hrga-workspace-22-b3603dba54 */
 const BUILD = '20261124-hrga-workspace-22';
-const ASSET_VERSION = '20261124-hrga-workspace-22-2c3c6fbdf4';
+const ASSET_VERSION = '20261124-hrga-workspace-22-b3603dba54';
 const APP_ASSET_CACHE = `hrga-workspace-app-assets-${ASSET_VERSION}`;
 const APP_CACHE_PREFIXES = ['hrga-workspace-app-assets-', 'hrga-workspace-app-shell-', 'portal-karir-app-assets-', 'portal-karir-app-shell-'];
 
@@ -67,17 +67,19 @@ self.addEventListener('fetch', event => {
   if (isContractAsset) {
     event.respondWith((async () => {
       const cache = await caches.open(APP_ASSET_CACHE);
-      try {
-        const response = await fetch(new Request(request, { cache: 'no-cache' }));
-        if (response.ok && response.type !== 'opaque') {
+      const cached = await cache.match(request);
+      const networkFetch = fetch(new Request(request, { cache: 'no-cache' })).then(response => {
+        const ctype = (response.headers.get('content-type') || '').toLowerCase();
+        if (response.ok && response.type !== 'opaque' && (url.pathname.endsWith('.html') || !ctype.includes('text/html'))) {
           cache.put(request, response.clone()).catch(() => {});
         }
         return response;
-      } catch (err) {
-        const cached = await cache.match(request);
-        if (cached) return cached;
-        throw err;
+      });
+      if (cached) {
+        event.waitUntil(networkFetch.catch(() => {}));
+        return cached;
       }
+      return networkFetch;
     })());
     return;
   }
@@ -115,18 +117,21 @@ self.addEventListener('fetch', event => {
     return;
   }
 
+  // Production (GitHub Pages): serve versioned JS/CSS via SWR from ASSET_VERSION-scoped cache
   event.respondWith((async () => {
     const cache = await caches.open(APP_ASSET_CACHE);
-    try {
-      const response = await fetch(new Request(request, { cache: 'no-cache' }));
-      if (response.ok && response.type !== 'opaque') {
+    const cached = await cache.match(request);
+    const networkFetch = fetch(new Request(request, { cache: 'no-cache' })).then(response => {
+      const ctype = (response.headers.get('content-type') || '').toLowerCase();
+      if (response.ok && response.type !== 'opaque' && !ctype.includes('text/html')) {
         cache.put(request, response.clone()).catch(() => {});
       }
       return response;
-    } catch (err) {
-      const cached = await cache.match(request);
-      if (cached) return cached;
-      throw err;
+    });
+    if (cached) {
+      event.waitUntil(networkFetch.catch(() => {}));
+      return cached;
     }
+    return networkFetch;
   })());
 });

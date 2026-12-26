@@ -51,8 +51,16 @@ import {
 } from '../common.js?v=20261124-hrga-workspace-22';
 import {
   cacheGet,
+  swrCacheGet,
   cacheSet,
   cacheDelete,
+  cacheDeleteByPrefix,
+  stableHashString,
+  broadcastCacheInvalidation,
+  subscribeCacheInvalidation,
+  OPS_WATERMARK_DOMAINS,
+  computeDomainWatermarkSig,
+  diffOpsWatermarks,
   createSwrResourceStore,
   createDebouncedIdbWriter
 } from '../data-store.js?v=20261124-hrga-workspace-22';
@@ -151,8 +159,26 @@ export const PA_RECORDS_SETTINGS_KEY = 'hrga_pa_records_v1';
 export { PA_EVALUATOR_MAPPINGS_KEY, DEMO_PA_EVALUATOR_MAPPINGS_KEY, normalizeOpsSettings };
 export const ATK_STOCK_CLEANUP_KEY = 'hrga_atk_stock_reset_v22';
 export const OPS_STATE_IDB_KEY = 'ops_state_snapshot';
+export const OPS_WATERMARKS_IDB_KEY = 'ops_watermarks_v1';
+export const OPS_WARM_HINT_KEY = 'hrga_ops_warm_v1';
 export const OPS_STATE_TTL_MS = 120000;
 export const OPS_STATE_IDB_MAX_AGE_MS = 15 * 60 * 1000;
+const OPS_WATERMARK_MIN_TTL_MS = 15000;
+
+export function markOpsWarmHint(active = true) {
+  try {
+    if (active) localStorage.setItem(OPS_WARM_HINT_KEY, '1');
+    else localStorage.removeItem(OPS_WARM_HINT_KEY);
+  } catch {}
+}
+
+export function hasLocalOpsWarmHint() {
+  try {
+    return localStorage.getItem(OPS_WARM_HINT_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
 
 export function readStoredDemoHrmsConfig() {
   try {
@@ -217,6 +243,12 @@ const opsStateIdbWriter = createDebouncedIdbWriter(350);
 let opsDataRevision = 0;
 let opsStateMutationEpoch = 0;
 
+let opsWatermarksCache = null;
+let opsWatermarksAt = 0;
+let opsWatermarksInflight = null;
+let opsSettingsSigMemoKey = null;
+let opsSettingsSigMemoVal = '';
+
 export function getOpsStateCache() {
   return opsStateCache;
 }
@@ -225,12 +257,80 @@ export function getCachedOpsSettings() {
   return opsStateCache?.settings || DEFAULT_OPS_SETTINGS;
 }
 
+export function getSettingsSig(settings = null) {
+  const target = settings || getCachedOpsSettings();
+  if (target === opsSettingsSigMemoKey && opsSettingsSigMemoVal) {
+    return opsSettingsSigMemoVal;
+  }
+  const sig = stableHashString(target || {});
+  opsSettingsSigMemoKey = target;
+  opsSettingsSigMemoVal = sig;
+  return sig;
+}
+
+export function getLastOpsWatermarks() {
+  return opsWatermarksCache;
+}
+
+export function getDomainWatermarkSig(domain = 'settings', wm = opsWatermarksCache) {
+  const target = wm || opsWatermarksCache;
+  if (!target || typeof target !== 'object') return '';
+  const selectors = OPS_WATERMARK_DOMAINS[domain];
+  return selectors ? computeDomainWatermarkSig(target, selectors) : '';
+}
+
+export async function fetchOpsWatermarks(sb, { force = false, timeoutMs = 8000 } = {}) {
+  if (!sb || typeof sb.rpc !== 'function') return opsWatermarksCache;
+  if (!force && opsWatermarksCache && (Date.now() - opsWatermarksAt) < OPS_WATERMARK_MIN_TTL_MS) {
+    return opsWatermarksCache;
+  }
+  if (!force && opsWatermarksInflight) return opsWatermarksInflight;
+  opsWatermarksInflight = (async () => {
+    try {
+      const res = await safeRpcCall(sb, 'get_ops_watermarks_rpc', {}, { timeoutMs });
+      if (!res?.error && res?.data && typeof res.data === 'object') {
+        opsWatermarksCache = res.data;
+        opsWatermarksAt = Date.now();
+        cacheSet(OPS_WATERMARKS_IDB_KEY, res.data).catch(() => {});
+        return opsWatermarksCache;
+      }
+    } catch {}
+    return opsWatermarksCache;
+  })().finally(() => {
+    opsWatermarksInflight = null;
+  });
+  return opsWatermarksInflight;
+}
+
 export function hasWarmOpsCache() {
   return Boolean(opsStateCacheAt);
 }
 
 export function isOpsDomainLoaded(domain) {
   return opsStateLoadedDomains.has(domain);
+}
+
+export function hasWarmOpsView(view = '') {
+  const v = String(view || '');
+  if (!v) return false;
+  if (v === 'vehicleDatabase' || v === 'vehicleExpenses' || v === 'vehicleManagement' || v === 'attendanceSuite' || v === 'holidayDutyReport') {
+    return true;
+  }
+  if (opsStateCache) {
+    if (v === 'opsSettings') return opsStateLoadedDomains.has('settings');
+    if (v.startsWith('stationery')) return opsStateLoadedDomains.has('stationery');
+    if (v.startsWith('attendance') || v === 'attendanceReport' || v === 'mealAllowanceReport') {
+      return opsStateLoadedDomains.has('attendance') || opsStateLoadedDomains.has('settings');
+    }
+    if (v === 'driverSalaryReport' || v === 'driverChecksheetReport' || v === 'vehicleReports') {
+      return opsStateLoadedDomains.has('driver') || opsStateLoadedDomains.has('vehicle') || opsStateLoadedDomains.has('settings');
+    }
+    if (v === 'performanceAppraisal') return paBundleCache.size > 0 || monthlyRecapsCache.size > 0 || opsStateLoadedDomains.has('settings');
+    if (v === 'employeeAssistance') return opsStateLoadedDomains.has('attendance') || opsStateLoadedDomains.has('settings');
+    return true;
+  }
+  if (v === 'performanceAppraisal' && paBundleCache.size > 0) return true;
+  return hasLocalOpsWarmHint();
 }
 
 export function getOpsDataRevision() {
@@ -242,8 +342,17 @@ export function bumpOpsDataRevision() {
   return opsDataRevision;
 }
 
+function buildOpsStateIdbMeta(state = null) {
+  return {
+    sliceRev: 2,
+    watermarkSig: getDomainWatermarkSig('settings'),
+    settingsSig: getSettingsSig(state?.settings)
+  };
+}
+
 export function scheduleOpsStateIdbPersist(state) {
-  opsStateIdbWriter.schedule(OPS_STATE_IDB_KEY, state);
+  markOpsWarmHint(true);
+  opsStateIdbWriter.schedule(OPS_STATE_IDB_KEY, state, buildOpsStateIdbMeta(state));
 }
 
 const STAFF_RPC_TTL_MS = 180000;
@@ -253,22 +362,331 @@ export function isLewatHariReason(reason = '') {
   return /\[LEWAT_HARI\]/i.test(String(reason || ''));
 }
 
-const staffCompStore = createSwrResourceStore({ ttlMs: STAFF_RPC_TTL_MS, swrMaxMs: STAFF_RPC_SWR_MAX_MS });
-const staffMealStore = createSwrResourceStore({ ttlMs: STAFF_RPC_TTL_MS, swrMaxMs: STAFF_RPC_SWR_MAX_MS });
+const COMP_DAY_DEFAULTS = Object.freeze({
+  code: '',
+  check_in: '',
+  check_out: '',
+  uploaded_check_in: '',
+  uploaded_check_out: '',
+  review_reason: '',
+  is_confirmed: false,
+  getsMealAllowance: false,
+  mealAmount: 0,
+  mealOverridden: false,
+  mealReason: '',
+  overtimeHours: 0,
+  ekstraMealAmount: 0,
+  isLewatHari: false,
+  isOvernight: false
+});
+
+function compactDayCell(d, meta) {
+  if (!d || typeof d !== 'object') return null;
+  const out = {};
+  for (const k of Object.keys(d)) {
+    const v = d[k];
+    if (v === undefined || v === null) continue;
+    if (k === 'work_date' && meta?.dateStr && v === meta.dateStr) continue;
+    if (k === 'dayNum' && meta?.dayNum !== undefined && v === meta.dayNum) continue;
+    if (k === 'dayShort' && meta?.dayShort && v === meta.dayShort) continue;
+    if (k === 'isSunday' && Boolean(v) === Boolean(meta?.isSunday)) continue;
+    if (k === 'isHoliday' && Boolean(v) === Boolean(meta?.isHoliday)) continue;
+    if (k === 'isOffDay' && Boolean(v) === Boolean(meta?.isOffDay)) continue;
+    if (k === 'ruleFlags' && Array.isArray(v) && !v.length) continue;
+    if (k in COMP_DAY_DEFAULTS && v === COMP_DAY_DEFAULTS[k]) continue;
+    if (k === 'eligible' && v === false) continue;
+    if (k === 'amount' && v === 0) continue;
+    if (k === 'overtimeMealAmount' && v === 0) continue;
+    if (k === 'combinedAmount' && v === 0) continue;
+    if (k === 'ekstraUnits' && v === 0) continue;
+    if (k === 'manualOverride' && v === false) continue;
+    if (k === 'attCode' && v === '') continue;
+    if (k === 'source_type' && v === '') continue;
+    if (k === 'status' && v === '') continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+function expandDayCell(d, meta, defaults) {
+  const base = {
+    ...(meta ? {
+      work_date: meta.dateStr || '',
+      dayNum: meta.dayNum ?? 0,
+      dayShort: meta.dayShort || '',
+      isSunday: Boolean(meta.isSunday),
+      isHoliday: Boolean(meta.isHoliday),
+      isOffDay: Boolean(meta.isOffDay)
+    } : {}),
+    ...defaults
+  };
+  if (d && typeof d === 'object') Object.assign(base, d);
+  if (!Array.isArray(base.ruleFlags)) base.ruleFlags = [];
+  return base;
+}
+
+function compactStaffCompForIdb(val) {
+  if (!val || !Array.isArray(val.summaries)) return val;
+  const metas = Array.isArray(val.window?.dayMeta) ? val.window.dayMeta : [];
+  return {
+    ...val,
+    __compact: 1,
+    summaries: val.summaries.map(s => ({
+      ...s,
+      days: Array.isArray(s?.days) ? s.days.map((d, i) => compactDayCell(d, metas[i])) : []
+    }))
+  };
+}
+
+function expandStaffCompFromIdb(val) {
+  if (!val || !val.__compact || !Array.isArray(val.summaries)) return val;
+  const metas = Array.isArray(val.window?.dayMeta) ? val.window.dayMeta : [];
+  const { __compact, ...rest } = val;
+  return {
+    ...rest,
+    summaries: val.summaries.map(s => ({
+      ...s,
+      days: Array.isArray(s?.days) ? s.days.map((d, i) => expandDayCell(d, metas[i], COMP_DAY_DEFAULTS)) : []
+    }))
+  };
+}
+
+const MEAL_DAY_DEFAULTS = Object.freeze({
+  attCode: '',
+  check_in: '',
+  check_out: '',
+  eligible: false,
+  amount: 0,
+  mealAmount: 0,
+  ekstraMealAmount: 0,
+  overtimeMealAmount: 0,
+  combinedAmount: 0,
+  overtimeHours: 0,
+  ekstraUnits: 0,
+  manualOverride: false,
+  mealReason: '',
+  isLewatHari: false,
+  isOvernight: false
+});
+
+function compactStaffMealForIdb(val) {
+  if (!val || !Array.isArray(val.rows)) return val;
+  const metas = Array.isArray(val.window?.dayMeta) ? val.window.dayMeta : [];
+  return {
+    ...val,
+    __compact: 1,
+    rows: val.rows.map(r => ({
+      ...r,
+      days: Array.isArray(r?.days) ? r.days.map((d, i) => compactDayCell(d, metas[i])) : []
+    }))
+  };
+}
+
+function expandStaffMealFromIdb(val) {
+  if (!val || !val.__compact || !Array.isArray(val.rows)) return val;
+  const metas = Array.isArray(val.window?.dayMeta) ? val.window.dayMeta : [];
+  const { __compact, ...rest } = val;
+  return {
+    ...rest,
+    rows: val.rows.map(r => ({
+      ...r,
+      days: Array.isArray(r?.days) ? r.days.map((d, i) => expandDayCell(d, metas[i], MEAL_DAY_DEFAULTS)) : []
+    }))
+  };
+}
+
+const STAFF_RPC_IDB_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const staffCompStore = createSwrResourceStore({
+  ttlMs: STAFF_RPC_TTL_MS,
+  swrMaxMs: STAFF_RPC_IDB_MAX_AGE_MS,
+  persistPrefix: 'swr_staff_comp::',
+  persistMaxAgeMs: STAFF_RPC_IDB_MAX_AGE_MS,
+  sliceRev: 3,
+  maxRamEntries: 36,
+  serializeForIdb: compactStaffCompForIdb,
+  deserializeFromIdb: expandStaffCompFromIdb
+});
+const staffMealStore = createSwrResourceStore({
+  ttlMs: STAFF_RPC_TTL_MS,
+  swrMaxMs: STAFF_RPC_IDB_MAX_AGE_MS,
+  persistPrefix: 'swr_staff_meal::',
+  persistMaxAgeMs: STAFF_RPC_IDB_MAX_AGE_MS,
+  sliceRev: 3,
+  maxRamEntries: 36,
+  serializeForIdb: compactStaffMealForIdb,
+  deserializeFromIdb: expandStaffMealFromIdb
+});
 const lewatHariStore = createSwrResourceStore({ ttlMs: STAFF_RPC_TTL_MS, swrMaxMs: STAFF_RPC_TTL_MS });
+const assistanceStore = createSwrResourceStore({
+  ttlMs: 300000,
+  swrMaxMs: STAFF_RPC_IDB_MAX_AGE_MS,
+  persistPrefix: 'swr_assistance::',
+  persistMaxAgeMs: STAFF_RPC_IDB_MAX_AGE_MS,
+  sliceRev: 1,
+  maxRamEntries: 8
+});
+export const assistanceBundleStore = createSwrResourceStore({
+  ttlMs: 300000,
+  swrMaxMs: STAFF_RPC_IDB_MAX_AGE_MS,
+  persistPrefix: 'swr_ast_bundle::',
+  persistMaxAgeMs: STAFF_RPC_IDB_MAX_AGE_MS,
+  sliceRev: 1,
+  maxRamEntries: 16
+});
+export const driverPayrollStore = createSwrResourceStore({
+  ttlMs: 300000,
+  swrMaxMs: STAFF_RPC_IDB_MAX_AGE_MS,
+  persistPrefix: 'swr_drv_payroll::',
+  persistMaxAgeMs: STAFF_RPC_IDB_MAX_AGE_MS,
+  sliceRev: 1,
+  maxRamEntries: 24
+});
 
 export function invalidateStaffRpcCaches() {
-  staffCompStore.clear();
-  staffMealStore.clear();
+  staffCompStore.clear({ evictIdb: true });
+  staffMealStore.clear({ evictIdb: true });
   lewatHariStore.clear();
   bumpOpsDataRevision();
 }
 
 export function invalidateStaffReportAndMealCaches() {
-  staffCompStore.invalidate(k => !k.endsWith('|manage'));
-  staffMealStore.clear();
+  staffCompStore.invalidate(k => !k.endsWith('|manage'), { evictIdb: true });
+  staffMealStore.clear({ evictIdb: true });
   lewatHariStore.clear();
   bumpOpsDataRevision();
+}
+
+export function invalidateAssistanceCache({ evictIdb = true, broadcast = false } = {}) {
+  assistanceStore.clear({ evictIdb });
+  assistanceBundleStore.clear({ evictIdb });
+  bumpOpsDataRevision();
+  if (broadcast) {
+    broadcastCacheInvalidation(['assistance', 'pa'], 'assistance');
+  }
+}
+
+export function invalidateDriverPayrollCache({ evictIdb = true, broadcast = false } = {}) {
+  driverPayrollStore.clear({ evictIdb });
+  bumpOpsDataRevision();
+  if (broadcast) {
+    broadcastCacheInvalidation(['driver', 'driver_payroll'], 'driver-payroll');
+  }
+}
+
+export function computeDriverPayrollDataSig(state = {}, eligibleDrivers = []) {
+  const sch = Array.isArray(state?.driverSchedules) ? state.driverSchedules : [];
+  const rec = Array.isArray(state?.driverReconciliations) ? state.driverReconciliations : [];
+  const raw = Array.isArray(state?.rawEvents) ? state.rawEvents : [];
+  const cal = Array.isArray(state?.calendarDays) ? state.calendarDays : [];
+  const ov = state?.driverChecksheetOverrides && typeof state.driverChecksheetOverrides === 'object' ? state.driverChecksheetOverrides : {};
+  const adj = state?.driverAdjustments && typeof state.driverAdjustments === 'object' ? state.driverAdjustments : {};
+  const latestRecTs = rec.reduce((max, r) => {
+    const ts = String(r?.updated_at || '');
+    return ts > max ? ts : max;
+  }, '');
+  const latestSchId = sch.length ? String(sch[0]?.id || sch[sch.length - 1]?.id || '') : '';
+  return stableHashString({
+    schLen: sch.length,
+    latestSchId,
+    recLen: rec.length,
+    latestRecTs,
+    rawLen: raw.length,
+    calLen: cal.length,
+    drvLen: Array.isArray(eligibleDrivers) ? eligibleDrivers.length : 0,
+    ov,
+    adj
+  });
+}
+
+export async function getOrComputeDriverPayrollCached(ctx, state, {
+  monthKey,
+  halfPeriod,
+  reportKey = 'driverSalary',
+  eligibleDrivers = [],
+  calculateDriverPayrollPeriod,
+  force = false,
+  onBackgroundUpdate = null
+} = {}) {
+  if (typeof calculateDriverPayrollPeriod !== 'function') return null;
+  const runCalc = () => calculateDriverPayrollPeriod({
+    monthKey,
+    halfPeriod,
+    drivers: eligibleDrivers,
+    schedules: state?.driverSchedules || [],
+    rawEvents: state?.rawEvents || [],
+    reconciliations: state?.driverReconciliations || [],
+    adjustmentsByPeriod: state?.driverAdjustments,
+    checksheetOverrides: state?.driverChecksheetOverrides || {},
+    calendarDays: state?.calendarDays || [],
+    settings: state?.settings
+  });
+  const modeTag = (ctx?.isDemoMode || !ctx?.supabase) ? 'demo' : 'live';
+  const drvSig = stableHashString(
+    (Array.isArray(eligibleDrivers) ? eligibleDrivers : [])
+      .map(d => String(d?.id || d?.employee_no || '').trim())
+      .filter(Boolean)
+      .sort()
+      .join(',')
+  );
+  const key = `${modeTag}|${monthKey}|${halfPeriod}|${drvSig}`;
+  const dataSig = computeDriverPayrollDataSig(state, eligibleDrivers);
+  const wmPart = modeTag === 'live' ? getDomainWatermarkSig('driver_payroll') : '';
+  const watermarkSig = `${wmPart}|${dataSig}`;
+  const settingsSig = getSettingsSig(state?.settings);
+
+  return driverPayrollStore.getOrFetch(key, runCalc, {
+    force,
+    watermarkSig,
+    settingsSig,
+    strictWatermark: true,
+    onBackgroundUpdate,
+    shouldPersist: val => Boolean(val && Array.isArray(val.summaryRows))
+  });
+}
+
+export async function loadEmployeeAssistanceRecords(ctx, { force = false, onBackgroundUpdate = null } = {}) {
+  if (ctx?.isDemoMode || !ctx?.supabase) {
+    try {
+      const raw = JSON.parse(localStorage.getItem('hrga_demo_employee_assistance_v1') || '[]');
+      return Array.isArray(raw) ? raw : [];
+    } catch {
+      return [];
+    }
+  }
+  const rows = await assistanceStore.getOrFetch('active', async () => {
+    try {
+      const qRes = await withTimeoutRace(
+        ctx.supabase
+          .from('employee_assistance_records')
+          .select('id,employee_id,employee_no,norm_nik,employee_name,department,alert_type,alert_source,trigger_code,trigger_count,trigger_dates,period_key,follow_ups,feedback,feedback_date,notes,status,created_by,updated_by,created_at,updated_at')
+          .neq('status', 'dismissed')
+          .order('updated_at', { ascending: false }),
+        DEFAULT_RPC_TIMEOUT_MS,
+        { data: null, error: { message: 'Timeout' } }
+      );
+      if (!qRes?.error && Array.isArray(qRes?.data)) {
+        return qRes.data;
+      }
+      const fallbackRes = await withTimeoutRace(
+        ctx.supabase
+          .from('employee_assistance_records')
+          .select('employee_no,norm_nik,period_key,follow_ups,status'),
+        DEFAULT_RPC_TIMEOUT_MS,
+        { data: null, error: { message: 'Timeout' } }
+      );
+      if (!fallbackRes?.error && Array.isArray(fallbackRes?.data)) {
+        return fallbackRes.data;
+      }
+    } catch {}
+    return null;
+  }, {
+    force,
+    watermarkSig: getDomainWatermarkSig('assistance'),
+    settingsSig: getSettingsSig(),
+    onBackgroundUpdate,
+    shouldPersist: val => Array.isArray(val)
+  });
+  return Array.isArray(rows) ? rows : [];
 }
 
 export async function loadLewatHariReviewsMap(sb, startDate, endDate, { force = false } = {}) {
@@ -744,7 +1162,7 @@ export function safeRpcCall(sb, fnName, params, { timeoutMs = DEFAULT_RPC_TIMEOU
   }
 }
 
-export async function callStaffComputedRpc(sb, { startDate, endDate, entity = 'ALL', mode = 'full', force = false, timeoutMs = DEFAULT_RPC_TIMEOUT_MS } = {}) {
+export async function callStaffComputedRpc(sb, { startDate, endDate, entity = 'ALL', mode = 'full', force = false, timeoutMs = DEFAULT_RPC_TIMEOUT_MS, onBackgroundUpdate = null } = {}) {
   if (!sb || typeof sb.rpc !== 'function' || !startDate || !endDate) return null;
   const normEntity = entity || 'ALL';
   const normMode = mode || 'full';
@@ -772,10 +1190,16 @@ export async function callStaffComputedRpc(sb, { startDate, endDate, entity = 'A
       return hydrateStaffComputedRpcPayload(rpcRes.data, getCachedOpsSettings(), lhMap);
     }
     return null;
-  }, { force });
+  }, {
+    force,
+    watermarkSig: getDomainWatermarkSig('staff_comp'),
+    settingsSig: getSettingsSig(),
+    onBackgroundUpdate,
+    shouldPersist: val => Boolean(val && Array.isArray(val.summaries))
+  });
 }
 
-export async function callStaffMealRpc(sb, { anchorDate, endDate = '', entity = 'ALL', force = false, timeoutMs = DEFAULT_RPC_TIMEOUT_MS } = {}) {
+export async function callStaffMealRpc(sb, { anchorDate, endDate = '', entity = 'ALL', force = false, timeoutMs = DEFAULT_RPC_TIMEOUT_MS, onBackgroundUpdate = null } = {}) {
   if (!sb || typeof sb.rpc !== 'function' || !anchorDate) return null;
   const normEntity = entity || 'ALL';
   const cleanEnd = /^\d{4}-\d{2}-\d{2}$/.test(String(endDate || '').trim()) ? String(endDate).trim() : '';
@@ -797,7 +1221,13 @@ export async function callStaffMealRpc(sb, { anchorDate, endDate = '', entity = 
       return hydrateStaffMealRpcPayload(rpcRes.data, getCachedOpsSettings(), lhMap);
     }
     return null;
-  }, { force });
+  }, {
+    force,
+    watermarkSig: getDomainWatermarkSig('staff_meal'),
+    settingsSig: getSettingsSig(),
+    onBackgroundUpdate,
+    shouldPersist: val => Boolean(val && Array.isArray(val.rows))
+  });
 }
 
 export function invalidateOpsStateCache() {
@@ -809,12 +1239,20 @@ export function invalidateOpsStateCache() {
   opsStateLoadedDomains = new Set();
   opsStateInflight.clear();
   opsStateRevalidatePromise = null;
+  opsWatermarksCache = null;
+  opsWatermarksAt = 0;
+  opsSettingsSigMemoKey = null;
+  opsSettingsSigMemoVal = '';
+  markOpsWarmHint(false);
   invalidateStaffRpcCaches();
+  invalidateAssistanceCache({ evictIdb: true, broadcast: false });
+  invalidateDriverPayrollCache({ evictIdb: true, broadcast: false });
   invalidatePaWorkspaceCaches();
   cacheDelete(OPS_STATE_IDB_KEY).catch(() => {});
+  cacheDelete(OPS_WATERMARKS_IDB_KEY).catch(() => {});
 }
 
-export function invalidateOpsDomain(domains = []) {
+export function invalidateOpsDomain(domains = [], { broadcast = true } = {}) {
   opsStateMutationEpoch += 1;
   const list = Array.isArray(domains) ? domains : [domains];
   const expanded = new Set(list.flatMap(d => expandOpsDomainTargets(d)));
@@ -831,43 +1269,182 @@ export function invalidateOpsDomain(domains = []) {
   }
   if (expanded.has('attendance') || expanded.has('attendance_upload') || expanded.has('settings')) {
     invalidateStaffRpcCaches();
+    assistanceBundleStore.clear({ evictIdb: true });
   } else {
     bumpOpsDataRevision();
   }
+  if (expanded.has('driver') || expanded.has('driver_schedule') || expanded.has('settings')) {
+    driverPayrollStore.clear({ evictIdb: true });
+  }
+  if (list.includes('assistance') || list.includes('settings')) {
+    assistanceStore.clear({ evictIdb: true });
+    assistanceBundleStore.clear({ evictIdb: true });
+  }
+  if (list.includes('pa') || list.includes('settings')) {
+    invalidatePaWorkspaceCaches();
+  }
+  if (broadcast) {
+    broadcastCacheInvalidation(list, 'ops-domain');
+  }
 }
 
-export function invalidateOpsTables(tables = []) {
+export function invalidateOpsTables(tables = [], { broadcast = true } = {}) {
   const set = new Set(Array.isArray(tables) ? tables : [tables]);
   let touched = false;
+  const broadcastDomains = [];
   if (set.has('staff_attendance_reviews')) {
     invalidateStaffReportAndMealCaches();
     opsStateLoadedDomains.delete('attendance');
+    broadcastDomains.push('staff_comp', 'staff_meal');
     touched = true;
   }
-  if (set.has('attendance_upload_batches')) {
+  if (set.has('staff_meal_overrides')) {
+    staffMealStore.clear();
+    opsStateLoadedDomains.delete('attendance');
+    broadcastDomains.push('staff_meal');
+    touched = true;
+  }
+  if (set.has('attendance_upload_batches') || set.has('attendance_raw_events')) {
     invalidateStaffRpcCaches();
     opsStateLoadedDomains.delete('attendance');
     opsStateLoadedDomains.delete('attendance_upload');
+    broadcastDomains.push('attendance', 'staff_comp', 'staff_meal');
     touched = true;
   }
   if (set.has('ops_settings') || set.has('portal_settings')) {
-    invalidateOpsDomain(['settings', 'attendance']);
+    invalidateOpsDomain(['settings', 'attendance', 'driver', 'stationery'], { broadcast: false });
+    broadcastDomains.push('settings', 'attendance', 'driver', 'stationery', 'pa');
     touched = true;
   }
   if (set.has('stationery_items') || set.has('stationery_movements')) {
-    invalidateOpsDomain('stationery');
+    invalidateOpsDomain('stationery', { broadcast: false });
+    broadcastDomains.push('stationery');
     touched = true;
   }
-  if (set.has('driver_schedules') || set.has('driver_vehicle_daily_logs')) {
-    invalidateOpsDomain('driver');
+  if (set.has('driver_schedules') || set.has('driver_daily_schedules') || set.has('driver_attendance_reconciliations') || set.has('driver_vehicle_daily_logs')) {
+    invalidateOpsDomain('driver', { broadcast: false });
+    broadcastDomains.push('driver', 'driver_payroll');
     touched = true;
   }
-  if (set.has('performance_appraisals')) {
+  if (set.has('performance_appraisals') || set.has('staff_attendance_monthly_recaps')) {
     invalidatePaWorkspaceCaches();
+    broadcastDomains.push('pa', 'monthly_recaps');
     touched = true;
   }
-  if (touched) bumpOpsDataRevision();
+  if (set.has('employee_assistance_records')) {
+    assistanceStore.clear({ evictIdb: true });
+    assistanceBundleStore.clear({ evictIdb: true });
+    invalidatePaWorkspaceCaches();
+    broadcastDomains.push('assistance', 'pa');
+    touched = true;
+  }
+  if (touched) {
+    bumpOpsDataRevision();
+    if (broadcast && broadcastDomains.length) {
+      broadcastCacheInvalidation([...new Set(broadcastDomains)], 'ops-tables');
+    }
+  }
 }
+
+const DOMAIN_TO_STATE_TARGETS = {
+  settings: ['settings', 'attendance', 'driver', 'stationery'],
+  staff_comp: ['attendance'],
+  staff_meal: ['attendance'],
+  monthly_recaps: [],
+  driver_payroll: ['driver'],
+  pa: [],
+  stationery: ['stationery'],
+  assistance: [],
+  attendance: ['attendance']
+};
+
+export async function reconcileOpsWithWatermarks(ctx, { force = false } = {}) {
+  if (!ctx?.supabase || ctx?.isDemoMode || typeof ctx.supabase.rpc !== 'function') {
+    return { changedDomains: [], watermarks: null };
+  }
+  const prevWm = opsWatermarksCache || (await cacheGet(OPS_WATERMARKS_IDB_KEY, { maxAgeMs: 7 * 24 * 60 * 60 * 1000 }).catch(() => null))?.value || null;
+  const nextWm = await fetchOpsWatermarks(ctx.supabase, { force });
+  if (!nextWm) return { changedDomains: [], watermarks: prevWm };
+  if (!prevWm) {
+    return { changedDomains: [], watermarks: nextWm, initialized: true };
+  }
+  const changedDomains = diffOpsWatermarks(prevWm, nextWm);
+  if (!changedDomains.length) {
+    return { changedDomains: [], watermarks: nextWm };
+  }
+  for (const dom of changedDomains) {
+    if (dom === 'settings') {
+      opsStateLoadedDomains.delete('settings');
+      staffCompStore.clear({ evictIdb: true });
+      staffMealStore.clear({ evictIdb: true });
+      assistanceStore.clear({ evictIdb: true });
+      assistanceBundleStore.clear({ evictIdb: true });
+      driverPayrollStore.clear({ evictIdb: true });
+      paBundleCache.clear();
+      cacheDeleteByPrefix('swr_pa_').catch(() => {});
+      cacheDeleteByPrefix('swr_drv_').catch(() => {});
+    } else if (dom === 'staff_comp') {
+      staffCompStore.clear({ evictIdb: true });
+      assistanceBundleStore.clear({ evictIdb: true });
+      opsStateLoadedDomains.delete('attendance');
+    } else if (dom === 'staff_meal') {
+      staffMealStore.clear({ evictIdb: true });
+      opsStateLoadedDomains.delete('attendance');
+    } else if (dom === 'monthly_recaps') {
+      monthlyRecapsCache.clear();
+      cacheDeleteByPrefix('swr_recaps::').catch(() => {});
+    } else if (dom === 'driver_payroll') {
+      opsStateLoadedDomains.delete('driver');
+      driverPayrollStore.clear({ evictIdb: true });
+      cacheDeleteByPrefix('swr_drv_').catch(() => {});
+    } else if (dom === 'pa') {
+      invalidatePaWorkspaceCaches();
+      cacheDeleteByPrefix('swr_pa_').catch(() => {});
+    } else if (dom === 'stationery') {
+      opsStateLoadedDomains.delete('stationery');
+    } else if (dom === 'assistance') {
+      assistanceStore.clear({ evictIdb: true });
+      assistanceBundleStore.clear({ evictIdb: true });
+      paBundleCache.clear();
+    }
+    const targets = DOMAIN_TO_STATE_TARGETS[dom] || [];
+    for (const t of targets) opsStateLoadedDomains.delete(t);
+  }
+  if (opsStateCache && typeof opsStateCache === 'object') {
+    opsStateCache._loadedDomains = [...opsStateLoadedDomains];
+    if (changedDomains.includes('settings') || changedDomains.includes('staff_comp') || changedDomains.includes('staff_meal') || changedDomains.includes('driver_payroll') || changedDomains.includes('stationery')) {
+      opsStateCacheAt = 0;
+    }
+  }
+  bumpOpsDataRevision();
+  return { changedDomains, prevWm, nextWm, watermarks: nextWm };
+}
+
+subscribeCacheInvalidation(msg => {
+  const domains = Array.isArray(msg?.domains) ? msg.domains : [];
+  if (!domains.length) return;
+  const set = new Set(domains);
+  if (set.has('settings') || set.has('attendance')) {
+    invalidateOpsDomain([...set].filter(d => OPS_ALL_DOMAINS.includes(d) || d === 'settings' || d === 'attendance'), { broadcast: false });
+  }
+  if (set.has('staff_comp')) {
+    staffCompStore.clear({ evictIdb: true });
+    assistanceBundleStore.clear({ evictIdb: true });
+  }
+  if (set.has('staff_meal')) staffMealStore.clear({ evictIdb: true });
+  if (set.has('monthly_recaps')) monthlyRecapsCache.clear();
+  if (set.has('pa')) invalidatePaWorkspaceCaches();
+  if (set.has('driver') || set.has('driver_payroll')) {
+    opsStateLoadedDomains.delete('driver');
+    driverPayrollStore.clear({ evictIdb: true });
+    cacheDeleteByPrefix('swr_drv_').catch(() => {});
+  }
+  if (set.has('stationery')) opsStateLoadedDomains.delete('stationery');
+  if (set.has('assistance')) {
+    assistanceStore.clear({ evictIdb: true });
+    assistanceBundleStore.clear({ evictIdb: true });
+  }
+});
 
 export function syncOpsStateCache(state, ctx) {
   opsStateMutationEpoch += 1;
@@ -1010,12 +1587,17 @@ export function mountOpsModal({
 let xlsxModulePromise = null;
 export async function loadXlsx() {
   if (!xlsxModulePromise) {
-    xlsxModulePromise = import('/vendor/xlsx.mjs')
-      .then(m => (m.read ? m : m.default || m))
-      .catch(async () => {
-        const cdn = await import('https://cdn.jsdelivr.net/npm/xlsx@0.18.5/xlsx.mjs');
-        return cdn.read ? cdn : cdn.default || cdn;
-      });
+    const cdnLoad = () => import('https://cdn.jsdelivr.net/npm/xlsx@0.18.5/xlsx.mjs')
+      .then(m => (m.read ? m : m.default || m));
+    const isStaticPagesHost = typeof location !== 'undefined' && /\.github\.io$/i.test(location.hostname || '');
+    if (isStaticPagesHost || typeof document === 'undefined') {
+      xlsxModulePromise = cdnLoad();
+    } else {
+      const localHref = new URL('./vendor/xlsx.mjs', document.baseURI).href;
+      xlsxModulePromise = import(localHref)
+        .then(m => (m.read ? m : m.default || m))
+        .catch(() => cdnLoad());
+    }
   }
   return xlsxModulePromise;
 }
@@ -1704,7 +2286,7 @@ export function triggerOpsBackgroundRevalidate(sb, modeKey, domain = 'all') {
       loadedTargets.forEach(d => opsStateLoadedDomains.add(d));
       fresh._loadedDomains = [...opsStateLoadedDomains];
       bumpOpsDataRevision();
-      cacheSet(OPS_STATE_IDB_KEY, fresh).catch(() => {});
+      cacheSet(OPS_STATE_IDB_KEY, fresh, buildOpsStateIdbMeta(fresh)).catch(() => {});
       return fresh;
     })
     .catch(() => null)
@@ -1778,7 +2360,8 @@ export async function loadOpsState(ctx, force = false, options = {}) {
     loadedTargets.forEach(d => opsStateLoadedDomains.add(d));
     state._loadedDomains = [...opsStateLoadedDomains];
     bumpOpsDataRevision();
-    cacheSet(OPS_STATE_IDB_KEY, state).catch(() => {});
+    markOpsWarmHint(true);
+    cacheSet(OPS_STATE_IDB_KEY, state, buildOpsStateIdbMeta(state)).catch(() => {});
     return state;
   })();
 
@@ -2341,7 +2924,7 @@ let paBundleCache = new Map();
 let paBundleInflight = new Map();
 const hrmsRecapAutoPullAttempted = new Set();
 
-export function invalidatePaWorkspaceCaches() {
+export function invalidatePaWorkspaceCaches({ evictIdb = true } = {}) {
   monthlyRecapsCache.clear();
   monthlyRecapsInflight.clear();
   paRecordsCache.clear();
@@ -2349,9 +2932,15 @@ export function invalidatePaWorkspaceCaches() {
   paBundleCache.clear();
   paBundleInflight.clear();
   hrmsRecapAutoPullAttempted.clear();
+  monthlyRecapsSlimUnsupported = false;
+  if (evictIdb) {
+    void cacheDeleteByPrefix('swr_recaps::').catch(() => {});
+    void cacheDeleteByPrefix('swr_pa_bundle::').catch(() => {});
+  }
 }
 
-const MONTHLY_RECAP_SLIM_COLS = 'year,month,norm_nik,employee_no,employee_name,department,company_entity,h_days,s_days,i_days,a_days,t_days,pa_days,p_days,ct_days,ci_days,pc_days,l_days,ds_days,pg_days,keterangan';
+const MONTHLY_RECAP_SLIM_COLS = 'year,month,norm_nik,employee_no,employee_name,department,company_entity,h_days,s_days,i_days,a_days,t_days,pa_days,ct_days,ci_days,pc_days,l_days,ds_days,pg_days,keterangan';
+let monthlyRecapsSlimUnsupported = false;
 
 function attachFetchErrorMeta(arr, errMsg) {
   if (Array.isArray(arr) && errMsg) {
@@ -2384,6 +2973,22 @@ export async function loadMonthlyAttendanceRecaps(ctx, { year = 2026, month = nu
     const cached = monthlyRecapsCache.get(cacheKey);
     if (cached && cached.sb === ctx.supabase && Date.now() - cached.at < STAFF_RPC_TTL_MS) {
       return cached.data;
+    }
+    if (typeof indexedDB !== 'undefined') {
+      const idbHit = await swrCacheGet(`swr_recaps::${cacheKey}`, {
+        maxAgeMs: 7 * 24 * 60 * 60 * 1000,
+        swrFreshMs: STAFF_RPC_TTL_MS,
+        expectedSliceRev: 2,
+        expectedWatermarkSig: getDomainWatermarkSig('monthly_recaps'),
+        expectedSettingsSig: getSettingsSig()
+      }).catch(() => null);
+      if (idbHit && Array.isArray(idbHit.value) && idbHit.value.length) {
+        monthlyRecapsCache.set(cacheKey, { sb: ctx.supabase, data: idbHit.value, at: idbHit.savedAt || Date.now() });
+        if ((idbHit.stale || idbHit.serverMismatch) && !monthlyRecapsInflight.has(cacheKey)) {
+          void loadMonthlyAttendanceRecaps(ctx, { year: numYear, month: numMonth, force: true, timeoutMs }).catch(() => []);
+        }
+        return idbHit.value;
+      }
     }
   }
   if (!force && monthlyRecapsInflight.has(cacheKey)) {
@@ -2433,8 +3038,13 @@ export async function loadMonthlyAttendanceRecaps(ctx, { year = 2026, month = nu
     };
 
     try {
-      let tRes = await runTablePagedQuery(MONTHLY_RECAP_SLIM_COLS);
-      if (!tRes.ok && tRes.error && !tRes.error.isTimeout) {
+      let tRes = monthlyRecapsSlimUnsupported
+        ? await runTablePagedQuery('*')
+        : await runTablePagedQuery(MONTHLY_RECAP_SLIM_COLS);
+      if (!tRes.ok && tRes.error && !tRes.error.isTimeout && !monthlyRecapsSlimUnsupported) {
+        if (String(tRes.error?.code || '') === '42703' || /does not exist/i.test(String(tRes.error?.message || ''))) {
+          monthlyRecapsSlimUnsupported = true;
+        }
         // Fallback to select('*') when slim column list mismatches DB schema (e.g., p_days absent)
         tRes = await runTablePagedQuery('*');
       }
@@ -2477,6 +3087,13 @@ export async function loadMonthlyAttendanceRecaps(ctx, { year = 2026, month = nu
     );
     if (tableOk || settingsOk || list.length > 0) {
       monthlyRecapsCache.set(cacheKey, { sb: ctx.supabase, data: list, at: Date.now() });
+      if (list.length > 0 && typeof indexedDB !== 'undefined') {
+        void cacheSet(`swr_recaps::${cacheKey}`, list, {
+          sliceRev: 2,
+          watermarkSig: getDomainWatermarkSig('monthly_recaps'),
+          settingsSig: getSettingsSig()
+        }).catch(() => {});
+      }
     } else if (lastError) {
       attachFetchErrorMeta(list, lastError);
     }
@@ -2582,6 +3199,9 @@ export async function saveMonthlyAttendanceRecaps(ctx, rawRows = []) {
   if (!normalized.length) return [];
   monthlyRecapsCache.clear();
   paBundleCache.clear();
+  void cacheDeleteByPrefix('swr_recaps::').catch(() => {});
+  void cacheDeleteByPrefix('swr_pa_bundle::').catch(() => {});
+  broadcastCacheInvalidation(['monthly_recaps', 'pa'], 'monthly-recaps-save');
   if (ctx?.isDemoMode || !ctx?.supabase) {
     let existing = [];
     try {
@@ -2838,6 +3458,22 @@ export async function loadPaWorkspaceBundle(ctx, { year = 2026, force = false } 
     if (!force && cached && cached.sb === ctx.supabase && Date.now() - cached.at < STAFF_RPC_TTL_MS) {
       return cached.data;
     }
+    if (!force && typeof indexedDB !== 'undefined') {
+      const idbBundle = await swrCacheGet(`swr_pa_bundle::${cacheKey}`, {
+        maxAgeMs: STAFF_RPC_IDB_MAX_AGE_MS,
+        swrFreshMs: STAFF_RPC_TTL_MS,
+        expectedSliceRev: 2,
+        expectedWatermarkSig: getDomainWatermarkSig('pa'),
+        expectedSettingsSig: getSettingsSig()
+      }).catch(() => null);
+      if (idbBundle?.value && Array.isArray(idbBundle.value.monthlyRecaps)) {
+        paBundleCache.set(cacheKey, { sb: ctx.supabase, data: idbBundle.value, at: idbBundle.savedAt || Date.now() });
+        if ((idbBundle.stale || idbBundle.serverMismatch) && !paBundleInflight.has(cacheKey)) {
+          void loadPaWorkspaceBundle(ctx, { year: numYear, force: true }).catch(() => null);
+        }
+        return idbBundle.value;
+      }
+    }
     if (!force && paBundleInflight.has(cacheKey)) {
       const inflight = paBundleInflight.get(cacheKey);
       if (inflight.sb === ctx.supabase) return inflight.promise;
@@ -2863,13 +3499,14 @@ export async function loadPaWorkspaceBundle(ctx, { year = 2026, force = false } 
         const paRaw = Array.isArray(raw.paRecords) ? raw.paRecords : [];
         const paRecords = paRaw.map(r => buildPaRecordSummary(r, null, null, evaluatorMappings, paSettings));
         const decWindow = getStaffPayrollPeriodWindow(`${numYear}-12`, opsSettings);
-        const decemberRows = await hydrateAndOverlayPaDecemberRows(
+        const rawDecRows = await hydrateAndOverlayPaDecemberRows(
           ctx,
           Array.isArray(raw.decemberRows) ? raw.decemberRows : [],
           decWindow,
           opsSettings,
           { force }
         );
+        const decemberRows = rawDecRows;
         const assistanceRecords = Array.isArray(raw.assistanceRecords) ? raw.assistanceRecords : [];
         const bundle = { evaluatorMappings, monthlyRecaps, paRecords, decemberRows, assistanceRecords, opsSettings, source: 'rpc' };
 
@@ -2884,6 +3521,23 @@ export async function loadPaWorkspaceBundle(ctx, { year = 2026, force = false } 
           at: Date.now()
         });
         paBundleCache.set(cacheKey, { sb: ctx.supabase, data: bundle, at: Date.now() });
+        if (typeof indexedDB !== 'undefined' && (monthlyRecaps.length || paRecords.length || decemberRows.length)) {
+          const idbBundlePayload = {
+            ...bundle,
+            decemberRows: rawDecRows.map(r => ({
+              employee_no: r.employee_no || r.norm_nik || '',
+              norm_nik: r.norm_nik || '',
+              employee_name: r.employee_name || '',
+              department: r.department || '',
+              counts: r.counts || {}
+            }))
+          };
+          void cacheSet(`swr_pa_bundle::${cacheKey}`, idbBundlePayload, {
+            sliceRev: 2,
+            watermarkSig: getDomainWatermarkSig('pa'),
+            settingsSig: getSettingsSig(opsSettings)
+          }).catch(() => {});
+        }
         return bundle;
       }
       return null;
@@ -3005,6 +3659,9 @@ export async function savePerformanceAppraisal(ctx, rawRecord = {}, { paSettings
 
   paRecordsCache.delete(`live|${payload.appraisal_year}`);
   paBundleCache.delete(`live|${payload.appraisal_year}`);
+  void cacheDeleteByPrefix(`swr_pa_bundle::live|${payload.appraisal_year}`).catch(() => {});
+  void cacheDeleteByPrefix(`swr_pa_portal_snapshot::${payload.appraisal_year}`).catch(() => {});
+  broadcastCacheInvalidation(['pa'], 'pa-save');
 
   if (ctx?.isDemoMode || !ctx?.supabase) {
     let list = [];
@@ -3062,6 +3719,8 @@ export {
   mergeAttendanceEventLists,
   invalidateReholzSyncCache,
   isEmployeeExcludedFromAttendance,
-  isEmployeeExcludedFromReport
+  isEmployeeExcludedFromReport,
+  broadcastCacheInvalidation,
+  subscribeCacheInvalidation
 };
 

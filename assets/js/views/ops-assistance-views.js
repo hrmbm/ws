@@ -25,11 +25,17 @@ import {
 import {
   loadOpsState,
   invalidateOpsDomain,
+  invalidateAssistanceCache,
+  invalidatePaWorkspaceCaches,
+  assistanceBundleStore,
+  getDomainWatermarkSig,
+  getSettingsSig,
   getAllKnownEmployees,
   loadXlsx,
   esc,
   showInlineBanner,
-  safeRpcCall
+  safeRpcCall,
+  broadcastCacheInvalidation
 } from './ops-core.js?v=20261124-hrga-workspace-22';
 
 import { DEMO_KEYS, readDemoJson, writeDemoJson } from '../demo-adapter.js?v=20261124-hrga-workspace-22';
@@ -81,7 +87,11 @@ function actorLabel(ctx) {
   ).trim();
 }
 
-async function fetchAssistanceBundle(ctx, { startDate, endDate }) {
+function getAssistanceWatermarkSig() {
+  return `${getDomainWatermarkSig('assistance')}|${getDomainWatermarkSig('attendance')}`;
+}
+
+async function fetchAssistanceBundle(ctx, { startDate, endDate, force = false, onBackgroundUpdate = null } = {}) {
   if (ctx?.isDemoMode || !ctx?.supabase) {
     const ops = await loadOpsState(ctx, false, { domain: 'all' });
     const periodResult = processStaffAttendancePeriod(
@@ -114,20 +124,33 @@ async function fetchAssistanceBundle(ctx, { startDate, endDate }) {
     };
   }
 
-  const rpcRes = await safeRpcCall(ctx.supabase, 'get_employee_assistance_bundle_rpc', {
-    p_start_date: startDate,
-    p_end_date: endDate
-  });
-  if (rpcRes?.error) {
-    throw rpcRes.error;
-  }
-  const payload = rpcRes?.data && typeof rpcRes.data === 'object' ? rpcRes.data : {};
-  return {
-    window: payload.window || { startDate, endDate, periodKey: `${startDate}__${endDate}` },
-    candidates: Array.isArray(payload.candidates) ? payload.candidates : [],
-    records: Array.isArray(payload.records) ? payload.records : [],
-    activeEmployees: Array.isArray(payload.activeEmployees) ? payload.activeEmployees : []
-  };
+  const key = `${startDate}__${endDate}`;
+  return assistanceBundleStore.getOrFetch(
+    key,
+    async () => {
+      const rpcRes = await safeRpcCall(ctx.supabase, 'get_employee_assistance_bundle_rpc', {
+        p_start_date: startDate,
+        p_end_date: endDate
+      });
+      if (rpcRes?.error) {
+        throw rpcRes.error;
+      }
+      const payload = rpcRes?.data && typeof rpcRes.data === 'object' ? rpcRes.data : {};
+      return {
+        window: payload.window || { startDate, endDate, periodKey: key },
+        candidates: Array.isArray(payload.candidates) ? payload.candidates : [],
+        records: Array.isArray(payload.records) ? payload.records : [],
+        activeEmployees: Array.isArray(payload.activeEmployees) ? payload.activeEmployees : []
+      };
+    },
+    {
+      force,
+      watermarkSig: getAssistanceWatermarkSig(),
+      settingsSig: getSettingsSig(),
+      onBackgroundUpdate,
+      shouldPersist: val => Boolean(val && Array.isArray(val.records) && Array.isArray(val.activeEmployees))
+    }
+  );
 }
 
 function buildPersistPayload(row = {}, ctx) {
@@ -708,9 +731,7 @@ export async function renderEmployeeAssistanceView(host, ctx) {
                 <th style="width:120px;text-align:center;">Aksi</th>
               </tr>
             </thead>
-            <tbody id="ast-tbody">
-              <tr><td colspan="8" style="text-align:center;padding:24px;">Memuat data...</td></tr>
-            </tbody>
+            <tbody id="ast-tbody"></tbody>
           </table>
         </div>
       </div>
@@ -805,7 +826,9 @@ export async function renderEmployeeAssistanceView(host, ctx) {
           periodKey: currentBundle.window?.periodKey || `${uiState.startDate}__${uiState.endDate}`,
           onSave: async nextRow => {
             await saveAssistanceRecord(ctx, nextRow);
-            await reloadData();
+            invalidateAssistanceCache({ evictIdb: true, broadcast: true });
+            invalidatePaWorkspaceCaches({ evictIdb: true });
+            await reloadData({ force: true, keepExisting: true });
             showInlineBanner(bannerSlot, 'Data Employee Asistance berhasil disimpan.', 'success');
           }
         });
@@ -819,7 +842,9 @@ export async function renderEmployeeAssistanceView(host, ctx) {
         btn.disabled = true;
         try {
           await removeOrDismissAssistanceRecord(ctx, row);
-          await reloadData();
+          invalidateAssistanceCache({ evictIdb: true, broadcast: true });
+          invalidatePaWorkspaceCaches({ evictIdb: true });
+          await reloadData({ force: true, keepExisting: true });
         } catch (err) {
           showInlineBanner(bannerSlot, formatAppError(err, 'Gagal menghapus baris.'), 'error');
           btn.disabled = false;
@@ -828,16 +853,46 @@ export async function renderEmployeeAssistanceView(host, ctx) {
     });
   }
 
-  async function reloadData() {
-    tbody.innerHTML = '<tr><td colspan="8" style="text-align:center;padding:24px;">Memuat data...</td></tr>';
+  let _loadSeq = 0;
+  async function reloadData({ force = false, keepExisting = false } = {}) {
+    const seq = ++_loadSeq;
+    const bundleKey = `${uiState.startDate}__${uiState.endDate}`;
+    let hasPaintedWarm = false;
+    if (!force && !ctx?.isDemoMode && ctx?.supabase) {
+      const hit = await assistanceBundleStore.hydrateFromIdb(bundleKey, {
+        expectedWatermarkSig: getAssistanceWatermarkSig(),
+        expectedSettingsSig: getSettingsSig()
+      }).catch(() => null);
+      if (seq !== _loadSeq || (typeof ctx?.isNavCurrent === 'function' && !ctx.isNavCurrent())) return;
+      if (hit?.value) {
+        currentBundle = hit.value;
+        applyAndRenderRows();
+        hasPaintedWarm = true;
+        if (!hit.stale && !hit.serverMismatch) return;
+      }
+    }
+    if (!hasPaintedWarm && !keepExisting) {
+      tbody.innerHTML = '<tr><td colspan="8" style="text-align:center;padding:24px;">Memuat data...</td></tr>';
+    }
     try {
-      currentBundle = await fetchAssistanceBundle(ctx, {
+      const freshBundle = await fetchAssistanceBundle(ctx, {
         startDate: uiState.startDate,
-        endDate: uiState.endDate
+        endDate: uiState.endDate,
+        force,
+        onBackgroundUpdate: updated => {
+          if (seq !== _loadSeq || !host.isConnected || (typeof ctx?.isNavCurrent === 'function' && !ctx.isNavCurrent()) || !updated) return;
+          currentBundle = updated;
+          applyAndRenderRows();
+        }
       });
+      if (seq !== _loadSeq || !host.isConnected || (typeof ctx?.isNavCurrent === 'function' && !ctx.isNavCurrent())) return;
+      currentBundle = freshBundle;
       applyAndRenderRows();
     } catch (err) {
-      tbody.innerHTML = `<tr><td colspan="8" style="text-align:center;padding:24px;color:var(--danger);">${esc(formatAppError(err, 'Gagal memuat data Employee Asistance.'))}</td></tr>`;
+      if (seq !== _loadSeq || !host.isConnected || (typeof ctx?.isNavCurrent === 'function' && !ctx.isNavCurrent())) return;
+      if (!hasPaintedWarm) {
+        tbody.innerHTML = `<tr><td colspan="8" style="text-align:center;padding:24px;color:var(--danger);">${esc(formatAppError(err, 'Gagal memuat data Employee Asistance.'))}</td></tr>`;
+      }
     }
   }
 
@@ -846,7 +901,7 @@ export async function renderEmployeeAssistanceView(host, ctx) {
     if (iso) {
       uiState.startDate = iso;
       if (uiState.endDate && uiState.endDate < uiState.startDate) uiState.endDate = uiState.startDate;
-      void reloadData();
+      void reloadData({ keepExisting: false });
     }
   });
 
@@ -855,7 +910,7 @@ export async function renderEmployeeAssistanceView(host, ctx) {
     if (iso) {
       uiState.endDate = iso;
       if (uiState.startDate && uiState.endDate < uiState.startDate) uiState.startDate = uiState.endDate;
-      void reloadData();
+      void reloadData({ keepExisting: false });
     }
   });
 
@@ -875,8 +930,9 @@ export async function renderEmployeeAssistanceView(host, ctx) {
   });
 
   host.querySelector('#ast-refresh-btn')?.addEventListener('click', () => {
+    invalidateAssistanceCache({ evictIdb: true, broadcast: true });
     invalidateOpsDomain('attendance');
-    void reloadData();
+    void reloadData({ force: true, keepExisting: true });
   });
 
   syncAutoBtn?.addEventListener('click', async () => {
@@ -885,7 +941,9 @@ export async function renderEmployeeAssistanceView(host, ctx) {
     syncAutoBtn.disabled = true;
     try {
       const count = await persistAllAutoRows(ctx, unsaved);
-      await reloadData();
+      invalidateAssistanceCache({ evictIdb: true, broadcast: true });
+      invalidatePaWorkspaceCaches({ evictIdb: true });
+      await reloadData({ force: true, keepExisting: true });
       showInlineBanner(bannerSlot, `${count} alert otomatis berhasil disimpan ke database.`, 'success');
     } catch (err) {
       showInlineBanner(bannerSlot, formatAppError(err, 'Gagal menyimpan auto-alert.'), 'error');
@@ -901,7 +959,9 @@ export async function renderEmployeeAssistanceView(host, ctx) {
       periodKey: currentBundle.window?.periodKey || `${uiState.startDate}__${uiState.endDate}`,
       onSave: async nextRow => {
         await saveAssistanceRecord(ctx, nextRow);
-        await reloadData();
+        invalidateAssistanceCache({ evictIdb: true, broadcast: true });
+        invalidatePaWorkspaceCaches({ evictIdb: true });
+        await reloadData({ force: true, keepExisting: true });
         showInlineBanner(bannerSlot, 'Catatan Employee Asistance ditambahkan.', 'success');
       }
     });

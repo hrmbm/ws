@@ -11,18 +11,30 @@ import {
   normalizeReholzAttendanceCode,
   isMappedKnownAttendanceCode
 } from './attendance-logic.js?v=20261124-hrga-workspace-22';
+import {
+  swrCacheGet,
+  cacheSet,
+  cacheDeleteByPrefix
+} from './data-store.js?v=20261124-hrga-workspace-22';
 
 const REHOLZ_CACHE_TTL_MS = 4 * 60 * 1000;
 const REHOLZ_DIR_TTL_MS = 5 * 60 * 1000;
 const REHOLZ_PENDING_TTL_MS = 2 * 60 * 1000;
 const REHOLZ_LEAVE_TTL_MS = 5 * 60 * 1000;
+const REHOLZ_IDB_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const REHOLZ_IDB_PREFIX = 'swr_reholz::';
 const REHOLZ_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const reholzWindowCache = new Map();
 const reholzWindowInflight = new Map();
+const reholzAuthInflight = new Map();
 const reholzDirCache = new Map();
+const reholzDirInflight = new Map();
 const reholzPendingCache = new Map();
+const reholzPendingInflight = new Map();
 const reholzLeaveCache = new Map();
+const reholzLeaveInflight = new Map();
 const reholzMonitoringCache = new Map();
+const reholzMonitoringInflight = new Map();
 let reholzSessionToken = '';
 let reholzSessionCredKey = '';
 let reholzSessionExpiresAt = 0;
@@ -215,50 +227,61 @@ async function ensureReholzPinSession(reholzSettings = {}, { force = false, rpcF
   if (!force && reholzFailedAuthKey === credKey) {
     return { ok: false, authenticated: false, token: '', error: reholzFailedAuthError || 'Login NIK/PIN Reholz gagal.', isCredentialFailure: true };
   }
-  try {
-    const ua = typeof navigator !== 'undefined' ? String(navigator.userAgent || '').slice(0, 180) : 'hrga-ws-reader';
-    const loginParams = {
-      p_employee_id: employeeId,
-      p_pin: pin,
-      p_device_id: 'hrga-ws-reader',
-      p_user_agent: ua
-    };
-    const res = typeof rpcFn === 'function'
-      ? await rpcFn('login_pin', loginParams)
-      : await callReholzReadRpc('login_pin', loginParams);
-    const payload = res?.data;
-    if (res?.error || !payload?.success || !payload?.token) {
+  if (!force && reholzAuthInflight.has(credKey)) {
+    return reholzAuthInflight.get(credKey);
+  }
+  const authTask = (async () => {
+    try {
+      const ua = typeof navigator !== 'undefined' ? String(navigator.userAgent || '').slice(0, 180) : 'hrga-ws-reader';
+      const loginParams = {
+        p_employee_id: employeeId,
+        p_pin: pin,
+        p_device_id: 'hrga-ws-reader',
+        p_user_agent: ua
+      };
+      const res = typeof rpcFn === 'function'
+        ? await rpcFn('login_pin', loginParams)
+        : await callReholzReadRpc('login_pin', loginParams);
+      const payload = res?.data;
+      if (res?.error || !payload?.success || !payload?.token) {
+        reholzSessionToken = '';
+        reholzSessionCredKey = '';
+        reholzSessionExpiresAt = 0;
+        const transient = isTransientReholzRpcError(res?.error) && !payload;
+        const msg = payload?.message || res?.error?.message || 'Login NIK/PIN Reholz gagal.';
+        if (!transient && (payload?.success === false || /pin|nik|password|kunci|lock|salah|invalid/i.test(msg))) {
+          reholzFailedAuthKey = credKey;
+          reholzFailedAuthError = msg;
+        }
+        return { ok: false, authenticated: false, token: '', error: msg, transient };
+      }
+      reholzSessionToken = String(payload.token);
+      reholzSessionCredKey = credKey;
+      reholzSessionExpiresAt = Date.now() + REHOLZ_SESSION_TTL_MS;
+      reholzFailedAuthKey = '';
+      reholzFailedAuthError = '';
+      return {
+        ok: true,
+        authenticated: true,
+        token: reholzSessionToken,
+        role: String(payload.role || ''),
+        error: ''
+      };
+    } catch (err) {
       reholzSessionToken = '';
       reholzSessionCredKey = '';
       reholzSessionExpiresAt = 0;
-      const transient = isTransientReholzRpcError(res?.error) && !payload;
-      const msg = payload?.message || res?.error?.message || 'Login NIK/PIN Reholz gagal.';
-      if (!transient && (payload?.success === false || /pin|nik|password|kunci|lock|salah|invalid/i.test(msg))) {
-        reholzFailedAuthKey = credKey;
-        reholzFailedAuthError = msg;
+      const msg = err?.message || 'Gagal autentikasi Reholz.';
+      // Network/thrown exception is transient — never lock credentials permanently for the session
+      return { ok: false, authenticated: false, token: '', error: msg, transient: true };
+    } finally {
+      if (reholzAuthInflight.get(credKey) === authTask) {
+        reholzAuthInflight.delete(credKey);
       }
-      return { ok: false, authenticated: false, token: '', error: msg, transient };
     }
-    reholzSessionToken = String(payload.token);
-    reholzSessionCredKey = credKey;
-    reholzSessionExpiresAt = now + REHOLZ_SESSION_TTL_MS;
-    reholzFailedAuthKey = '';
-    reholzFailedAuthError = '';
-    return {
-      ok: true,
-      authenticated: true,
-      token: reholzSessionToken,
-      role: String(payload.role || ''),
-      error: ''
-    };
-  } catch (err) {
-    reholzSessionToken = '';
-    reholzSessionCredKey = '';
-    reholzSessionExpiresAt = 0;
-    const msg = err?.message || 'Gagal autentikasi Reholz.';
-    // Network/thrown exception is transient — never lock credentials permanently for the session
-    return { ok: false, authenticated: false, token: '', error: msg, transient: true };
-  }
+  })();
+  reholzAuthInflight.set(credKey, authTask);
+  return authTask;
 }
 
 function buildEmployeeLookup(employees = []) {
@@ -573,10 +596,34 @@ export async function fetchReholzLiveAttendanceBundle({
     const ts = Date.now();
 
     const cachedDir = !force ? reholzDirCache.get(credKey) : null;
-    const useDirCache = Boolean(cachedDir && (ts - cachedDir.savedAt) < REHOLZ_DIR_TTL_MS);
+    let idbDirEntry = null;
+    if (!force && !cachedDir && !rpcFn) {
+      idbDirEntry = await swrCacheGet(`${REHOLZ_IDB_PREFIX}dir::${credKey}`, {
+        maxAgeMs: REHOLZ_IDB_MAX_AGE_MS,
+        swrFreshMs: REHOLZ_DIR_TTL_MS,
+        expectedSliceRev: 1
+      }).catch(() => null);
+      if (idbDirEntry?.value && Array.isArray(idbDirEntry.value)) {
+        reholzDirCache.set(credKey, { savedAt: idbDirEntry.savedAt || ts, rows: idbDirEntry.value });
+      }
+    }
+    const effDir = cachedDir || (idbDirEntry?.value ? { savedAt: idbDirEntry.savedAt || ts, rows: idbDirEntry.value } : null);
+    const useDirCache = Boolean(effDir && (ts - effDir.savedAt) < REHOLZ_DIR_TTL_MS);
 
     const cachedPending = !force ? reholzPendingCache.get(credKey) : null;
-    const usePendingCache = Boolean(cachedPending && (ts - cachedPending.savedAt) < REHOLZ_PENDING_TTL_MS);
+    let idbPendingEntry = null;
+    if (!force && !cachedPending && !rpcFn) {
+      idbPendingEntry = await swrCacheGet(`${REHOLZ_IDB_PREFIX}pending::${credKey}`, {
+        maxAgeMs: REHOLZ_IDB_MAX_AGE_MS,
+        swrFreshMs: REHOLZ_PENDING_TTL_MS,
+        expectedSliceRev: 1
+      }).catch(() => null);
+      if (idbPendingEntry?.value && Array.isArray(idbPendingEntry.value)) {
+        reholzPendingCache.set(credKey, { savedAt: idbPendingEntry.savedAt || ts, rows: idbPendingEntry.value });
+      }
+    }
+    const effPending = cachedPending || (idbPendingEntry?.value ? { savedAt: idbPendingEntry.savedAt || ts, rows: idbPendingEntry.value } : null);
+    const usePendingCache = Boolean(effPending && (ts - effPending.savedAt) < REHOLZ_PENDING_TTL_MS);
 
     let cachedMonRows = null;
     if (!force) {
@@ -604,32 +651,48 @@ export async function fetchReholzLiveAttendanceBundle({
       return { rows, error: '', unauthorized: false };
     };
 
-    // Strictly whitelisted read-only SECURITY DEFINER RPCs (only fetch uncached slices)
+    const callDedupRpc = (map, key, rpcName, params) => {
+      if (!force && !rpcFn && map.has(key)) return map.get(key);
+      const p = (typeof rpcFn === 'function'
+        ? Promise.resolve(rpcFn(rpcName, params))
+        : Promise.resolve(callReholzReadRpc(rpcName, params))
+      ).finally(() => {
+        if (map.get(key) === p) map.delete(key);
+      });
+      if (!rpcFn) map.set(key, p);
+      return p;
+    };
+
+    // Strictly whitelisted read-only SECURITY DEFINER RPCs (only fetch uncached slices, deduplicated inflight)
     const dirPromise = useDirCache
-      ? Promise.resolve({ __cached: true, rows: cachedDir.rows })
-      : (typeof rpcFn === 'function'
-          ? rpcFn('hr_get_employee_directory', { p_token: token })
-          : callReholzReadRpc('hr_get_employee_directory', { p_token: token }));
+      ? Promise.resolve({ __cached: true, rows: effDir.rows })
+      : callDedupRpc(reholzDirInflight, credKey, 'hr_get_employee_directory', { p_token: token });
+    const monKey = `${credKey}|${effStart}|${effEnd}`;
     const monPromise = cachedMonRows
       ? Promise.resolve({ __cached: true, rows: cachedMonRows })
-      : (typeof rpcFn === 'function'
-          ? rpcFn('hr_get_attendance_monitoring', { p_token: token, p_start_date: effStart, p_end_date: effEnd })
-          : callReholzReadRpc('hr_get_attendance_monitoring', { p_token: token, p_start_date: effStart, p_end_date: effEnd }));
+      : callDedupRpc(reholzMonitoringInflight, monKey, 'hr_get_attendance_monitoring', { p_token: token, p_start_date: effStart, p_end_date: effEnd });
     const pendingPromise = usePendingCache
-      ? Promise.resolve({ __cached: true, rows: cachedPending.rows })
-      : (typeof rpcFn === 'function'
-          ? rpcFn('hr_get_pending_approval_tracking', { p_token: token })
-          : callReholzReadRpc('hr_get_pending_approval_tracking', { p_token: token }));
-    const leavePromises = years.map(yr => {
+      ? Promise.resolve({ __cached: true, rows: effPending.rows })
+      : callDedupRpc(reholzPendingInflight, credKey, 'hr_get_pending_approval_tracking', { p_token: token });
+    const leavePromises = await Promise.all(years.map(async yr => {
       const lk = `${credKey}|${yr}`;
-      const cLeave = !force ? reholzLeaveCache.get(lk) : null;
-      if (cLeave && (ts - cLeave.savedAt) < REHOLZ_LEAVE_TTL_MS) {
-        return Promise.resolve({ __cached: true, rows: cLeave.rows });
+      let cLeave = !force ? reholzLeaveCache.get(lk) : null;
+      if (!force && !cLeave && !rpcFn) {
+        const idbL = await swrCacheGet(`${REHOLZ_IDB_PREFIX}leave::${lk}`, {
+          maxAgeMs: REHOLZ_IDB_MAX_AGE_MS,
+          swrFreshMs: REHOLZ_LEAVE_TTL_MS,
+          expectedSliceRev: 1
+        }).catch(() => null);
+        if (idbL?.value && Array.isArray(idbL.value)) {
+          cLeave = { savedAt: idbL.savedAt || ts, rows: idbL.value };
+          reholzLeaveCache.set(lk, cLeave);
+        }
       }
-      return typeof rpcFn === 'function'
-        ? rpcFn('hr_get_leave_list_v2', { p_token: token, p_year: yr })
-        : callReholzReadRpc('hr_get_leave_list_v2', { p_token: token, p_year: yr });
-    });
+      if (cLeave && (ts - cLeave.savedAt) < REHOLZ_LEAVE_TTL_MS) {
+        return { __cached: true, rows: cLeave.rows };
+      }
+      return callDedupRpc(reholzLeaveInflight, lk, 'hr_get_leave_list_v2', { p_token: token, p_year: yr });
+    }));
 
     const [dirRes, monRes, pendingRes, ...leaveResList] = await Promise.allSettled([
       dirPromise,
@@ -660,19 +723,23 @@ export async function fetchReholzLiveAttendanceBundle({
     const doneAt = Date.now();
     if (!dirParsed.cached && !dirParsed.error) {
       reholzDirCache.set(credKey, { savedAt: doneAt, rows: dirParsed.rows });
+      if (!rpcFn) void cacheSet(`${REHOLZ_IDB_PREFIX}dir::${credKey}`, dirParsed.rows, { sliceRev: 1 }).catch(() => {});
     }
     if (!pendParsed.cached && !pendParsed.error) {
       reholzPendingCache.set(credKey, { savedAt: doneAt, rows: pendParsed.rows });
+      if (!rpcFn) void cacheSet(`${REHOLZ_IDB_PREFIX}pending::${credKey}`, pendParsed.rows, { sliceRev: 1 }).catch(() => {});
     }
     if (!monParsed.cached && !monParsed.error) {
-      const list = (reholzMonitoringCache.get(credKey) || []).filter(e => (doneAt - e.savedAt) < REHOLZ_CACHE_TTL_MS);
+      const list = (reholzMonitoringCache.get(credKey) || []).filter(e => (doneAt - e.savedAt) < REHOLZ_CACHE_TTL_MS && !(e.start === effStart && e.end === effEnd));
       list.unshift({ start: effStart, end: effEnd, savedAt: doneAt, rows: monParsed.rows });
       if (list.length > 6) list.length = 6;
       reholzMonitoringCache.set(credKey, list);
     }
     leaveParsedList.forEach((lp, idx) => {
       if (!lp.cached && !lp.error) {
-        reholzLeaveCache.set(`${credKey}|${years[idx]}`, { savedAt: doneAt, rows: lp.rows });
+        const lk = `${credKey}|${years[idx]}`;
+        reholzLeaveCache.set(lk, { savedAt: doneAt, rows: lp.rows });
+        if (!rpcFn) void cacheSet(`${REHOLZ_IDB_PREFIX}leave::${lk}`, lp.rows, { sliceRev: 1 }).catch(() => {});
       }
     });
 
@@ -721,9 +788,44 @@ export async function fetchReholzLiveAttendanceBundle({
     };
     if (!queryErrors.length) {
       reholzWindowCache.set(cacheKey, { savedAt: Date.now(), value });
+      if (!rpcFn && value.ok) {
+        const slimWindow = {
+          ok: value.ok,
+          events: value.events,
+          settingsRows: [],
+          fromCache: true
+        };
+        void cacheSet(`${REHOLZ_IDB_PREFIX}win::${cacheKey}`, slimWindow, { sliceRev: 2 }).catch(() => {});
+      }
     }
     return value;
   };
+
+  if (!force && !rpcFn) {
+    const idbHit = await swrCacheGet(`${REHOLZ_IDB_PREFIX}win::${cacheKey}`, {
+      maxAgeMs: REHOLZ_IDB_MAX_AGE_MS,
+      swrFreshMs: REHOLZ_CACHE_TTL_MS,
+      expectedSliceRev: 2
+    }).catch(() => null);
+    if (idbHit?.value?.ok && Array.isArray(idbHit.value.events)) {
+      reholzWindowCache.set(cacheKey, { savedAt: idbHit.savedAt || Date.now(), value: idbHit.value });
+      if (idbHit.stale && !reholzWindowInflight.has(cacheKey)) {
+        const bgPromise = runBundleFetch().finally(() => {
+          if (reholzWindowInflight.get(cacheKey) === bgPromise) {
+            reholzWindowInflight.delete(cacheKey);
+          }
+        });
+        reholzWindowInflight.set(cacheKey, bgPromise);
+        void bgPromise.catch(() => {});
+      }
+      return {
+        ...idbHit.value,
+        events: remapReholzCachedEvents(idbHit.value.events, settings),
+        fromCache: true,
+        fromIdb: true
+      };
+    }
+  }
 
   const promise = runBundleFetch().finally(() => {
     if (reholzWindowInflight.get(cacheKey) === promise) {
@@ -765,16 +867,24 @@ export function mergeAttendanceEventLists(primaryEvents = [], secondaryEvents = 
   return [...byKey.values()];
 }
 
-export function invalidateReholzSyncCache() {
+export function invalidateReholzSyncCache({ evictIdb = true } = {}) {
   reholzWindowCache.clear();
   reholzWindowInflight.clear();
+  reholzAuthInflight.clear();
   reholzDirCache.clear();
+  reholzDirInflight.clear();
   reholzPendingCache.clear();
+  reholzPendingInflight.clear();
   reholzLeaveCache.clear();
+  reholzLeaveInflight.clear();
   reholzMonitoringCache.clear();
+  reholzMonitoringInflight.clear();
   reholzSessionToken = '';
   reholzSessionCredKey = '';
   reholzSessionExpiresAt = 0;
   reholzFailedAuthKey = '';
   reholzFailedAuthError = '';
+  if (evictIdb) {
+    void cacheDeleteByPrefix(REHOLZ_IDB_PREFIX).catch(() => {});
+  }
 }

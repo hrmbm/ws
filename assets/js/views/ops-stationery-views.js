@@ -51,7 +51,11 @@ import {
   exportSheetXlsx,
   exportMultiSheetAoaXlsx,
   exportMultiSheetObjectsXlsx,
-  getOpsDataRevision
+  getOpsDataRevision,
+  getDomainWatermarkSig,
+  getSettingsSig,
+  broadcastCacheInvalidation,
+  subscribeCacheInvalidation
 } from './ops-core.js?v=20261124-hrga-workspace-22';
 
 const _atkOrdersMemo = new Map();
@@ -66,8 +70,19 @@ function clearStationeryMemos() {
   _atkPlanMemo.clear();
 }
 
+subscribeCacheInvalidation(msg => {
+  const domains = Array.isArray(msg?.domains) ? msg.domains : [];
+  if (domains.includes('stationery') || domains.includes('settings')) {
+    clearStationeryMemos();
+  }
+});
+
+function getStationeryMemoSig(settings) {
+  return `${getOpsDataRevision()}|${getDomainWatermarkSig('stationery')}|${getSettingsSig(settings)}`;
+}
+
 function getOrdersMemoized({ movements, drafts, settings, normalizeStationeryOrders }) {
-  const key = `${getOpsDataRevision()}|${movements?.length || 0}|${drafts?.length || 0}`;
+  const key = `${getStationeryMemoSig(settings)}|${movements?.length || 0}|${drafts?.length || 0}`;
   if (_atkOrdersMemo.has(key)) return _atkOrdersMemo.get(key);
   const res = normalizeStationeryOrders({ movements, drafts, settings });
   if (_atkOrdersMemo.size > 8) _atkOrdersMemo.clear();
@@ -76,7 +91,7 @@ function getOrdersMemoized({ movements, drafts, settings, normalizeStationeryOrd
 }
 
 function getStationeryReportMemoized({ normalizedItems, ledger, monthKey, settings, buildStationeryReports }) {
-  const key = `${getOpsDataRevision()}|${monthKey}|${normalizedItems?.length || 0}|${ledger?.length || 0}`;
+  const key = `${getStationeryMemoSig(settings)}|${monthKey}|${normalizedItems?.length || 0}|${ledger?.length || 0}`;
   if (_atkReportMemo.has(key)) return _atkReportMemo.get(key);
   const res = buildStationeryReports({ items: normalizedItems, ledger, monthKey, settings });
   if (_atkReportMemo.size > 16) _atkReportMemo.clear();
@@ -85,7 +100,7 @@ function getStationeryReportMemoized({ normalizedItems, ledger, monthKey, settin
 }
 
 function getStationeryPlanMemoized({ items, ledger, purchasePeriod, manualOverrides, settings, buildPurchasePlanSuggestions, canMemoize = true }) {
-  const key = `${getOpsDataRevision()}|${purchasePeriod}|${items?.length || 0}|${ledger?.length || 0}|${settings?.stationery?.purchaseHorizon || ''}`;
+  const key = `${getStationeryMemoSig(settings)}|${purchasePeriod}|${items?.length || 0}|${ledger?.length || 0}|${settings?.stationery?.purchaseHorizon || ''}`;
   if (canMemoize && _atkPlanMemo.has(key)) return _atkPlanMemo.get(key);
   const res = buildPurchasePlanSuggestions({
     items,
@@ -144,7 +159,9 @@ export async function renderStationeryInputView(host, ctx) {
     await savePortalSettingsBatch(ctx.supabase, [
       { key: STATIONERY_STOCK_DRAFTS_KEY, value: cleanList }
     ]);
+    clearStationeryMemos();
     syncOpsStateCache(state, ctx);
+    broadcastCacheInvalidation(['stationery'], 'stationery-draft');
   };
 
   const allOrders = getOrdersMemoized({
@@ -155,7 +172,8 @@ export async function renderStationeryInputView(host, ctx) {
   });
   const orderByKey = new Map(allOrders.map(ord => [ord.key, ord]));
   const totalLineCount = allOrders.reduce((s, ord) => s + Number(ord.item_count || ord.lines?.length || 0), 0);
-  const allOrderLines = activeCard === 'lines' ? flattenStationeryOrderLines(allOrders, state.settings) : null;
+  let cachedOrderLines = null;
+  const getAllOrderLines = () => (cachedOrderLines ??= flattenStationeryOrderLines(allOrders, state.settings));
 
   const renderOrderRowHtml = ord => {
     const isDraft = ord.status === 'draft';
@@ -219,68 +237,79 @@ export async function renderStationeryInputView(host, ctx) {
     `;
   };
 
-  const filteredOrders = activeCard === 'orders' ? filterStationeryOrders(allOrders, mvSearchQuery) : [];
-  const filteredLines = activeCard === 'lines' ? filterStationeryOrderLines(allOrderLines, linesSearchQuery) : [];
+  const buildInputBodyHtml = cardMode => {
+    if (cardMode === 'orders') {
+      const filteredOrders = filterStationeryOrders(allOrders, mvSearchQuery);
+      return {
+        filteredOrders,
+        filteredLines: [],
+        html: `
+          <div class="card ops-card">
+            <div class="ops-head">
+              <div>
+                <h3>Order Barang (<span id="ops-atk-mv-count">${filteredOrders.length}</span>)</h3>
+              </div>
+              <div class="ops-actions">
+                <input id="ops-atk-mv-search" type="search" class="input" value="${esc(mvSearchQuery)}" placeholder="Cari nomor order, tanggal, departemen, type, status, item..." aria-label="Cari order barang">
+              </div>
+            </div>
+            <div class="table-wrap atk-grid-wrap" style="margin-top:12px">
+              <table class="atk-grid-table">
+                <thead>
+                  <tr>
+                    <th>No. Order Barang</th>
+                    <th>Tanggal</th>
+                    <th>Departemen</th>
+                    <th>Type</th>
+                    <th class="num">Jumlah Item</th>
+                    <th class="c">Status</th>
+                    <th>Aksi</th>
+                  </tr>
+                </thead>
+                <tbody id="ops-atk-mv-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        `
+      };
+    }
+    const filteredLines = filterStationeryOrderLines(getAllOrderLines(), linesSearchQuery);
+    return {
+      filteredOrders: [],
+      filteredLines,
+      html: `
+        <div class="card ops-card">
+          <div class="ops-head">
+            <div>
+              <h3>Rincian Barang (<span id="ops-atk-lines-count">${filteredLines.length}</span>)</h3>
+            </div>
+            <div class="ops-actions">
+              <input id="ops-atk-lines-search" type="search" class="input" value="${esc(linesSearchQuery)}" placeholder="Cari tanggal, type, departemen, item, status..." aria-label="Cari rincian barang">
+            </div>
+          </div>
+          <div class="table-wrap atk-grid-wrap" style="margin-top:12px">
+            <table class="atk-grid-table">
+              <thead>
+                <tr>
+                  <th>Tanggal</th>
+                  <th>Type</th>
+                  <th>Departemen</th>
+                  <th>Item</th>
+                  <th class="num">Qty</th>
+                  <th class="c">Satuan</th>
+                  <th>Keterangan</th>
+                  <th class="c">Status</th>
+                </tr>
+              </thead>
+              <tbody id="ops-atk-lines-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      `
+    };
+  };
 
-  const activeBodyCardHtml = activeCard === 'orders'
-    ? `
-      <div class="card ops-card">
-        <div class="ops-head">
-          <div>
-            <h3>Order Barang (<span id="ops-atk-mv-count">${filteredOrders.length}</span>)</h3>
-          </div>
-          <div class="ops-actions">
-            <input id="ops-atk-mv-search" type="search" class="input" value="${esc(mvSearchQuery)}" placeholder="Cari nomor order, tanggal, departemen, type, status, item..." aria-label="Cari order barang">
-          </div>
-        </div>
-        <div class="table-wrap atk-grid-wrap" style="margin-top:12px">
-          <table class="atk-grid-table">
-            <thead>
-              <tr>
-                <th>No. Order Barang</th>
-                <th>Tanggal</th>
-                <th>Departemen</th>
-                <th>Type</th>
-                <th class="num">Jumlah Item</th>
-                <th class="c">Status</th>
-                <th>Aksi</th>
-              </tr>
-            </thead>
-            <tbody id="ops-atk-mv-tbody"></tbody>
-          </table>
-        </div>
-      </div>
-    `
-    : `
-      <div class="card ops-card">
-        <div class="ops-head">
-          <div>
-            <h3>Rincian Barang (<span id="ops-atk-lines-count">${filteredLines.length}</span>)</h3>
-          </div>
-          <div class="ops-actions">
-            <input id="ops-atk-lines-search" type="search" class="input" value="${esc(linesSearchQuery)}" placeholder="Cari tanggal, type, departemen, item, status..." aria-label="Cari rincian barang">
-          </div>
-        </div>
-        <div class="table-wrap atk-grid-wrap" style="margin-top:12px">
-          <table class="atk-grid-table">
-            <thead>
-              <tr>
-                <th>Tanggal</th>
-                <th>Type</th>
-                <th>Departemen</th>
-                <th>Item</th>
-                <th class="num">Qty</th>
-                <th class="c">Satuan</th>
-                <th>Keterangan</th>
-                <th class="c">Status</th>
-              </tr>
-            </thead>
-            <tbody id="ops-atk-lines-tbody"></tbody>
-          </table>
-        </div>
-      </div>
-    `;
-
+  if (typeof ctx?.isNavCurrent === 'function' && !ctx.isNavCurrent()) return;
   host.innerHTML = `
     <div class="ops-stack">
       <div class="card ops-card">
@@ -303,14 +332,64 @@ export async function renderStationeryInputView(host, ctx) {
         </div>
       </div>
 
-      ${activeBodyCardHtml}
+      <div id="ops-atk-input-body-slot"></div>
     </div>
   `;
 
+  const inputBodySlot = host.querySelector('#ops-atk-input-body-slot');
+  const paintInputBodyCard = cardMode => {
+    const mode = cardMode === 'lines' ? 'lines' : 'orders';
+    host.dataset.atkInputCard = mode;
+    host.querySelectorAll('[data-atk-input-card]').forEach(btn => {
+      const isAct = btn.dataset.atkInputCard === mode;
+      btn.classList.toggle('is-active', isAct);
+      btn.setAttribute('aria-selected', String(isAct));
+    });
+    const built = buildInputBodyHtml(mode);
+    if (inputBodySlot) inputBodySlot.innerHTML = built.html;
+
+    const mvTbody = host.querySelector('#ops-atk-mv-tbody');
+    const mvCountEl = host.querySelector('#ops-atk-mv-count');
+    const paintOrdersBody = list => renderChunkedRows(mvTbody, list, renderOrderRowHtml, {
+      initialCount: 25,
+      chunkSize: 35,
+      emptyHtml: `<tr><td colspan="7" class="empty">${mvSearchQuery.trim() ? 'Tidak ada order yang cocok dengan pencarian.' : 'Belum ada Order Barang.'}</td></tr>`
+    });
+    if (mvTbody) paintOrdersBody(built.filteredOrders);
+
+    bindDebouncedInput(host.querySelector('#ops-atk-mv-search'), e => {
+      mvSearchQuery = e.target.value || '';
+      host.dataset.atkMvSearch = mvSearchQuery;
+      const nextFiltered = filterStationeryOrders(allOrders, mvSearchQuery);
+      paintOrdersBody(nextFiltered);
+      if (mvCountEl) mvCountEl.textContent = String(nextFiltered.length);
+    }, 120);
+
+    const linesTbody = host.querySelector('#ops-atk-lines-tbody');
+    const linesCountEl = host.querySelector('#ops-atk-lines-count');
+    const paintLinesBody = list => renderChunkedRows(linesTbody, list, renderLineRowHtml, {
+      initialCount: 25,
+      chunkSize: 35,
+      emptyHtml: `<tr><td colspan="8" class="empty">${linesSearchQuery.trim() ? 'Tidak ada rincian barang yang cocok dengan pencarian.' : 'Belum ada rincian barang.'}</td></tr>`
+    });
+    if (linesTbody) paintLinesBody(built.filteredLines);
+
+    bindDebouncedInput(host.querySelector('#ops-atk-lines-search'), e => {
+      linesSearchQuery = e.target.value || '';
+      host.dataset.atkLinesSearch = linesSearchQuery;
+      const nextLines = filterStationeryOrderLines(getAllOrderLines(), linesSearchQuery);
+      paintLinesBody(nextLines);
+      if (linesCountEl) linesCountEl.textContent = String(nextLines.length);
+    }, 120);
+  };
+
+  paintInputBodyCard(activeCard);
+
   host.querySelectorAll('[data-atk-input-card]').forEach(btn => {
     btn.addEventListener('click', () => {
-      host.dataset.atkInputCard = btn.dataset.atkInputCard || 'orders';
-      renderStationeryInputView(host, ctx);
+      const nextCard = btn.dataset.atkInputCard === 'lines' ? 'lines' : 'orders';
+      if (nextCard === (host.dataset.atkInputCard || 'orders')) return;
+      paintInputBodyCard(nextCard);
     });
   });
 
@@ -331,40 +410,6 @@ export async function renderStationeryInputView(host, ctx) {
       }
     }
   });
-
-  const mvTbody = host.querySelector('#ops-atk-mv-tbody');
-  const mvCountEl = host.querySelector('#ops-atk-mv-count');
-  const paintOrdersBody = list => renderChunkedRows(mvTbody, list, renderOrderRowHtml, {
-    initialCount: 25,
-    chunkSize: 35,
-    emptyHtml: `<tr><td colspan="7" class="empty">${mvSearchQuery.trim() ? 'Tidak ada order yang cocok dengan pencarian.' : 'Belum ada Order Barang.'}</td></tr>`
-  });
-  if (mvTbody) paintOrdersBody(filteredOrders);
-
-  bindDebouncedInput(host.querySelector('#ops-atk-mv-search'), e => {
-    mvSearchQuery = e.target.value || '';
-    host.dataset.atkMvSearch = mvSearchQuery;
-    const nextFiltered = filterStationeryOrders(allOrders, mvSearchQuery);
-    paintOrdersBody(nextFiltered);
-    if (mvCountEl) mvCountEl.textContent = String(nextFiltered.length);
-  }, 120);
-
-  const linesTbody = host.querySelector('#ops-atk-lines-tbody');
-  const linesCountEl = host.querySelector('#ops-atk-lines-count');
-  const paintLinesBody = list => renderChunkedRows(linesTbody, list, renderLineRowHtml, {
-    initialCount: 25,
-    chunkSize: 35,
-    emptyHtml: `<tr><td colspan="8" class="empty">${linesSearchQuery.trim() ? 'Tidak ada rincian barang yang cocok dengan pencarian.' : 'Belum ada rincian barang.'}</td></tr>`
-  });
-  if (linesTbody) paintLinesBody(filteredLines);
-
-  bindDebouncedInput(host.querySelector('#ops-atk-lines-search'), e => {
-    linesSearchQuery = e.target.value || '';
-    host.dataset.atkLinesSearch = linesSearchQuery;
-    const nextLines = filterStationeryOrderLines(allOrderLines || [], linesSearchQuery);
-    paintLinesBody(nextLines);
-    if (linesCountEl) linesCountEl.textContent = String(nextLines.length);
-  }, 120);
 
   const openOrderDetailModal = ord => {
     if (!ord) return;
@@ -1259,43 +1304,47 @@ export async function renderStationeryInputView(host, ctx) {
     }, 30);
   };
 
-  mvTbody?.addEventListener('click', e => {
-    const editBtn = e.target.closest('.ops-atk-order-edit');
-    if (editBtn) {
-      const ord = orderByKey.get(editBtn.dataset.orderKey);
-      if (ord && ord.status === 'draft') openTransactionModal(ord);
+  inputBodySlot?.addEventListener('click', e => {
+    const mvTarget = e.target.closest('#ops-atk-mv-tbody');
+    if (mvTarget) {
+      const editBtn = e.target.closest('.ops-atk-order-edit');
+      if (editBtn) {
+        const ord = orderByKey.get(editBtn.dataset.orderKey);
+        if (ord && ord.status === 'draft') openTransactionModal(ord);
+        return;
+      }
+      const unpostBtn = e.target.closest('.ops-atk-order-unpost');
+      if (unpostBtn) {
+        const ord = orderByKey.get(unpostBtn.dataset.orderKey);
+        if (ord && ord.status === 'posted' && isRootAdmin) void triggerOrderUnpost(ord);
+        return;
+      }
+      const viewBtn = e.target.closest('.ops-atk-order-view');
+      if (viewBtn) {
+        const ord = orderByKey.get(viewBtn.dataset.orderKey);
+        if (ord) openOrderDetailModal(ord);
+        return;
+      }
+      const delBtn = e.target.closest('.ops-atk-order-delete');
+      if (delBtn) {
+        const ord = orderByKey.get(delBtn.dataset.orderKey);
+        if (ord && ord.status === 'draft') void triggerOrderDelete(ord);
+        return;
+      }
+      if (!e.target.closest('button, a')) {
+        const tr = e.target.closest('tr[data-order-key]');
+        const ord = tr ? orderByKey.get(tr.dataset.orderKey) : null;
+        if (ord) openOrderDetailModal(ord);
+      }
       return;
     }
-    const unpostBtn = e.target.closest('.ops-atk-order-unpost');
-    if (unpostBtn) {
-      const ord = orderByKey.get(unpostBtn.dataset.orderKey);
-      if (ord && ord.status === 'posted' && isRootAdmin) void triggerOrderUnpost(ord);
-      return;
-    }
-    const viewBtn = e.target.closest('.ops-atk-order-view');
-    if (viewBtn) {
-      const ord = orderByKey.get(viewBtn.dataset.orderKey);
-      if (ord) openOrderDetailModal(ord);
-      return;
-    }
-    const delBtn = e.target.closest('.ops-atk-order-delete');
-    if (delBtn) {
-      const ord = orderByKey.get(delBtn.dataset.orderKey);
-      if (ord && ord.status === 'draft') void triggerOrderDelete(ord);
-      return;
-    }
-    if (!e.target.closest('button, a')) {
+    const linesTarget = e.target.closest('#ops-atk-lines-tbody');
+    if (linesTarget) {
+      if (e.target.closest('button, a')) return;
       const tr = e.target.closest('tr[data-order-key]');
       const ord = tr ? orderByKey.get(tr.dataset.orderKey) : null;
       if (ord) openOrderDetailModal(ord);
     }
-  });
-
-  linesTbody?.addEventListener('click', e => {
-    if (e.target.closest('button, a')) return;
-    const tr = e.target.closest('tr[data-order-key]');
-    const ord = tr ? orderByKey.get(tr.dataset.orderKey) : null;
-    if (ord) openOrderDetailModal(ord);
   });
 
   host.querySelector('#ops-atk-open-modal')?.addEventListener('click', () => openTransactionModal(null));
@@ -1358,16 +1407,6 @@ export async function renderStationeryStockView(host, ctx) {
     loadStationeryLogicModule()
   ]);
   const currentMonthKey = getLocalCurrentMonthKey();
-  const activeTab = host.dataset.atkReportTab || 'periodik';
-  const periodMonth = host.dataset.atkRepMonth || currentMonthKey;
-  const topNVal = activeTab === 'favorites'
-    ? (host.dataset.atkFavTopN || 'all')
-    : (host.dataset.atkTopN || '10');
-  const scaleVal = Number(host.dataset.atkScaleMax || 0);
-  const scopeVal = host.dataset.atkChartScope || 'both';
-  const chartDept = host.dataset.atkChartDept || 'ALL';
-  const searchQ = (host.dataset.atkSearch || '').trim().toLowerCase();
-
   const availableMonths = [...new Set(
     (state.stationeryMovements || [])
       .map(m => String(m.tx_date || '').slice(0, 7))
@@ -1376,42 +1415,6 @@ export async function renderStationeryStockView(host, ctx) {
   if (!availableMonths.includes(currentMonthKey)) availableMonths.unshift(currentMonthKey);
 
   const normalizedItems = normalizeStationeryItems(state.stationeryItems);
-  const reportMonthKey = periodMonth === 'ALL' ? '' : periodMonth;
-  const report = getStationeryReportMemoized({
-    normalizedItems,
-    ledger: state.stationeryMovements,
-    monthKey: reportMonthKey,
-    settings: state.settings,
-    buildStationeryReports
-  });
-
-  let enrichedPeriodik = [];
-  if (activeTab === 'periodik') {
-    const horizon = state.settings.stationery?.purchaseHorizon || '1w';
-    const perKey = `${getOpsDataRevision()}|${reportMonthKey}|${horizon}|${normalizedItems.length}|${state.stationeryMovements?.length || 0}`;
-    if (_atkPeriodikMemo.has(perKey)) {
-      enrichedPeriodik = _atkPeriodikMemo.get(perKey);
-    } else {
-      const planForStock = getStationeryPlanMemoized({
-        items: normalizedItems,
-        ledger: state.stationeryMovements,
-        purchasePeriod: horizon,
-        settings: state.settings,
-        buildPurchasePlanSuggestions
-      });
-      enrichedPeriodik = sortStockPeriodikByFrequency(
-        enrichStockPeriodikWithPlan({
-          stockPeriodik: report.stockPeriodik,
-          planRows: planForStock.rows
-        }),
-        state.settings?.stationery
-      );
-      if (_atkPeriodikMemo.size > 12) _atkPeriodikMemo.clear();
-      _atkPeriodikMemo.set(perKey, enrichedPeriodik);
-    }
-  }
-  const depts = report.departments;
-
   const topOptions = [10, 15, 20, 25, 30, 35, 40, 45, 50];
   const scaleOptions = [0, 10, 20, 30, 40, 50, 60, 80, 100, 150, 200, 300, 500];
   const stkCfg = state.settings.stationery || DEFAULT_OPS_SETTINGS.stationery;
@@ -1421,20 +1424,6 @@ export async function renderStationeryStockView(host, ctx) {
     if (f === (stkCfg.frequencyTiers?.slowLabel || 'Slow Moving')) return 'gold';
     return 'muted';
   };
-
-  const periodFilterHtml = `
-    <select id="ops-atk-rep-month" class="input" aria-label="Pilih periode laporan ATK">
-      <option value="ALL" ${periodMonth === 'ALL' ? 'selected' : ''}>Periode Global (Semua)</option>
-      ${availableMonths.map(mo => `<option value="${esc(mo)}" ${periodMonth === mo ? 'selected' : ''}>Bulan ${esc(mo)}</option>`).join('')}
-    </select>
-  `;
-
-  const topNSelectHtml = `
-    <select id="ops-atk-topn" class="input" aria-label="Jumlah barang terfavorit">
-      <option value="all" ${topNVal === 'all' ? 'selected' : ''}>All Rows (Rank 1–Akhir)</option>
-      ${topOptions.map(n => `<option value="${n}" ${topNVal === String(n) ? 'selected' : ''}>Top ${n} Barang</option>`).join('')}
-    </select>
-  `;
 
   const renderPeriodikRowHtml = r => `
     <tr>
@@ -1448,184 +1437,8 @@ export async function renderStationeryStockView(host, ctx) {
     </tr>
   `;
 
-  const renderDeptOutRowHtml = r => `
-    <tr>
-      <td class="col-tight c">${r.no}</td>
-      <td class="atk-sticky-item l"><b>${esc(r.item_name)}</b></td>
-      ${depts.map(d => `<td class="num col-dept-fit">${r.byDept[d] || 0}</td>`).join('')}
-      <td class="num col-tight"><b>${r.total}</b></td>
-    </tr>
-  `;
-
-  const renderFavRowHtml = r => `
-    <tr>
-      <td class="col-tight c"><b>#${r.rank}</b></td>
-      <td class="atk-sticky-item l"><b>${esc(r.item_name)}</b></td>
-      <td class="num col-qty-fit"><b>${r.totalOut}</b></td>
-      <td class="col-tight c">${esc(r.unit)}</td>
-      ${depts.map(d => `<td class="num col-dept-fit">${r.byDept[d] || 0}</td>`).join('')}
-    </tr>
-  `;
-
-  let tabBodyHtml = '';
-  let periodikPaged = null;
-  let initialFilteredDeptOut = [];
-  let initialFavRows = [];
-
-  if (activeTab === 'periodik') {
-    const filtered = enrichedPeriodik.filter(r =>
-      !searchQ || r.item_name.toLowerCase().includes(searchQ) || r.item_code.toLowerCase().includes(searchQ)
-    );
-    const pg = Number(host.dataset.atkPage || 1) || 1;
-    const szRaw = host.dataset.atkPageSize || 'all';
-    const sz = szRaw === 'all' ? 'all' : (Number(szRaw) || 'all');
-    periodikPaged = paginateRows(filtered, pg, sz);
-    tabBodyHtml = `
-      <div class="card ops-card">
-        <div class="ops-head">
-          <h3>1. Report Stock Periodik (${periodMonth === 'ALL' ? 'Periode Global' : esc(periodMonth)})</h3>
-          <div class="ops-actions">
-            ${periodFilterHtml}
-            <input id="ops-atk-search" type="search" class="input" value="${esc(host.dataset.atkSearch || '')}" placeholder="Cari nama item..." aria-label="Cari item">
-            <button type="button" class="btn btn-primary" id="ops-atk-rep-xlsx">Download Excel</button>
-          </div>
-        </div>
-        <div class="table-wrap atk-compact-wrap" style="margin-top:12px">
-          <table class="atk-compact-table">
-            <thead>
-              <tr>
-                <th class="col-tight c">No</th>
-                <th class="col-item">Nama Item</th>
-                <th class="num col-tight col-num-fit">Stock Awal</th>
-                <th class="num col-tight col-num-fit">Masuk</th>
-                <th class="num col-tight col-num-fit">Keluar</th>
-                <th class="num col-tight col-num-fit">Saldo Akhir</th>
-                <th class="col-tight col-freq-fit">Frekuensi</th>
-              </tr>
-            </thead>
-            <tbody id="ops-atk-periodik-tbody"></tbody>
-          </table>
-        </div>
-        <div id="ops-stk-pager">${buildOpsPaginationHtml(periodikPaged)}</div>
-      </div>
-    `;
-  } else if (activeTab === 'dept_out') {
-    initialFilteredDeptOut = report.deptOutReport.rows.filter(r =>
-      !searchQ || r.item_name.toLowerCase().includes(searchQ) || r.item_code.toLowerCase().includes(searchQ)
-    );
-    tabBodyHtml = `
-      <div class="card ops-card">
-        <div class="ops-head">
-          <h3>2. Report Barang Keluar Per Departemen (${periodMonth === 'ALL' ? 'Periode Global' : esc(periodMonth)})</h3>
-          <div class="ops-actions">
-            ${periodFilterHtml}
-            <input id="ops-atk-search" type="search" class="input" value="${esc(host.dataset.atkSearch || '')}" placeholder="Cari nama item..." aria-label="Cari item">
-            <button type="button" class="btn btn-primary" id="ops-atk-rep-xlsx">Download Excel</button>
-          </div>
-        </div>
-        <div class="table-wrap atk-matrix-wrap" style="margin-top:12px">
-          <table class="atk-matrix-table atk-matrix-fit">
-            <thead>
-              <tr>
-                <th class="col-tight c">No</th>
-                <th class="atk-sticky-item l">Nama Item</th>
-                ${depts.map(d => `<th class="col-dept-fit">${esc(d)}</th>`).join('')}
-                <th class="num col-tight">Total</th>
-              </tr>
-            </thead>
-            <tbody id="ops-atk-dept-tbody"></tbody>
-            <tfoot>
-              <tr>
-                <th colspan="2" class="l">TOTAL</th>
-                ${depts.map(d => `<th class="num col-dept-fit">${report.deptOutReport.totalsByDept[d] || 0}</th>`).join('')}
-                <th class="num col-tight">${report.deptOutReport.grandTotal}</th>
-              </tr>
-            </tfoot>
-          </table>
-        </div>
-      </div>
-    `;
-  } else if (activeTab === 'favorites') {
-    initialFavRows = sliceTopFavoriteItems(report.favoriteItems, topNVal);
-    tabBodyHtml = `
-      <div class="card ops-card">
-        <div class="ops-head">
-          <h3>3. Barang Terfavorit (${periodMonth === 'ALL' ? 'Periode Global' : esc(periodMonth)})</h3>
-          <div class="ops-actions">
-            ${periodFilterHtml}
-            ${topNSelectHtml}
-            <button type="button" class="btn btn-primary" id="ops-atk-rep-xlsx">Download Excel</button>
-          </div>
-        </div>
-        <div class="table-wrap atk-matrix-wrap" style="margin-top:12px">
-          <table class="atk-matrix-table atk-matrix-fit">
-            <thead>
-              <tr>
-                <th class="col-tight c">Rank</th>
-                <th class="atk-sticky-item l">Item</th>
-                <th class="num col-qty-fit">Total Qty Keluar</th>
-                <th class="col-tight c">Satuan</th>
-                ${depts.map(d => `<th class="col-dept-fit">${esc(d)}</th>`).join('')}
-              </tr>
-            </thead>
-            <tbody id="ops-atk-fav-tbody"></tbody>
-          </table>
-        </div>
-      </div>
-    `;
-  } else {
-    const chartData = buildDepartmentUsageChartData({
-      favoriteItems: report.favoriteItems,
-      departments: depts,
-      topN: topNVal,
-      scaleMax: scaleVal,
-      scopeMode: scopeVal,
-      selectedDept: chartDept
-    });
-    const seriesCards = [];
-    if (chartData.globalSeries) seriesCards.push(chartData.globalSeries);
-    chartData.departmentSeries.forEach(ds => seriesCards.push(ds));
-
-    tabBodyHtml = `
-      <div class="card ops-card">
-        <div class="ops-head">
-          <h3>4. Grafik Penggunaan per Departemen (Skala 0 – ${chartData.scaleMax})</h3>
-          <div class="ops-actions">
-            ${periodFilterHtml}
-            ${topNSelectHtml}
-            <select id="ops-atk-scale" class="input" aria-label="Skala maksimum grafik">
-              ${scaleOptions.map(sc => `<option value="${sc}" ${scaleVal === sc ? 'selected' : ''}>${sc === 0 ? `Skala Auto (0 – ${chartData.scaleMax})` : `Skala 0 – ${sc}`}</option>`).join('')}
-            </select>
-            <select id="ops-atk-scope" class="input" aria-label="Scope grafik">
-              <option value="both" ${scopeVal === 'both' ? 'selected' : ''}>Gabungan (Global + Per Departemen)</option>
-              <option value="global" ${scopeVal === 'global' ? 'selected' : ''}>Departemen Global</option>
-              <option value="per_dept" ${scopeVal === 'per_dept' ? 'selected' : ''}>Per Departemen</option>
-            </select>
-            ${scopeVal !== 'global' ? `
-              <select id="ops-atk-chart-dept" class="input" aria-label="Filter departemen grafik">
-                <option value="ALL" ${chartDept === 'ALL' ? 'selected' : ''}>Semua Departemen (${depts.length})</option>
-                ${depts.map(d => `<option value="${esc(d)}" ${chartDept === d ? 'selected' : ''}>${esc(d)}</option>`).join('')}
-              </select>
-            ` : ''}
-          </div>
-        </div>
-        <div class="atk-charts-grid">
-          ${seriesCards.map(sr => `
-            <div class="atk-chart-card">
-              <div class="atk-chart-head">
-                <b>${esc(sr.title)}</b>
-                <span class="pill">${sr.totalQty} Total Keluar</span>
-              </div>
-              <div class="atk-chart-body">
-                ${renderAtkBarChartSvg(sr, chartData.scaleMax, chartData.ticks)}
-              </div>
-            </div>
-          `).join('')}
-        </div>
-      </div>
-    `;
-  }
-
+  const initTab = host.dataset.atkReportTab || 'periodik';
+  if (typeof ctx?.isNavCurrent === 'function' && !ctx.isNavCurrent()) return;
   host.innerHTML = `
     <div class="ops-stack">
       <div class="card ops-card">
@@ -1638,44 +1451,403 @@ export async function renderStationeryStockView(host, ctx) {
           </div>
         </div>
         <div class="tab-bar" role="tablist" style="margin-top:10px">
-          <button type="button" class="tab-btn ${activeTab === 'periodik' ? 'active' : ''}" data-atk-tab="periodik">1. Report Stock Periodik</button>
-          <button type="button" class="tab-btn ${activeTab === 'dept_out' ? 'active' : ''}" data-atk-tab="dept_out">2. Barang Keluar Per Departemen</button>
-          <button type="button" class="tab-btn ${activeTab === 'favorites' ? 'active' : ''}" data-atk-tab="favorites">3. Barang Terfavorit</button>
-          <button type="button" class="tab-btn ${activeTab === 'chart' ? 'active' : ''}" data-atk-tab="chart">4. Grafik Penggunaan per Departemen</button>
+          <button type="button" class="tab-btn ${initTab === 'periodik' ? 'active' : ''}" data-atk-tab="periodik">1. Report Stock Periodik</button>
+          <button type="button" class="tab-btn ${initTab === 'dept_out' ? 'active' : ''}" data-atk-tab="dept_out">2. Barang Keluar Per Departemen</button>
+          <button type="button" class="tab-btn ${initTab === 'favorites' ? 'active' : ''}" data-atk-tab="favorites">3. Barang Terfavorit</button>
+          <button type="button" class="tab-btn ${initTab === 'chart' ? 'active' : ''}" data-atk-tab="chart">4. Grafik Penggunaan per Departemen</button>
         </div>
       </div>
-      <div id="ops-atk-tab-body">${tabBodyHtml}</div>
+      <div id="ops-atk-tab-body"></div>
     </div>
   `;
 
-  if (activeTab === 'periodik' && periodikPaged) {
-    renderChunkedRows(
-      host.querySelector('#ops-atk-periodik-tbody'),
-      periodikPaged.items,
-      renderPeriodikRowHtml,
-      { initialCount: 25, chunkSize: 30, emptyHtml: '<tr><td colspan="7" class="empty">Tidak ada data item ATK.</td></tr>' }
-    );
-  } else if (activeTab === 'dept_out') {
-    renderChunkedRows(
-      host.querySelector('#ops-atk-dept-tbody'),
-      initialFilteredDeptOut,
-      renderDeptOutRowHtml,
-      { initialCount: 25, chunkSize: 30, emptyHtml: `<tr><td colspan="${depts.length + 3}" class="empty">Tidak ada data item ATK.</td></tr>` }
-    );
-  } else if (activeTab === 'favorites') {
-    renderChunkedRows(
-      host.querySelector('#ops-atk-fav-tbody'),
-      initialFavRows,
-      renderFavRowHtml,
-      { initialCount: 25, chunkSize: 30, emptyHtml: `<tr><td colspan="${depts.length + 4}" class="empty">Tidak ada data barang terfavorit.</td></tr>` }
-    );
-  }
+  const tabBodySlot = host.querySelector('#ops-atk-tab-body');
+
+  const paintStockTabBody = () => {
+    const activeTab = host.dataset.atkReportTab || 'periodik';
+    const periodMonth = host.dataset.atkRepMonth || currentMonthKey;
+    const topNVal = activeTab === 'favorites'
+      ? (host.dataset.atkFavTopN || 'all')
+      : (host.dataset.atkTopN || '10');
+    const scaleVal = Number(host.dataset.atkScaleMax || 0);
+    const scopeVal = host.dataset.atkChartScope || 'both';
+    const chartDept = host.dataset.atkChartDept || 'ALL';
+    const searchQ = (host.dataset.atkSearch || '').trim().toLowerCase();
+
+    host.querySelectorAll('[data-atk-tab]').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.atkTab === activeTab);
+    });
+
+    const reportMonthKey = periodMonth === 'ALL' ? '' : periodMonth;
+    const report = getStationeryReportMemoized({
+      normalizedItems,
+      ledger: state.stationeryMovements,
+      monthKey: reportMonthKey,
+      settings: state.settings,
+      buildStationeryReports
+    });
+    const depts = report.departments;
+
+    const renderDeptOutRowHtml = r => `
+      <tr>
+        <td class="col-tight c">${r.no}</td>
+        <td class="atk-sticky-item l"><b>${esc(r.item_name)}</b></td>
+        ${depts.map(d => `<td class="num col-dept-fit">${r.byDept[d] || 0}</td>`).join('')}
+        <td class="num col-tight"><b>${r.total}</b></td>
+      </tr>
+    `;
+
+    const renderFavRowHtml = r => `
+      <tr>
+        <td class="col-tight c"><b>#${r.rank}</b></td>
+        <td class="atk-sticky-item l"><b>${esc(r.item_name)}</b></td>
+        <td class="num col-qty-fit"><b>${r.totalOut}</b></td>
+        <td class="col-tight c">${esc(r.unit)}</td>
+        ${depts.map(d => `<td class="num col-dept-fit">${r.byDept[d] || 0}</td>`).join('')}
+      </tr>
+    `;
+
+    let enrichedPeriodik = [];
+    if (activeTab === 'periodik') {
+      const horizon = state.settings.stationery?.purchaseHorizon || '1w';
+      const perKey = `${getStationeryMemoSig(state.settings)}|${reportMonthKey}|${horizon}|${normalizedItems.length}|${state.stationeryMovements?.length || 0}`;
+      if (_atkPeriodikMemo.has(perKey)) {
+        enrichedPeriodik = _atkPeriodikMemo.get(perKey);
+      } else {
+        const planForStock = getStationeryPlanMemoized({
+          items: normalizedItems,
+          ledger: state.stationeryMovements,
+          purchasePeriod: horizon,
+          settings: state.settings,
+          buildPurchasePlanSuggestions
+        });
+        enrichedPeriodik = sortStockPeriodikByFrequency(
+          enrichStockPeriodikWithPlan({
+            stockPeriodik: report.stockPeriodik,
+            planRows: planForStock.rows
+          }),
+          state.settings?.stationery
+        );
+        if (_atkPeriodikMemo.size > 12) _atkPeriodikMemo.clear();
+        _atkPeriodikMemo.set(perKey, enrichedPeriodik);
+      }
+    }
+
+    const periodFilterHtml = `
+      <select id="ops-atk-rep-month" class="input" aria-label="Pilih periode laporan ATK">
+        <option value="ALL" ${periodMonth === 'ALL' ? 'selected' : ''}>Periode Global (Semua)</option>
+        ${availableMonths.map(mo => `<option value="${esc(mo)}" ${periodMonth === mo ? 'selected' : ''}>Bulan ${esc(mo)}</option>`).join('')}
+      </select>
+    `;
+
+    const topNSelectHtml = `
+      <select id="ops-atk-topn" class="input" aria-label="Jumlah barang terfavorit">
+        <option value="all" ${topNVal === 'all' ? 'selected' : ''}>All Rows (Rank 1–Akhir)</option>
+        ${topOptions.map(n => `<option value="${n}" ${topNVal === String(n) ? 'selected' : ''}>Top ${n} Barang</option>`).join('')}
+      </select>
+    `;
+
+    let tabBodyHtml = '';
+    let periodikPaged = null;
+    let initialFilteredDeptOut = [];
+    let initialFavRows = [];
+
+    if (activeTab === 'periodik') {
+      const filtered = enrichedPeriodik.filter(r =>
+        !searchQ || r.item_name.toLowerCase().includes(searchQ) || r.item_code.toLowerCase().includes(searchQ)
+      );
+      const pg = Number(host.dataset.atkPage || 1) || 1;
+      const szRaw = host.dataset.atkPageSize || 'all';
+      const sz = szRaw === 'all' ? 'all' : (Number(szRaw) || 'all');
+      periodikPaged = paginateRows(filtered, pg, sz);
+      tabBodyHtml = `
+        <div class="card ops-card">
+          <div class="ops-head">
+            <h3>1. Report Stock Periodik (${periodMonth === 'ALL' ? 'Periode Global' : esc(periodMonth)})</h3>
+            <div class="ops-actions">
+              ${periodFilterHtml}
+              <input id="ops-atk-search" type="search" class="input" value="${esc(host.dataset.atkSearch || '')}" placeholder="Cari nama item..." aria-label="Cari item">
+              <button type="button" class="btn btn-primary" id="ops-atk-rep-xlsx">Download Excel</button>
+            </div>
+          </div>
+          <div class="table-wrap atk-compact-wrap" style="margin-top:12px">
+            <table class="atk-compact-table">
+              <thead>
+                <tr>
+                  <th class="col-tight c">No</th>
+                  <th class="col-item">Nama Item</th>
+                  <th class="num col-tight col-num-fit">Stock Awal</th>
+                  <th class="num col-tight col-num-fit">Masuk</th>
+                  <th class="num col-tight col-num-fit">Keluar</th>
+                  <th class="num col-tight col-num-fit">Saldo Akhir</th>
+                  <th class="col-tight col-freq-fit">Frekuensi</th>
+                </tr>
+              </thead>
+              <tbody id="ops-atk-periodik-tbody"></tbody>
+            </table>
+          </div>
+          <div id="ops-stk-pager">${buildOpsPaginationHtml(periodikPaged)}</div>
+        </div>
+      `;
+    } else if (activeTab === 'dept_out') {
+      initialFilteredDeptOut = report.deptOutReport.rows.filter(r =>
+        !searchQ || r.item_name.toLowerCase().includes(searchQ) || r.item_code.toLowerCase().includes(searchQ)
+      );
+      tabBodyHtml = `
+        <div class="card ops-card">
+          <div class="ops-head">
+            <h3>2. Report Barang Keluar Per Departemen (${periodMonth === 'ALL' ? 'Periode Global' : esc(periodMonth)})</h3>
+            <div class="ops-actions">
+              ${periodFilterHtml}
+              <input id="ops-atk-search" type="search" class="input" value="${esc(host.dataset.atkSearch || '')}" placeholder="Cari nama item..." aria-label="Cari item">
+              <button type="button" class="btn btn-primary" id="ops-atk-rep-xlsx">Download Excel</button>
+            </div>
+          </div>
+          <div class="table-wrap atk-matrix-wrap" style="margin-top:12px">
+            <table class="atk-matrix-table atk-matrix-fit">
+              <thead>
+                <tr>
+                  <th class="col-tight c">No</th>
+                  <th class="atk-sticky-item l">Nama Item</th>
+                  ${depts.map(d => `<th class="col-dept-fit">${esc(d)}</th>`).join('')}
+                  <th class="num col-tight">Total</th>
+                </tr>
+              </thead>
+              <tbody id="ops-atk-dept-tbody"></tbody>
+              <tfoot>
+                <tr>
+                  <th colspan="2" class="l">TOTAL</th>
+                  ${depts.map(d => `<th class="num col-dept-fit">${report.deptOutReport.totalsByDept[d] || 0}</th>`).join('')}
+                  <th class="num col-tight">${report.deptOutReport.grandTotal}</th>
+                </tr>
+              </tfoot>
+            </table>
+          </div>
+        </div>
+      `;
+    } else if (activeTab === 'favorites') {
+      initialFavRows = sliceTopFavoriteItems(report.favoriteItems, topNVal);
+      tabBodyHtml = `
+        <div class="card ops-card">
+          <div class="ops-head">
+            <h3>3. Barang Terfavorit (${periodMonth === 'ALL' ? 'Periode Global' : esc(periodMonth)})</h3>
+            <div class="ops-actions">
+              ${periodFilterHtml}
+              ${topNSelectHtml}
+              <button type="button" class="btn btn-primary" id="ops-atk-rep-xlsx">Download Excel</button>
+            </div>
+          </div>
+          <div class="table-wrap atk-matrix-wrap" style="margin-top:12px">
+            <table class="atk-matrix-table atk-matrix-fit">
+              <thead>
+                <tr>
+                  <th class="col-tight c">Rank</th>
+                  <th class="atk-sticky-item l">Item</th>
+                  <th class="num col-qty-fit">Total Qty Keluar</th>
+                  <th class="col-tight c">Satuan</th>
+                  ${depts.map(d => `<th class="col-dept-fit">${esc(d)}</th>`).join('')}
+                </tr>
+              </thead>
+              <tbody id="ops-atk-fav-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      `;
+    } else {
+      const chartData = buildDepartmentUsageChartData({
+        favoriteItems: report.favoriteItems,
+        departments: depts,
+        topN: topNVal,
+        scaleMax: scaleVal,
+        scopeMode: scopeVal,
+        selectedDept: chartDept
+      });
+      const seriesCards = [];
+      if (chartData.globalSeries) seriesCards.push(chartData.globalSeries);
+      chartData.departmentSeries.forEach(ds => seriesCards.push(ds));
+
+      tabBodyHtml = `
+        <div class="card ops-card">
+          <div class="ops-head">
+            <h3>4. Grafik Penggunaan per Departemen (Skala 0 – ${chartData.scaleMax})</h3>
+            <div class="ops-actions">
+              ${periodFilterHtml}
+              ${topNSelectHtml}
+              <select id="ops-atk-scale" class="input" aria-label="Skala maksimum grafik">
+                ${scaleOptions.map(sc => `<option value="${sc}" ${scaleVal === sc ? 'selected' : ''}>${sc === 0 ? `Skala Auto (0 – ${chartData.scaleMax})` : `Skala 0 – ${sc}`}</option>`).join('')}
+              </select>
+              <select id="ops-atk-scope" class="input" aria-label="Scope grafik">
+                <option value="both" ${scopeVal === 'both' ? 'selected' : ''}>Gabungan (Global + Per Departemen)</option>
+                <option value="global" ${scopeVal === 'global' ? 'selected' : ''}>Departemen Global</option>
+                <option value="per_dept" ${scopeVal === 'per_dept' ? 'selected' : ''}>Per Departemen</option>
+              </select>
+              ${scopeVal !== 'global' ? `
+                <select id="ops-atk-chart-dept" class="input" aria-label="Filter departemen grafik">
+                  <option value="ALL" ${chartDept === 'ALL' ? 'selected' : ''}>Semua Departemen (${depts.length})</option>
+                  ${depts.map(d => `<option value="${esc(d)}" ${chartDept === d ? 'selected' : ''}>${esc(d)}</option>`).join('')}
+                </select>
+              ` : ''}
+            </div>
+          </div>
+          <div class="atk-charts-grid">
+            ${seriesCards.map(sr => `
+              <div class="atk-chart-card">
+                <div class="atk-chart-head">
+                  <b>${esc(sr.title)}</b>
+                  <span class="pill">${sr.totalQty} Total Keluar</span>
+                </div>
+                <div class="atk-chart-body">
+                  ${renderAtkBarChartSvg(sr, chartData.scaleMax, chartData.ticks)}
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      `;
+    }
+
+    if (tabBodySlot) tabBodySlot.innerHTML = tabBodyHtml;
+
+    if (activeTab === 'periodik' && periodikPaged) {
+      renderChunkedRows(
+        host.querySelector('#ops-atk-periodik-tbody'),
+        periodikPaged.items,
+        renderPeriodikRowHtml,
+        { initialCount: 25, chunkSize: 30, emptyHtml: '<tr><td colspan="7" class="empty">Tidak ada data item ATK.</td></tr>' }
+      );
+    } else if (activeTab === 'dept_out') {
+      renderChunkedRows(
+        host.querySelector('#ops-atk-dept-tbody'),
+        initialFilteredDeptOut,
+        renderDeptOutRowHtml,
+        { initialCount: 25, chunkSize: 30, emptyHtml: `<tr><td colspan="${depts.length + 3}" class="empty">Tidak ada data item ATK.</td></tr>` }
+      );
+    } else if (activeTab === 'favorites') {
+      renderChunkedRows(
+        host.querySelector('#ops-atk-fav-tbody'),
+        initialFavRows,
+        renderFavRowHtml,
+        { initialCount: 25, chunkSize: 30, emptyHtml: `<tr><td colspan="${depts.length + 4}" class="empty">Tidak ada data barang terfavorit.</td></tr>` }
+      );
+    }
+
+    host.querySelector('#ops-atk-rep-month')?.addEventListener('change', e => {
+      host.dataset.atkRepMonth = e.target.value || currentMonthKey;
+      host.dataset.atkPage = '1';
+      paintStockTabBody();
+    });
+
+    host.querySelector('#ops-atk-topn')?.addEventListener('change', e => {
+      if (activeTab === 'favorites') {
+        host.dataset.atkFavTopN = e.target.value || 'all';
+      } else {
+        host.dataset.atkTopN = e.target.value || '10';
+      }
+      paintStockTabBody();
+    });
+
+    host.querySelector('#ops-atk-scale')?.addEventListener('change', e => {
+      host.dataset.atkScaleMax = e.target.value || '0';
+      paintStockTabBody();
+    });
+
+    host.querySelector('#ops-atk-scope')?.addEventListener('change', e => {
+      host.dataset.atkChartScope = e.target.value || 'both';
+      paintStockTabBody();
+    });
+
+    host.querySelector('#ops-atk-chart-dept')?.addEventListener('change', e => {
+      host.dataset.atkChartDept = e.target.value || 'ALL';
+      paintStockTabBody();
+    });
+
+    const paintAtkSearchBody = () => {
+      const q = (host.dataset.atkSearch || '').trim().toLowerCase();
+      if (activeTab === 'periodik') {
+        const filtered = enrichedPeriodik.filter(r =>
+          !q || r.item_name.toLowerCase().includes(q) || r.item_code.toLowerCase().includes(q)
+        );
+        const pg = Number(host.dataset.atkPage || 1) || 1;
+        const szRaw = host.dataset.atkPageSize || 'all';
+        const sz = szRaw === 'all' ? 'all' : (Number(szRaw) || 'all');
+        const nextPaged = paginateRows(filtered, pg, sz);
+        const tbody = host.querySelector('#ops-atk-periodik-tbody');
+        if (tbody) {
+          renderChunkedRows(tbody, nextPaged.items, renderPeriodikRowHtml, {
+            initialCount: 25,
+            chunkSize: 30,
+            emptyHtml: '<tr><td colspan="7" class="empty">Tidak ada data item ATK.</td></tr>'
+          });
+        }
+        renderOpsPager(host.querySelector('#ops-stk-pager'), nextPaged, (nextPage, nextSize) => {
+          host.dataset.atkPage = String(nextPage);
+          host.dataset.atkPageSize = String(nextSize);
+          paintAtkSearchBody();
+        });
+      } else if (activeTab === 'dept_out') {
+        const filtered = report.deptOutReport.rows.filter(r =>
+          !q || r.item_name.toLowerCase().includes(q) || r.item_code.toLowerCase().includes(q)
+        );
+        const tbody = host.querySelector('#ops-atk-dept-tbody');
+        if (tbody) {
+          renderChunkedRows(tbody, filtered, renderDeptOutRowHtml, {
+            initialCount: 25,
+            chunkSize: 30,
+            emptyHtml: `<tr><td colspan="${depts.length + 3}" class="empty">Tidak ada data item ATK.</td></tr>`
+          });
+        }
+      }
+    };
+
+    bindDebouncedInput(host.querySelector('#ops-atk-search'), e => {
+      host.dataset.atkSearch = e.target.value || '';
+      host.dataset.atkPage = '1';
+      paintAtkSearchBody();
+    }, 120);
+
+    if (periodikPaged) {
+      renderOpsPager(host.querySelector('#ops-stk-pager'), periodikPaged, (nextPage, nextSize) => {
+        host.dataset.atkPage = String(nextPage);
+        host.dataset.atkPageSize = String(nextSize);
+        paintAtkSearchBody();
+      });
+    }
+
+    host.querySelector('#ops-atk-rep-xlsx')?.addEventListener('click', async () => {
+      const labelMonth = periodMonth === 'ALL' ? 'Global' : periodMonth;
+      if (activeTab === 'periodik') {
+        const aoa = [
+          ['No', 'Nama Item', 'Stock Awal', 'Masuk', 'Keluar', 'Saldo Akhir', 'Frekuensi'],
+          ...enrichedPeriodik.map(r => [r.no, r.item_name, r.openingStock, r.inQty, r.outQty, r.closingStock, r.frequency])
+        ];
+        await exportSheetXlsx(`Report_Stock_Periodik_${labelMonth}.xlsx`, 'Stock Periodik', aoa);
+      } else if (activeTab === 'dept_out') {
+        const aoa = [
+          ['No', 'Nama Item', ...depts, 'Total'],
+          ...report.deptOutReport.rows.map(r => [r.no, r.item_name, ...depts.map(d => r.byDept[d] || 0), r.total]),
+          ['', 'TOTAL', ...depts.map(d => report.deptOutReport.totalsByDept[d] || 0), report.deptOutReport.grandTotal]
+        ];
+        await exportSheetXlsx(`Report_Keluar_Per_Departemen_${labelMonth}.xlsx`, 'Keluar Per Dept', aoa);
+      } else if (activeTab === 'favorites') {
+        const favRows = sliceTopFavoriteItems(report.favoriteItems, topNVal);
+        const aoa = [
+          ['Rank', 'Item', 'Total Qty Keluar', 'Satuan', ...depts],
+          ...favRows.map(r => [r.rank, r.item_name, r.totalOut, r.unit, ...depts.map(d => r.byDept[d] || 0)])
+        ];
+        await exportSheetXlsx(`Barang_Terfavorit_${labelMonth}.xlsx`, 'Barang Terfavorit', aoa);
+      }
+    });
+  };
+
+  paintStockTabBody();
 
   host.querySelectorAll('[data-atk-tab]').forEach(btn => {
     btn.addEventListener('click', () => {
-      host.dataset.atkReportTab = btn.dataset.atkTab;
+      const nextTab = btn.dataset.atkTab || 'periodik';
+      if (nextTab === (host.dataset.atkReportTab || 'periodik')) return;
+      host.dataset.atkReportTab = nextTab;
       host.dataset.atkPage = '1';
-      renderStationeryStockView(host, ctx);
+      paintStockTabBody();
     });
   });
 
@@ -1694,113 +1866,6 @@ export async function renderStationeryStockView(host, ctx) {
         btn.disabled = false;
         btn.textContent = '↻ Refresh';
       }
-    }
-  });
-
-  host.querySelector('#ops-atk-rep-month')?.addEventListener('change', e => {
-    host.dataset.atkRepMonth = e.target.value || currentMonthKey;
-    host.dataset.atkPage = '1';
-    renderStationeryStockView(host, ctx);
-  });
-
-  host.querySelector('#ops-atk-topn')?.addEventListener('change', e => {
-    if (activeTab === 'favorites') {
-      host.dataset.atkFavTopN = e.target.value || 'all';
-    } else {
-      host.dataset.atkTopN = e.target.value || '10';
-    }
-    renderStationeryStockView(host, ctx);
-  });
-
-  host.querySelector('#ops-atk-scale')?.addEventListener('change', e => {
-    host.dataset.atkScaleMax = e.target.value || '0';
-    renderStationeryStockView(host, ctx);
-  });
-
-  host.querySelector('#ops-atk-scope')?.addEventListener('change', e => {
-    host.dataset.atkChartScope = e.target.value || 'both';
-    renderStationeryStockView(host, ctx);
-  });
-
-  host.querySelector('#ops-atk-chart-dept')?.addEventListener('change', e => {
-    host.dataset.atkChartDept = e.target.value || 'ALL';
-    renderStationeryStockView(host, ctx);
-  });
-
-  const paintAtkSearchBody = () => {
-    const q = (host.dataset.atkSearch || '').trim().toLowerCase();
-    if (activeTab === 'periodik') {
-      const filtered = enrichedPeriodik.filter(r =>
-        !q || r.item_name.toLowerCase().includes(q) || r.item_code.toLowerCase().includes(q)
-      );
-      const pg = Number(host.dataset.atkPage || 1) || 1;
-      const szRaw = host.dataset.atkPageSize || 'all';
-      const sz = szRaw === 'all' ? 'all' : (Number(szRaw) || 'all');
-      const nextPaged = paginateRows(filtered, pg, sz);
-      const tbody = host.querySelector('#ops-atk-periodik-tbody');
-      if (tbody) {
-        renderChunkedRows(tbody, nextPaged.items, renderPeriodikRowHtml, {
-          initialCount: 25,
-          chunkSize: 30,
-          emptyHtml: '<tr><td colspan="7" class="empty">Tidak ada data item ATK.</td></tr>'
-        });
-      }
-      renderOpsPager(host.querySelector('#ops-stk-pager'), nextPaged, (nextPage, nextSize) => {
-        host.dataset.atkPage = String(nextPage);
-        host.dataset.atkPageSize = String(nextSize);
-        paintAtkSearchBody();
-      });
-    } else if (activeTab === 'dept_out') {
-      const filtered = report.deptOutReport.rows.filter(r =>
-        !q || r.item_name.toLowerCase().includes(q) || r.item_code.toLowerCase().includes(q)
-      );
-      const tbody = host.querySelector('#ops-atk-dept-tbody');
-      if (tbody) {
-        renderChunkedRows(tbody, filtered, renderDeptOutRowHtml, {
-          initialCount: 25,
-          chunkSize: 30,
-          emptyHtml: `<tr><td colspan="${depts.length + 3}" class="empty">Tidak ada data item ATK.</td></tr>`
-        });
-      }
-    }
-  };
-
-  bindDebouncedInput(host.querySelector('#ops-atk-search'), e => {
-    host.dataset.atkSearch = e.target.value || '';
-    host.dataset.atkPage = '1';
-    paintAtkSearchBody();
-  }, 120);
-
-  if (periodikPaged) {
-    renderOpsPager(host.querySelector('#ops-stk-pager'), periodikPaged, (nextPage, nextSize) => {
-      host.dataset.atkPage = String(nextPage);
-      host.dataset.atkPageSize = String(nextSize);
-      paintAtkSearchBody();
-    });
-  }
-
-  host.querySelector('#ops-atk-rep-xlsx')?.addEventListener('click', async () => {
-    const labelMonth = periodMonth === 'ALL' ? 'Global' : periodMonth;
-    if (activeTab === 'periodik') {
-      const aoa = [
-        ['No', 'Nama Item', 'Stock Awal', 'Masuk', 'Keluar', 'Saldo Akhir', 'Frekuensi'],
-        ...enrichedPeriodik.map(r => [r.no, r.item_name, r.openingStock, r.inQty, r.outQty, r.closingStock, r.frequency])
-      ];
-      await exportSheetXlsx(`Report_Stock_Periodik_${labelMonth}.xlsx`, 'Stock Periodik', aoa);
-    } else if (activeTab === 'dept_out') {
-      const aoa = [
-        ['No', 'Nama Item', ...depts, 'Total'],
-        ...report.deptOutReport.rows.map(r => [r.no, r.item_name, ...depts.map(d => r.byDept[d] || 0), r.total]),
-        ['', 'TOTAL', ...depts.map(d => report.deptOutReport.totalsByDept[d] || 0), report.deptOutReport.grandTotal]
-      ];
-      await exportSheetXlsx(`Report_Keluar_Per_Departemen_${labelMonth}.xlsx`, 'Keluar Per Dept', aoa);
-    } else if (activeTab === 'favorites') {
-      const favRows = sliceTopFavoriteItems(report.favoriteItems, topNVal);
-      const aoa = [
-        ['Rank', 'Item', 'Total Qty Keluar', 'Satuan', ...depts],
-        ...favRows.map(r => [r.rank, r.item_name, r.totalOut, r.unit, ...depts.map(d => r.byDept[d] || 0)])
-      ];
-      await exportSheetXlsx(`Barang_Terfavorit_${labelMonth}.xlsx`, 'Barang Terfavorit', aoa);
     }
   });
 }
@@ -2178,7 +2243,9 @@ export async function renderStationeryReportsView(host, ctx) {
     } else if (ctx.supabase) {
       const { error } = await savePortalSettingsBatch(ctx.supabase, [{ key: STATIONERY_PR_DRAFTS_KEY, value: normalized }]);
       if (error) throw error;
+      clearStationeryMemos();
       syncOpsStateCache(state, ctx);
+      broadcastCacheInvalidation(['stationery'], 'pr-save');
     }
     return normalized;
   };
@@ -2311,6 +2378,7 @@ export async function renderStationeryReportsView(host, ctx) {
         `;
     const disableManualAdd = isWorkingPosted || !reqData.availableToAdd.length;
 
+    if (typeof ctx?.isNavCurrent === 'function' && !ctx.isNavCurrent()) return;
     host.innerHTML = `
       <div class="ops-stack">
         <div class="card ops-card">
@@ -2412,9 +2480,137 @@ export async function renderStationeryReportsView(host, ctx) {
       { initialCount: 25, chunkSize: 35, emptyHtml: '<tr><td colspan="13" class="empty">Belum ada item pada Purchase Requisition.</td></tr>' }
     );
   } else {
-    filteredPrRecords = activeCard === 'history' ? filterStationeryPrRecords(prRecords, prSearchQuery) : [];
-    const activeBodyCardHtml = activeCard === 'history'
-      ? `
+    if (typeof ctx?.isNavCurrent === 'function' && !ctx.isNavCurrent()) return;
+    host.innerHTML = `
+      <div class="ops-stack">
+        <div class="card ops-card">
+          <div class="ops-head">
+            <div>
+              <h2>Purchase Plan Suggestion</h2>
+            </div>
+            <div class="ops-actions">
+              <button type="button" class="btn btn-secondary" id="ops-atk-rep-refresh">&#8635; Refresh</button>
+              <button type="button" class="btn btn-primary" id="ops-pr-create-btn">+ Buat Plan Purchase Requisition</button>
+            </div>
+          </div>
+          <div class="drv-report-cards" role="tablist" aria-label="Pilih tampilan Purchase Plan">
+            <button type="button" class="drv-report-card ${activeCard === 'suggestion' ? 'is-active' : ''}" data-atk-plan-card="suggestion" role="tab" aria-selected="${activeCard === 'suggestion'}">
+              <div class="drv-report-card-title">1. Purchase Plan Suggestion (${suggestionCount})</div>
+            </button>
+            <button type="button" class="drv-report-card ${activeCard === 'history' ? 'is-active' : ''}" data-atk-plan-card="history" role="tab" aria-selected="${activeCard === 'history'}">
+              <div class="drv-report-card-title">2. Purchase Requisition (${prRecords.length})</div>
+            </button>
+          </div>
+        </div>
+
+        <div id="ops-atk-tab-body"></div>
+      </div>
+    `;
+  }
+
+  let currentPlanObj = plan;
+  let currentVisibleSuggestionRows = visibleSuggestionRows;
+  let currentSlicedSuggestionRows = sliced;
+
+  const listBodySlot = host.querySelector('#ops-atk-tab-body');
+
+  const bindSuggestionDownloadButtons = () => {
+    host.querySelector('#ops-srep-atk-xlsx')?.addEventListener('click', async () => {
+      const activePlan = currentPlanObj || getPlanLazy();
+      const aoa = [
+        ['Purchase Period', activePlan.window.periodLabel, 'Planning Window', activePlan.window.dateRangeLabel],
+        ['Priority', 'Nama Item', 'Stok Saat ini', activePlan.window.requirementColumnLabel, 'Stok Minimal', 'Kapasitas Gudang', 'Satuan', 'Saran Pembelian (Qty)', 'Satuan Pembelian', 'Keterangan'],
+        ...currentVisibleSuggestionRows.map(r => [
+          r.priority ?? r.rank,
+          r.item_name,
+          r.currentStock,
+          r.periodRequirement,
+          r.minStock,
+          r.warehouseCapacity > 0 ? r.warehouseCapacity : 'Tak Terbatas',
+          r.unit,
+          r.suggestedPurchaseQty,
+          r.purchaseUnit,
+          r.frequency
+        ])
+      ];
+      await exportSheetXlsx(`Purchase_Plan_Suggestion_${activePlan.window.startDate}.xlsx`, 'Purchase Plan', aoa);
+    });
+
+    host.querySelector('#ops-srep-atk-print')?.addEventListener('click', async () => {
+      const activePlan = currentPlanObj || getPlanLazy();
+      const { renderTwoSignatoriesHtml } = await loadDriverReportsModule();
+      const prepDef = resolveEmpDefault(prCfg.defaultPreparedNik, prCfg.defaultPreparedName, prCfg.defaultPreparedTitle);
+      const appDef = resolveEmpDefault(prCfg.defaultApprovedNik, prCfg.defaultApprovedName, prCfg.defaultApprovedTitle);
+      const prSig = {
+        leftLabel: prCfg.preparedLabel || 'Dibuat oleh,',
+        leftName: prepDef.name || '-',
+        leftTitle: prepDef.title || '',
+        rightLabel: prCfg.approvedLabel || 'Menyetujui,',
+        rightName: appDef.name || '-',
+        rightTitle: appDef.title || ''
+      };
+      const rowsHtml = currentVisibleSuggestionRows.map(r => `
+        <tr>
+          <td class="c">#${r.priority ?? r.rank}</td>
+          <td>${esc(r.item_name)}</td>
+          <td class="num">${r.currentStock}</td>
+          <td class="num">${r.periodRequirement}</td>
+          <td class="num">${r.minStock}</td>
+          <td class="num">${r.warehouseCapacity > 0 ? r.warehouseCapacity : 'Tak Terbatas'}</td>
+          <td class="c">${esc(r.unit)}</td>
+          <td class="num"><b>${r.suggestedPurchaseQty}</b></td>
+          <td class="c">${esc(r.purchaseUnit)}</td>
+          <td class="nowrap">${esc(r.frequency)}</td>
+        </tr>
+      `).join('');
+      await openPrintHtml(
+        `Purchase Plan Suggestion (${activePlan.window.periodLabel})`,
+        `
+          <div class="drv-pdf-header atk-pr-header">
+            <div>PT. MITRA BINAMANDIRI MAKMUR</div>
+            <div class="atk-pr-doc-title">PURCHASE PLAN SUGGESTION</div>
+            <div class="drv-pdf-header-line"><span class="drv-pdf-header-lbl">PERIODE KEBUTUHAN</span>: ${esc(activePlan.window.periodLabel)} (${esc(activePlan.window.dateRangeLabel)})</div>
+          </div>
+          <table class="drv-pdf-table">
+            <thead>
+              <tr>
+                <th style="width:44px">Priority</th>
+                <th>Nama Item</th>
+                <th style="width:52px">Stok Saat ini</th>
+                <th style="width:70px">${esc(activePlan.window.requirementColumnLabel)}</th>
+                <th style="width:52px">Stok Minimal</th>
+                <th style="width:62px">Kapasitas Gudang</th>
+                <th style="width:46px">Satuan</th>
+                <th style="width:60px">Saran Pembelian (Qty)</th>
+                <th style="width:60px">Satuan Pembelian</th>
+                <th style="width:94px">Keterangan</th>
+              </tr>
+            </thead>
+            <tbody>${rowsHtml}</tbody>
+          </table>
+          ${renderTwoSignatoriesHtml(prSig, prCfg.locationLabel || 'Pasuruan', formatIndoLongDate(getLocalTodayIso()))}
+        `,
+        true
+      );
+    });
+  };
+
+  const paintListTabBody = () => {
+    if (mode === 'requisition' || !listBodySlot) return;
+    const card = host.dataset.atkPlanCard === 'history' ? 'history' : 'suggestion';
+    const curPeriod = host.dataset.atkPlanPeriod || stkCfg.purchaseHorizon || '1w';
+    const curTopN = host.dataset.atkPlanTopN || 'all';
+    const curSearchQ = (host.dataset.atkPlanSearch || '').trim().toLowerCase();
+
+    host.querySelectorAll('[data-atk-plan-card]').forEach(btn => {
+      const isAct = btn.dataset.atkPlanCard === card;
+      btn.classList.toggle('is-active', isAct);
+      btn.setAttribute('aria-selected', String(isAct));
+    });
+
+    if (card === 'history') {
+      filteredPrRecords = filterStationeryPrRecords(prRecords, prSearchQuery);
+      listBodySlot.innerHTML = `
         <div class="card ops-card">
           <div class="ops-head">
             <div>
@@ -2440,98 +2636,138 @@ export async function renderStationeryReportsView(host, ctx) {
             </table>
           </div>
         </div>
-      `
-      : `
-        <div class="card ops-card">
-          <div class="ops-head">
-            <div>
-              <h3>Purchase Plan Suggestion</h3>
-            </div>
-            <div class="ops-actions">
-              <button type="button" class="btn btn-primary" id="ops-srep-atk-print">Print Plan</button>
-              <button type="button" class="btn btn-primary" id="ops-srep-atk-xlsx">Export Excel</button>
-            </div>
-          </div>
-          <div class="ops-form-grid" style="margin-top:10px">
-            <label class="ops-field">
-              <span>Purchase Period</span>
-              <select id="ops-plan-period" class="input">
-                <option value="1w" ${purchasePeriod === '1w' ? 'selected' : ''}>Weekly</option>
-                <option value="2w" ${purchasePeriod === '2w' ? 'selected' : ''}>Bi-Weekly (2 Weeks)</option>
-                <option value="1m" ${purchasePeriod === '1m' ? 'selected' : ''}>Monthly</option>
-              </select>
-            </label>
-            <label class="ops-field atk-plan-window-field">
-              <span>Next Planning Window</span>
-              <input type="text" class="input atk-plan-window-input" id="ops-plan-window" value="${esc(plan.window.dateRangeLabel)}" readonly>
-            </label>
-            <label class="ops-field">
-              <span>Show Rows</span>
-              <select id="ops-plan-topn" class="input">
-                <option value="all" ${topNVal === 'all' ? 'selected' : ''}>All Rows (${suggestionCount})</option>
-                <option value="15" ${topNVal === '15' ? 'selected' : ''}>Top 15</option>
-                <option value="25" ${topNVal === '25' ? 'selected' : ''}>Top 25</option>
-                <option value="50" ${topNVal === '50' ? 'selected' : ''}>Top 50</option>
-              </select>
-            </label>
-            <label class="ops-field">
-              <span>Search Item</span>
-              <input type="search" id="ops-plan-search" class="input" value="${esc(host.dataset.atkPlanSearch || '')}" placeholder="Filter item name...">
-            </label>
-          </div>
-          <div class="table-wrap atk-compact-wrap" style="margin-top:12px">
-            <table class="atk-compact-table">
-              <thead>
-                <tr>
-                  <th class="col-tight c">Priority</th>
-                  <th class="col-item">Nama Item</th>
-                  <th class="num col-tight col-num-fit">Stok Saat ini</th>
-                  <th class="num col-tight col-num-fit">${esc(plan.window.requirementColumnLabel)}</th>
-                  <th class="num col-tight col-num-fit">Stok Minimal</th>
-                  <th class="num col-tight col-num-fit">Kapasitas Gudang</th>
-                  <th class="col-tight col-unit-fit">Satuan</th>
-                  <th class="num col-tight col-num-fit">Saran Pembelian (Qty)</th>
-                  <th class="col-tight col-unit-fit">Satuan Pembelian</th>
-                  <th class="col-tight col-freq-fit">Keterangan</th>
-                </tr>
-              </thead>
-              <tbody id="ops-plan-tbody"></tbody>
-            </table>
-          </div>
-        </div>
       `;
+      const histTbody = host.querySelector('#ops-pr-history-tbody');
+      const histCount = host.querySelector('#ops-pr-history-count');
+      const paintHist = list => renderChunkedRows(histTbody, list, renderPrHistoryRowHtml, {
+        initialCount: 25,
+        chunkSize: 35,
+        emptyHtml: `<tr><td colspan="6" class="empty">${prSearchQuery.trim() ? 'Tidak ada Purchase Requisition yang cocok dengan pencarian.' : 'Belum ada Purchase Requisition.'}</td></tr>`
+      });
+      if (histTbody) paintHist(filteredPrRecords);
+      bindDebouncedInput(host.querySelector('#ops-pr-history-search'), e => {
+        prSearchQuery = e.target.value || '';
+        host.dataset.atkPrSearch = prSearchQuery;
+        const nextFiltered = filterStationeryPrRecords(prRecords, prSearchQuery);
+        paintHist(nextFiltered);
+        if (histCount) histCount.textContent = String(nextFiltered.length);
+      }, 120);
+      return;
+    }
 
-    host.innerHTML = `
-      <div class="ops-stack">
-        <div class="card ops-card">
-          <div class="ops-head">
-            <div>
-              <h2>Purchase Plan Suggestion</h2>
-            </div>
-            <div class="ops-actions">
-              <button type="button" class="btn btn-secondary" id="ops-atk-rep-refresh">&#8635; Refresh</button>
-              <button type="button" class="btn btn-primary" id="ops-pr-create-btn">+ Buat Plan Purchase Requisition</button>
-            </div>
+    currentPlanObj = getStationeryPlanMemoized({
+      items: state.stationeryItems,
+      ledger: state.stationeryMovements,
+      purchasePeriod: curPeriod,
+      manualOverrides: state.stationeryPlanManual || {},
+      settings: state.settings,
+      buildPurchasePlanSuggestions,
+      canMemoize: true
+    });
+    currentSlicedSuggestionRows = sliceTopFavoriteItems(currentPlanObj.rows, curTopN);
+    currentVisibleSuggestionRows = curSearchQ
+      ? currentSlicedSuggestionRows.filter(r => r.item_name.toLowerCase().includes(curSearchQ) || r.item_code.toLowerCase().includes(curSearchQ))
+      : currentSlicedSuggestionRows;
+
+    listBodySlot.innerHTML = `
+      <div class="card ops-card">
+        <div class="ops-head">
+          <div>
+            <h3>Purchase Plan Suggestion</h3>
           </div>
-          <div class="drv-report-cards" role="tablist" aria-label="Pilih tampilan Purchase Plan">
-            <button type="button" class="drv-report-card ${activeCard === 'suggestion' ? 'is-active' : ''}" data-atk-plan-card="suggestion" role="tab" aria-selected="${activeCard === 'suggestion'}">
-              <div class="drv-report-card-title">1. Purchase Plan Suggestion (${suggestionCount})</div>
-            </button>
-            <button type="button" class="drv-report-card ${activeCard === 'history' ? 'is-active' : ''}" data-atk-plan-card="history" role="tab" aria-selected="${activeCard === 'history'}">
-              <div class="drv-report-card-title">2. Purchase Requisition (${prRecords.length})</div>
-            </button>
+          <div class="ops-actions">
+            <button type="button" class="btn btn-primary" id="ops-srep-atk-print">Print Plan</button>
+            <button type="button" class="btn btn-primary" id="ops-srep-atk-xlsx">Export Excel</button>
           </div>
         </div>
-
-        <div id="ops-atk-tab-body">${activeBodyCardHtml}</div>
+        <div class="ops-form-grid" style="margin-top:10px">
+          <label class="ops-field">
+            <span>Purchase Period</span>
+            <select id="ops-plan-period" class="input">
+              <option value="1w" ${curPeriod === '1w' ? 'selected' : ''}>Weekly</option>
+              <option value="2w" ${curPeriod === '2w' ? 'selected' : ''}>Bi-Weekly (2 Weeks)</option>
+              <option value="1m" ${curPeriod === '1m' ? 'selected' : ''}>Monthly</option>
+            </select>
+          </label>
+          <label class="ops-field atk-plan-window-field">
+            <span>Next Planning Window</span>
+            <input type="text" class="input atk-plan-window-input" id="ops-plan-window" value="${esc(currentPlanObj.window.dateRangeLabel)}" readonly>
+          </label>
+          <label class="ops-field">
+            <span>Show Rows</span>
+            <select id="ops-plan-topn" class="input">
+              <option value="all" ${curTopN === 'all' ? 'selected' : ''}>All Rows (${currentPlanObj.rows.length})</option>
+              <option value="15" ${curTopN === '15' ? 'selected' : ''}>Top 15</option>
+              <option value="25" ${curTopN === '25' ? 'selected' : ''}>Top 25</option>
+              <option value="50" ${curTopN === '50' ? 'selected' : ''}>Top 50</option>
+            </select>
+          </label>
+          <label class="ops-field">
+            <span>Search Item</span>
+            <input type="search" id="ops-plan-search" class="input" value="${esc(host.dataset.atkPlanSearch || '')}" placeholder="Filter item name...">
+          </label>
+        </div>
+        <div class="table-wrap atk-compact-wrap" style="margin-top:12px">
+          <table class="atk-compact-table">
+            <thead>
+              <tr>
+                <th class="col-tight c">Priority</th>
+                <th class="col-item">Nama Item</th>
+                <th class="num col-tight col-num-fit">Stok Saat ini</th>
+                <th class="num col-tight col-num-fit">${esc(currentPlanObj.window.requirementColumnLabel)}</th>
+                <th class="num col-tight col-num-fit">Stok Minimal</th>
+                <th class="num col-tight col-num-fit">Kapasitas Gudang</th>
+                <th class="col-tight col-unit-fit">Satuan</th>
+                <th class="num col-tight col-num-fit">Saran Pembelian (Qty)</th>
+                <th class="col-tight col-unit-fit">Satuan Pembelian</th>
+                <th class="col-tight col-freq-fit">Keterangan</th>
+              </tr>
+            </thead>
+            <tbody id="ops-plan-tbody"></tbody>
+          </table>
+        </div>
       </div>
     `;
+
+    const suggTbody = host.querySelector('#ops-plan-tbody');
+    const paintSuggRows = () => {
+      if (!suggTbody) return;
+      const q = (host.dataset.atkPlanSearch || '').trim().toLowerCase();
+      currentVisibleSuggestionRows = q
+        ? currentSlicedSuggestionRows.filter(r => r.item_name.toLowerCase().includes(q) || r.item_code.toLowerCase().includes(q))
+        : currentSlicedSuggestionRows;
+      renderChunkedRows(suggTbody, currentVisibleSuggestionRows, renderPlanSuggestionRowHtml, {
+        initialCount: 25,
+        chunkSize: 35,
+        emptyHtml: '<tr><td colspan="10" class="empty">No items match the current filter.</td></tr>'
+      });
+    };
+    paintSuggRows();
+    bindDebouncedInput(host.querySelector('#ops-plan-search'), e => {
+      host.dataset.atkPlanSearch = e.target.value || '';
+      paintSuggRows();
+    }, 120);
+    host.querySelector('#ops-plan-period')?.addEventListener('change', e => {
+      host.dataset.atkPlanPeriod = e.target.value || '1w';
+      paintListTabBody();
+    });
+    host.querySelector('#ops-plan-topn')?.addEventListener('change', e => {
+      host.dataset.atkPlanTopN = e.target.value || 'all';
+      paintListTabBody();
+    });
+    bindSuggestionDownloadButtons();
+  };
+
+  if (mode !== 'requisition') {
+    paintListTabBody();
   }
 
   host.querySelectorAll('[data-atk-plan-card]').forEach(btn => {
     btn.addEventListener('click', () => {
-      host.dataset.atkPlanCard = btn.dataset.atkPlanCard === 'history' ? 'history' : 'suggestion';
-      renderStationeryReportsView(host, ctx);
+      const nextCard = btn.dataset.atkPlanCard === 'history' ? 'history' : 'suggestion';
+      if (nextCard === (host.dataset.atkPlanCard === 'history' ? 'history' : 'suggestion')) return;
+      host.dataset.atkPlanCard = nextCard;
+      paintListTabBody();
     });
   });
 
@@ -2553,60 +2789,19 @@ export async function renderStationeryReportsView(host, ctx) {
     }
   });
 
-  if (mode === 'requisition' && !isWorkingPosted) {
-    const manualSel = host.querySelector('#pr-manual-item-sel');
-    if (manualSel) {
-      enhanceSearchableSelect(manualSel, { placeholder: 'Ketik nama atau rank item ATK…' });
+  if (mode === 'requisition') {
+    if (!isWorkingPosted) {
+      const manualSel = host.querySelector('#pr-manual-item-sel');
+      if (manualSel) {
+        enhanceSearchableSelect(manualSel, { placeholder: 'Ketik nama atau rank item ATK…' });
+      }
     }
-  }
-
-  host.querySelector('#ops-plan-period')?.addEventListener('change', e => {
-    if (mode === 'requisition' && isWorkingPosted) return;
-    host.dataset.atkPlanPeriod = e.target.value || '1w';
-    renderStationeryReportsView(host, ctx);
-  });
-
-  host.querySelector('#ops-plan-topn')?.addEventListener('change', e => {
-    host.dataset.atkPlanTopN = e.target.value || 'all';
-    renderStationeryReportsView(host, ctx);
-  });
-
-  const planTbody = host.querySelector('#ops-plan-tbody');
-  const paintPlanSearchBody = () => {
-    if (!planTbody) return;
-    const q = (host.dataset.atkPlanSearch || '').trim().toLowerCase();
-    const rows = q
-      ? sliced.filter(r => r.item_name.toLowerCase().includes(q) || r.item_code.toLowerCase().includes(q))
-      : sliced;
-    renderChunkedRows(planTbody, rows, renderPlanSuggestionRowHtml, {
-      initialCount: 25,
-      chunkSize: 35,
-      emptyHtml: '<tr><td colspan="10" class="empty">No items match the current filter.</td></tr>'
+    host.querySelector('#ops-plan-period')?.addEventListener('change', e => {
+      if (isWorkingPosted) return;
+      host.dataset.atkPlanPeriod = e.target.value || '1w';
+      renderStationeryReportsView(host, ctx);
     });
-  };
-  if (planTbody) paintPlanSearchBody();
-
-  bindDebouncedInput(host.querySelector('#ops-plan-search'), e => {
-    host.dataset.atkPlanSearch = e.target.value || '';
-    paintPlanSearchBody();
-  }, 120);
-
-  const prHistoryTbody = host.querySelector('#ops-pr-history-tbody');
-  const prHistoryCountEl = host.querySelector('#ops-pr-history-count');
-  const paintPrHistoryBody = list => renderChunkedRows(prHistoryTbody, list, renderPrHistoryRowHtml, {
-    initialCount: 25,
-    chunkSize: 35,
-    emptyHtml: `<tr><td colspan="6" class="empty">${prSearchQuery.trim() ? 'Tidak ada Purchase Requisition yang cocok dengan pencarian.' : 'Belum ada Purchase Requisition.'}</td></tr>`
-  });
-  if (prHistoryTbody) paintPrHistoryBody(filteredPrRecords);
-
-  bindDebouncedInput(host.querySelector('#ops-pr-history-search'), e => {
-    prSearchQuery = e.target.value || '';
-    host.dataset.atkPrSearch = prSearchQuery;
-    const nextFiltered = filterStationeryPrRecords(prRecords, prSearchQuery);
-    paintPrHistoryBody(nextFiltered);
-    if (prHistoryCountEl) prHistoryCountEl.textContent = String(nextFiltered.length);
-  }, 120);
+  }
 
   host.querySelector('#ops-pr-create-btn')?.addEventListener('click', () => {
     const prepDef = resolveEmpDefault(prCfg.defaultPreparedNik, prCfg.defaultPreparedName, prCfg.defaultPreparedTitle);
@@ -3103,7 +3298,8 @@ export async function renderStationeryReportsView(host, ctx) {
     await exportMultiSheetAoaXlsx(filename, sheets);
   };
 
-  prHistoryTbody?.addEventListener('click', async e => {
+  listBodySlot?.addEventListener('click', async e => {
+    if (!e.target.closest('#ops-pr-history-tbody')) return;
     const openBtn = e.target.closest('.atk-draft-open');
     if (openBtn) {
       openPrRecord(prById.get(String(openBtn.dataset.id)));
@@ -3140,85 +3336,6 @@ export async function renderStationeryReportsView(host, ctx) {
     if (tr) {
       openPrRecord(prById.get(String(tr.dataset.prId)));
     }
-  });
-
-  host.querySelector('#ops-srep-atk-xlsx')?.addEventListener('click', async () => {
-    const activePlan = getPlanLazy();
-    const aoa = [
-      ['Purchase Period', activePlan.window.periodLabel, 'Planning Window', activePlan.window.dateRangeLabel],
-      ['Priority', 'Nama Item', 'Stok Saat ini', activePlan.window.requirementColumnLabel, 'Stok Minimal', 'Kapasitas Gudang', 'Satuan', 'Saran Pembelian (Qty)', 'Satuan Pembelian', 'Keterangan'],
-      ...visibleSuggestionRows.map(r => [
-        r.priority ?? r.rank,
-        r.item_name,
-        r.currentStock,
-        r.periodRequirement,
-        r.minStock,
-        r.warehouseCapacity > 0 ? r.warehouseCapacity : 'Tak Terbatas',
-        r.unit,
-        r.suggestedPurchaseQty,
-        r.purchaseUnit,
-        r.frequency
-      ])
-    ];
-    await exportSheetXlsx(`Purchase_Plan_Suggestion_${activePlan.window.startDate}.xlsx`, 'Purchase Plan', aoa);
-  });
-
-  host.querySelector('#ops-srep-atk-print')?.addEventListener('click', async () => {
-    const activePlan = getPlanLazy();
-    const { renderTwoSignatoriesHtml } = await loadDriverReportsModule();
-    const prepDef = resolveEmpDefault(prCfg.defaultPreparedNik, prCfg.defaultPreparedName, prCfg.defaultPreparedTitle);
-    const appDef = resolveEmpDefault(prCfg.defaultApprovedNik, prCfg.defaultApprovedName, prCfg.defaultApprovedTitle);
-    const prSig = {
-      leftLabel: prCfg.preparedLabel || 'Dibuat oleh,',
-      leftName: prepDef.name || '-',
-      leftTitle: prepDef.title || '',
-      rightLabel: prCfg.approvedLabel || 'Menyetujui,',
-      rightName: appDef.name || '-',
-      rightTitle: appDef.title || ''
-    };
-    const rowsHtml = visibleSuggestionRows.map(r => `
-      <tr>
-        <td class="c">#${r.priority ?? r.rank}</td>
-        <td>${esc(r.item_name)}</td>
-        <td class="num">${r.currentStock}</td>
-        <td class="num">${r.periodRequirement}</td>
-        <td class="num">${r.minStock}</td>
-        <td class="num">${r.warehouseCapacity > 0 ? r.warehouseCapacity : 'Tak Terbatas'}</td>
-        <td class="c">${esc(r.unit)}</td>
-        <td class="num"><b>${r.suggestedPurchaseQty}</b></td>
-        <td class="c">${esc(r.purchaseUnit)}</td>
-        <td class="nowrap">${esc(r.frequency)}</td>
-      </tr>
-    `).join('');
-    await openPrintHtml(
-      `Purchase Plan Suggestion (${activePlan.window.periodLabel})`,
-      `
-        <div class="drv-pdf-header atk-pr-header">
-          <div>PT. MITRA BINAMANDIRI MAKMUR</div>
-          <div class="atk-pr-doc-title">PURCHASE PLAN SUGGESTION</div>
-          <div class="drv-pdf-header-line"><span class="drv-pdf-header-lbl">PERIODE KEBUTUHAN</span>: ${esc(activePlan.window.periodLabel)} (${esc(activePlan.window.dateRangeLabel)})</div>
-        </div>
-        <table class="drv-pdf-table">
-          <thead>
-            <tr>
-              <th style="width:44px">Priority</th>
-              <th>Nama Item</th>
-              <th style="width:52px">Stok Saat ini</th>
-              <th style="width:70px">${esc(activePlan.window.requirementColumnLabel)}</th>
-              <th style="width:52px">Stok Minimal</th>
-              <th style="width:62px">Kapasitas Gudang</th>
-              <th style="width:46px">Satuan</th>
-              <th style="width:60px">Saran Pembelian (Qty)</th>
-              <th style="width:60px">Satuan Pembelian</th>
-              <th style="width:94px">Keterangan</th>
-            </tr>
-          </thead>
-          <tbody>${rowsHtml}</tbody>
-        </table>
-        ${renderTwoSignatoriesHtml(prSig, prCfg.locationLabel || 'Pasuruan', formatIndoLongDate(getLocalTodayIso()))}
-      `,
-      true
-    );
   });
 }
 
@@ -3285,7 +3402,9 @@ export async function renderStationeryMaterialsView(host, ctx) {
         { key: OPS_SETTINGS_KEY, value: state.settings }
       ]);
       if (error) throw error;
+      clearStationeryMemos();
       syncOpsStateCache(state, ctx);
+      broadcastCacheInvalidation(['stationery', 'settings'], 'atk-dept-save');
     }
   };
 
@@ -3303,7 +3422,9 @@ export async function renderStationeryMaterialsView(host, ctx) {
       }
       const { error: metaErr } = await savePortalSettingsBatch(ctx.supabase, [{ key: STATIONERY_MATERIAL_META_KEY, value: nextMeta }]);
       if (metaErr) throw metaErr;
+      clearStationeryMemos();
       syncOpsStateCache(state, ctx);
+      broadcastCacheInvalidation(['stationery'], 'atk-material-save');
     }
   };
 
@@ -3347,6 +3468,7 @@ export async function renderStationeryMaterialsView(host, ctx) {
     `;
   };
 
+  if (typeof ctx?.isNavCurrent === 'function' && !ctx.isNavCurrent()) return;
   host.innerHTML = `
     <div class="ops-stack">
       <div class="card ops-card">
@@ -3365,7 +3487,53 @@ export async function renderStationeryMaterialsView(host, ctx) {
         </div>
       </div>
 
-      ${activeTab === 'materials' ? `
+      <div id="ops-mat-body-slot"></div>
+    </div>
+  `;
+
+  const matBodySlot = host.querySelector('#ops-mat-body-slot');
+
+  const paintMaterialRowsOnly = () => {
+    const q = (host.dataset.matSearch || '').trim().toLowerCase();
+    const curPage = Number(host.dataset.matPage || 1) || 1;
+    const curSizeRaw = host.dataset.matPageSize || 'all';
+    const curSize = curSizeRaw === 'all' ? 'all' : (Number(curSizeRaw) || 'all');
+    const nextFiltered = q
+      ? items.filter(it => it.item_name.toLowerCase().includes(q) || it.item_code.includes(q))
+      : items;
+    const nextPaged = paginateRows(nextFiltered, curPage, curSize);
+    const tbody = host.querySelector('#mat-tbody');
+    if (tbody) {
+      renderChunkedRows(tbody, nextPaged.items, buildMatRowHtml, {
+        initialCount: 25,
+        chunkSize: 40,
+        emptyHtml: '<tr><td colspan="8" class="empty">Tidak ada material yang cocok dengan pencarian.</td></tr>'
+      });
+    }
+    renderOpsPager(host.querySelector('#mat-pagination-slot'), nextPaged, (nextPage, nextSize) => {
+      host.dataset.matPage = String(nextPage);
+      host.dataset.matPageSize = String(nextSize);
+      paintMaterialRowsOnly();
+    });
+  };
+
+  const paintMaterialsTabBody = () => {
+    const curTab = host.dataset.matTab === 'departments' ? 'departments' : 'materials';
+    host.querySelectorAll('[data-mat-tab]').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.matTab === curTab);
+    });
+    if (!matBodySlot) return;
+
+    if (curTab === 'materials') {
+      const curQ = (host.dataset.matSearch || '').trim().toLowerCase();
+      const curPg = Number(host.dataset.matPage || 1) || 1;
+      const curSzRaw = host.dataset.matPageSize || 'all';
+      const curSz = curSzRaw === 'all' ? 'all' : (Number(curSzRaw) || 'all');
+      const curFiltered = curQ
+        ? items.filter(it => it.item_name.toLowerCase().includes(curQ) || it.item_code.includes(curQ))
+        : items;
+      const curPaged = paginateRows(curFiltered, curPg, curSz);
+      matBodySlot.innerHTML = `
         <div class="card ops-card">
           <h3>Tambah Material Baru</h3>
           <div class="ops-form-grid" style="margin-top:10px">
@@ -3432,95 +3600,214 @@ export async function renderStationeryMaterialsView(host, ctx) {
               <tbody id="mat-tbody"></tbody>
             </table>
           </div>
-          <div id="mat-pagination-slot">${buildOpsPaginationHtml(pagedItems)}</div>
+          <div id="mat-pagination-slot">${buildOpsPaginationHtml(curPaged)}</div>
         </div>
-      ` : `
-        <div class="card ops-card">
-          <h3>Tambah Departemen Baru</h3>
-          <div class="ops-form-grid" style="margin-top:10px">
-            <label class="ops-field">
-              <span>Kode Departemen (3 Angka)</span>
-              <input id="dept-add-code" type="text" maxlength="3" class="input" value="${esc(nextDeptCode)}" placeholder="116">
-            </label>
-            <label class="ops-field">
-              <span>Nama Departemen</span>
-              <input id="dept-add-name" type="text" class="input" placeholder="NAMA DEPARTEMEN">
-            </label>
-            <div class="ops-field ops-field-end">
-              <button type="button" class="btn btn-primary" id="dept-add-save">Tambah Departemen</button>
-            </div>
+      `;
+
+      renderChunkedRows(
+        host.querySelector('#mat-tbody'),
+        curPaged.items,
+        buildMatRowHtml,
+        { initialCount: 25, chunkSize: 40, emptyHtml: '<tr><td colspan="8" class="empty">Tidak ada material yang cocok dengan pencarian.</td></tr>' }
+      );
+      renderOpsPager(host.querySelector('#mat-pagination-slot'), curPaged, (nextPage, nextSize) => {
+        host.dataset.matPage = String(nextPage);
+        host.dataset.matPageSize = String(nextSize);
+        paintMaterialRowsOnly();
+      });
+      bindDebouncedInput(host.querySelector('#mat-search'), e => {
+        host.dataset.matSearch = e.target.value || '';
+        host.dataset.matPage = '1';
+        paintMaterialRowsOnly();
+      }, 120);
+      host.querySelector('#mat-export-xlsx')?.addEventListener('click', async () => {
+        const rows = buildStationeryMasterExportRows(items);
+        await exportMultiSheetObjectsXlsx(`Master_Material_ATK_${getLocalTodayIso()}.xlsx`, [{
+          name: 'Master ATK',
+          headers: STATIONERY_MASTER_IMPORT_HEADERS,
+          rows
+        }]);
+        showInlineBanner(host, `Master Material ATK (${rows.length} item) berhasil diexport ke XLSX.`, 'ok');
+      });
+      host.querySelector('#mat-add-save')?.addEventListener('click', async () => {
+        const btn = host.querySelector('#mat-add-save');
+        const rawCode = host.querySelector('#mat-add-code')?.value?.trim() || nextMatCode;
+        const rawName = host.querySelector('#mat-add-name')?.value?.trim().toUpperCase() || '';
+        const unit = host.querySelector('#mat-add-unit')?.value || 'PCS';
+        const pUnit = host.querySelector('#mat-add-punit')?.value || deriveDefaultPurchaseUnit(rawName, unit);
+        const convQty = Math.max(1, Number(host.querySelector('#mat-add-conv')?.value || 1) || 1);
+        const purchaseUnitPrice = parseStationeryPriceNumber(host.querySelector('#mat-add-price')?.value || 0);
+        const warehouseCapacity = Math.max(0, Math.round(Number(host.querySelector('#mat-add-cap')?.value || 0) || 0));
+        if (!/^\d{5}$/.test(rawCode)) {
+          showInlineBanner(host, 'Kode Material harus tepat 5 angka.', 'error');
+          return;
+        }
+        if (!rawName) {
+          showInlineBanner(host, 'Nama Item wajib diisi.', 'error');
+          return;
+        }
+        if (items.some(it => it.item_code === rawCode)) {
+          showInlineBanner(host, `Kode Material ${rawCode} sudah digunakan.`, 'error');
+          return;
+        }
+        const newItem = {
+          id: `atk-${Date.now()}`,
+          item_code: rawCode,
+          item_name: rawName,
+          unit,
+          purchase_unit: pUnit,
+          conversion_qty: convQty,
+          purchase_unit_price: purchaseUnitPrice,
+          warehouse_capacity: warehouseCapacity,
+          min_purchase_qty: 1,
+          opening_stock: 0,
+          current_stock: 0,
+          min_stock: 2,
+          is_active: true
+        };
+        if (btn) { btn.disabled = true; btn.textContent = 'Menyimpan...'; }
+        try {
+          host.dataset.matSavedId = newItem.id;
+          if (ctx.isDemoMode || !ctx.supabase) {
+            state.stationeryItems = [...items, newItem];
+            const nextMeta = extractMaterialMetaMap(state.stationeryItems, stkMod);
+            saveStoredMaterialMeta(nextMeta);
+            saveDemoOpsState(state);
+          } else {
+            const { error } = await ctx.supabase.from('stationery_items').insert(toSqlStationeryItemRow(newItem));
+            if (error) throw error;
+            state.stationeryItems = [...items, newItem];
+            const nextMeta = extractMaterialMetaMap(state.stationeryItems, stkMod);
+            saveStoredMaterialMeta(nextMeta);
+            await savePortalSettingsBatch(ctx.supabase, [{ key: STATIONERY_MATERIAL_META_KEY, value: nextMeta }]);
+            clearStationeryMemos();
+            syncOpsStateCache(state, ctx);
+            broadcastCacheInvalidation(['stationery'], 'atk-material-add');
+          }
+          void recordWorkspaceActivity(ctx, {
+            module: 'stationery',
+            action: 'add_material',
+            status: 'success',
+            target_type: 'stationery_item',
+            target_id: rawCode,
+            summary: `Tambah material ATK ${rawCode} — ${rawName}`,
+            details: { unit, purchase_unit: pUnit, conversion_qty: convQty, purchase_unit_price: purchaseUnitPrice, warehouse_capacity: warehouseCapacity }
+          });
+          await renderStationeryMaterialsView(host, ctx);
+          showInlineBanner(host, `Material "${rawCode} — ${rawName}" berhasil ditambahkan.`, 'ok');
+        } catch (err) {
+          void recordWorkspaceActivity(ctx, {
+            module: 'stationery',
+            action: 'add_material',
+            status: 'failed',
+            target_type: 'stationery_item',
+            target_id: rawCode,
+            summary: `Gagal tambah material ATK ${rawCode}`,
+            error_message: formatAppError(err, 'Gagal menambahkan material.')
+          });
+          showInlineBanner(host, formatAppError(err, 'Gagal menambahkan material.'), 'error');
+          if (btn) { btn.disabled = false; btn.textContent = 'Tambah Material'; }
+        }
+      });
+      return;
+    }
+
+    matBodySlot.innerHTML = `
+      <div class="card ops-card">
+        <h3>Tambah Departemen Baru</h3>
+        <div class="ops-form-grid" style="margin-top:10px">
+          <label class="ops-field">
+            <span>Kode Departemen (3 Angka)</span>
+            <input id="dept-add-code" type="text" maxlength="3" class="input" value="${esc(nextDeptCode)}" placeholder="116">
+          </label>
+          <label class="ops-field">
+            <span>Nama Departemen</span>
+            <input id="dept-add-name" type="text" class="input" placeholder="NAMA DEPARTEMEN">
+          </label>
+          <div class="ops-field ops-field-end">
+            <button type="button" class="btn btn-primary" id="dept-add-save">Tambah Departemen</button>
           </div>
         </div>
+      </div>
 
-        <div class="card ops-card">
-          <h3>2. Daftar Departemen</h3>
-          <div class="table-wrap" style="margin-top:12px">
-            <table>
-              <thead>
-                <tr>
-                  <th style="width:160px">Kode Departemen</th>
-                  <th>Nama Departemen</th>
-                  <th style="width:210px">Aksi</th>
-                </tr>
-              </thead>
-              <tbody id="dept-tbody"></tbody>
-            </table>
-          </div>
+      <div class="card ops-card">
+        <h3>2. Daftar Departemen</h3>
+        <div class="table-wrap" style="margin-top:12px">
+          <table>
+            <thead>
+              <tr>
+                <th style="width:160px">Kode Departemen</th>
+                <th>Nama Departemen</th>
+                <th style="width:210px">Aksi</th>
+              </tr>
+            </thead>
+            <tbody id="dept-tbody"></tbody>
+          </table>
         </div>
-      `}
-    </div>
-  `;
-
-  if (activeTab === 'materials') {
-    renderChunkedRows(
-      host.querySelector('#mat-tbody'),
-      pagedItems.items,
-      buildMatRowHtml,
-      { initialCount: 25, chunkSize: 40, emptyHtml: '<tr><td colspan="8" class="empty">Tidak ada material yang cocok dengan pencarian.</td></tr>' }
-    );
-  } else {
+      </div>
+    `;
     renderChunkedRows(
       host.querySelector('#dept-tbody'),
       departments,
       buildDeptRowHtml,
       { initialCount: 25, chunkSize: 40, emptyHtml: '<tr><td colspan="3" class="empty">Belum ada departemen terdaftar.</td></tr>' }
     );
-  }
-
-  const paintMaterialRowsOnly = () => {
-    const q = (host.dataset.matSearch || '').trim().toLowerCase();
-    const curPage = Number(host.dataset.matPage || 1) || 1;
-    const curSizeRaw = host.dataset.matPageSize || 'all';
-    const curSize = curSizeRaw === 'all' ? 'all' : (Number(curSizeRaw) || 'all');
-    const nextFiltered = q
-      ? items.filter(it => it.item_name.toLowerCase().includes(q) || it.item_code.includes(q))
-      : items;
-    const nextPaged = paginateRows(nextFiltered, curPage, curSize);
-    const tbody = host.querySelector('#mat-tbody');
-    if (tbody) {
-      renderChunkedRows(tbody, nextPaged.items, buildMatRowHtml, {
-        initialCount: 25,
-        chunkSize: 40,
-        emptyHtml: '<tr><td colspan="8" class="empty">Tidak ada material yang cocok dengan pencarian.</td></tr>'
-      });
-    }
-    renderOpsPager(host.querySelector('#mat-pagination-slot'), nextPaged, (nextPage, nextSize) => {
-      host.dataset.matPage = String(nextPage);
-      host.dataset.matPageSize = String(nextSize);
-      paintMaterialRowsOnly();
+    host.querySelector('#dept-add-save')?.addEventListener('click', async () => {
+      const btn = host.querySelector('#dept-add-save');
+      const code = host.querySelector('#dept-add-code')?.value?.trim() || nextDeptCode;
+      const name = host.querySelector('#dept-add-name')?.value?.trim().toUpperCase() || '';
+      if (!/^\d{3}$/.test(code)) {
+        showInlineBanner(host, 'Kode Departemen harus tepat 3 angka.', 'error');
+        return;
+      }
+      if (!name) {
+        showInlineBanner(host, 'Nama Departemen wajib diisi.', 'error');
+        return;
+      }
+      if (departments.some(d => d.dept_code === code || d.name === name)) {
+        showInlineBanner(host, 'Kode atau Nama Departemen sudah terdaftar.', 'error');
+        return;
+      }
+      const newDept = { id: `dept-${code}`, dept_code: code, name };
+      if (btn) { btn.disabled = true; btn.textContent = 'Menyimpan...'; }
+      try {
+        host.dataset.deptSavedId = newDept.id;
+        state.stationeryDepartments = [...departments, newDept];
+        await persistDepartmentsState();
+        void recordWorkspaceActivity(ctx, {
+          module: 'stationery',
+          action: 'add_atk_dept',
+          status: 'success',
+          target_type: 'stationery_department',
+          target_id: code,
+          summary: `Tambah departemen ATK ${code} — ${name}`
+        });
+        await renderStationeryMaterialsView(host, ctx);
+        showInlineBanner(host, `Departemen "${code} — ${name}" berhasil ditambahkan.`, 'ok');
+      } catch (err) {
+        void recordWorkspaceActivity(ctx, {
+          module: 'stationery',
+          action: 'add_atk_dept',
+          status: 'failed',
+          target_type: 'stationery_department',
+          target_id: code,
+          summary: `Gagal tambah departemen ATK ${code}`,
+          error_message: formatAppError(err, 'Gagal menambahkan departemen.')
+        });
+        showInlineBanner(host, formatAppError(err, 'Gagal menambahkan departemen.'), 'error');
+        if (btn) { btn.disabled = false; btn.textContent = 'Tambah Departemen'; }
+      }
     });
   };
 
-  renderOpsPager(host.querySelector('#mat-pagination-slot'), pagedItems, (nextPage, nextSize) => {
-    host.dataset.matPage = String(nextPage);
-    host.dataset.matPageSize = String(nextSize);
-    paintMaterialRowsOnly();
-  });
+  paintMaterialsTabBody();
 
   host.querySelectorAll('[data-mat-tab]').forEach(btn => {
     btn.addEventListener('click', () => {
-      host.dataset.matTab = btn.dataset.matTab;
-      renderStationeryMaterialsView(host, ctx);
+      const nextTab = btn.dataset.matTab === 'departments' ? 'departments' : 'materials';
+      if (nextTab === (host.dataset.matTab === 'departments' ? 'departments' : 'materials')) return;
+      host.dataset.matTab = nextTab;
+      paintMaterialsTabBody();
     });
   });
 
@@ -3577,101 +3864,6 @@ export async function renderStationeryMaterialsView(host, ctx) {
         }
       }
     });
-  });
-
-  bindDebouncedInput(host.querySelector('#mat-search'), e => {
-    host.dataset.matSearch = e.target.value || '';
-    host.dataset.matPage = '1';
-    paintMaterialRowsOnly();
-  }, 120);
-
-  host.querySelector('#mat-export-xlsx')?.addEventListener('click', async () => {
-    const rows = buildStationeryMasterExportRows(items);
-    await exportMultiSheetObjectsXlsx(`Master_Material_ATK_${getLocalTodayIso()}.xlsx`, [{
-      name: 'Master ATK',
-      headers: STATIONERY_MASTER_IMPORT_HEADERS,
-      rows
-    }]);
-    showInlineBanner(host, `Master Material ATK (${rows.length} item) berhasil diexport ke XLSX.`, 'ok');
-  });
-
-  host.querySelector('#mat-add-save')?.addEventListener('click', async () => {
-    const btn = host.querySelector('#mat-add-save');
-    const rawCode = host.querySelector('#mat-add-code')?.value?.trim() || nextMatCode;
-    const rawName = host.querySelector('#mat-add-name')?.value?.trim().toUpperCase() || '';
-    const unit = host.querySelector('#mat-add-unit')?.value || 'PCS';
-    const pUnit = host.querySelector('#mat-add-punit')?.value || deriveDefaultPurchaseUnit(rawName, unit);
-    const convQty = Math.max(1, Number(host.querySelector('#mat-add-conv')?.value || 1) || 1);
-    const purchaseUnitPrice = parseStationeryPriceNumber(host.querySelector('#mat-add-price')?.value || 0);
-    const warehouseCapacity = Math.max(0, Math.round(Number(host.querySelector('#mat-add-cap')?.value || 0) || 0));
-    if (!/^\d{5}$/.test(rawCode)) {
-      showInlineBanner(host, 'Kode Material harus tepat 5 angka.', 'error');
-      return;
-    }
-    if (!rawName) {
-      showInlineBanner(host, 'Nama Item wajib diisi.', 'error');
-      return;
-    }
-    if (items.some(it => it.item_code === rawCode)) {
-      showInlineBanner(host, `Kode Material ${rawCode} sudah digunakan.`, 'error');
-      return;
-    }
-    const newItem = {
-      id: `atk-${Date.now()}`,
-      item_code: rawCode,
-      item_name: rawName,
-      unit,
-      purchase_unit: pUnit,
-      conversion_qty: convQty,
-      purchase_unit_price: purchaseUnitPrice,
-      warehouse_capacity: warehouseCapacity,
-      min_purchase_qty: 1,
-      opening_stock: 0,
-      current_stock: 0,
-      min_stock: 2,
-      is_active: true
-    };
-    if (btn) { btn.disabled = true; btn.textContent = 'Menyimpan...'; }
-    try {
-      host.dataset.matSavedId = newItem.id;
-      if (ctx.isDemoMode || !ctx.supabase) {
-        state.stationeryItems = [...items, newItem];
-        const nextMeta = extractMaterialMetaMap(state.stationeryItems, stkMod);
-        saveStoredMaterialMeta(nextMeta);
-        saveDemoOpsState(state);
-      } else {
-        const { error } = await ctx.supabase.from('stationery_items').insert(toSqlStationeryItemRow(newItem));
-        if (error) throw error;
-        state.stationeryItems = [...items, newItem];
-        const nextMeta = extractMaterialMetaMap(state.stationeryItems, stkMod);
-        saveStoredMaterialMeta(nextMeta);
-        await savePortalSettingsBatch(ctx.supabase, [{ key: STATIONERY_MATERIAL_META_KEY, value: nextMeta }]);
-        syncOpsStateCache(state, ctx);
-      }
-      void recordWorkspaceActivity(ctx, {
-        module: 'stationery',
-        action: 'add_material',
-        status: 'success',
-        target_type: 'stationery_item',
-        target_id: rawCode,
-        summary: `Tambah material ATK ${rawCode} — ${rawName}`,
-        details: { unit, purchase_unit: pUnit, conversion_qty: convQty, purchase_unit_price: purchaseUnitPrice, warehouse_capacity: warehouseCapacity }
-      });
-      await renderStationeryMaterialsView(host, ctx);
-      showInlineBanner(host, `Material "${rawCode} — ${rawName}" berhasil ditambahkan.`, 'ok');
-    } catch (err) {
-      void recordWorkspaceActivity(ctx, {
-        module: 'stationery',
-        action: 'add_material',
-        status: 'failed',
-        target_type: 'stationery_item',
-        target_id: rawCode,
-        summary: `Gagal tambah material ATK ${rawCode}`,
-        error_message: formatAppError(err, 'Gagal menambahkan material.')
-      });
-      showInlineBanner(host, formatAppError(err, 'Gagal menambahkan material.'), 'error');
-      if (btn) { btn.disabled = false; btn.textContent = 'Tambah Material'; }
-    }
   });
 
   const openEditMaterialModal = item => {
@@ -3976,7 +4168,9 @@ export async function renderStationeryMaterialsView(host, ctx) {
           }
           const { error: metaErr } = await savePortalSettingsBatch(ctx.supabase, settingsBatch);
           if (metaErr) throw metaErr;
+          clearStationeryMemos();
           syncOpsStateCache(state, ctx);
+          broadcastCacheInvalidation(['stationery'], 'atk-material-delete');
         }
 
         if (host.dataset.matSavedId === item.id) {
@@ -4024,106 +4218,61 @@ export async function renderStationeryMaterialsView(host, ctx) {
     });
   };
 
-  host.querySelector('#mat-tbody')?.addEventListener('click', e => {
-    const editBtn = e.target.closest('.mat-edit-btn');
-    if (editBtn) {
-      const item = items.find(it => it.id === editBtn.dataset.id);
-      if (item) openEditMaterialModal(item);
-      return;
-    }
-    const delBtn = e.target.closest('.mat-del-btn');
-    if (delBtn) {
-      const item = items.find(it => it.id === delBtn.dataset.id);
-      if (item) openDeleteMaterialModal(item);
-    }
-  });
-
-  host.querySelector('#dept-add-save')?.addEventListener('click', async () => {
-    const btn = host.querySelector('#dept-add-save');
-    const code = host.querySelector('#dept-add-code')?.value?.trim() || nextDeptCode;
-    const name = host.querySelector('#dept-add-name')?.value?.trim().toUpperCase() || '';
-    if (!/^\d{3}$/.test(code)) {
-      showInlineBanner(host, 'Kode Departemen harus tepat 3 angka.', 'error');
-      return;
-    }
-    if (!name) {
-      showInlineBanner(host, 'Nama Departemen wajib diisi.', 'error');
-      return;
-    }
-    if (departments.some(d => d.dept_code === code || d.name === name)) {
-      showInlineBanner(host, 'Kode atau Nama Departemen sudah terdaftar.', 'error');
-      return;
-    }
-    const newDept = { id: `dept-${code}`, dept_code: code, name };
-    if (btn) { btn.disabled = true; btn.textContent = 'Menyimpan...'; }
-    try {
-      host.dataset.deptSavedId = newDept.id;
-      state.stationeryDepartments = [...departments, newDept];
-      await persistDepartmentsState();
-      void recordWorkspaceActivity(ctx, {
-        module: 'stationery',
-        action: 'add_atk_dept',
-        status: 'success',
-        target_type: 'stationery_department',
-        target_id: code,
-        summary: `Tambah departemen ATK ${code} — ${name}`
-      });
-      await renderStationeryMaterialsView(host, ctx);
-      showInlineBanner(host, `Departemen "${code} — ${name}" berhasil ditambahkan.`, 'ok');
-    } catch (err) {
-      void recordWorkspaceActivity(ctx, {
-        module: 'stationery',
-        action: 'add_atk_dept',
-        status: 'failed',
-        target_type: 'stationery_department',
-        target_id: code,
-        summary: `Gagal tambah departemen ATK ${code}`,
-        error_message: formatAppError(err, 'Gagal menambahkan departemen.')
-      });
-      showInlineBanner(host, formatAppError(err, 'Gagal menambahkan departemen.'), 'error');
-      if (btn) { btn.disabled = false; btn.textContent = 'Tambah Departemen'; }
-    }
-  });
-
-  host.querySelector('#dept-tbody')?.addEventListener('click', async e => {
-    const editBtn = e.target.closest('.dept-edit-btn');
-    if (editBtn) {
-      const dept = departments.find(d => d.id === editBtn.dataset.id);
-      if (dept) openEditDeptModal(dept);
-      return;
-    }
-    const delBtn = e.target.closest('.dept-row-del');
-    if (delBtn) {
-      const id = delBtn.dataset.id;
-      if (departments.length <= 1) {
-        showInlineBanner(host, 'Minimal harus tersisa 1 departemen.', 'warn');
+  matBodySlot?.addEventListener('click', async e => {
+    if (e.target.closest('#mat-tbody')) {
+      const editBtn = e.target.closest('.mat-edit-btn');
+      if (editBtn) {
+        const item = items.find(it => it.id === editBtn.dataset.id);
+        if (item) openEditMaterialModal(item);
         return;
       }
-      try {
-        const targetDept = departments.find(d => d.id === id);
-        state.stationeryDepartments = departments.filter(d => d.id !== id);
-        await persistDepartmentsState();
-        void recordWorkspaceActivity(ctx, {
-          module: 'stationery',
-          action: 'delete_atk_dept',
-          status: 'success',
-          target_type: 'stationery_department',
-          target_id: String(targetDept?.dept_code || id),
-          summary: `Hapus departemen ATK ${targetDept?.dept_code || ''} ${targetDept?.name || id}`.trim()
-        });
-        await renderStationeryMaterialsView(host, ctx);
-        showInlineBanner(host, 'Departemen berhasil dihapus.', 'ok');
-      } catch (err) {
-        void recordWorkspaceActivity(ctx, {
-          module: 'stationery',
-          action: 'delete_atk_dept',
-          status: 'failed',
-          target_type: 'stationery_department',
-          target_id: String(id),
-          summary: `Gagal hapus departemen ATK ${id}`,
-          error_message: formatAppError(err, 'Gagal menghapus departemen.')
-        });
-        showInlineBanner(host, formatAppError(err, 'Gagal menghapus departemen.'), 'error');
+      const delBtn = e.target.closest('.mat-del-btn');
+      if (delBtn) {
+        const item = items.find(it => it.id === delBtn.dataset.id);
+        if (item) openDeleteMaterialModal(item);
+      }
+      return;
+    }
+    if (e.target.closest('#dept-tbody')) {
+      const editBtn = e.target.closest('.dept-edit-btn');
+      if (editBtn) {
+        const dept = departments.find(d => d.id === editBtn.dataset.id);
+        if (dept) openEditDeptModal(dept);
+        return;
+      }
+      const delBtn = e.target.closest('.dept-row-del');
+      if (delBtn) {
+        const id = delBtn.dataset.id;
+        if (departments.length <= 1) {
+          showInlineBanner(host, 'Minimal harus tersisa 1 departemen.', 'warn');
+          return;
+        }
+        try {
+          const targetDept = departments.find(d => d.id === id);
+          state.stationeryDepartments = departments.filter(d => d.id !== id);
+          await persistDepartmentsState();
+          void recordWorkspaceActivity(ctx, {
+            module: 'stationery',
+            action: 'delete_atk_dept',
+            status: 'success',
+            target_type: 'stationery_department',
+            target_id: String(targetDept?.dept_code || id),
+            summary: `Hapus departemen ATK ${targetDept?.dept_code || ''} ${targetDept?.name || id}`.trim()
+          });
+          await renderStationeryMaterialsView(host, ctx);
+          showInlineBanner(host, 'Departemen berhasil dihapus.', 'ok');
+        } catch (err) {
+          void recordWorkspaceActivity(ctx, {
+            module: 'stationery',
+            action: 'delete_atk_dept',
+            status: 'failed',
+            target_type: 'stationery_department',
+            target_id: String(id),
+            summary: `Gagal hapus departemen ATK ${id}`,
+            error_message: formatAppError(err, 'Gagal menghapus departemen.')
+          });
+          showInlineBanner(host, formatAppError(err, 'Gagal menghapus departemen.'), 'error');
+        }
       }
     }
   });

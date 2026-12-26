@@ -1518,6 +1518,9 @@ export async function renderDriverReportsView(host, ctx, helpers) {
     invalidateOpsDomain,
     invalidateOpsStateCache,
     syncOpsStateCache,
+    getOrComputeDriverPayrollCached,
+    invalidateDriverPayrollCache,
+    broadcastCacheInvalidation,
     getAllKnownEmployees,
     showInlineBanner,
     exportSheetXlsx,
@@ -1531,8 +1534,9 @@ export async function renderDriverReportsView(host, ctx, helpers) {
   const forceRefresh = host.dataset.drvForceRefresh === '1';
   delete host.dataset.drvForceRefresh;
   const state = await loadOpsState(ctx, forceRefresh, { domain: 'driver' });
+  if (typeof ctx?.isNavCurrent === 'function' && !ctx.isNavCurrent()) return;
 
-  if (!ctx.isDemoMode && ctx.supabase && (!state.driverChecksheetOverrides || forceRefresh)) {
+  if (!ctx.isDemoMode && ctx.supabase && state.driverChecksheetOverrides == null) {
     try {
       const csPromise = Promise.resolve(
         ctx.supabase
@@ -1558,63 +1562,83 @@ export async function renderDriverReportsView(host, ctx, helpers) {
   }
 
   const allEmployees = getAllKnownEmployees(ctx);
-  const monthKey = host.dataset.drvRepMonth || getLocalCurrentMonthKey();
-  const halfPeriod = host.dataset.drvRepHalf || getCurrentDriverHalfPeriod();
-  const activeCard = forcedMode || host.dataset.drvRepCard || 'upah';
+  let monthKey = host.dataset.drvRepMonth || getLocalCurrentMonthKey();
+  let halfPeriod = host.dataset.drvRepHalf || getCurrentDriverHalfPeriod();
+  let activeCard = forcedMode || host.dataset.drvRepCard || 'upah';
   if (forcedMode) host.dataset.drvRepCard = forcedMode;
-  const eligibleDrivers = getEligibleDrivers(allEmployees, state.settings, {
-    reportKey: activeCard === 'checksheet' ? 'driverChecksheet' : 'driverSalary'
-  });
-  const activeUpahTab = host.dataset.drvUpahTab || 'summary';
-  const csFilterNik = host.dataset.drvCsFilter || 'ALL';
+  let activeUpahTab = host.dataset.drvUpahTab || 'summary';
+  let csFilterNik = host.dataset.drvCsFilter || 'ALL';
 
-  const payroll = calculateDriverPayrollPeriod({
-    monthKey,
-    halfPeriod,
-    drivers: eligibleDrivers,
-    schedules: state.driverSchedules,
-    rawEvents: state.rawEvents,
-    reconciliations: state.driverReconciliations || [],
-    adjustmentsByPeriod: state.driverAdjustments,
-    checksheetOverrides: state.driverChecksheetOverrides || {},
-    calendarDays: state.calendarDays,
-    settings: state.settings
+  const getEligibleForCard = card => getEligibleDrivers(allEmployees, state.settings, {
+    reportKey: card === 'checksheet' ? 'driverChecksheet' : 'driverSalary'
   });
 
-  const win = payroll.window;
-  const periodAdj = state.driverAdjustments?.[win.periodKey] || {};
-  const anomalies = payroll.reconciliation.anomalies;
+  const computePayrollFor = async (mKey, hPeriod, card, forceCalc = false) => {
+    const eligibleDrivers = getEligibleForCard(card);
+    const reportKey = card === 'checksheet' ? 'driverChecksheet' : 'driverSalary';
+    if (typeof getOrComputeDriverPayrollCached === 'function') {
+      return getOrComputeDriverPayrollCached(ctx, state, {
+        monthKey: mKey,
+        halfPeriod: hPeriod,
+        reportKey,
+        eligibleDrivers,
+        calculateDriverPayrollPeriod,
+        force: forceCalc
+      });
+    }
+    return calculateDriverPayrollPeriod({
+      monthKey: mKey,
+      halfPeriod: hPeriod,
+      drivers: eligibleDrivers,
+      schedules: state.driverSchedules,
+      rawEvents: state.rawEvents,
+      reconciliations: state.driverReconciliations || [],
+      adjustmentsByPeriod: state.driverAdjustments,
+      checksheetOverrides: state.driverChecksheetOverrides || {},
+      calendarDays: state.calendarDays,
+      settings: state.settings
+    });
+  };
+
+  let eligibleDrivers = getEligibleForCard(activeCard);
+  let payroll = await computePayrollFor(monthKey, halfPeriod, activeCard, forceRefresh);
+  if (typeof ctx?.isNavCurrent === 'function' && !ctx.isNavCurrent()) return;
 
   const plottingOpts = getDriverPlottingOptions(state.settings);
   const plottingSections = plottingOpts.map(p => p.section);
   const plottingCodes = plottingOpts.map(p => p.code);
-  const resolvedUpahTab = activeUpahTab === 'summary' || activeUpahTab === 'kurang_gaji' || activeUpahTab === 'audit' || plottingSections.includes(activeUpahTab)
-    ? activeUpahTab
-    : 'summary';
 
-  const renderUpahActionHtml = () => {
-    if (resolvedUpahTab === 'summary') {
+  const resolveTab = tab => (
+    tab === 'summary' || tab === 'kurang_gaji' || tab === 'audit' || plottingSections.includes(tab)
+      ? tab
+      : 'summary'
+  );
+
+  const renderUpahActionHtml = (resolvedTab, curPayroll) => {
+    if (resolvedTab === 'summary') {
       return '<button type="button" class="btn btn-primary" id="drv-print-summary">Print Summary</button>';
     }
-    if (plottingSections.includes(resolvedUpahTab)) {
-      return `<button type="button" class="btn btn-primary" id="drv-print-dept" data-sec="${esc(resolvedUpahTab)}">Print ${esc(resolvedUpahTab)}</button>`;
+    if (plottingSections.includes(resolvedTab)) {
+      return `<button type="button" class="btn btn-primary" id="drv-print-dept" data-sec="${esc(resolvedTab)}">Print ${esc(resolvedTab)}</button>`;
     }
-    if (resolvedUpahTab === 'kurang_gaji') {
+    if (resolvedTab === 'kurang_gaji') {
       return '<button type="button" class="btn btn-primary" id="drv-adj-save-all">Simpan Penyesuaian</button>';
     }
-    const deptSumGross = plottingSections.reduce((s, k) => s + (payroll.deptTotals[k]?.grossPay || 0), 0);
-    const matchedAll = deptSumGross === payroll.summaryTotals.grossPay;
+    const deptSumGross = plottingSections.reduce((s, k) => s + (curPayroll.deptTotals[k]?.grossPay || 0), 0);
+    const matchedAll = deptSumGross === curPayroll.summaryTotals.grossPay;
     return `<span class="pill ${matchedAll ? 'green' : 'danger'}">${matchedAll ? 'Rekonsiliasi Cocok' : 'Selisih Rekonsiliasi'}</span>`;
   };
 
-  const renderUpahBodyHtml = () => {
-    if (resolvedUpahTab === 'summary') {
-      return `<div class="table-wrap">${buildSummaryTableHtml(payroll, { includeFillerRows: false })}</div>`;
+  const renderUpahBodyHtml = (resolvedTab, curPayroll, curDrivers) => {
+    const win = curPayroll.window;
+    const periodAdj = state.driverAdjustments?.[win.periodKey] || {};
+    if (resolvedTab === 'summary') {
+      return `<div class="table-wrap">${buildSummaryTableHtml(curPayroll, { includeFillerRows: false })}</div>`;
     }
-    if (plottingSections.includes(resolvedUpahTab)) {
-      return `<div class="table-wrap">${buildDeptTableHtml(resolvedUpahTab, payroll, { includeFillerRows: false })}</div>`;
+    if (plottingSections.includes(resolvedTab)) {
+      return `<div class="table-wrap">${buildDeptTableHtml(resolvedTab, curPayroll, { includeFillerRows: false })}</div>`;
     }
-    if (resolvedUpahTab === 'kurang_gaji') {
+    if (resolvedTab === 'kurang_gaji') {
       const isP2 = win.halfPeriod === 'P2' || win.halfPeriod === 'FULL';
       return `
         <div class="table-wrap">
@@ -1629,7 +1653,7 @@ export async function renderDriverReportsView(host, ctx, helpers) {
               </tr>
             </thead>
             <tbody id="drv-adj-tbody">
-              ${eligibleDrivers.map(d => {
+              ${curDrivers.map(d => {
                 const adj = periodAdj[d.employee_no] || {};
                 const bySec = adj.bySection || {};
                 const secVals = plottingSections.map(sec => ({ sec, val: Number(bySec[sec] || 0) }));
@@ -1664,7 +1688,7 @@ export async function renderDriverReportsView(host, ctx, helpers) {
       const f = floorHalfHour(val);
       return Number.isInteger(f) ? String(f) : f.toFixed(1);
     };
-    const auditTotals = payroll.reconciliation.rows.reduce((acc, r) => {
+    const auditTotals = curPayroll.reconciliation.rows.reduce((acc, r) => {
       acc.presentDays += Number(r.metrics?.presentDays || 0);
       acc.overtimeHours += Number(r.metrics?.overtimeHours || 0);
       const np = Math.round(Number(r.metrics?.normalPay || 0));
@@ -1711,7 +1735,7 @@ export async function renderDriverReportsView(host, ctx, helpers) {
             </tr>
           </thead>
           <tbody id="drv-audit-tbody"></tbody>
-          ${payroll.reconciliation.rows.length ? `
+          ${curPayroll.reconciliation.rows.length ? `
           <tfoot id="drv-audit-tfoot">
             <tr>
               <th colspan="3">TOTAL</th>
@@ -1747,18 +1771,6 @@ export async function renderDriverReportsView(host, ctx, helpers) {
     return entries;
   };
 
-  const formatDriverPlotting = (bySection = {}) => {
-    const entries = getAuditPlotEntries(bySection);
-    return plottingCodes
-      .filter(code => entries[code] > 0)
-      .map(code => {
-        const val = entries[code];
-        const txt = Number.isInteger(val) ? String(val) : val.toFixed(1);
-        return `${code}=${txt}jam`;
-      })
-      .join(', ');
-  };
-
   const renderAuditRowHtml = r => {
     const plotEntries = getAuditPlotEntries(r.bySection);
     const plottingText = plottingCodes
@@ -1791,95 +1803,14 @@ export async function renderDriverReportsView(host, ctx, helpers) {
     `;
   };
 
-  const shownChecksheets = csFilterNik === 'ALL'
-    ? payroll.checksheets
-    : payroll.checksheets.filter(c => c.driver.employee_no === csFilterNik);
-
-  const drvReportHeading = forcedMode === 'checksheet'
-    ? "Driver's Time Checksheets"
-    : (forcedMode === 'upah' ? 'Driver Cost Summary' : 'Laporan Driver');
-
-  const relevantAnomalies = activeCard === 'checksheet' && csFilterNik !== 'ALL'
-    ? anomalies.filter(a => String(a.employee_no) === String(csFilterNik))
-    : anomalies;
-
-  host.innerHTML = `
-    <div class="ops-stack">
-      <div class="card ops-card">
-        <div class="ops-head">
-          <div>
-            <h2>${esc(drvReportHeading)}</h2>
-          </div>
-          <div class="ops-actions">
-            <button type="button" class="btn btn-secondary" id="drv-rep-refresh">&#8635; Refresh</button>
-            <input type="month" id="drv-rep-month" class="input" value="${esc(monthKey)}" aria-label="Pilih bulan laporan driver">
-            <select id="drv-rep-half" class="input" aria-label="Pilih periode payroll driver">
-              <option value="P1" ${halfPeriod === 'P1' ? 'selected' : ''}>1 – 15 (Non BPJS)</option>
-              <option value="P2" ${halfPeriod === 'P2' ? 'selected' : ''}>16 – Akhir Bulan (Pot. BPJS)</option>
-              <option value="FULL" ${halfPeriod === 'FULL' ? 'selected' : ''}>1 – Akhir Bulan (Pot. BPJS)</option>
-            </select>
-            ${forcedMode === 'checksheet' ? '' : '<button type="button" class="btn btn-primary" id="drv-rep-xlsx">Download Excel</button><button type="button" class="btn btn-primary" id="drv-rep-pdf-all">Print PDF</button>'}
-            ${isSingleReportMode ? '' : '<button type="button" class="btn btn-primary" id="drv-rep-print-all">Print Semua</button>'}
-          </div>
-        </div>
-
-        ${relevantAnomalies.length ? `
-          <div class="ops-flash-banner ops-flash-error" role="alert">
-            <b>Peringatan (${relevantAnomalies.length}):</b> Masih ada absensi driver belum diselesaikan di Attendance Management (${esc(win.headerLabel)}).
-          </div>
-        ` : ''}
-
-        ${isSingleReportMode ? '' : `
-          <div class="drv-report-cards">
-            <button type="button" class="drv-report-card ${activeCard === 'checksheet' ? 'is-active' : ''}" data-card="checksheet">
-              <div class="drv-report-card-title">1. Driver's Time Checksheets</div>
-            </button>
-            <button type="button" class="drv-report-card ${activeCard === 'upah' ? 'is-active' : ''}" data-card="upah">
-              <div class="drv-report-card-title">2. Driver Cost Summary</div>
-            </button>
-          </div>
-        `}
-      </div>
-
-      ${activeCard === 'upah' ? `
-        <div class="card ops-card">
-          <div class="drv-upah-toolbar">
-            <div class="tab-bar" role="tablist">
-              <button type="button" class="tab-btn ${resolvedUpahTab === 'summary' ? 'active' : ''}" data-upah-tab="summary">Summary</button>
-              ${plottingSections.map(sec => `<button type="button" class="tab-btn ${resolvedUpahTab === sec ? 'active' : ''}" data-upah-tab="${esc(sec)}">${esc(sec)}</button>`).join('')}
-              <button type="button" class="tab-btn ${resolvedUpahTab === 'kurang_gaji' ? 'active' : ''}" data-upah-tab="kurang_gaji">Kekurangan Gaji Periode Lalu &amp; BPJS</button>
-              <button type="button" class="tab-btn ${resolvedUpahTab === 'audit' ? 'active' : ''}" data-upah-tab="audit">Audit</button>
-            </div>
-            <div class="ops-actions">${renderUpahActionHtml()}</div>
-          </div>
-          ${renderUpahBodyHtml()}
-        </div>
-      ` : `
-        <div class="card ops-card">
-          <div class="drv-upah-toolbar">
-            <div></div>
-            <div class="ops-actions">
-              <select id="drv-cs-filter" class="input" aria-label="Filter sopir checksheet">
-                <option value="ALL" ${csFilterNik === 'ALL' ? 'selected' : ''}>Semua Sopir (${payroll.checksheets.length})</option>
-                ${payroll.checksheets.map(c => `<option value="${esc(c.driver.employee_no)}" ${csFilterNik === c.driver.employee_no ? 'selected' : ''}>${esc(c.driver.full_name)}</option>`).join('')}
-              </select>
-              <button type="button" class="btn btn-primary" id="drv-print-cs">Print Time Checksheet</button>
-            </div>
-          </div>
-          <div class="cs-screen-grid">
-            ${shownChecksheets.map(c => buildSingleChecksheetCardHtml(c, state.settings, { forPrint: false })).join('')}
-          </div>
-        </div>
-      `}
-    </div>
-  `;
-
-  if (activeCard === 'upah' && activeUpahTab === 'audit') {
+  const mountAuditBodyIfActive = (resolvedTab, curPayroll) => {
+    if (activeCard !== 'upah' || resolvedTab !== 'audit') return;
     const auditTbody = host.querySelector('#drv-audit-tbody');
     const auditTable = host.querySelector('#drv-audit-table');
+    if (!auditTbody || !auditTable) return;
     renderChunkedRows(
       auditTbody,
-      payroll.reconciliation.rows,
+      curPayroll.reconciliation.rows,
       renderAuditRowHtml,
       {
         initialCount: 25,
@@ -1887,7 +1818,7 @@ export async function renderDriverReportsView(host, ctx, helpers) {
         emptyHtml: '<tr><td colspan="9" class="empty">Belum ada aktivitas driver pada periode ini.</td></tr>'
       }
     );
-    auditTable?.addEventListener('tablefilterchange', () => {
+    auditTable.addEventListener('tablefilterchange', () => {
       const tfoot = auditTable.querySelector('#drv-audit-tfoot');
       if (!tfoot || !auditTbody) return;
       let hadir = 0;
@@ -1933,13 +1864,189 @@ export async function renderDriverReportsView(host, ctx, helpers) {
       setTxt('total-pay', `Rp ${Math.round(totalPay).toLocaleString('id-ID')}`);
       setTxt('plotting', plotText || '-');
     });
-  }
+  };
+
+  const getShownChecksheets = curPayroll => (
+    csFilterNik === 'ALL'
+      ? curPayroll.checksheets
+      : curPayroll.checksheets.filter(c => c.driver.employee_no === csFilterNik)
+  );
+
+  const buildAnomalyBannerHtml = curPayroll => {
+    const anomalies = curPayroll.reconciliation.anomalies;
+    const relevantAnomalies = activeCard === 'checksheet' && csFilterNik !== 'ALL'
+      ? anomalies.filter(a => String(a.employee_no) === String(csFilterNik))
+      : anomalies;
+    return relevantAnomalies.length
+      ? `
+        <div class="ops-flash-banner ops-flash-error" role="alert">
+          <b>Peringatan (${relevantAnomalies.length}):</b> Masih ada absensi driver belum diselesaikan di Attendance Management (${esc(curPayroll.window.headerLabel)}).
+        </div>
+      `
+      : '';
+  };
+
+  const buildMainCardHtml = (resolvedTab, curPayroll, curDrivers) => {
+    if (activeCard === 'upah') {
+      return `
+        <div class="card ops-card">
+          <div class="drv-upah-toolbar">
+            <div class="tab-bar" role="tablist">
+              <button type="button" class="tab-btn ${resolvedTab === 'summary' ? 'active' : ''}" data-upah-tab="summary">Summary</button>
+              ${plottingSections.map(sec => `<button type="button" class="tab-btn ${resolvedTab === sec ? 'active' : ''}" data-upah-tab="${esc(sec)}">${esc(sec)}</button>`).join('')}
+              <button type="button" class="tab-btn ${resolvedTab === 'kurang_gaji' ? 'active' : ''}" data-upah-tab="kurang_gaji">Kekurangan Gaji Periode Lalu &amp; BPJS</button>
+              <button type="button" class="tab-btn ${resolvedTab === 'audit' ? 'active' : ''}" data-upah-tab="audit">Audit</button>
+            </div>
+            <div class="ops-actions" id="drv-upah-actions-slot">${renderUpahActionHtml(resolvedTab, curPayroll)}</div>
+          </div>
+          <div id="drv-upah-body-slot">${renderUpahBodyHtml(resolvedTab, curPayroll, curDrivers)}</div>
+        </div>
+      `;
+    }
+    const shownChecksheets = getShownChecksheets(curPayroll);
+    return `
+      <div class="card ops-card">
+        <div class="drv-upah-toolbar">
+          <div></div>
+          <div class="ops-actions">
+            <select id="drv-cs-filter" class="input" aria-label="Filter sopir checksheet">
+              <option value="ALL" ${csFilterNik === 'ALL' ? 'selected' : ''}>Semua Sopir (${curPayroll.checksheets.length})</option>
+              ${curPayroll.checksheets.map(c => `<option value="${esc(c.driver.employee_no)}" ${csFilterNik === c.driver.employee_no ? 'selected' : ''}>${esc(c.driver.full_name)}</option>`).join('')}
+            </select>
+            <button type="button" class="btn btn-primary" id="drv-print-cs">Print Time Checksheet</button>
+          </div>
+        </div>
+        <div class="cs-screen-grid" id="drv-cs-grid-slot">
+          ${shownChecksheets.map(c => buildSingleChecksheetCardHtml(c, state.settings, { forPrint: false })).join('')}
+        </div>
+      </div>
+    `;
+  };
+
+  const resolvedUpahTabInitial = resolveTab(activeUpahTab);
+  const drvReportHeading = forcedMode === 'checksheet'
+    ? "Driver's Time Checksheets"
+    : (forcedMode === 'upah' ? 'Driver Cost Summary' : 'Laporan Driver');
+
+  if (typeof ctx?.isNavCurrent === 'function' && !ctx.isNavCurrent()) return;
+  host.innerHTML = `
+    <div class="ops-stack">
+      <div class="card ops-card">
+        <div class="ops-head">
+          <div>
+            <h2>${esc(drvReportHeading)}</h2>
+          </div>
+          <div class="ops-actions">
+            <button type="button" class="btn btn-secondary" id="drv-rep-refresh">&#8635; Refresh</button>
+            <input type="month" id="drv-rep-month" class="input" value="${esc(monthKey)}" aria-label="Pilih bulan laporan driver">
+            <select id="drv-rep-half" class="input" aria-label="Pilih periode payroll driver">
+              <option value="P1" ${halfPeriod === 'P1' ? 'selected' : ''}>1 – 15 (Non BPJS)</option>
+              <option value="P2" ${halfPeriod === 'P2' ? 'selected' : ''}>16 – Akhir Bulan (Pot. BPJS)</option>
+              <option value="FULL" ${halfPeriod === 'FULL' ? 'selected' : ''}>1 – Akhir Bulan (Pot. BPJS)</option>
+            </select>
+            ${forcedMode === 'checksheet' ? '' : '<button type="button" class="btn btn-primary" id="drv-rep-xlsx">Download Excel</button><button type="button" class="btn btn-primary" id="drv-rep-pdf-all">Print PDF</button>'}
+            ${isSingleReportMode ? '' : '<button type="button" class="btn btn-primary" id="drv-rep-print-all">Print Semua</button>'}
+          </div>
+        </div>
+
+        <div id="drv-rep-anomaly-slot">${buildAnomalyBannerHtml(payroll)}</div>
+
+        ${isSingleReportMode ? '' : `
+          <div class="drv-report-cards">
+            <button type="button" class="drv-report-card ${activeCard === 'checksheet' ? 'is-active' : ''}" data-card="checksheet">
+              <div class="drv-report-card-title">1. Driver's Time Checksheets</div>
+            </button>
+            <button type="button" class="drv-report-card ${activeCard === 'upah' ? 'is-active' : ''}" data-card="upah">
+              <div class="drv-report-card-title">2. Driver Cost Summary</div>
+            </button>
+          </div>
+        `}
+      </div>
+
+      <div id="drv-rep-main-slot">${buildMainCardHtml(resolvedUpahTabInitial, payroll, eligibleDrivers)}</div>
+    </div>
+  `;
+
+  const bindChecksheetFilterControl = () => {
+    const csFilterSel = host.querySelector('#drv-cs-filter');
+    if (!csFilterSel) return;
+    csFilterSel.addEventListener('change', e => {
+      csFilterNik = e.target.value || 'ALL';
+      host.dataset.drvCsFilter = csFilterNik;
+      const gridSlot = host.querySelector('#drv-cs-grid-slot');
+      const anomSlot = host.querySelector('#drv-rep-anomaly-slot');
+      if (gridSlot) {
+        gridSlot.innerHTML = getShownChecksheets(payroll)
+          .map(c => buildSingleChecksheetCardHtml(c, state.settings, { forPrint: false }))
+          .join('');
+      }
+      if (anomSlot) anomSlot.innerHTML = buildAnomalyBannerHtml(payroll);
+    });
+    enhanceSearchableSelect(csFilterSel, { placeholder: 'Cari / pilih sopir…' });
+  };
+
+  mountAuditBodyIfActive(resolvedUpahTabInitial, payroll);
+  bindChecksheetFilterControl();
+
+  const scheduleAdjacentDriverPrefetch = (curMonth, curHalf, curCard) => {
+    if (typeof getOrComputeDriverPayrollCached !== 'function') return;
+    const siblingHalf = curHalf === 'P1' ? 'P2' : 'P1';
+    const runPrefetch = () => {
+      if (!host.isConnected) return;
+      void computePayrollFor(curMonth, siblingHalf, curCard, false).catch(() => {});
+    };
+    if (typeof requestIdleCallback === 'function') {
+      requestIdleCallback(runPrefetch, { timeout: 1500 });
+    } else {
+      setTimeout(runPrefetch, 120);
+    }
+  };
+  scheduleAdjacentDriverPrefetch(monthKey, halfPeriod, activeCard);
+
+  const switchUpahTabInPlace = nextTab => {
+    activeUpahTab = nextTab;
+    host.dataset.drvUpahTab = nextTab;
+    const resolvedTab = resolveTab(nextTab);
+    host.querySelectorAll('[data-upah-tab]').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.upahTab === resolvedTab);
+    });
+    const actionsSlot = host.querySelector('#drv-upah-actions-slot');
+    const bodySlot = host.querySelector('#drv-upah-body-slot');
+    if (actionsSlot) actionsSlot.innerHTML = renderUpahActionHtml(resolvedTab, payroll);
+    if (bodySlot) bodySlot.innerHTML = renderUpahBodyHtml(resolvedTab, payroll, eligibleDrivers);
+    mountAuditBodyIfActive(resolvedTab, payroll);
+  };
+
+  let periodSeq = 0;
+  const applyPeriodOrCardUpdate = async () => {
+    const seq = ++periodSeq;
+    const work = async () => {
+      eligibleDrivers = getEligibleForCard(activeCard);
+      const nextPayroll = await computePayrollFor(monthKey, halfPeriod, activeCard, false);
+      if (seq !== periodSeq || !host.isConnected) return;
+      payroll = nextPayroll;
+      const anomSlot = host.querySelector('#drv-rep-anomaly-slot');
+      const mainSlot = host.querySelector('#drv-rep-main-slot');
+      const resolvedTab = resolveTab(activeUpahTab);
+      if (anomSlot) anomSlot.innerHTML = buildAnomalyBannerHtml(payroll);
+      if (mainSlot) mainSlot.innerHTML = buildMainCardHtml(resolvedTab, payroll, eligibleDrivers);
+      mountAuditBodyIfActive(resolvedTab, payroll);
+      bindChecksheetFilterControl();
+      scheduleAdjacentDriverPrefetch(monthKey, halfPeriod, activeCard);
+    };
+    if (typeof ctx?.runWithProgress === 'function') {
+      await ctx.runWithProgress(work, 35);
+    } else {
+      await work();
+    }
+  };
 
   host.querySelector('#drv-rep-refresh')?.addEventListener('click', async ev => {
     const btn = ev.currentTarget;
     btn.disabled = true;
     btn.textContent = 'Memuat...';
     try {
+      invalidateDriverPayrollCache?.({ evictIdb: true });
       invalidateOpsDomain?.('driver');
       invalidateOpsStateCache?.();
       host.dataset.drvForceRefresh = '1';
@@ -1953,70 +2060,31 @@ export async function renderDriverReportsView(host, ctx, helpers) {
     }
   });
 
-  const runDrvSub = async () => {
-    if (typeof ctx?.runWithProgress === 'function') {
-      await ctx.runWithProgress(() => renderDriverReportsView(host, ctx, helpers), 25);
-    } else {
-      await renderDriverReportsView(host, ctx, helpers);
-    }
-  };
-
   host.querySelector('#drv-rep-month')?.addEventListener('change', e => {
-    host.dataset.drvRepMonth = e.target.value || getLocalCurrentMonthKey();
-    void runDrvSub();
+    monthKey = e.target.value || getLocalCurrentMonthKey();
+    host.dataset.drvRepMonth = monthKey;
+    void applyPeriodOrCardUpdate();
   });
+
   host.querySelector('#drv-rep-half')?.addEventListener('change', e => {
-    host.dataset.drvRepHalf = e.target.value || getCurrentDriverHalfPeriod();
-    void runDrvSub();
+    halfPeriod = e.target.value || getCurrentDriverHalfPeriod();
+    host.dataset.drvRepHalf = halfPeriod;
+    void applyPeriodOrCardUpdate();
   });
-  const csFilterSel = host.querySelector('#drv-cs-filter');
-  csFilterSel?.addEventListener('change', e => {
-    host.dataset.drvCsFilter = e.target.value || 'ALL';
-    void runDrvSub();
-  });
-  if (csFilterSel) enhanceSearchableSelect(csFilterSel, { placeholder: 'Cari / pilih sopir…' });
 
   host.querySelectorAll('.drv-report-card').forEach(btn => {
     btn.addEventListener('click', () => {
-      host.dataset.drvRepCard = btn.dataset.card;
-      void runDrvSub();
-    });
-  });
-
-  host.querySelectorAll('[data-upah-tab]').forEach(btn => {
-    btn.addEventListener('click', () => {
-      host.dataset.drvUpahTab = btn.dataset.upahTab;
-      void runDrvSub();
-    });
-  });
-
-  host.querySelector('#drv-print-summary')?.addEventListener('click', () => {
-    openDomPrintPreview({
-      title: `Driver Cost Summary — ${win.headerLabel}`,
-      pagesHtml: buildSummaryPdfSheetHtml(payroll, state.settings),
-      landscape: false
-    });
-  });
-
-  host.querySelector('#drv-print-dept')?.addEventListener('click', btnEv => {
-    const sec = btnEv.currentTarget.dataset.sec || 'Support';
-    openDomPrintPreview({
-      title: `Driver Cost Summary ${sec} — ${win.headerLabel}`,
-      pagesHtml: buildDeptPdfSheetHtml(sec, payroll, state.settings),
-      landscape: false
-    });
-  });
-
-  host.querySelector('#drv-print-cs')?.addEventListener('click', () => {
-    openDomPrintPreview({
-      title: `Time Check Sheet Sopir — ${win.checksheetLabel}`,
-      pagesHtml: buildChecksheetsPrintHtml(shownChecksheets, state.settings),
-      landscape: true
+      activeCard = btn.dataset.card;
+      host.dataset.drvRepCard = activeCard;
+      host.querySelectorAll('.drv-report-card').forEach(cardBtn => {
+        cardBtn.classList.toggle('is-active', cardBtn.dataset.card === activeCard);
+      });
+      void applyPeriodOrCardUpdate();
     });
   });
 
   const handleOpenChecksheetCard = csNik => {
-    const targetCs = shownChecksheets.find(c => String(c.driver.employee_no) === String(csNik));
+    const targetCs = getShownChecksheets(payroll).find(c => String(c.driver.employee_no) === String(csNik));
     if (!targetCs) return;
     const nk = compactNik(targetCs.driver.employee_no);
     openDriverChecksheetEditModal({
@@ -2045,24 +2113,110 @@ export async function renderDriverReportsView(host, ctx, helpers) {
           if (typeof syncOpsStateCache === 'function') syncOpsStateCache(state, ctx);
           else invalidateOpsStateCache?.();
         }
-        await renderDriverReportsView(host, ctx, helpers);
+        invalidateDriverPayrollCache?.({ evictIdb: true });
+        broadcastCacheInvalidation?.(['driver', 'driver_payroll'], 'driver-checksheet-save');
+        await applyPeriodOrCardUpdate();
         showInlineBanner(host, `Time Checksheet ${targetCs.driver.full_name} berhasil diperbarui. Alokasi Driver Cost Summary ikut disesuaikan.`, 'ok');
       }
     });
   };
 
-  host.querySelector('.cs-screen-grid')?.addEventListener('click', e => {
-    const card = e.target.closest('.cs-sheet-box.is-interactive');
-    if (card?.dataset?.csNik) {
-      handleOpenChecksheetCard(card.dataset.csNik);
+  const mainSlot = host.querySelector('#drv-rep-main-slot');
+  mainSlot?.addEventListener('click', async e => {
+    const upahTabBtn = e.target.closest('[data-upah-tab]');
+    if (upahTabBtn) {
+      switchUpahTabInPlace(upahTabBtn.dataset.upahTab);
+      return;
+    }
+
+    if (e.target.closest('#drv-print-summary')) {
+      openDomPrintPreview({
+        title: `Driver Cost Summary — ${payroll.window.headerLabel}`,
+        pagesHtml: buildSummaryPdfSheetHtml(payroll, state.settings),
+        landscape: false
+      });
+      return;
+    }
+
+    const printDeptBtn = e.target.closest('#drv-print-dept');
+    if (printDeptBtn) {
+      const sec = printDeptBtn.dataset.sec || 'Support';
+      openDomPrintPreview({
+        title: `Driver Cost Summary ${sec} — ${payroll.window.headerLabel}`,
+        pagesHtml: buildDeptPdfSheetHtml(sec, payroll, state.settings),
+        landscape: false
+      });
+      return;
+    }
+
+    if (e.target.closest('#drv-print-cs')) {
+      openDomPrintPreview({
+        title: `Time Check Sheet Sopir — ${payroll.window.checksheetLabel}`,
+        pagesHtml: buildChecksheetsPrintHtml(getShownChecksheets(payroll), state.settings),
+        landscape: true
+      });
+      return;
+    }
+
+    if (e.target.closest('#drv-adj-save-all')) {
+      const win = payroll.window;
+      const nextPeriodMap = { ...(state.driverAdjustments?.[win.periodKey] || {}) };
+      const isP2 = win.halfPeriod === 'P2' || win.halfPeriod === 'FULL';
+      const defaultBpjs = isP2 ? state.settings.driver.bpjsDefaultAmount : 0;
+
+      host.querySelectorAll('tr[data-adj-nik]').forEach(tr => {
+        const nik = tr.dataset.adjNik;
+        const bySection = {};
+        let sumSf = 0;
+        tr.querySelectorAll('.drv-sf-input').forEach(inp => {
+          const val = Math.round(Number(inp.value || 0));
+          bySection[inp.dataset.sec] = val;
+          sumSf += val;
+        });
+        const bpjsVal = Math.round(Number(tr.querySelector('.drv-bpjs-input')?.value ?? defaultBpjs));
+        nextPeriodMap[nik] = {
+          priorShortfall: sumSf,
+          bySection,
+          bpjsOverride: bpjsVal === defaultBpjs ? '' : bpjsVal
+        };
+      });
+
+      const nextAllAdj = {
+        ...(state.driverAdjustments || {}),
+        [win.periodKey]: nextPeriodMap
+      };
+      state.driverAdjustments = nextAllAdj;
+
+      if (ctx.isDemoMode) {
+        saveDemoOpsState(state);
+      } else {
+        const { error } = await savePortalSettingsBatch(ctx.supabase, [{ key: DRIVER_ADJUSTMENTS_KEY, value: nextAllAdj }]);
+        if (error) {
+          showInlineBanner(host, `Gagal menyimpan penyesuaian kurang gaji: ${formatAppError(error, 'Periksa izin akses Supabase')}`, 'error');
+          return;
+        }
+        if (typeof syncOpsStateCache === 'function') syncOpsStateCache(state, ctx);
+        else invalidateOpsStateCache();
+      }
+      invalidateDriverPayrollCache?.({ evictIdb: true });
+      broadcastCacheInvalidation?.(['driver', 'driver_payroll'], 'driver-adj-save');
+      await applyPeriodOrCardUpdate();
+      showInlineBanner(host, `Penyesuaian Kekurangan Gaji Periode Lalu & BPJS periode ${win.periodKey} berhasil disimpan.`, 'ok');
+      return;
+    }
+
+    const csCard = e.target.closest('.cs-sheet-box.is-interactive');
+    if (csCard?.dataset?.csNik) {
+      handleOpenChecksheetCard(csCard.dataset.csNik);
     }
   });
-  host.querySelector('.cs-screen-grid')?.addEventListener('keydown', e => {
+
+  mainSlot?.addEventListener('keydown', e => {
     if (e.key !== 'Enter' && e.key !== ' ') return;
-    const card = e.target.closest('.cs-sheet-box.is-interactive');
-    if (card?.dataset?.csNik) {
+    const csCard = e.target.closest('.cs-sheet-box.is-interactive');
+    if (csCard?.dataset?.csNik) {
       e.preventDefault();
-      handleOpenChecksheetCard(card.dataset.csNik);
+      handleOpenChecksheetCard(csCard.dataset.csNik);
     }
   });
 
@@ -2073,7 +2227,7 @@ export async function renderDriverReportsView(host, ctx, helpers) {
     ].join('');
     const csAll = buildChecksheetsPrintHtml(payroll.checksheets, state.settings);
     openDomPrintPreview({
-      title: `Paket Lengkap Laporan Driver (${win.headerLabel})`,
+      title: `Paket Lengkap Laporan Driver (${payroll.window.headerLabel})`,
       pagesHtml: `${upahAll}${csAll}`,
       landscape: true,
       mixed: true
@@ -2086,7 +2240,7 @@ export async function renderDriverReportsView(host, ctx, helpers) {
       ...plottingSections.map(sec => buildDeptPdfSheetHtml(sec, payroll, state.settings))
     ].join('');
     openDomPrintPreview({
-      title: `Driver Cost Summary — ${win.headerLabel}`,
+      title: `Driver Cost Summary — ${payroll.window.headerLabel}`,
       pagesHtml,
       landscape: false
     });
@@ -2100,50 +2254,7 @@ export async function renderDriverReportsView(host, ctx, helpers) {
         r.normalPay, r.overtimePay, r.priorShortfall, r.grossPay, r.bpjsDeduction, r.netPay
       ])
     ];
-    await exportSheetXlsx(`Driver_Cost_Summary_${win.periodKey}.xlsx`, 'Driver Cost Summary', aoa);
-  });
-
-  host.querySelector('#drv-adj-save-all')?.addEventListener('click', async () => {
-    const nextPeriodMap = { ...(state.driverAdjustments?.[win.periodKey] || {}) };
-    const isP2 = win.halfPeriod === 'P2' || win.halfPeriod === 'FULL';
-    const defaultBpjs = isP2 ? state.settings.driver.bpjsDefaultAmount : 0;
-
-    host.querySelectorAll('tr[data-adj-nik]').forEach(tr => {
-      const nik = tr.dataset.adjNik;
-      const bySection = {};
-      let sumSf = 0;
-      tr.querySelectorAll('.drv-sf-input').forEach(inp => {
-        const val = Math.round(Number(inp.value || 0));
-        bySection[inp.dataset.sec] = val;
-        sumSf += val;
-      });
-      const bpjsVal = Math.round(Number(tr.querySelector('.drv-bpjs-input')?.value ?? defaultBpjs));
-      nextPeriodMap[nik] = {
-        priorShortfall: sumSf,
-        bySection,
-        bpjsOverride: bpjsVal === defaultBpjs ? '' : bpjsVal
-      };
-    });
-
-    const nextAllAdj = {
-      ...(state.driverAdjustments || {}),
-      [win.periodKey]: nextPeriodMap
-    };
-    state.driverAdjustments = nextAllAdj;
-
-    if (ctx.isDemoMode) {
-      saveDemoOpsState(state);
-    } else {
-      const { error } = await savePortalSettingsBatch(ctx.supabase, [{ key: DRIVER_ADJUSTMENTS_KEY, value: nextAllAdj }]);
-      if (error) {
-        showInlineBanner(host, `Gagal menyimpan penyesuaian kurang gaji: ${formatAppError(error, 'Periksa izin akses Supabase')}`, 'error');
-        return;
-      }
-      if (typeof syncOpsStateCache === 'function') syncOpsStateCache(state, ctx);
-      else invalidateOpsStateCache();
-    }
-    await renderDriverReportsView(host, ctx, helpers);
-    showInlineBanner(host, `Penyesuaian Kekurangan Gaji Periode Lalu & BPJS periode ${win.periodKey} berhasil disimpan.`, 'ok');
+    await exportSheetXlsx(`Driver_Cost_Summary_${payroll.window.periodKey}.xlsx`, 'Driver Cost Summary', aoa);
   });
 }
 

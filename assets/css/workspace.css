@@ -20,6 +20,10 @@
   color: #ffffff;
 }
 
+.img-picture-contents {
+  display: contents;
+}
+
 .login-hero-photo {
   position: absolute;
   inset: 0;

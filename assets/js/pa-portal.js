@@ -39,12 +39,26 @@ import {
   loadPaEvaluatorMappings,
   invalidatePaWorkspaceCaches,
   invalidatePaEvaluatorMappingsCache,
-  invalidateStaffRpcCaches
+  invalidateStaffRpcCaches,
+  fetchOpsWatermarks,
+  getDomainWatermarkSig,
+  getSettingsSig
 } from './views/ops-core.js?v=20261124-hrga-workspace-22';
+import {
+  swrCacheGet,
+  cacheSet,
+  cacheDeleteByPrefix,
+  broadcastCacheInvalidation,
+  subscribeCacheInvalidation,
+  stableHashString
+} from './data-store.js?v=20261124-hrga-workspace-22';
 import { SEED_EMPLOYEES } from './ops-seed-data.js?v=20261124-hrga-workspace-22';
 
 const USER_MENU_PERMISSIONS_KEY = 'user_menu_permissions_v1';
 const USER_PA_SCOPES_KEY = 'user_pa_scopes_v1';
+const PA_PROFILE_CACHE_KEY = 'hrga_pa_portal_profile_v1';
+const PA_PERMS_CACHE_KEY = 'hrga_pa_portal_perms_v1';
+const PA_SNAPSHOT_PREFIX = 'swr_pa_portal_snapshot::';
 let configuredAspects = resolveConfiguredPaAspects(null);
 const getSubjectiveAspects = () => configuredAspects.slice(0, 5);
 const getDisciplineAspect = () => configuredAspects[5];
@@ -76,6 +90,7 @@ let searchQuery = '';
 let selectedNik = '';
 let mobileMode = 'list'; // 'list' | 'form'
 let draftState = null;
+let latestPaWatermarkSig = '';
 
 function showPaToast(msg, isError = false) {
   const el = $('#pa-toast');
@@ -85,6 +100,89 @@ function showPaToast(msg, isError = false) {
   el.classList.remove('hidden');
   clearTimeout(el._timer);
   el._timer = setTimeout(() => el.classList.add('hidden'), isError ? 5200 : 3400);
+}
+
+function readCachedPaProfile() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(PA_PROFILE_CACHE_KEY) || 'null');
+    return raw && typeof raw === 'object' ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedPaProfile(profile) {
+  try {
+    if (profile) localStorage.setItem(PA_PROFILE_CACHE_KEY, JSON.stringify(profile));
+    else localStorage.removeItem(PA_PROFILE_CACHE_KEY);
+  } catch {}
+}
+
+function readCachedPaPerms() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(PA_PERMS_CACHE_KEY) || 'null');
+    if (raw && typeof raw === 'object') {
+      return {
+        menuPerms: normalizeUserMenuPermissions(raw.menuPerms || {}),
+        paScopes: normalizeUserPaScopes(raw.paScopes || {})
+      };
+    }
+  } catch {}
+  return null;
+}
+
+function writeCachedPaPerms(menuPerms, paScopes) {
+  try {
+    localStorage.setItem(PA_PERMS_CACHE_KEY, JSON.stringify({ menuPerms, paScopes }));
+  } catch {}
+}
+
+function getPaSnapshotKey(year = selectedYear, profile = currentProfile) {
+  const scopeTag = compactNik(profile?.employeeNik || profile?.username || 'all') || 'all';
+  return `${PA_SNAPSHOT_PREFIX}${year}::${scopeTag}`;
+}
+
+function applyPaSnapshotData(snap) {
+  if (!snap || typeof snap !== 'object') return false;
+  if (Array.isArray(snap.allEmployees)) allEmployees = snap.allEmployees;
+  if (Array.isArray(snap.monthlyRecaps)) monthlyRecaps = snap.monthlyRecaps;
+  if (snap.evaluatorMappings) evaluatorMappings = snap.evaluatorMappings;
+  if (snap.opsSettingsFull) {
+    opsSettingsFull = normalizeOpsSettings(snap.opsSettingsFull);
+    paSettings = opsSettingsFull?.pa || null;
+    configuredAspects = resolveConfiguredPaAspects(paSettings);
+  }
+  warningsByNik = new Map(Array.isArray(snap.warningsEntries) ? snap.warningsEntries : []);
+  decRowByNik = new Map(Array.isArray(snap.decRowEntries) ? snap.decRowEntries : []);
+  paByNik = new Map(Array.isArray(snap.paEntries) ? snap.paEntries : []);
+  scopedEmployees = filterEmployeesForPaScope(allEmployees, currentPaScope);
+  if (selectedNik && !scopedEmployees.some(e => compactNik(e.employee_no) === selectedNik)) {
+    selectedNik = '';
+  }
+  if (!selectedNik && scopedEmployees.length && window.innerWidth >= 960) {
+    selectedNik = compactNik(scopedEmployees[0].employee_no);
+  }
+  loadDraftForSelected();
+  return true;
+}
+
+function persistPaSnapshotData(wmSig = latestPaWatermarkSig || '') {
+  if (wmSig) latestPaWatermarkSig = wmSig;
+  if (isDemoMode || !supabase || !currentProfile) return;
+  const payload = {
+    allEmployees,
+    monthlyRecaps,
+    evaluatorMappings,
+    opsSettingsFull,
+    warningsEntries: [...warningsByNik.entries()],
+    decRowEntries: [...decRowByNik.entries()],
+    paEntries: [...paByNik.entries()]
+  };
+  cacheSet(getPaSnapshotKey(selectedYear, currentProfile), payload, {
+    sliceRev: 1,
+    watermarkSig: wmSig || latestPaWatermarkSig || '',
+    settingsSig: getSettingsSig(opsSettingsFull)
+  }).catch(() => {});
 }
 
 async function resolveProfileFromSession(session) {
@@ -109,7 +207,7 @@ async function resolveProfileFromSession(session) {
 
   displayName = displayName || session?.user?.email || 'Pimpinan Departemen';
   isRootAdmin = isRootAdmin || isRootAdminAccount({ username, employeeNik, displayName });
-  return {
+  const resolved = {
     userId: session?.user?.id || null,
     username,
     employeeNik,
@@ -117,9 +215,11 @@ async function resolveProfileFromSession(session) {
     role,
     isRootAdmin
   };
+  writeCachedPaProfile(resolved);
+  return resolved;
 }
 
-async function loadPermissionsAndScopes() {
+async function loadPermissionsAndScopes({ backgroundRefresh = false } = {}) {
   if (isDemoMode || !supabase) {
     let menuPerms = {};
     let paScopes = {};
@@ -127,18 +227,26 @@ async function loadPermissionsAndScopes() {
     try { paScopes = normalizeUserPaScopes(JSON.parse(localStorage.getItem('hrga_demo_user_pa_scopes_v1') || '{}')); } catch {}
     return { menuPerms, paScopes };
   }
-  const { data } = await supabase
-    .from('portal_settings')
-    .select('key,value')
-    .in('key', [USER_MENU_PERMISSIONS_KEY, USER_PA_SCOPES_KEY]);
+  const fetchLive = async () => {
+    const { data } = await supabase
+      .from('portal_settings')
+      .select('key,value')
+      .in('key', [USER_MENU_PERMISSIONS_KEY, USER_PA_SCOPES_KEY]);
 
-  let menuPerms = {};
-  let paScopes = {};
-  for (const row of (data || [])) {
-    if (row.key === USER_MENU_PERMISSIONS_KEY) menuPerms = normalizeUserMenuPermissions(row.value || {});
-    if (row.key === USER_PA_SCOPES_KEY) paScopes = normalizeUserPaScopes(row.value || {});
+    let menuPerms = {};
+    let paScopes = {};
+    for (const row of (data || [])) {
+      if (row.key === USER_MENU_PERMISSIONS_KEY) menuPerms = normalizeUserMenuPermissions(row.value || {});
+      if (row.key === USER_PA_SCOPES_KEY) paScopes = normalizeUserPaScopes(row.value || {});
+    }
+    writeCachedPaPerms(menuPerms, paScopes);
+    return { menuPerms, paScopes };
+  };
+  const cachedPerms = readCachedPaPerms();
+  if (backgroundRefresh && cachedPerms) {
+    return { ...cachedPerms, _refreshPromise: fetchLive().catch(() => null) };
   }
-  return { menuPerms, paScopes };
+  return fetchLive();
 }
 
 async function loadScopedEmployeesAndPa(force = false) {
@@ -246,6 +354,12 @@ async function loadScopedEmployeesAndPa(force = false) {
     selectedNik = compactNik(scopedEmployees[0].employee_no);
   }
   loadDraftForSelected();
+  if (useLiveRpc) {
+    const wm = await fetchOpsWatermarks(supabase).catch(() => null);
+    const sig = getDomainWatermarkSig('pa', wm);
+    if (sig) latestPaWatermarkSig = sig;
+    persistPaSnapshotData(sig || latestPaWatermarkSig);
+  }
 }
 
 function getPaStatusForEmp(emp) {
@@ -641,6 +755,8 @@ async function handleSavePa(targetStatus) {
       { paSettings }
     );
     paByNik.set(compactNik(emp.employee_no), saved);
+    persistPaSnapshotData(latestPaWatermarkSig);
+    broadcastCacheInvalidation(['pa'], 'pa-portal');
     loadDraftForSelected();
     showPaToast(targetStatus === 'submitted'
       ? `Penilaian ${emp.full_name} berhasil dikirim ke HR.`
@@ -726,21 +842,61 @@ function bindPortalEvents() {
   $('#pa-submit-final')?.addEventListener('click', () => void handleSavePa('submitted'));
 }
 
-async function openPaShell(profile) {
+function applyPaHeaderAndLinks(profile, menuPerms, paScopes) {
   currentProfile = profile;
-  const { menuPerms, paScopes } = await loadPermissionsAndScopes();
   currentPaScope = resolvePaScopeForProfile(profile, menuPerms, paScopes);
-
   const allowedViews = resolveAllowedViewsForProfile(profile, menuPerms);
   const wsLink = $('#pa-workspace-link');
   const hasWorkspaceViews = profile.isRootAdmin || (!currentPaScope.paOnly && [...allowedViews].some(v => v !== 'paPortal'));
   if (wsLink) wsLink.classList.toggle('hidden', !hasWorkspaceViews);
-
   const nameEl = $('#pa-user-name');
   if (nameEl) nameEl.textContent = profile.displayName || profile.employeeNik || 'Pimpinan';
+}
+
+async function openPaShell(profile, { fromSessionRestore = false, session = null } = {}) {
+  const permsRes = await loadPermissionsAndScopes({ backgroundRefresh: fromSessionRestore });
+  applyPaHeaderAndLinks(profile, permsRes.menuPerms, permsRes.paScopes);
 
   $('#pa-login-view')?.classList.add('hidden');
   $('#pa-shell')?.classList.remove('hidden');
+
+  if (fromSessionRestore && !isDemoMode && supabase) {
+    const idbHit = await swrCacheGet(getPaSnapshotKey(selectedYear, profile), {
+      maxAgeMs: 24 * 60 * 60 * 1000,
+      swrFreshMs: 3 * 60 * 1000,
+      expectedSliceRev: 1
+    }).catch(() => null);
+    let renderedFromIdb = false;
+    if (idbHit?.value && applyPaSnapshotData(idbHit.value)) {
+      renderedFromIdb = true;
+      renderPortal();
+    }
+    const prevHash = renderedFromIdb
+      ? stableHashString([allEmployees.length, paByNik.size, monthlyRecaps.length, [...paByNik.values()].map(r => r.updated_at || r.status).join(',')])
+      : '';
+    void Promise.all([
+      session ? resolveProfileFromSession(session).catch(() => profile) : Promise.resolve(profile),
+      permsRes._refreshPromise || Promise.resolve(null),
+      fetchOpsWatermarks(supabase).catch(() => null)
+    ]).then(async ([freshProfile, freshPerms, wm]) => {
+      const nextPerms = freshPerms || permsRes;
+      if (freshProfile || freshPerms) {
+        applyPaHeaderAndLinks(freshProfile || profile, nextPerms.menuPerms, nextPerms.paScopes);
+      }
+      const wmSig = getDomainWatermarkSig('pa', wm);
+      if (wmSig) latestPaWatermarkSig = wmSig;
+      const needsRefresh = !renderedFromIdb || idbHit?.stale || (wmSig && idbHit?.watermarkSig && wmSig !== idbHit.watermarkSig);
+      if (needsRefresh) {
+        await loadScopedEmployeesAndPa(Boolean(wmSig && idbHit?.watermarkSig && wmSig !== idbHit.watermarkSig));
+        const nextHash = stableHashString([allEmployees.length, paByNik.size, monthlyRecaps.length, [...paByNik.values()].map(r => r.updated_at || r.status).join(',')]);
+        const isEditingInput = Boolean(document.activeElement && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName));
+        if (!renderedFromIdb || (!isEditingInput && nextHash !== prevHash)) {
+          renderPortal();
+        }
+      }
+    }).catch(() => {});
+    if (renderedFromIdb) return;
+  }
 
   await loadScopedEmployeesAndPa();
   renderPortal();
@@ -780,14 +936,22 @@ function bindAuthEvents() {
     const normalizedUser = normalizeLoginIdentifier(rawUser);
     if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = 'Memeriksa akun…'; }
     try {
-      const response = await fetch(`${SUPABASE_URL.replace(/\/$/, '')}/functions/v1/admin-login`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          apikey: SUPABASE_PUBLISHABLE_KEY
-        },
-        body: JSON.stringify({ username: normalizedUser, pin })
-      });
+      const controller = new AbortController();
+      const loginTimer = setTimeout(() => controller.abort(), 15000);
+      let response;
+      try {
+        response = await fetch(`${SUPABASE_URL.replace(/\/$/, '')}/functions/v1/admin-login`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            apikey: SUPABASE_PUBLISHABLE_KEY
+          },
+          body: JSON.stringify({ username: normalizedUser, pin }),
+          signal: controller.signal
+        });
+      } finally {
+        clearTimeout(loginTimer);
+      }
       const result = await response.json().catch(() => ({}));
       if (!response.ok || !result.session?.access_token || !result.session?.refresh_token) {
         throw new Error(result.error || 'Employee NIK atau PIN salah.');
@@ -816,6 +980,7 @@ function bindAuthEvents() {
       invalidatePaWorkspaceCaches();
       invalidatePaEvaluatorMappingsCache();
       invalidateStaffRpcCaches();
+      await cacheDeleteByPrefix(PA_SNAPSHOT_PREFIX).catch(() => {});
       await loadScopedEmployeesAndPa(true);
       renderPortal();
       showPaToast('Data Portal /PA diperbarui dari server.');
@@ -829,17 +994,45 @@ function bindAuthEvents() {
 
   $('#pa-year-select')?.addEventListener('change', async e => {
     selectedYear = Number(e.target.value) || 2026;
+    if (!isDemoMode && supabase && currentProfile) {
+      const idbHit = await swrCacheGet(getPaSnapshotKey(selectedYear, currentProfile), {
+        maxAgeMs: 24 * 60 * 60 * 1000,
+        swrFreshMs: 3 * 60 * 1000,
+        expectedSliceRev: 1,
+        expectedWatermarkSig: latestPaWatermarkSig || getDomainWatermarkSig('pa')
+      }).catch(() => null);
+      if (idbHit?.value && applyPaSnapshotData(idbHit.value)) {
+        renderPortal();
+        if (!idbHit.stale && !idbHit.serverMismatch) return;
+      }
+    }
     await loadScopedEmployeesAndPa();
     renderPortal();
   });
 
   $('#pa-logout-btn')?.addEventListener('click', async () => {
     try { await supabase?.auth?.signOut?.({ scope: 'local' }); } catch {}
+    writeCachedPaProfile(null);
+    try { localStorage.removeItem(PA_PERMS_CACHE_KEY); } catch {}
+    cacheDeleteByPrefix(PA_SNAPSHOT_PREFIX).catch(() => {});
     currentProfile = null;
     $('#pa-shell')?.classList.add('hidden');
     $('#pa-login-view')?.classList.remove('hidden');
   });
 }
+
+subscribeCacheInvalidation(msg => {
+  const domains = Array.isArray(msg?.domains) ? msg.domains : [];
+  if ((domains.includes('pa') || domains.includes('settings')) && currentProfile && !isDemoMode && supabase) {
+    invalidatePaWorkspaceCaches();
+    void loadScopedEmployeesAndPa(true).then(() => {
+      const activeEl = document.activeElement;
+      if (!activeEl || !['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName)) {
+        renderPortal();
+      }
+    }).catch(() => {});
+  }
+});
 
 async function boot() {
   bindAuthEvents();
@@ -857,6 +1050,14 @@ async function boot() {
   if (!isConfigured || !supabase) return;
   const { data: { session } } = await supabase.auth.getSession();
   if (session) {
+    const cachedProfile = readCachedPaProfile();
+    const cachedPerms = readCachedPaPerms();
+    if (cachedProfile?.userId === session.user.id && cachedPerms) {
+      try {
+        await openPaShell(cachedProfile, { fromSessionRestore: true, session });
+        return;
+      } catch {}
+    }
     try {
       const profile = await resolveProfileFromSession(session);
       await openPaShell(profile);

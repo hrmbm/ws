@@ -85,6 +85,7 @@ import {
   ensureLiveEmployeesLoaded,
   loadMonthlyAttendanceRecaps,
   pullAndSaveMonthlyRecapsFromHrms,
+  loadEmployeeAssistanceRecords,
   withTimeoutRace,
   getAllKnownEmployees,
   getStaffEmployeesList,
@@ -107,6 +108,7 @@ import {
   showInlineBanner,
   exportSheetXlsx
 } from './ops-core.js?v=20261124-hrga-workspace-22';
+import { broadcastCacheInvalidation } from '../data-store.js?v=20261124-hrga-workspace-22';
 
 const dmyCache = new Map();
 function formatDmyFast(iso) {
@@ -401,6 +403,7 @@ export async function renderStaffManagementView(host, ctx) {
   };
 
   const pendingEditsByKey = new Map();
+  if (typeof ctx?.isNavCurrent === 'function' && !ctx.isNavCurrent()) return;
 
   host.innerHTML = `
     <div class="ops-stack">
@@ -1312,6 +1315,7 @@ export async function renderStaffManagementView(host, ctx) {
       await ctx.supabase.from('staff_meal_overrides').delete().eq('employee_no', nik).eq('work_date', workDate);
       applyUnsaveInMemory();
       syncOpsStateCache(state, ctx);
+      broadcastCacheInvalidation(['staff_comp', 'staff_meal', 'pa'], 'staff-unsave');
     }
     if (prevWasPc) {
       const pcRes = await syncPcLeaveAdjustmentsBatch(ctx, state, [{ nik, workDate, action: 'remove' }]);
@@ -1596,7 +1600,10 @@ export async function renderStaffManagementView(host, ctx) {
     }
 
     if (ctx.isDemoMode) saveDemoOpsState(state);
-    else syncOpsStateCache(state, ctx);
+    else {
+      syncOpsStateCache(state, ctx);
+      broadcastCacheInvalidation(['staff_comp', 'staff_meal', 'pa'], 'staff-save');
+    }
     invalidateStaffRpcCaches();
     invalidatePaWorkspaceCaches();
 
@@ -2134,26 +2141,6 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
   const entityFilterBoot = (activeCardBoot === 'uang_makan' ? host.dataset.staffMealEntity : host.dataset.staffRepEntity) || 'ALL';
   const useLiveRpc = !ctx.isDemoMode && typeof ctx.supabase?.rpc === 'function';
 
-  const loadAssistanceRecordsSafe = async () => {
-    try {
-      if (ctx.isDemoMode || !ctx.supabase) {
-        const raw = JSON.parse(localStorage.getItem('hrga_demo_employee_assistance_v1') || '[]');
-        return Array.isArray(raw) ? raw : [];
-      }
-      const qRes = await withTimeoutRace(
-        ctx.supabase
-          .from('employee_assistance_records')
-          .select('employee_no,norm_nik,period_key,follow_ups,status'),
-        12000,
-        { data: null, error: { message: 'Timeout' } }
-      );
-      if (qRes?.error || !Array.isArray(qRes?.data)) return [];
-      return qRes.data;
-    } catch {
-      return [];
-    }
-  };
-
   let state;
   let assistanceRecords = [];
   if (useLiveRpc) {
@@ -2170,7 +2157,7 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
     const [, loadedState, loadedAssistance] = await Promise.all([
       ensureLiveEmployeesLoaded(ctx).catch(() => []),
       loadOpsState(ctx, false, { domain: 'settings' }),
-      loadAssistanceRecordsSafe(),
+      activeCardBoot === 'uang_makan' ? Promise.resolve([]) : loadEmployeeAssistanceRecords(ctx),
       prefetchTask
     ]);
     state = loadedState;
@@ -2179,11 +2166,12 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
     const [, loadedState, loadedAssistance] = await Promise.all([
       ensureLiveEmployeesLoaded(ctx).catch(() => []),
       loadOpsState(ctx, false, { domain: 'attendance' }),
-      loadAssistanceRecordsSafe()
+      loadEmployeeAssistanceRecords(ctx)
     ]);
     state = loadedState;
     assistanceRecords = loadedAssistance;
   }
+  if (typeof ctx?.isNavCurrent === 'function' && !ctx.isNavCurrent()) return;
 
   const DISC_SUMMARY_COLS = [
     { key: 'teguranLisan', label: 'T. Lisan', isDisc: true },
@@ -2266,9 +2254,9 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
   let reportPaintSeq = 0;
 
   let isInitialReportMount = true;
-  const paintStaffReportResults = async () => {
+  const paintStaffReportResults = async ({ silentOverlay = false } = {}) => {
     const paintSeq = ++reportPaintSeq;
-    const showSubProg = !isInitialReportMount;
+    const showSubProg = !isInitialReportMount && !silentOverlay;
     if (showSubProg) ctx?.setSubProgress?.(22);
     const prevResultsHost = host.querySelector('#ops-srep-results');
     if (showSubProg && prevResultsHost) prevResultsHost.style.opacity = '0.6';
@@ -2488,18 +2476,31 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
 
       let fullComputed = null;
       let reholzWarn = '';
+      let reholzPendingBg = false;
       if (useLiveRpc) {
-        const [rpcData, reholzRes] = await Promise.all([
-          callStaffComputedRpc(ctx.supabase, {
-            startDate: absWin.startDate,
-            endDate: absWin.endDate,
-            entity: entityFilter,
-            mode: 'report'
-          }),
-          state?.settings?.reholz?.enabled !== false && (!entityFilter || entityFilter === 'ALL' || entityFilter === 'REHOLZ')
-            ? enrichOpsStateWithReholzLive(state, ctx, { startDate: absWin.startDate, endDate: absWin.endDate })
-            : Promise.resolve({ ok: false, events: [] })
-        ]);
+        const rhEnabled = state?.settings?.reholz?.enabled !== false && (!entityFilter || entityFilter === 'ALL' || entityFilter === 'REHOLZ');
+        const rhPromise = rhEnabled
+          ? enrichOpsStateWithReholzLive(state, ctx, { startDate: absWin.startDate, endDate: absWin.endDate }).catch(err => ({ ok: false, events: [], error: err?.message }))
+          : Promise.resolve({ ok: false, events: [] });
+        const rpcData = await callStaffComputedRpc(ctx.supabase, {
+          startDate: absWin.startDate,
+          endDate: absWin.endDate,
+          entity: entityFilter,
+          mode: 'report'
+        });
+        let reholzRes = rhEnabled
+          ? await Promise.race([rhPromise, new Promise(resolve => setTimeout(() => resolve(null), 80))])
+          : { ok: false, events: [] };
+        if (!reholzRes) {
+          reholzPendingBg = true;
+          reholzRes = { ok: false, events: [] };
+          void rhPromise.then(doneRes => {
+            if (!doneRes || (!doneRes.events?.length && !doneRes.error && !doneRes.authError)) return;
+            if (paintSeq !== reportPaintSeq || !host.isConnected || (typeof ctx?.isNavCurrent === 'function' && !ctx.isNavCurrent())) return;
+            absReportMemo.delete(memoKey);
+            void paintStaffReportResults({ silentOverlay: true });
+          }).catch(() => {});
+        }
         if (rpcData && Array.isArray(rpcData.summaries)) {
           fullComputed = {
             window: { ...absWin, ...(rpcData.window || {}) },
@@ -2553,7 +2554,7 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
           discTotalsVal.sp3 += dc.sp3;
         });
         const val = { computed: computedVal, absTotals: absTotalsVal, summaryTotals: summaryTotalsVal, discByNik: discByNikVal, discTotals: discTotalsVal, reholzWarn };
-        if (!reholzWarn) {
+        if (!reholzWarn && !reholzPendingBg) {
           absReportMemo.set(memoKey, val);
         }
         return val;
@@ -2618,17 +2619,30 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
 
       let fullMeal = null;
       let reholzWarn = '';
+      let reholzMealPendingBg = false;
       if (useLiveRpc) {
-        const [mealData, reholzMealRes] = await Promise.all([
-          callStaffMealRpc(ctx.supabase, {
-            anchorDate: mealAnchor,
-            endDate: mealEndDate,
-            entity: entityFilter
-          }),
-          state?.settings?.reholz?.enabled !== false && (!entityFilter || entityFilter === 'ALL' || entityFilter === 'REHOLZ')
-            ? enrichOpsStateWithReholzLive(state, ctx, { startDate: mealWin.startDate, endDate: mealWin.endDate })
-            : Promise.resolve({ ok: false, events: [] })
-        ]);
+        const rhEnabled = state?.settings?.reholz?.enabled !== false && (!entityFilter || entityFilter === 'ALL' || entityFilter === 'REHOLZ');
+        const rhPromise = rhEnabled
+          ? enrichOpsStateWithReholzLive(state, ctx, { startDate: mealWin.startDate, endDate: mealWin.endDate }).catch(err => ({ ok: false, events: [], error: err?.message }))
+          : Promise.resolve({ ok: false, events: [] });
+        const mealData = await callStaffMealRpc(ctx.supabase, {
+          anchorDate: mealAnchor,
+          endDate: mealEndDate,
+          entity: entityFilter
+        });
+        let reholzMealRes = rhEnabled
+          ? await Promise.race([rhPromise, new Promise(resolve => setTimeout(() => resolve(null), 80))])
+          : { ok: false, events: [] };
+        if (!reholzMealRes) {
+          reholzMealPendingBg = true;
+          reholzMealRes = { ok: false, events: [] };
+          void rhPromise.then(doneRes => {
+            if (!doneRes || (!doneRes.events?.length && !doneRes.error && !doneRes.authError)) return;
+            if (paintSeq !== reportPaintSeq || !host.isConnected || (typeof ctx?.isNavCurrent === 'function' && !ctx.isNavCurrent())) return;
+            mealReportMemo.delete(memoKey);
+            void paintStaffReportResults({ silentOverlay: true });
+          }).catch(() => {});
+        }
         if (mealData && Array.isArray(mealData.rows)) {
           const calHolidayDates = (state.calendarDays || [])
             .filter(c => c?.cal_date && (c.day_type === 'HOLIDAY' || c.day_type === 'CUTI_BERSAMA'))
@@ -2711,7 +2725,7 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
         }
         const groupedMealVal = groupMealReportByDepartment(effMeal);
         const val = { mealRep: effMeal, groupedMeal: groupedMealVal, reholzWarn };
-        if (!reholzWarn) {
+        if (!reholzWarn && !reholzMealPendingBg) {
           mealReportMemo.set(memoKey, val);
         }
         return val;
@@ -2746,12 +2760,11 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
     const absResultsLoadingEl = host.querySelector('#ops-srep-results');
     if (absResultsLoadingEl && !absResultsLoadingEl.dataset.booted) {
       absResultsLoadingEl.dataset.booted = '1';
-    } else if (absResultsLoadingEl) {
-      absResultsLoadingEl.innerHTML = '<div class="card ops-card"><p class="ops-empty-hint">Memuat laporan…</p></div>';
     }
     const absCtx = activeCard === 'absensi' ? await loadBackendAbsensi() : null;
     const mealCtx = activeCard === 'uang_makan' ? await loadBackendMeal() : null;
     if (paintSeq !== reportPaintSeq) return;
+    if (typeof ctx?.isNavCurrent === 'function' && !ctx.isNavCurrent()) return;
     if (absCtx?.fetchError || mealCtx?.fetchError) {
       showInlineBanner(host, absCtx?.fetchError || mealCtx?.fetchError, 'error');
     }
@@ -3493,6 +3506,37 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
       }
       if (resultsHost) resultsHost.style.opacity = '';
       if (showSubProg && paintSeq === reportPaintSeq) ctx?.finishSubProgress?.();
+      // Idle prefetch previous non-future WS period so < Prev renders instantaneously without triggering future bloat or ReHolz storms
+      const scheduleAdjacentPrefetch = () => {
+        if (paintSeq !== reportPaintSeq || !host.isConnected || (typeof ctx?.isNavCurrent === 'function' && !ctx.isNavCurrent())) return;
+        const todayLimit = getLocalTodayIso();
+        if (activeCard === 'absensi') {
+          const prevPk = shiftMonthKey(periodKey, -1);
+          const [ay, am] = prevPk.split('-').map(Number);
+          if (Number.isFinite(ay) && Number.isFinite(am)) {
+            if ((ay < 2026) || (ay === 2026 && am >= 1 && am <= 11)) {
+              if (useLiveRpc) void loadMonthlyAttendanceRecaps(ctx, { year: ay, month: am }).catch(() => []);
+            } else if (useLiveRpc) {
+              const adjWin = getStaffPayrollPeriodWindow(prevPk, state.settings);
+              if (adjWin.startDate <= todayLimit) {
+                void callStaffComputedRpc(ctx.supabase, { startDate: adjWin.startDate, endDate: adjWin.endDate, entity: entityFilter, mode: 'report' }).catch(() => null);
+              }
+            }
+          }
+        } else if (activeCard === 'uang_makan' && !mealEndDate && useLiveRpc) {
+          const curStart = mealRep?.window?.startDate || mealAnchor;
+          const prevAnchor = shiftIsoDate(curStart, -7);
+          const prevWin = getWeeklyMealPeriodWindow(prevAnchor, state.settings, '');
+          if (prevWin.startDate <= todayLimit) {
+            void callStaffMealRpc(ctx.supabase, { anchorDate: prevAnchor, endDate: '', entity: entityFilter }).catch(() => null);
+          }
+        }
+      };
+      if (typeof requestIdleCallback === 'function') {
+        requestIdleCallback(scheduleAdjacentPrefetch, { timeout: 1500 });
+      } else {
+        setTimeout(scheduleAdjacentPrefetch, 220);
+      }
     }
   };
 
@@ -4149,6 +4193,7 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
 export async function renderHolidayDutyReportView(host, ctx) {
   const todayIso = getLocalTodayIso();
   const state = await loadOpsState(ctx, false, { domain: 'settings' });
+  if (typeof ctx?.isNavCurrent === 'function' && !ctx.isNavCurrent()) return;
   const periodKey = host.dataset.hdPeriod || getStaffPayrollPeriodKeyForDate(todayIso, state.settings);
   host.dataset.hdPeriod = periodKey;
   const win = getStaffPayrollPeriodWindow(periodKey, state.settings);

@@ -10,7 +10,9 @@ import {
   cacheGetMany,
   cacheSetMany,
   cacheDeleteMany,
-  clearAllWorkspaceCache
+  clearAllWorkspaceCache,
+  OPS_WATERMARK_DOMAINS,
+  computeDomainWatermarkSig
 } from './data-store.js?v=20261124-hrga-workspace-22';
 import {
   buildFreshReloadUrl,
@@ -312,11 +314,36 @@ const loadXlsxLib = () => (xlsxLibPromise ??= (() => {
 })());
 
 let idlePreloadStarted = false;
+let idleOpsPrewarmStarted = false;
+function hasLocalOpsWarmFlag() {
+  try { return localStorage.getItem('hrga_ops_warm_v1') === '1'; } catch { return false; }
+}
+function scheduleIdleOpsPrewarm() {
+  if (idleOpsPrewarmStarted || !currentAdminProfile) return;
+  idleOpsPrewarmStarted = true;
+  const run = () => {
+    if (!currentAdminProfile) return;
+    void loadHrmsConnectorConfig().catch(() => {});
+    void loadOpsViewsModule().then(mod => {
+      const ctx = buildOpsCtx(activeNavSeq);
+      if (!isDemoMode && supabase) {
+        void mod?.reconcileOpsWithWatermarks?.(ctx).catch(() => {});
+      }
+      void mod?.preloadOpsState?.(ctx, { domain: 'settings' }).catch(() => {});
+    }).catch(() => {});
+  };
+  if (typeof window.requestIdleCallback === 'function') {
+    window.requestIdleCallback(run, { timeout: 2200 });
+  } else {
+    setTimeout(run, 850);
+  }
+}
 function scheduleIdleModulePreload() {
   if (idlePreloadStarted) return;
   idlePreloadStarted = true;
   const warm = () => {
     void loadAdminModalsModule().catch(() => {});
+    scheduleIdleOpsPrewarm();
   };
   if (typeof window.requestIdleCallback === 'function') {
     window.requestIdleCallback(warm, { timeout: 3000 });
@@ -458,7 +485,7 @@ const TITLES = {
 const isDemoMode = detectDemoMode();
 
 async function seedDemoWorkspaceData() {
-  const storedLeads = readDemoJson(DEMO_STAGE1_LEADS_KEY, []);
+  const storedLeads = readDemoJson(DEMO_KEYS.stage1Leads, []);
   const storedDismissed = readDemoJson(DEMO_DISMISSED_INVITED_KEY, []);
   dismissedInvitedKeys = (Array.isArray(storedDismissed) ? storedDismissed : []).map(k => String(k || '').trim()).filter(Boolean);
 
@@ -1663,11 +1690,27 @@ async function fetchAndCacheFreshSnapshot(options = {}) {
   return inflightRefreshPromise;
 }
 
+let lastContractsWatermarkSig = '';
+
 async function probeAndSyncChangedSlices() {
   let changed = false;
   if (!isDemoMode && supabase && typeof supabase.rpc === 'function') {
     try {
-      const { data, error } = await supabase.rpc('get_workspace_watermarks');
+      const opsWmPromise = (activeView === 'contracts' || activeView === 'contractSettings' || opsViewsModuleRef)
+        ? loadOpsViewsModule().then(m => m?.reconcileOpsWithWatermarks?.(buildOpsCtx(activeNavSeq))).catch(() => null)
+        : Promise.resolve(null);
+      const [{ data, error }, opsWmRes] = await Promise.all([
+        supabase.rpc('get_workspace_watermarks'),
+        opsWmPromise
+      ]);
+      if (opsWmRes?.watermarks) {
+        const nextContractSig = computeDomainWatermarkSig(opsWmRes.watermarks, OPS_WATERMARK_DOMAINS.contracts);
+        if (lastContractsWatermarkSig && nextContractSig && nextContractSig !== lastContractsWatermarkSig) {
+          contractWorkspaceLoaded = false;
+          if (activeView === 'contracts' || activeView === 'contractSettings') changed = true;
+        }
+        if (nextContractSig) lastContractsWatermarkSig = nextContractSig;
+      }
       if (!error && data && typeof data === 'object') {
         const wmEq = (a, b) => a && b && Number(a.count) === Number(b.count) && String(a.max_ts || '') === String(b.max_ts || '') && Number(a.total || 0) === Number(b.total || 0);
         const dirty = [];
@@ -1684,16 +1727,16 @@ async function probeAndSyncChangedSlices() {
         if (activeView === 'dashboard' && !loadedSlices.has('applicants')) {
           const prevDash = JSON.stringify(dashboardBundleSnapshot || {});
           const nextDash = await fetchDashboardBundleRpc();
-          return { changed: Boolean(nextDash && JSON.stringify(nextDash) !== prevDash) };
+          return { changed: changed || Boolean(nextDash && JSON.stringify(nextDash) !== prevDash), opsChangedDomains: opsWmRes?.changedDomains || [] };
         }
         if (!dirty.length) {
           lastDataFetchedAt = Date.now();
           void syncWorkspaceSliceCache(['meta']);
-          return { changed: false };
+          return { changed, opsChangedDomains: opsWmRes?.changedDomains || [] };
         }
         const hydration = getSliceHydrationNeedsForView(activeView);
         const res = await refreshWorkspaceSlices(dirty, hydration);
-        return { changed: Boolean(res?.changed) };
+        return { changed: changed || Boolean(res?.changed), opsChangedDomains: opsWmRes?.changedDomains || [] };
       }
     } catch {}
   }
@@ -1712,7 +1755,8 @@ function triggerBackgroundRevalidate() {
   if (bgRevalidatePromise || inflightRefreshPromise) return;
   bgRevalidatePromise = probeAndSyncChangedSlices()
     .then(async result => {
-      if (result && !result.changed) return;
+      const hasOpsChanges = Array.isArray(result?.opsChangedDomains) && result.opsChangedDomains.length > 0;
+      if (result && !result.changed && !hasOpsChanges) return;
       const activeTag = document.activeElement?.tagName;
       const isEditingInContent = Boolean(
         document.activeElement &&
@@ -1722,27 +1766,32 @@ function triggerBackgroundRevalidate() {
       const hasSearchValue = $$('#table-search, #contract-search, #stage1-map-search, #vacancy-search, #district-search, input[type="search"]').some(
         inp => Boolean(inp?.value?.trim())
       );
-      const autoRefreshViews = new Set(['dashboard', 'invited', 'stage1', 'stage2', 'stage3', 'interview', 'tracking', 'employees', 'contracts', 'print']);
-      if (!isEditingInContent && !hasOpenModal && !hasSearchValue && autoRefreshViews.has(activeView) && !shell.classList.contains('hidden')) {
-        if (activeView === 'dashboard') {
-          await renderDashboard({
-            isDemoMode,
-            supabase,
-            profile: currentAdminProfile,
-            getEmployees: () => employees,
-            getLastDelta: () => lastEmployeeDelta,
-            setLastDelta: d => { lastEmployeeDelta = d; }
-          });
+      const autoRefreshViews = new Set(['dashboard', 'invited', 'stage1', 'stage2', 'stage3', 'interview', 'tracking', 'employees', 'contracts', 'contractSettings', 'print']);
+      if (!isEditingInContent && !hasOpenModal && !hasSearchValue && !isUserBusyInContent() && !shell.classList.contains('hidden')) {
+        if (result?.changed && autoRefreshViews.has(activeView)) {
+          if (activeView === 'dashboard') {
+            await renderDashboard({
+              isDemoMode,
+              supabase,
+              profile: currentAdminProfile,
+              getEmployees: () => employees,
+              getLastDelta: () => lastEmployeeDelta,
+              setLastDelta: d => { lastEmployeeDelta = d; }
+            });
+          }
+          else if (activeView === 'invited') await renderInvitedView();
+          else if (activeView === 'stage1') await renderStage1();
+          else if (activeView === 'stage2') await renderStage2();
+          else if (activeView === 'stage3') await renderStage3();
+          else if (activeView === 'interview') await renderInterviewView();
+          else if (activeView === 'tracking') await renderTrackingView();
+          else if (activeView === 'employees') await renderEmployees();
+          else if (activeView === 'contracts') await renderContractsView();
+          else if (activeView === 'contractSettings') await renderContractSettings();
+          else if (activeView === 'print' && !adminPrintModRef?.hasSelectedPrintIds?.()) await renderPrint();
+        } else if (hasOpsChanges && (activeView.startsWith('attendance') || activeView.startsWith('stationery') || activeView === 'attendanceReport' || activeView === 'mealAllowanceReport' || activeView === 'driverSalaryReport' || activeView === 'driverChecksheetReport' || activeView === 'performanceAppraisal' || activeView === 'employeeAssistance')) {
+          await loadView(activeView, false);
         }
-        else if (activeView === 'invited') await renderInvitedView();
-        else if (activeView === 'stage1') await renderStage1();
-        else if (activeView === 'stage2') await renderStage2();
-        else if (activeView === 'stage3') await renderStage3();
-        else if (activeView === 'interview') await renderInterviewView();
-        else if (activeView === 'tracking') await renderTrackingView();
-        else if (activeView === 'employees') await renderEmployees();
-        else if (activeView === 'contracts') await renderContractsView();
-        else if (activeView === 'print' && !adminPrintModRef?.hasSelectedPrintIds?.()) await renderPrint();
       }
     })
     .catch(() => {})
@@ -2077,7 +2126,10 @@ async function renderDashboard(opsCtx = null) {
   content.innerHTML = `
     <div class="dashboard-onepage">
       <section class="dashboard-atelier-hero" aria-label="Workspace overview">
-        <img class="atelier-hero-img" src="assets/img/interior-atelier-banner.jpg" alt="PT. Mitra Binamandiri Makmur showroom and interior studio" referrerpolicy="no-referrer" fetchpriority="high" decoding="async">
+        <picture class="img-picture-contents">
+          <source srcset="assets/img/interior-atelier-banner.webp" type="image/webp">
+          <img class="atelier-hero-img" src="assets/img/interior-atelier-banner.jpg" alt="PT. Mitra Binamandiri Makmur showroom and interior studio" width="1200" height="670" referrerpolicy="no-referrer" fetchpriority="high" decoding="async">
+        </picture>
         <div class="atelier-hero-scrim" aria-hidden="true"></div>
         <div class="atelier-hero-content">
           <p class="atelier-hero-kicker">PT. Mitra Binamandiri Makmur · ${esc(todayLabel)}</p>
@@ -2107,9 +2159,14 @@ async function renderDashboard(opsCtx = null) {
       </div>
 
       <section class="dashboard-menu-grid" aria-label="Operational Modules">
-        ${visibleModuleCards.map(card => `
+        ${visibleModuleCards.map(card => {
+          const webpSrc = String(card.imgSrc || '').replace(/\.jpe?g$/i, '.webp');
+          return `
           <button type="button" class="dash-module-box ${card.attentionCount > 0 ? 'has-attention' : ''}" data-view="${esc(card.targetView)}" data-module-key="${esc(card.key)}">
-            <img class="dash-module-bg" src="${esc(card.imgSrc)}" alt="${esc(card.imgAlt)}" referrerpolicy="no-referrer" decoding="async" ${card.lazyImg ? 'loading="lazy"' : 'fetchpriority="high"'}>
+            <picture class="img-picture-contents">
+              <source srcset="${esc(webpSrc)}" type="image/webp">
+              <img class="dash-module-bg" src="${esc(card.imgSrc)}" alt="${esc(card.imgAlt)}" width="760" height="567" referrerpolicy="no-referrer" decoding="async" ${card.lazyImg ? 'loading="lazy"' : 'fetchpriority="high"'}>
+            </picture>
             <div class="dash-module-scrim" aria-hidden="true"></div>
             <div class="dash-module-inner">
               <div class="dash-module-top">
@@ -2133,7 +2190,8 @@ async function renderDashboard(opsCtx = null) {
               </div>
             </div>
           </button>
-        `).join('')}
+        `;
+        }).join('')}
       </section>
     </div>
   `;
@@ -2538,6 +2596,7 @@ function buildOpsCtx(navSeq = activeNavSeq) {
     onHrmsConfigUpdated: cfg => { hrmsConnectorConfig = cfg; },
     getUserMenuPermissions: () => loadUserMenuPermissions(),
     getUserPaScopes: () => loadUserPaScopes(),
+    isNavCurrent: () => navSeq === activeNavSeq,
     reportLoadProgress: pct => advanceWorkspaceProgress(pct, navSeq),
     setSubProgress: pct => setWorkspaceLoadProgress(pct),
     finishSubProgress: () => finishWorkspaceProgress(activeNavSeq),
@@ -3260,7 +3319,7 @@ const realtimeInvalidator = createRealtimeInvalidator({
     } else if (domain === 'employees') {
       invalidateWorkspaceSlices(['employees']);
     } else if (domain === 'contracts') {
-      contractWorkflowCacheLoaded = false;
+      contractWorkspaceLoaded = false;
     } else if (domain === 'ops-att') {
       if (typeof opsViewsModuleRef?.invalidateOpsTables === 'function') {
         opsViewsModuleRef.invalidateOpsTables(tables);
@@ -3353,7 +3412,12 @@ function prewarmModuleForView(view) {
     void loadAdminUsersModule().catch(() => {});
   } else if (v === 'employeeAssistance') {
     void loadOpsAssistanceModule().catch(() => {});
-  } else if (v.startsWith('attendance') || v.startsWith('stationery') || v === 'opsSettings' || v === 'vehicleReports' || v === 'performanceAppraisal') {
+  } else if (
+    v.startsWith('attendance') || v.startsWith('stationery') || v === 'opsSettings' ||
+    v === 'vehicleReports' || v === 'performanceAppraisal' || v === 'attendanceReport' ||
+    v === 'mealAllowanceReport' || v === 'driverSalaryReport' || v === 'driverChecksheetReport' ||
+    v === 'holidayDutyReport'
+  ) {
     void loadOpsViewsModule().catch(() => {});
   }
 }
@@ -3544,6 +3608,9 @@ async function loadView(view, forceRefresh = false) {
 
   const shouldRenderCachedClientImmediate = isClientInstantView && (!dataViews.has(view) || viewHasData);
   const beforeViewSig = shouldRenderCachedClientImmediate ? computeActiveViewSignature() : '';
+  const opsWarmNoSkeleton = !isClientInstantView && !forceRefresh && Boolean(
+    opsViewsModuleRef?.hasWarmOpsView?.(view) || (needsOpsModule && !isDemoMode && hasLocalOpsWarmFlag())
+  );
 
   if (shouldRenderCachedClientImmediate) {
     try {
@@ -3551,8 +3618,10 @@ async function loadView(view, forceRefresh = false) {
     } catch {}
     if (navSeq !== activeNavSeq) return;
     advanceWorkspaceProgress(34, navSeq);
-  } else {
+  } else if (!opsWarmNoSkeleton) {
     renderInstantOpsSkeleton(resolvedTitle);
+    advanceWorkspaceProgress(28, navSeq);
+  } else {
     advanceWorkspaceProgress(28, navSeq);
   }
 
@@ -3620,6 +3689,7 @@ async function loadView(view, forceRefresh = false) {
     else renderPlaceholder('Page not found');
     finishWorkspaceProgress(navSeq);
   } catch (error) {
+    console.error('[loadView]', view, error);
     if (navSeq !== activeNavSeq) return;
     finishWorkspaceProgress(navSeq);
     content.innerHTML = `<section class="panel placeholder-panel"><div><div class="placeholder-symbol" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg></div><h2>Unable to load data</h2><p>${esc(formatAppError(error, 'Check your Supabase connection.'))}</p><button id="retry-load" class="btn btn-secondary" style="margin-top:18px">Retry</button></div></section>`;
@@ -3762,11 +3832,27 @@ async function openAdmin(session, { fromSessionRestore = false } = {}) {
   if (fromSessionRestore && cachedProfile?.userId === session.user.id) {
     activeView = initialRouteView || 'dashboard';
     prewarmModuleForView(activeView);
-    void loadHrmsConnectorConfig().catch(() => {});
-    await Promise.all([
-      loadUserMenuPermissions(false, { backgroundRefresh: true }).catch(() => {}),
-      loadUserPaScopes(false, { backgroundRefresh: true }).catch(() => {})
-    ]);
+    const hasLocalPerms = (() => {
+      try {
+        return localStorage.getItem(DEMO_USER_MENU_PERMISSIONS_KEY) !== null && localStorage.getItem(DEMO_USER_PA_SCOPES_KEY) !== null;
+      } catch { return false; }
+    })();
+    if (hasLocalPerms) {
+      void loadUserMenuPermissions(false, { backgroundRefresh: true }).catch(() => {});
+      void loadUserPaScopes(false, { backgroundRefresh: true }).catch(() => {});
+      // Synchronously hydrate cached permissions/scopes before shell mount
+      try {
+        const mp = JSON.parse(localStorage.getItem(DEMO_USER_MENU_PERMISSIONS_KEY) || '{}');
+        const ps = JSON.parse(localStorage.getItem(DEMO_USER_PA_SCOPES_KEY) || '{}');
+        if (mp && typeof mp === 'object') { userMenuPermissions = normalizeUserMenuPermissions(mp); userMenuPermissionsLoaded = true; }
+        if (ps && typeof ps === 'object') { userPaScopes = normalizeUserPaScopes(ps); userPaScopesLoaded = true; }
+      } catch {}
+    } else {
+      await Promise.all([
+        loadUserMenuPermissions(false, { backgroundRefresh: true }).catch(() => {}),
+        loadUserPaScopes(false, { backgroundRefresh: true }).catch(() => {})
+      ]);
+    }
     const restoredPaScope = resolvePaScopeForProfile(cachedProfile, userMenuPermissions, userPaScopes);
     if (!cachedProfile.isRootAdmin && restoredPaScope.paOnly && activeView === 'dashboard') {
       window.location.replace('./pa/');
@@ -3775,8 +3861,10 @@ async function openAdmin(session, { fromSessionRestore = false } = {}) {
     applyAdminProfileUi(cachedProfile);
     loginView.classList.add('hidden');
     shell.classList.remove('hidden');
+    realtimeInvalidator.resume(activeView);
     await loadView(activeView, false);
     verifyAdminAccessInBackground(session);
+    scheduleIdleOpsPrewarm();
     return;
   }
 
@@ -3786,14 +3874,13 @@ async function openAdmin(session, { fromSessionRestore = false } = {}) {
   const prewarmDashboard = targetView === 'dashboard'
     ? fetchDashboardBundleRpc().catch(() => null)
     : Promise.resolve(null);
+  void prewarmDashboard;
 
   const [{ data: isAdmin, error }, profile] = await Promise.all([
     supabase.rpc('is_portal_admin'),
     resolveAdminProfileFromServer(session),
     loadUserMenuPermissions(true).catch(() => {}),
-    loadUserPaScopes(true).catch(() => {}),
-    loadHrmsConnectorConfig().catch(() => {}),
-    prewarmDashboard
+    loadUserPaScopes(true).catch(() => {})
   ]);
   if (error) {
     dashboardBundleSnapshot = null;
@@ -3818,6 +3905,7 @@ async function openAdmin(session, { fromSessionRestore = false } = {}) {
   shell.classList.remove('hidden');
   realtimeInvalidator.resume(targetView);
   await loadView(targetView, false);
+  scheduleIdleOpsPrewarm();
 }
 
 $('#toggle-pin-visibility')?.addEventListener('click', () => {
@@ -3866,17 +3954,26 @@ $('#login-form').addEventListener('submit', async event => {
   }
 
   const normalizedUser = normalizeLoginIdentifier(rawUser);
+  window.__hrgaLoginInFlight = true;
   button.disabled = true;
   button.textContent = 'Checking…';
   try {
-    const response = await fetch(`${SUPABASE_URL.replace(/\/$/, '')}/functions/v1/admin-login`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        apikey: SUPABASE_PUBLISHABLE_KEY
-      },
-      body: JSON.stringify({ username: normalizedUser, pin })
-    });
+    const controller = new AbortController();
+    const loginTimer = setTimeout(() => controller.abort(), 15000);
+    let response;
+    try {
+      response = await fetch(`${SUPABASE_URL.replace(/\/$/, '')}/functions/v1/admin-login`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          apikey: SUPABASE_PUBLISHABLE_KEY
+        },
+        body: JSON.stringify({ username: normalizedUser, pin }),
+        signal: controller.signal
+      });
+    } finally {
+      clearTimeout(loginTimer);
+    }
     const result = await response.json().catch(() => ({}));
     if (!response.ok || !result.session?.access_token || !result.session?.refresh_token) {
       throw new Error(result.error || 'Invalid Employee NIK or PIN.');
@@ -3910,6 +4007,7 @@ $('#login-form').addEventListener('submit', async event => {
     }, { isDemoMode, supabase, profile: { username: normalizedUser, employeeNik: normalizedUser, displayName: normalizedUser } });
     errorBox.textContent = formatAppError(error, 'Sign in failed. Please check your Employee NIK and PIN.');
   } finally {
+    window.__hrgaLoginInFlight = false;
     button.disabled = false;
     button.textContent = 'Sign In ↗';
   }
@@ -3939,6 +4037,13 @@ $('#logout-btn').addEventListener('click', () => {
       ]).catch(() => {})
     : Promise.resolve();
   localStorage.removeItem(SESSION_PROFILE_KEY);
+  try {
+    localStorage.removeItem('hrga_ops_warm_v1');
+    localStorage.removeItem('hrga_pa_portal_profile_v1');
+    localStorage.removeItem('hrga_pa_portal_perms_v1');
+  } catch {}
+  idleOpsPrewarmStarted = false;
+  lastContractsWatermarkSig = '';
   realtimeInvalidator.stop();
   invalidateDataCache();
   workspaceIndexesCache = null;
@@ -4066,7 +4171,7 @@ function setupPwaInstallAndAutoUpdate() {
 
   let lastRemotePollAt = 0;
   const pollRemoteVersion = async (force = false) => {
-    if (document.hidden || navigator.onLine === false) return;
+    if (document.hidden || navigator.onLine === false || window.__hrgaLoginInFlight) return;
     const now = Date.now();
     if (!force && now - lastRemotePollAt < 15000) return;
     lastRemotePollAt = now;

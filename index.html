@@ -9,7 +9,7 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="apple-mobile-web-app-title" content="HR&amp;GA">
   <meta name="pk-build" content="20261124-hrga-workspace-22">
-  <meta name="pk-asset-version" content="20261124-hrga-workspace-22-2c3c6fbdf4">
+  <meta name="pk-asset-version" content="20261124-hrga-workspace-22-b3603dba54">
   <title>HR&GA Workspace</title>
   <meta name="description" content="Integrated HR &amp; GA operations, recruitment, contracts, attendance, fleet, and stationery workspace.">
   <meta property="og:title" content="HR&amp;GA Workspace">
@@ -31,11 +31,15 @@
   <link rel="modulepreload" href="assets/js/config.js?v=20261124-hrga-workspace-22">
   <link rel="modulepreload" href="assets/js/common.js?v=20261124-hrga-workspace-22">
   <link rel="modulepreload" href="assets/js/cache.js?v=20261124-hrga-workspace-22">
+  <link rel="preload" as="image" type="image/webp" href="assets/img/login-architecture.webp" fetchpriority="high">
 </head>
 <body class="admin-page">
   <div id="login-view" class="login-screen">
     <section class="login-art" aria-label="PT. Mitra Binamandiri Makmur">
-      <img class="login-hero-photo" src="assets/img/login-architecture.jpg" alt="PT. Mitra Binamandiri Makmur headquarters interior" fetchpriority="high" decoding="async">
+      <picture class="img-picture-contents">
+        <source srcset="assets/img/login-architecture.webp" type="image/webp">
+        <img class="login-hero-photo" src="assets/img/login-architecture.jpg" alt="PT. Mitra Binamandiri Makmur headquarters interior" width="840" height="1125" fetchpriority="high" decoding="async">
+      </picture>
       <div class="login-art-scrim" aria-hidden="true"></div>
       <div class="login-brand-lockup">
         <img class="brand-logo" src="assets/img/logo-mitra.png" alt="PT. Mitra Binamandiri Makmur">
@@ -373,10 +377,12 @@
     })();
 
     const checkAndApplyRemoteUpdate = async () => {
+      if (window.__hrgaLoginInFlight) return;
       try {
         const remote =
           (await cacheMod.fetchServerAssetVersion({ versionUrl: './api/version' })) ||
           (await cacheMod.fetchStaticDeployVersion({ versionUrl: './version.json' }));
+        if (window.__hrgaLoginInFlight) return;
         if (remote?.assetVersion) {
           if (cacheMod.hasBuildMismatch(currentAssetVer, remote)) {
             try { localStorage.setItem(ASSET_VER_KEY, remote.assetVersion); } catch {}

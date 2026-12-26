@@ -31,7 +31,11 @@ import {
   showInlineBanner,
   exportSheetXlsx,
   exportMultiSheetObjectsXlsx,
-  getOpsDataRevision
+  getOpsDataRevision,
+  getSettingsSig,
+  getOrComputeDriverPayrollCached,
+  invalidateDriverPayrollCache,
+  broadcastCacheInvalidation
 } from './ops-core.js?v=20261124-hrga-workspace-22';
 
 const _driverRecMemo = new Map();
@@ -47,14 +51,19 @@ function reconcileDriverMemoized({
   settings,
   reconcileDriverSchedulesAndAttendance
 }) {
+  const latestRecTs = Array.isArray(reconciliations)
+    ? reconciliations.reduce((max, r) => (String(r?.updated_at || '') > max ? String(r.updated_at) : max), '')
+    : '';
   const key = [
     getOpsDataRevision(),
+    getSettingsSig(settings),
     monthKey,
     halfPeriod,
     drivers?.length || 0,
     schedules?.length || 0,
     rawEvents?.length || 0,
     reconciliations?.length || 0,
+    latestRecTs,
     calendarDays?.length || 0
   ].join('|');
   if (_driverRecMemo.has(key)) {
@@ -462,6 +471,8 @@ export async function renderDriverScheduleView(host, ctx) {
         state.driverSchedules = [newRow, ...state.driverSchedules];
         syncOpsStateCache(state, ctx);
       }
+      _driverRecMemo.clear();
+      invalidateDriverPayrollCache({ evictIdb: true, broadcast: true });
       void recordWorkspaceActivity(ctx, {
         module: 'driver',
         action: 'add_driver_schedule',
@@ -515,6 +526,8 @@ export async function renderDriverScheduleView(host, ctx) {
         state.driverSchedules = state.driverSchedules.filter(s => s.id !== id);
         syncOpsStateCache(state, ctx);
       }
+      _driverRecMemo.clear();
+      invalidateDriverPayrollCache({ evictIdb: true, broadcast: true });
       void recordWorkspaceActivity(ctx, {
         module: 'driver',
         action: 'delete_driver_schedule',
@@ -805,6 +818,8 @@ export async function renderDriverManagementView(host, ctx) {
           return;
         }
       }
+      _driverRecMemo.clear();
+      invalidateDriverPayrollCache({ evictIdb: true, broadcast: true });
       void recordWorkspaceActivity(ctx, {
         module: 'driver',
         action: 'resolve_driver_abnormal',
@@ -828,6 +843,9 @@ export async function renderDriverReportsView(host, ctx, options = {}) {
     invalidateOpsDomain,
     invalidateOpsStateCache,
     syncOpsStateCache,
+    getOrComputeDriverPayrollCached,
+    invalidateDriverPayrollCache,
+    broadcastCacheInvalidation,
     getAllKnownEmployees,
     showInlineBanner,
     exportSheetXlsx,
@@ -992,6 +1010,8 @@ export async function importDriverScheduleAction(ctx, { rawRows = [], replaceExi
     }
     invalidateOpsStateCache();
   }
+  _driverRecMemo.clear();
+  invalidateDriverPayrollCache({ evictIdb: true, broadcast: true });
 
   void recordWorkspaceActivity(ctx, {
     module: 'import',

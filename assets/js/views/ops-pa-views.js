@@ -43,7 +43,8 @@ import {
   invalidateOpsDomain,
   showInlineBanner,
   esc,
-  loadDriverReportsModule
+  loadDriverReportsModule,
+  broadcastCacheInvalidation
 } from './ops-core.js?v=20261124-hrga-workspace-22';
 
 let _paXlsxClientModP = null;
@@ -1098,6 +1099,7 @@ export async function renderStaffPerformanceAppraisalView(host, ctx) {
     }
   };
 
+  if (typeof ctx?.isNavCurrent === 'function' && !ctx.isNavCurrent()) return;
   applyFiltersAndUpdateList();
 
   if (!host.querySelector('#paWorkspaceRoot')) {
@@ -1225,10 +1227,11 @@ export async function renderStaffPerformanceAppraisalView(host, ctx) {
       btn.disabled = true;
       btn.textContent = 'Memuat...';
       try {
-        invalidatePaWorkspaceCaches();
+        invalidatePaWorkspaceCaches({ evictIdb: true });
         invalidatePaEvaluatorMappingsCache();
         invalidateStaffRpcCaches();
         invalidateOpsDomain(['settings', 'attendance']);
+        broadcastCacheInvalidation(['pa'], 'pa-refresh');
         await loadOpsState(ctx, true, { domain: ctx.isDemoMode ? 'attendance' : 'settings' });
         host.__paCtrl = null;
         await renderStaffPerformanceAppraisalView(host, ctx);

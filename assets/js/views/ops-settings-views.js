@@ -92,6 +92,10 @@ import {
   invalidatePaWorkspaceCaches,
   bindDebouncedInput
 } from './ops-core.js?v=20261124-hrga-workspace-22';
+import {
+  cacheDeleteByPrefix,
+  broadcastCacheInvalidation
+} from '../data-store.js?v=20261124-hrga-workspace-22';
 
 export async function renderOpsSettingsView(host, ctx) {
   const state = await loadOpsState(ctx, false, { domain: 'settings' });
@@ -120,16 +124,34 @@ export async function renderOpsSettingsView(host, ctx) {
   const codeMappings = getAttendanceCodeMappings(s);
   const reholzUnknownTarget = s.attendance.reholzUnknownCodeTarget || DEFAULT_REHOLZ_UNKNOWN_CODE_TARGET;
 
-  const empOptions = (selectedNik = '') => {
-    const normSel = compactNik(selectedNik);
-    return `<option value="">-- Pilih dari Employee Directory --</option>` + employees.map(e =>
-      `<option value="${esc(e.employee_no)}" data-name="${esc(e.full_name)}" data-pos="${esc(e.position || '')}" title="${esc(formatCompanyEntityName(e.company_entity || ''))}" ${compactNik(e.employee_no) === normSel ? 'selected' : ''}>${esc(e.full_name)} (${esc(e.employee_no)} · ${esc(normalizeCompanyEntity(e.company_entity || ''))} · ${esc(e.home_base || 'PASURUAN')})</option>`
+  let baseEmpOptionsHtml = null;
+  const getBaseEmpOptionsHtml = () => {
+    if (baseEmpOptionsHtml !== null) return baseEmpOptionsHtml;
+    baseEmpOptionsHtml = '<option value="">-- Pilih dari Employee Directory --</option>' + employees.map(e =>
+      `<option value="${esc(e.employee_no)}" data-name="${esc(e.full_name)}" data-pos="${esc(e.position || '')}" title="${esc(formatCompanyEntityName(e.company_entity || ''))}">${esc(e.full_name)} (${esc(e.employee_no)} · ${esc(normalizeCompanyEntity(e.company_entity || ''))} · ${esc(e.home_base || 'PASURUAN')})</option>`
     ).join('');
+    return baseEmpOptionsHtml;
+  };
+  const empByCompactNikAll = new Map(employees.map(e => [compactNik(e.employee_no || ''), e]));
+  const empOptions = (selectedNik = '') => {
+    const base = getBaseEmpOptionsHtml();
+    const normSel = compactNik(selectedNik);
+    if (!normSel) return base;
+    const matched = empByCompactNikAll.get(normSel);
+    if (!matched) return base;
+    const needle = `value="${esc(matched.employee_no)}"`;
+    return base.replace(needle, `${needle} selected`);
+  };
+  const activateLazySearchableSelect = sel => {
+    if (!sel || sel._searchable || !sel.dataset?.searchablePh) return sel?._searchable || null;
+    const ph = sel.dataset.searchablePh;
+    delete sel.dataset.searchablePh;
+    return enhanceSearchableSelect(sel, { placeholder: ph });
   };
 
   const buildMealExcRowHtml = (mex = {}) => `
     <tr class="meal-exc-row" data-auto-rule="${esc(mex.autoRule || '')}">
-      <td><select class="input meal-exc-emp">${empOptions(mex.employee_no || '')}</select></td>
+      <td><select class="input meal-exc-emp" data-searchable-ph="Ketik NIK / nama karyawan…">${empOptions(mex.employee_no || '')}</select></td>
       <td>
         <select class="input meal-exc-mode">
           <option value="none" ${mex.mode !== 'custom_amount' ? 'selected' : ''}>Tidak Dapat (Rp 0)</option>
@@ -167,7 +189,7 @@ export async function renderOpsSettingsView(host, ctx) {
     <div class="ops-sig-editor-box">
       <label class="ops-field"><span>Label Kolom</span><input type="text" class="input" id="${prefix}-label" value="${esc(roleLabel)}"></label>
       <label class="ops-field"><span>Pilih Karyawan (Directory)</span>
-        <select class="input ops-sig-emp-pick" data-target-prefix="${prefix}">
+        <select class="input ops-sig-emp-pick" data-target-prefix="${prefix}" data-searchable-ph="Cari NIK / nama karyawan…">
           ${empOptions(nikVal)}
         </select>
       </label>
@@ -186,50 +208,8 @@ export async function renderOpsSettingsView(host, ctx) {
     </tr>
   `;
 
-  host.innerHTML = `
-    <div class="ops-stack">
-      <div class="card ops-card">
-        <div class="ops-head">
-          <div>
-            <h2>Settings</h2>
-          </div>
-          <div class="ops-actions">
-            <button type="button" class="btn btn-secondary" id="ops-set-refresh">↻ Refresh</button>
-            <button type="button" class="btn btn-secondary" id="ops-set-reset">Reset Default</button>
-            <button type="button" class="btn btn-primary" id="ops-set-save">Simpan Konfigurasi</button>
-          </div>
-        </div>
-      </div>
-
-      <div class="ops-settings-layout">
-        <aside class="card ops-card ops-settings-rail" role="tablist" aria-label="Kategori Pengaturan">
-          <div class="ops-settings-cat-group">
-            <div class="ops-settings-cat-title">Kehadiran &amp; Payroll</div>
-            <button type="button" class="ops-settings-nav-btn tab-btn ${activeTab === 'schedules' ? 'active' : ''}" data-tab="schedules">Jadwal &amp; Kehadiran</button>
-            <button type="button" class="ops-settings-nav-btn tab-btn ${activeTab === 'meal' ? 'active' : ''}" data-tab="meal">Uang Makan &amp; Ekstra</button>
-            <button type="button" class="ops-settings-nav-btn tab-btn ${activeTab === 'driver' ? 'active' : ''}" data-tab="driver">Driver &amp; Tarif Lembur</button>
-            <button type="button" class="ops-settings-nav-btn tab-btn ${activeTab === 'reportExclusions' ? 'active' : ''}" data-tab="reportExclusions">
-              <span>Pengecualian Laporan</span>
-              <span class="ops-settings-nav-badge" id="nav-rep-excl-total">${totalRepExclCount}</span>
-            </button>
-          </div>
-          <div class="ops-settings-cat-group">
-            <div class="ops-settings-cat-title">Kepegawaian &amp; ATK</div>
-            <button type="button" class="ops-settings-nav-btn tab-btn ${activeTab === 'codebook' ? 'active' : ''}" data-tab="codebook">Cuti &amp; Kode Absensi</button>
-            <button type="button" class="ops-settings-nav-btn tab-btn ${activeTab === 'signatories' ? 'active' : ''}" data-tab="signatories">Penandatangan Laporan</button>
-            <button type="button" class="ops-settings-nav-btn tab-btn ${activeTab === 'stationery' ? 'active' : ''}" data-tab="stationery">Stationery &amp; ATK</button>
-          </div>
-          <div class="ops-settings-cat-group">
-            <div class="ops-settings-cat-title">Integrasi &amp; Sistem</div>
-            <button type="button" class="ops-settings-nav-btn tab-btn ${activeTab === 'integrations' ? 'active' : ''}" data-tab="integrations">HRMS &amp; Reholz</button>
-            <button type="button" class="ops-settings-nav-btn tab-btn ${activeTab === 'pa' ? 'active' : ''}" data-tab="pa">Portal /PA &amp; Penilai</button>
-            <button type="button" class="ops-settings-nav-btn tab-btn ${activeTab === 'logs' ? 'active' : ''}" data-tab="logs">Log &amp; Sistem</button>
-          </div>
-        </aside>
-
-        <div class="ops-settings-content ops-stack">
-          <!-- TAB 1: JADWAL & KEHADIRAN -->
-          <div class="ops-stack ${activeTab === 'schedules' ? '' : 'hidden'}" data-panel="schedules">
+  const SETTINGS_PANEL_BUILDERS = {
+    schedules: () => `
             <div class="card ops-card">
               <h3>Jadwal Kerja Standar</h3>
               <div class="ops-schedule-blocks" style="margin-top:12px">
@@ -265,7 +245,7 @@ export async function renderOpsSettingsView(host, ctx) {
                   <tbody id="ws-kiln-tbody">
                     ${ws.kilnDryPersonnel.length ? ws.kilnDryPersonnel.map((k, idx) => `
                       <tr class="ws-kiln-row" data-idx="${idx}">
-                        <td><select class="input ws-kiln-emp">${empOptions(k.employee_no)}</select></td>
+                        <td><select class="input ws-kiln-emp" data-searchable-ph="Ketik NIK / nama karyawan…">${empOptions(k.employee_no)}</select></td>
                         <td><input type="time" class="input ws-kiln-wds" value="${esc(k.weekdayStart)}"></td>
                         <td><input type="time" class="input ws-kiln-wde" value="${esc(k.weekdayEnd)}"></td>
                         <td><input type="time" class="input ws-kiln-ss" value="${esc(k.saturdayStart)}"></td>
@@ -290,7 +270,7 @@ export async function renderOpsSettingsView(host, ctx) {
                   <tbody id="ws-exc-tbody">
                     ${ws.manualExceptions.length ? ws.manualExceptions.map(ex => `
                       <tr class="ws-exc-row">
-                        <td><select class="input ws-exc-emp">${empOptions(ex.employee_no)}</select></td>
+                        <td><select class="input ws-exc-emp" data-searchable-ph="Ketik NIK / nama karyawan…">${empOptions(ex.employee_no)}</select></td>
                         <td><input type="text" class="input ws-exc-hb" value="${esc(ex.homeBase || 'Pengecualian Manual')}"></td>
                         <td><input type="time" class="input ws-exc-wds" value="${esc(ex.weekdayStart)}"></td>
                         <td><input type="time" class="input ws-exc-wde" value="${esc(ex.weekdayEnd)}"></td>
@@ -336,10 +316,8 @@ export async function renderOpsSettingsView(host, ctx) {
                 <label class="ops-check"><input id="set-att-lock-rev" type="checkbox" ${s.attendance.preserveConfirmedReviews ? 'checked' : ''}> <span>Kunci penyesuaian HR terkonfirmasi</span></label>
               </div>
             </div>
-          </div>
-
-          <!-- TAB 2: UANG MAKAN & EKSTRA -->
-          <div class="ops-stack ${activeTab === 'meal' ? '' : 'hidden'}" data-panel="meal">
+    `,
+    meal: () => `
             <div class="card ops-card">
               <h3>Parameter Uang Makan &amp; Ekstra Meal Lembur</h3>
               <div class="ops-form-grid" style="margin-top:10px">
@@ -399,7 +377,7 @@ export async function renderOpsSettingsView(host, ctx) {
             <div class="card ops-card">
               <h3>Adjust Manual Uang Makan</h3>
               <div class="ops-form-grid" style="margin-top:8px">
-                <label class="ops-field"><span>Karyawan</span><select id="meal-ov-emp" class="input">${empOptions('')}</select></label>
+                <label class="ops-field"><span>Karyawan</span><select id="meal-ov-emp" class="input" data-searchable-ph="Ketik NIK / nama karyawan…">${empOptions('')}</select></label>
                 <label class="ops-field"><span>Tanggal</span><input id="meal-ov-date" type="date" class="input" value="${esc(getLocalTodayIso())}"></label>
                 <label class="ops-field"><span>Status Uang Makan</span>
                   <select id="meal-ov-eligible" class="input">
@@ -445,10 +423,8 @@ export async function renderOpsSettingsView(host, ctx) {
                 </table>
               </div>
             </div>
-          </div>
-
-          <!-- TAB 4: PENGECUALIAN LAPORAN -->
-          <div class="ops-stack ${activeTab === 'reportExclusions' ? '' : 'hidden'}" data-panel="reportExclusions">
+    `,
+    reportExclusions: () => `
             <div class="card ops-card">
               <div class="ops-head">
                 <div><h3>Pengecualian Karyawan Per Report</h3></div>
@@ -469,7 +445,7 @@ export async function renderOpsSettingsView(host, ctx) {
                     <div class="rep-excl-quickbar">
                       <label class="ops-field">
                         <span>Karyawan (Semua Staff &amp; Driver)</span>
-                        <select id="rep-excl-pick-${esc(meta.key)}" class="input rep-excl-emp-pick">${empOptions('')}</select>
+                        <select id="rep-excl-pick-${esc(meta.key)}" class="input rep-excl-emp-pick" data-searchable-ph="Ketik NIK / nama karyawan…">${empOptions('')}</select>
                       </label>
                       <label class="ops-field">
                         <span>Alasan / Catatan</span>
@@ -505,7 +481,7 @@ export async function renderOpsSettingsView(host, ctx) {
                   <tbody id="att-excl-tbody">
                     ${(s.attendance.excludedEmployees || []).length ? (s.attendance.excludedEmployees || []).map(ex => `
                       <tr class="att-excl-row">
-                        <td><select class="input att-excl-emp">${empOptions(ex.employee_no || '')}</select></td>
+                        <td><select class="input att-excl-emp" data-searchable-ph="Ketik NIK / nama karyawan…">${empOptions(ex.employee_no || '')}</select></td>
                         <td><input type="text" class="input att-excl-reason" value="${esc(ex.reason || '')}" placeholder="Contoh: Direktur"></td>
                         <td><button type="button" class="btn btn-sm btn-secondary att-excl-del">Hapus</button></td>
                       </tr>
@@ -514,10 +490,8 @@ export async function renderOpsSettingsView(host, ctx) {
                 </table>
               </div>
             </div>
-          </div>
-
-      <!-- TAB 2: DRIVER & TARIF LEMBUR -->
-      <div class="ops-stack ${activeTab === 'driver' ? '' : 'hidden'}" data-panel="driver">
+    `,
+    driver: () => `
         <div class="card ops-card">
           <h3>Aturan Driver, Jam Normal, Lembur &amp; Potongan BPJS</h3>
           <div class="ops-form-grid">
@@ -615,10 +589,8 @@ export async function renderOpsSettingsView(host, ctx) {
             </div>
           </div>
         </div>
-      </div>
-
-      <!-- TAB 3: PENANDATANGAN LAPORAN -->
-      <div class="ops-stack ${activeTab === 'signatories' ? '' : 'hidden'}" data-panel="signatories">
+    `,
+    signatories: () => `
         <div class="card ops-card">
           <h3>Penandatangan Laporan Summary Driver (2 Kolom)</h3>
           <div class="ops-schedule-blocks" style="margin-top:10px">
@@ -687,10 +659,8 @@ export async function renderOpsSettingsView(host, ctx) {
             </div>
           </div>
         </div>
-      </div>
-
-      <!-- TAB 4: CUTI & KODE ABSENSI -->
-      <div class="ops-stack ${activeTab === 'codebook' ? '' : 'hidden'}" data-panel="codebook">
+    `,
+    codebook: () => `
         <div class="card ops-card">
           <h3>Aturan Kuota &amp; Gerbang Konfirmasi Cuti</h3>
           <div class="ops-form-grid">
@@ -774,10 +744,8 @@ export async function renderOpsSettingsView(host, ctx) {
             <label class="ops-check"><input id="set-att-rep-sum-pot" type="checkbox" ${s.attendance.reportSummaryShowPot !== false ? 'checked' : ''}> <span>Tampilkan kolom akhir Tot Pot (= Tot PG + Tot L)</span></label>
           </div>
         </div>
-      </div>
-
-      <!-- TAB 5: STATIONERY & DEPARTEMEN -->
-      <div class="ops-stack ${activeTab === 'stationery' ? '' : 'hidden'}" data-panel="stationery">
+    `,
+    stationery: () => `
         <div class="card ops-card">
           <h3>Pengaturan Stationery / ATK, Departemen &amp; Purchase Plan</h3>
           <div class="ops-form-grid">
@@ -834,10 +802,8 @@ export async function renderOpsSettingsView(host, ctx) {
             </label>
           </div>
         </div>
-      </div>
-
-      <!-- TAB 6: INTEGRASI (HRMS & REHOLZ READ-ONLY) -->
-      <div class="ops-stack ${activeTab === 'integrations' ? '' : 'hidden'}" data-panel="integrations">
+    `,
+    integrations: () => `
         <div class="card ops-card">
           <div class="ops-head">
             <div>
@@ -919,10 +885,8 @@ export async function renderOpsSettingsView(host, ctx) {
             </div>
           </div>
         </div>
-      </div>
-
-      <!-- TAB 7: PORTAL /PA & PENILAI -->
-      <div class="card ops-card ${activeTab === 'pa' ? '' : 'hidden'}" data-panel="pa">
+    `,
+    pa: () => `
         <div class="ops-head">
           <div>
             <h3>Konfigurasi Penilai Portal /PA</h3>
@@ -979,7 +943,7 @@ export async function renderOpsSettingsView(host, ctx) {
               <h4>Karyawan Khusus (Lintas Departemen)</h4>
             </div>
             <div class="ops-pa-emp-picker-row">
-              <select id="ops-pa-emp-pick" class="input">
+              <select id="ops-pa-emp-pick" class="input" data-searchable-ph="Cari karyawan lintas departemen…">
                 ${empOptions('')}
               </select>
               <button type="button" class="btn btn-secondary" id="ops-pa-emp-add">+ Tambah</button>
@@ -1171,10 +1135,8 @@ export async function renderOpsSettingsView(host, ctx) {
             </div>
           `;
         })()}
-      </div>
-
-      <!-- TAB 8: LOG AKTIVITAS & ZONA BERBAHAYA -->
-      <div class="ops-stack ${activeTab === 'logs' ? '' : 'hidden'}" data-panel="logs">
+    `,
+    logs: () => `
         <div class="card ops-card">
           <div class="ops-head">
             <div><h3>Log Aktivitas Workspace</h3></div>
@@ -1240,66 +1202,179 @@ export async function renderOpsSettingsView(host, ctx) {
             </div>
           </div>
         </div>
+    `
+  };
+
+  if (typeof ctx?.isNavCurrent === 'function' && !ctx.isNavCurrent()) return;
+  host.innerHTML = `
+    <div class="ops-stack">
+      <div class="card ops-card">
+        <div class="ops-head">
+          <div>
+            <h2>Settings</h2>
+          </div>
+          <div class="ops-actions">
+            <button type="button" class="btn btn-secondary" id="ops-set-refresh">↻ Refresh</button>
+            <button type="button" class="btn btn-secondary" id="ops-set-reset">Reset Default</button>
+            <button type="button" class="btn btn-primary" id="ops-set-save">Simpan Konfigurasi</button>
+          </div>
+        </div>
       </div>
+
+      <div class="ops-settings-layout">
+        <aside class="card ops-card ops-settings-rail" role="tablist" aria-label="Kategori Pengaturan">
+          <div class="ops-settings-cat-group">
+            <div class="ops-settings-cat-title">Kehadiran &amp; Payroll</div>
+            <button type="button" class="ops-settings-nav-btn tab-btn ${activeTab === 'schedules' ? 'active' : ''}" data-tab="schedules">Jadwal &amp; Kehadiran</button>
+            <button type="button" class="ops-settings-nav-btn tab-btn ${activeTab === 'meal' ? 'active' : ''}" data-tab="meal">Uang Makan &amp; Ekstra</button>
+            <button type="button" class="ops-settings-nav-btn tab-btn ${activeTab === 'driver' ? 'active' : ''}" data-tab="driver">Driver &amp; Tarif Lembur</button>
+            <button type="button" class="ops-settings-nav-btn tab-btn ${activeTab === 'reportExclusions' ? 'active' : ''}" data-tab="reportExclusions">
+              <span>Pengecualian Laporan</span>
+              <span class="ops-settings-nav-badge" id="nav-rep-excl-total">${totalRepExclCount}</span>
+            </button>
+          </div>
+          <div class="ops-settings-cat-group">
+            <div class="ops-settings-cat-title">Kepegawaian &amp; ATK</div>
+            <button type="button" class="ops-settings-nav-btn tab-btn ${activeTab === 'codebook' ? 'active' : ''}" data-tab="codebook">Cuti &amp; Kode Absensi</button>
+            <button type="button" class="ops-settings-nav-btn tab-btn ${activeTab === 'signatories' ? 'active' : ''}" data-tab="signatories">Penandatangan Laporan</button>
+            <button type="button" class="ops-settings-nav-btn tab-btn ${activeTab === 'stationery' ? 'active' : ''}" data-tab="stationery">Stationery &amp; ATK</button>
+          </div>
+          <div class="ops-settings-cat-group">
+            <div class="ops-settings-cat-title">Integrasi &amp; Sistem</div>
+            <button type="button" class="ops-settings-nav-btn tab-btn ${activeTab === 'integrations' ? 'active' : ''}" data-tab="integrations">HRMS &amp; Reholz</button>
+            <button type="button" class="ops-settings-nav-btn tab-btn ${activeTab === 'pa' ? 'active' : ''}" data-tab="pa">Portal /PA &amp; Penilai</button>
+            <button type="button" class="ops-settings-nav-btn tab-btn ${activeTab === 'logs' ? 'active' : ''}" data-tab="logs">Log &amp; Sistem</button>
+          </div>
+        </aside>
+
+        <div class="ops-settings-content ops-stack">
+          <div class="ops-stack ${activeTab === 'schedules' ? '' : 'hidden'}" data-panel="schedules" ${activeTab === 'schedules' ? '' : 'data-lazy-panel="schedules"'}>${activeTab === 'schedules' ? SETTINGS_PANEL_BUILDERS.schedules() : ''}</div>
+          <div class="ops-stack ${activeTab === 'meal' ? '' : 'hidden'}" data-panel="meal" ${activeTab === 'meal' ? '' : 'data-lazy-panel="meal"'}>${activeTab === 'meal' ? SETTINGS_PANEL_BUILDERS.meal() : ''}</div>
+          <div class="ops-stack ${activeTab === 'driver' ? '' : 'hidden'}" data-panel="driver" ${activeTab === 'driver' ? '' : 'data-lazy-panel="driver"'}>${activeTab === 'driver' ? SETTINGS_PANEL_BUILDERS.driver() : ''}</div>
+          <div class="ops-stack ${activeTab === 'reportExclusions' ? '' : 'hidden'}" data-panel="reportExclusions" ${activeTab === 'reportExclusions' ? '' : 'data-lazy-panel="reportExclusions"'}>${activeTab === 'reportExclusions' ? SETTINGS_PANEL_BUILDERS.reportExclusions() : ''}</div>
+          <div class="ops-stack ${activeTab === 'codebook' ? '' : 'hidden'}" data-panel="codebook" ${activeTab === 'codebook' ? '' : 'data-lazy-panel="codebook"'}>${activeTab === 'codebook' ? SETTINGS_PANEL_BUILDERS.codebook() : ''}</div>
+          <div class="ops-stack ${activeTab === 'signatories' ? '' : 'hidden'}" data-panel="signatories" ${activeTab === 'signatories' ? '' : 'data-lazy-panel="signatories"'}>${activeTab === 'signatories' ? SETTINGS_PANEL_BUILDERS.signatories() : ''}</div>
+          <div class="ops-stack ${activeTab === 'stationery' ? '' : 'hidden'}" data-panel="stationery" ${activeTab === 'stationery' ? '' : 'data-lazy-panel="stationery"'}>${activeTab === 'stationery' ? SETTINGS_PANEL_BUILDERS.stationery() : ''}</div>
+          <div class="ops-stack ${activeTab === 'integrations' ? '' : 'hidden'}" data-panel="integrations" ${activeTab === 'integrations' ? '' : 'data-lazy-panel="integrations"'}>${activeTab === 'integrations' ? SETTINGS_PANEL_BUILDERS.integrations() : ''}</div>
+          <div class="card ops-card ${activeTab === 'pa' ? '' : 'hidden'}" data-panel="pa" ${activeTab === 'pa' ? '' : 'data-lazy-panel="pa"'}>${activeTab === 'pa' ? SETTINGS_PANEL_BUILDERS.pa() : ''}</div>
+          <div class="ops-stack ${activeTab === 'logs' ? '' : 'hidden'}" data-panel="logs" ${activeTab === 'logs' ? '' : 'data-lazy-panel="logs"'}>${activeTab === 'logs' ? SETTINGS_PANEL_BUILDERS.logs() : ''}</div>
         </div>
       </div>
     </div>
   `;
 
-  const hrmsUrlInput = host.querySelector('#set-hrms-url');
-  const hrmsEmailInput = host.querySelector('#set-hrms-email');
-  const hrmsPassInput = host.querySelector('#set-hrms-password');
-  const hrmsEyeBtn = host.querySelector('#set-hrms-password-eye');
-  if (hrmsPassInput) {
-    hrmsPassInput.type = 'password';
-    hrmsPassInput.value = hrmsCfg.password || '';
-  }
-
-  hrmsEyeBtn?.addEventListener('click', async () => {
-    if (!hrmsPassInput) return;
-    if (hrmsPassInput.type === 'text') {
-      hrmsPassInput.type = 'password';
-      hrmsEyeBtn.setAttribute('aria-pressed', 'false');
-      return;
-    }
-    const { openPinRevealPrompt } = await import('../admin-modals.js?v=20261124-hrga-workspace-22');
-    openPinRevealPrompt({
-      label: 'HRMS Password',
-      onUnlocked: () => {
-        hrmsPassInput.type = 'text';
-        hrmsEyeBtn.setAttribute('aria-pressed', 'true');
-      }
-    });
-  });
-
-  const reholzPassInput = host.querySelector('#set-reholz-password');
-  const reholzEyeBtn = host.querySelector('#set-reholz-password-eye');
-  if (reholzPassInput) {
-    reholzPassInput.type = 'password';
-    reholzPassInput.value = reholzPinVal || '';
-  }
-  reholzEyeBtn?.addEventListener('click', async () => {
-    if (!reholzPassInput) return;
-    if (reholzPassInput.type === 'text') {
-      reholzPassInput.type = 'password';
-      reholzEyeBtn.setAttribute('aria-pressed', 'false');
-      return;
-    }
-    const { openPinRevealPrompt } = await import('../admin-modals.js?v=20261124-hrga-workspace-22');
-    openPinRevealPrompt({
-      label: 'Password Reholz Reader',
-      onUnlocked: () => {
-        reholzPassInput.type = 'text';
-        reholzEyeBtn.setAttribute('aria-pressed', 'true');
-      }
-    });
-  });
-
+  const mountedTabs = new Set();
   const isCallerRoot = isRootAdminAccount(ctx.profile || {});
-  const postModeSel = host.querySelector('#set-hrms-post-mode');
-  const postUsersWrap = host.querySelector('#set-hrms-post-users-wrap');
-  const postUsersList = host.querySelector('#set-hrms-post-users-list');
-  const allowedNikSet = new Set((hrmsCfg.postAllowedNiks || []).map(x => normalizeLoginIdentifier(x)));
+  let draftShowApprovedSignature = Boolean(s.stationery?.prConfig?.showApprovedSignature);
+
+  const evictDependentIdbCaches = (domains = ['settings', 'staff_comp', 'staff_meal', 'driver_payroll', 'pa', 'stationery']) => {
+    const prefixes = [];
+    if (domains.includes('staff_comp') || domains.includes('settings')) prefixes.push('swr_staff_comp::');
+    if (domains.includes('staff_meal') || domains.includes('settings')) prefixes.push('swr_staff_meal::');
+    if (domains.includes('driver_payroll') || domains.includes('settings')) prefixes.push('swr_drv_');
+    if (domains.includes('pa') || domains.includes('settings')) prefixes.push('swr_pa_');
+    if (domains.includes('stationery') || domains.includes('settings')) prefixes.push('swr_stk_');
+    prefixes.forEach(p => { void cacheDeleteByPrefix(p).catch(() => {}); });
+    broadcastCacheInvalidation(domains, 'ops-settings');
+  };
+
+  const settingsContentEl = host.querySelector('.ops-settings-content');
+  settingsContentEl?.addEventListener('mousedown', e => {
+    const sel = e.target?.closest?.('select[data-searchable-ph]');
+    if (!sel || sel.disabled) return;
+    e.preventDefault();
+    const api = activateLazySearchableSelect(sel);
+    api?.open?.('');
+  });
+  settingsContentEl?.addEventListener('focusin', e => {
+    const sel = e.target?.closest?.('select[data-searchable-ph]');
+    if (!sel || sel.disabled) return;
+    activateLazySearchableSelect(sel);
+    const trigger = sel.closest('.searchable-select')?.querySelector('.searchable-select-trigger');
+    trigger?.focus?.({ preventScroll: true });
+  });
+
+  const collectHrmsConfigFromForm = () => {
+    if (!mountedTabs.has('integrations')) {
+      return normalizeHrmsConnectorConfig({ ...hrmsCfg });
+    }
+    const hrmsUrlInput = host.querySelector('#set-hrms-url');
+    const hrmsEmailInput = host.querySelector('#set-hrms-email');
+    const hrmsPassInput = host.querySelector('#set-hrms-password');
+    const postModeSel = host.querySelector('#set-hrms-post-mode');
+    const postUsersList = host.querySelector('#set-hrms-post-users-list');
+    let postAccessMode = hrmsCfg.postAccessMode || 'root_admin_only';
+    let postAllowedNiks = Array.isArray(hrmsCfg.postAllowedNiks) ? [...hrmsCfg.postAllowedNiks] : [];
+    if (isCallerRoot && postModeSel) {
+      postAccessMode = postModeSel.value === 'selected_users' ? 'selected_users' : 'root_admin_only';
+      if (postUsersList?.dataset.loaded === '1') {
+        postAllowedNiks = [...host.querySelectorAll('.set-hrms-post-user-cb:checked')]
+          .map(cb => cb.value)
+          .filter(Boolean);
+      }
+    }
+    return normalizeHrmsConnectorConfig({
+      webAppUrl: hrmsUrlInput?.value || '',
+      email: hrmsEmailInput?.value || '',
+      password: hrmsPassInput?.value ?? '',
+      postAccessMode,
+      postAllowedNiks,
+      updatedAt: new Date().toISOString()
+    });
+  };
+
+  const bindIntegrationsTab = () => {
+    const hrmsPassInput = host.querySelector('#set-hrms-password');
+    const hrmsEyeBtn = host.querySelector('#set-hrms-password-eye');
+    if (hrmsPassInput) {
+      hrmsPassInput.type = 'password';
+      hrmsPassInput.value = hrmsCfg.password || '';
+    }
+
+    hrmsEyeBtn?.addEventListener('click', async () => {
+      if (!hrmsPassInput) return;
+      if (hrmsPassInput.type === 'text') {
+        hrmsPassInput.type = 'password';
+        hrmsEyeBtn.setAttribute('aria-pressed', 'false');
+        return;
+      }
+      const { openPinRevealPrompt } = await import('../admin-modals.js?v=20261124-hrga-workspace-22');
+      openPinRevealPrompt({
+        label: 'HRMS Password',
+        onUnlocked: () => {
+          hrmsPassInput.type = 'text';
+          hrmsEyeBtn.setAttribute('aria-pressed', 'true');
+        }
+      });
+    });
+
+    const reholzPassInput = host.querySelector('#set-reholz-password');
+    const reholzEyeBtn = host.querySelector('#set-reholz-password-eye');
+    if (reholzPassInput) {
+      reholzPassInput.type = 'password';
+      reholzPassInput.value = reholzPinVal || '';
+    }
+    reholzEyeBtn?.addEventListener('click', async () => {
+      if (!reholzPassInput) return;
+      if (reholzPassInput.type === 'text') {
+        reholzPassInput.type = 'password';
+        reholzEyeBtn.setAttribute('aria-pressed', 'false');
+        return;
+      }
+      const { openPinRevealPrompt } = await import('../admin-modals.js?v=20261124-hrga-workspace-22');
+      openPinRevealPrompt({
+        label: 'Password Reholz Reader',
+        onUnlocked: () => {
+          reholzPassInput.type = 'text';
+          reholzEyeBtn.setAttribute('aria-pressed', 'true');
+        }
+      });
+    });
+
+    const postModeSel = host.querySelector('#set-hrms-post-mode');
+    const postUsersWrap = host.querySelector('#set-hrms-post-users-wrap');
+    const postUsersList = host.querySelector('#set-hrms-post-users-list');
+    const allowedNikSet = new Set((hrmsCfg.postAllowedNiks || []).map(x => normalizeLoginIdentifier(x)));
 
   const loadPostUsersList = async () => {
     if (!postUsersList) return;
@@ -1345,27 +1420,6 @@ export async function renderOpsSettingsView(host, ctx) {
     void loadPostUsersList();
   }
 
-  const collectHrmsConfigFromForm = () => {
-    let postAccessMode = hrmsCfg.postAccessMode || 'root_admin_only';
-    let postAllowedNiks = Array.isArray(hrmsCfg.postAllowedNiks) ? [...hrmsCfg.postAllowedNiks] : [];
-    if (isCallerRoot && postModeSel) {
-      postAccessMode = postModeSel.value === 'selected_users' ? 'selected_users' : 'root_admin_only';
-      if (postUsersList?.dataset.loaded === '1') {
-        postAllowedNiks = [...host.querySelectorAll('.set-hrms-post-user-cb:checked')]
-          .map(cb => cb.value)
-          .filter(Boolean);
-      }
-    }
-    return normalizeHrmsConnectorConfig({
-      webAppUrl: hrmsUrlInput?.value || '',
-      email: hrmsEmailInput?.value || '',
-      password: hrmsPassInput?.value ?? '',
-      postAccessMode,
-      postAllowedNiks,
-      updatedAt: new Date().toISOString()
-    });
-  };
-
   host.querySelector('#ops-hrms-save-only')?.addEventListener('click', async () => {
     const saveBtn = host.querySelector('#ops-hrms-save-only');
     if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = 'Menyimpan…'; }
@@ -1381,6 +1435,7 @@ export async function renderOpsSettingsView(host, ctx) {
         ]);
         if (error) throw error;
         syncOpsStateCache(state, ctx);
+        evictDependentIdbCaches(['settings']);
       }
       ctx.onHrmsConfigUpdated?.(nextHrms);
       void recordWorkspaceActivity(ctx, {
@@ -1407,22 +1462,23 @@ export async function renderOpsSettingsView(host, ctx) {
       if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = 'Simpan Kredensial HRMS'; }
     }
   });
+  };
 
-  const paUserSel = host.querySelector('#ops-pa-user-select');
-  const paMatchedEl = host.querySelector('#ops-pa-matched-summary');
-  const paEnabledInp = host.querySelector('#ops-pa-cfg-enabled');
-  const paOnlyInp = host.querySelector('#ops-pa-cfg-only');
-  const paAllDeptsInp = host.querySelector('#ops-pa-cfg-all-depts');
-  const paDeptsGrid = host.querySelector('#ops-pa-depts-grid');
-  const paEmpPickSel = host.querySelector('#ops-pa-emp-pick');
-  const paEmpAddBtn = host.querySelector('#ops-pa-emp-add');
-  const paEmpChipsEl = host.querySelector('#ops-pa-emp-chips');
-  const paSummaryTbody = host.querySelector('#ops-pa-summary-tbody');
-  const paSaveBtn = host.querySelector('#ops-pa-scope-save');
-  const paDeptMapTbody = host.querySelector('#ops-pa-dept-map-tbody');
-  const paEmpMapTbody = host.querySelector('#ops-pa-emp-map-tbody');
-  const paEmpMapAddBtn = host.querySelector('#ops-pa-emp-map-add');
-  const paMapSaveBtn = host.querySelector('#ops-pa-map-save');
+  let paUserSel = null;
+  let paMatchedEl = null;
+  let paEnabledInp = null;
+  let paOnlyInp = null;
+  let paAllDeptsInp = null;
+  let paDeptsGrid = null;
+  let paEmpPickSel = null;
+  let paEmpAddBtn = null;
+  let paEmpChipsEl = null;
+  let paSummaryTbody = null;
+  let paSaveBtn = null;
+  let paDeptMapTbody = null;
+  let paEmpMapTbody = null;
+  let paEmpMapAddBtn = null;
+  let paMapSaveBtn = null;
 
   let paPortalUsers = [];
   let draftPaScopes = {};
@@ -1433,6 +1489,7 @@ export async function renderOpsSettingsView(host, ctx) {
   let paConfigDirty = false;
   let paMapLoaded = false;
   let paMapDirty = false;
+  let paInitPromise = null;
 
   const activeNonAdminEmps = employees.filter(e => !/ADMIN/i.test(String(e.employee_no || '')));
   const empByCompactNik = new Map(activeNonAdminEmps.map(e => [compactNik(e.employee_no || ''), e]));
@@ -1658,7 +1715,6 @@ export async function renderOpsSettingsView(host, ctx) {
         paUserSel.value = selectedPaUserKey;
         enhanceSearchableSelect(paUserSel, { placeholder: 'Pilih akun penilai…' });
       }
-      enhanceSearchableSelect(paEmpPickSel, { placeholder: 'Cari karyawan lintas departemen…' });
       paConfigLoaded = true;
       paintPaEditorForSelected();
     } catch {
@@ -1687,16 +1743,13 @@ export async function renderOpsSettingsView(host, ctx) {
       paEmpMapTbody.innerHTML = empRows.length
         ? empRows.map(([nk, entry]) => `
             <tr class="ops-pa-emp-map-row">
-              <td><select class="input ops-pa-emp-map-sel">${empOptions(nk)}</select></td>
+              <td><select class="input ops-pa-emp-map-sel" data-searchable-ph="Pilih karyawan…">${empOptions(nk)}</select></td>
               <td><input type="text" list="ops-pa-person-datalist" class="input ops-pa-map-p1" value="${esc(entry?.penilai_1 || '')}" placeholder="Penilai I (Proper Case)"></td>
               <td><input type="text" list="ops-pa-person-datalist" class="input ops-pa-map-p2" value="${esc(entry?.penilai_2 || '')}" placeholder="Penilai II (Proper Case)"></td>
               <td><button type="button" class="btn btn-sm btn-secondary ops-pa-emp-map-del">Hapus</button></td>
             </tr>
           `).join('')
         : '<tr class="ops-pa-emp-map-empty"><td colspan="4" class="empty">Belum ada pengecualian penilai per karyawan.</td></tr>';
-      paEmpMapTbody.querySelectorAll('.ops-pa-emp-map-sel').forEach(sel => {
-        enhanceSearchableSelect(sel, { placeholder: 'Pilih karyawan…' });
-      });
     }
   };
 
@@ -1773,72 +1826,131 @@ export async function renderOpsSettingsView(host, ctx) {
     }
   };
 
-  const updateSelectedPaUserScope = mutator => {
-    const user = paPortalUsers.find(u => getUserScopeKey(u) === selectedPaUserKey);
-    if (!user || !isCallerRoot) return;
-    const next = getCurrentUserPaScopeDraft(user);
-    mutator(next);
-    setDraftScopeForUser(user, next);
-    paintPaEditorForSelected();
+  const collectPaRubricFromForm = () => {
+    if (!mountedTabs.has('pa')) {
+      return normalizePaSettings(s.pa || DEFAULT_PA_RUBRIC_CONFIG);
+    }
+    const rawAspects = {};
+    for (const asp of PA_ASPECTS) {
+      const readB = (tk, edge, fb) => {
+        const inp = host.querySelector(`[data-pa-bound="${asp.key}|${tk}|${edge}"]`);
+        return inp ? Number(inp.value) : fb;
+      };
+      const defB = DEFAULT_PA_RUBRIC_CONFIG.aspects[asp.key];
+      rawAspects[asp.key] = {
+        kurang: { min: readB('kurang', 'min', defB.kurang.min), max: readB('kurang', 'max', defB.kurang.max) },
+        cukup: { min: readB('cukup', 'min', defB.cukup.min), max: readB('cukup', 'max', defB.cukup.max) },
+        baik: { min: readB('baik', 'min', defB.baik.min), max: readB('baik', 'max', defB.baik.max) }
+      };
+    }
+    return normalizePaSettings({
+      aspects: rawAspects,
+      disiplinRules: {
+        aMaxBaik: host.querySelector('#pa-dr-a-baik')?.value,
+        pgMaxBaik: host.querySelector('#pa-dr-pg-baik')?.value,
+        iMaxBaik: host.querySelector('#pa-dr-i-baik')?.value,
+        tRateBaik: host.querySelector('#pa-dr-t-baik')?.value,
+        paRateBaik: host.querySelector('#pa-dr-pa-baik')?.value,
+        izinRateBaik: host.querySelector('#pa-dr-izin-baik')?.value,
+        aMinKurang: host.querySelector('#pa-dr-a-kurang')?.value,
+        tRateKurang: host.querySelector('#pa-dr-t-kurang')?.value,
+        izinRateKurang: host.querySelector('#pa-dr-izin-kurang')?.value,
+        paRateKurang: host.querySelector('#pa-dr-pa-kurang')?.value,
+        sp2Sp3TriggersKurang: Boolean(host.querySelector('#pa-dr-sp23-kurang')?.checked),
+        tgrnSp1DisallowsBaik: Boolean(host.querySelector('#pa-dr-sp1-nobaik')?.checked)
+      },
+      stepThresholds: {
+        plus3: host.querySelector('#pa-st-p3')?.value,
+        plus2: host.querySelector('#pa-st-p2')?.value,
+        plus1: host.querySelector('#pa-st-p1')?.value,
+        zero: host.querySelector('#pa-st-zero')?.value
+      }
+    });
   };
 
-  paUserSel?.addEventListener('change', () => {
-    selectedPaUserKey = paUserSel.value || '';
-    paintPaEditorForSelected();
-  });
-  paEnabledInp?.addEventListener('change', () => {
-    updateSelectedPaUserScope(sc => {
-      sc.enabled = paEnabledInp.checked;
-      if (!sc.enabled) sc.paOnly = false;
+  const bindPaTab = async () => {
+    paUserSel = host.querySelector('#ops-pa-user-select');
+    paMatchedEl = host.querySelector('#ops-pa-matched-summary');
+    paEnabledInp = host.querySelector('#ops-pa-cfg-enabled');
+    paOnlyInp = host.querySelector('#ops-pa-cfg-only');
+    paAllDeptsInp = host.querySelector('#ops-pa-cfg-all-depts');
+    paDeptsGrid = host.querySelector('#ops-pa-depts-grid');
+    paEmpPickSel = host.querySelector('#ops-pa-emp-pick');
+    paEmpAddBtn = host.querySelector('#ops-pa-emp-add');
+    paEmpChipsEl = host.querySelector('#ops-pa-emp-chips');
+    paSummaryTbody = host.querySelector('#ops-pa-summary-tbody');
+    paSaveBtn = host.querySelector('#ops-pa-scope-save');
+    paDeptMapTbody = host.querySelector('#ops-pa-dept-map-tbody');
+    paEmpMapTbody = host.querySelector('#ops-pa-emp-map-tbody');
+    paEmpMapAddBtn = host.querySelector('#ops-pa-emp-map-add');
+    paMapSaveBtn = host.querySelector('#ops-pa-map-save');
+
+    const updateSelectedPaUserScope = mutator => {
+      const user = paPortalUsers.find(u => getUserScopeKey(u) === selectedPaUserKey);
+      if (!user || !isCallerRoot) return;
+      const next = getCurrentUserPaScopeDraft(user);
+      mutator(next);
+      setDraftScopeForUser(user, next);
+      paintPaEditorForSelected();
+    };
+
+    paUserSel?.addEventListener('change', () => {
+      selectedPaUserKey = paUserSel.value || '';
+      paintPaEditorForSelected();
     });
-  });
-  paOnlyInp?.addEventListener('change', () => {
-    updateSelectedPaUserScope(sc => {
-      sc.paOnly = paOnlyInp.checked;
-      if (sc.paOnly) sc.enabled = true;
+    paEnabledInp?.addEventListener('change', () => {
+      updateSelectedPaUserScope(sc => {
+        sc.enabled = paEnabledInp.checked;
+        if (!sc.enabled) sc.paOnly = false;
+      });
     });
-  });
-  paAllDeptsInp?.addEventListener('change', () => {
-    updateSelectedPaUserScope(sc => {
-      sc.allDepartments = paAllDeptsInp.checked;
-      if (sc.allDepartments) sc.enabled = true;
+    paOnlyInp?.addEventListener('change', () => {
+      updateSelectedPaUserScope(sc => {
+        sc.paOnly = paOnlyInp.checked;
+        if (sc.paOnly) sc.enabled = true;
+      });
     });
-  });
-  paDeptsGrid?.addEventListener('change', e => {
-    if (!e.target.classList?.contains('ops-pa-dept-cb')) return;
-    const checkedDepts = [...paDeptsGrid.querySelectorAll('.ops-pa-dept-cb:checked')].map(cb => cb.value);
-    updateSelectedPaUserScope(sc => {
-      sc.enabled = true;
-      sc.allDepartments = false;
-      sc.departments = checkedDepts;
+    paAllDeptsInp?.addEventListener('change', () => {
+      updateSelectedPaUserScope(sc => {
+        sc.allDepartments = paAllDeptsInp.checked;
+        if (sc.allDepartments) sc.enabled = true;
+      });
     });
-  });
-  host.querySelector('#ops-pa-dept-all')?.addEventListener('click', () => {
-    updateSelectedPaUserScope(sc => {
-      sc.enabled = true;
-      sc.allDepartments = false;
-      sc.departments = buildAllPaDepts();
+    paDeptsGrid?.addEventListener('change', e => {
+      if (!e.target.classList?.contains('ops-pa-dept-cb')) return;
+      const checkedDepts = [...paDeptsGrid.querySelectorAll('.ops-pa-dept-cb:checked')].map(cb => cb.value);
+      updateSelectedPaUserScope(sc => {
+        sc.enabled = true;
+        sc.allDepartments = false;
+        sc.departments = checkedDepts;
+      });
     });
-  });
-  host.querySelector('#ops-pa-dept-clear')?.addEventListener('click', () => {
-    updateSelectedPaUserScope(sc => {
-      sc.allDepartments = false;
-      sc.departments = [];
+    host.querySelector('#ops-pa-dept-all')?.addEventListener('click', () => {
+      updateSelectedPaUserScope(sc => {
+        sc.enabled = true;
+        sc.allDepartments = false;
+        sc.departments = buildAllPaDepts();
+      });
     });
-  });
-  paEmpAddBtn?.addEventListener('click', () => {
-    const pickedNik = compactNik(paEmpPickSel?.value || '');
-    if (!pickedNik) return;
-    updateSelectedPaUserScope(sc => {
-      sc.enabled = true;
-      sc.allDepartments = false;
-      if (!sc.employeeNiks.includes(pickedNik)) sc.employeeNiks.push(pickedNik);
+    host.querySelector('#ops-pa-dept-clear')?.addEventListener('click', () => {
+      updateSelectedPaUserScope(sc => {
+        sc.allDepartments = false;
+        sc.departments = [];
+      });
     });
-    if (paEmpPickSel) {
-      paEmpPickSel.value = '';
-      paEmpPickSel._searchable?.sync?.();
-    }
-  });
+    paEmpAddBtn?.addEventListener('click', () => {
+      const pickedNik = compactNik(paEmpPickSel?.value || '');
+      if (!pickedNik) return;
+      updateSelectedPaUserScope(sc => {
+        sc.enabled = true;
+        sc.allDepartments = false;
+        if (!sc.employeeNiks.includes(pickedNik)) sc.employeeNiks.push(pickedNik);
+      });
+      if (paEmpPickSel) {
+        paEmpPickSel.value = '';
+        paEmpPickSel._searchable?.sync?.();
+      }
+    });
   paEmpChipsEl?.addEventListener('click', e => {
     const delBtn = e.target.closest('[data-pa-del-nik]');
     if (!delBtn) return;
@@ -1887,73 +1999,36 @@ export async function renderOpsSettingsView(host, ctx) {
     e.target.closest('.ops-pa-emp-map-row')?.remove();
     paMapDirty = true;
   });
-  paMapSaveBtn?.addEventListener('click', async () => {
-    paMapSaveBtn.disabled = true;
-    paMapSaveBtn.textContent = 'Menyimpan…';
-    try {
-      await commitPaMappingsSave({ silentBanner: false });
-    } catch (err) {
-      showInlineBanner(host, formatAppError(err, 'Gagal menyimpan pemetaan penilai.'), 'error');
-    } finally {
-      paMapSaveBtn.disabled = false;
-      paMapSaveBtn.textContent = 'Simpan Pemetaan Penilai';
-    }
-  });
-
-  paSaveBtn?.addEventListener('click', async () => {
-    paSaveBtn.disabled = true;
-    paSaveBtn.textContent = 'Menyimpan…';
-    try {
-      await commitPaScopeSave({ silentBanner: false });
-      if (paMapLoaded && paMapDirty) {
-        await commitPaMappingsSave({ silentBanner: true });
-      }
-    } catch (err) {
-      showInlineBanner(host, formatAppError(err, 'Gagal menyimpan konfigurasi /PA.'), 'error');
-    } finally {
-      paSaveBtn.disabled = false;
-      paSaveBtn.textContent = 'Simpan Konfigurasi /PA';
-    }
-  });
-
-  const collectPaRubricFromForm = () => {
-    const rawAspects = {};
-    for (const asp of PA_ASPECTS) {
-      const readB = (tk, edge, fb) => {
-        const inp = host.querySelector(`[data-pa-bound="${asp.key}|${tk}|${edge}"]`);
-        return inp ? Number(inp.value) : fb;
-      };
-      const defB = DEFAULT_PA_RUBRIC_CONFIG.aspects[asp.key];
-      rawAspects[asp.key] = {
-        kurang: { min: readB('kurang', 'min', defB.kurang.min), max: readB('kurang', 'max', defB.kurang.max) },
-        cukup: { min: readB('cukup', 'min', defB.cukup.min), max: readB('cukup', 'max', defB.cukup.max) },
-        baik: { min: readB('baik', 'min', defB.baik.min), max: readB('baik', 'max', defB.baik.max) }
-      };
-    }
-    return normalizePaSettings({
-      aspects: rawAspects,
-      disiplinRules: {
-        aMaxBaik: host.querySelector('#pa-dr-a-baik')?.value,
-        pgMaxBaik: host.querySelector('#pa-dr-pg-baik')?.value,
-        iMaxBaik: host.querySelector('#pa-dr-i-baik')?.value,
-        tRateBaik: host.querySelector('#pa-dr-t-baik')?.value,
-        paRateBaik: host.querySelector('#pa-dr-pa-baik')?.value,
-        izinRateBaik: host.querySelector('#pa-dr-izin-baik')?.value,
-        aMinKurang: host.querySelector('#pa-dr-a-kurang')?.value,
-        tRateKurang: host.querySelector('#pa-dr-t-kurang')?.value,
-        izinRateKurang: host.querySelector('#pa-dr-izin-kurang')?.value,
-        paRateKurang: host.querySelector('#pa-dr-pa-kurang')?.value,
-        sp2Sp3TriggersKurang: Boolean(host.querySelector('#pa-dr-sp23-kurang')?.checked),
-        tgrnSp1DisallowsBaik: Boolean(host.querySelector('#pa-dr-sp1-nobaik')?.checked)
-      },
-      stepThresholds: {
-        plus3: host.querySelector('#pa-st-p3')?.value,
-        plus2: host.querySelector('#pa-st-p2')?.value,
-        plus1: host.querySelector('#pa-st-p1')?.value,
-        zero: host.querySelector('#pa-st-zero')?.value
+    paMapSaveBtn?.addEventListener('click', async () => {
+      paMapSaveBtn.disabled = true;
+      paMapSaveBtn.textContent = 'Menyimpan…';
+      try {
+        await commitPaMappingsSave({ silentBanner: false });
+        evictDependentIdbCaches(['pa']);
+      } catch (err) {
+        showInlineBanner(host, formatAppError(err, 'Gagal menyimpan pemetaan penilai.'), 'error');
+      } finally {
+        paMapSaveBtn.disabled = false;
+        paMapSaveBtn.textContent = 'Simpan Pemetaan Penilai';
       }
     });
-  };
+
+    paSaveBtn?.addEventListener('click', async () => {
+      paSaveBtn.disabled = true;
+      paSaveBtn.textContent = 'Menyimpan…';
+      try {
+        await commitPaScopeSave({ silentBanner: false });
+        if (paMapLoaded && paMapDirty) {
+          await commitPaMappingsSave({ silentBanner: true });
+        }
+        evictDependentIdbCaches(['pa', 'permissions']);
+      } catch (err) {
+        showInlineBanner(host, formatAppError(err, 'Gagal menyimpan konfigurasi /PA.'), 'error');
+      } finally {
+        paSaveBtn.disabled = false;
+        paSaveBtn.textContent = 'Simpan Konfigurasi /PA';
+      }
+    });
 
   host.querySelector('#ops-pa-rubric-reset')?.addEventListener('click', () => {
     const def = DEFAULT_PA_RUBRIC_CONFIG;
@@ -1988,34 +2063,34 @@ export async function renderOpsSettingsView(host, ctx) {
     showInlineBanner(host, 'Nilai input rumus PA dikembalikan ke default. Klik Simpan Rumus PA untuk menerapkan.', 'ok');
   });
 
-  host.querySelector('#ops-pa-rubric-save')?.addEventListener('click', async ev => {
-    const btn = ev.currentTarget;
-    btn.disabled = true;
-    try {
-      const nextPa = collectPaRubricFromForm();
-      const next = normalizeOpsSettings({ ...state.settings, pa: nextPa });
-      state.settings = next;
-      if (ctx.isDemoMode) saveDemoOpsState(state);
-      else {
-        const { error } = await savePortalSettingsBatch(ctx.supabase, [{ key: OPS_SETTINGS_KEY, value: next }]);
-        if (error) throw error;
-        invalidateOpsDomain(['settings']);
-        syncOpsStateCache(state, ctx);
+    host.querySelector('#ops-pa-rubric-save')?.addEventListener('click', async ev => {
+      const btn = ev.currentTarget;
+      btn.disabled = true;
+      try {
+        const nextPa = collectPaRubricFromForm();
+        const next = normalizeOpsSettings({ ...state.settings, pa: nextPa });
+        state.settings = next;
+        if (ctx.isDemoMode) saveDemoOpsState(state);
+        else {
+          const { error } = await savePortalSettingsBatch(ctx.supabase, [{ key: OPS_SETTINGS_KEY, value: next }]);
+          if (error) throw error;
+          invalidateOpsDomain(['settings']);
+          syncOpsStateCache(state, ctx);
+        }
+        invalidatePaWorkspaceCaches();
+        evictDependentIdbCaches(['settings', 'pa']);
+        await renderOpsSettingsView(host, ctx);
+        showInlineBanner(host, 'Rumus kelompok nilai PA berhasil disimpan.', 'ok');
+      } catch (err) {
+        showInlineBanner(host, formatAppError(err, 'Gagal menyimpan rumus PA.'), 'error');
+      } finally {
+        if (btn.isConnected) btn.disabled = false;
       }
-      invalidatePaWorkspaceCaches();
-      await renderOpsSettingsView(host, ctx);
-      showInlineBanner(host, 'Rumus kelompok nilai PA berhasil disimpan.', 'ok');
-    } catch (err) {
-      showInlineBanner(host, formatAppError(err, 'Gagal menyimpan rumus PA.'), 'error');
-    } finally {
-      if (btn.isConnected) btn.disabled = false;
-    }
-  });
+    });
 
-  const paInitPromise = initPaConfigPanel();
-  if (activeTab === 'pa') {
+    paInitPromise = initPaConfigPanel();
     await paInitPromise;
-  }
+  };
 
   let logsOffset = 0;
   let logsTotal = 0;
@@ -2086,74 +2161,101 @@ export async function renderOpsSettingsView(host, ctx) {
     }
   };
 
-  host.querySelector('#ops-logs-refresh')?.addEventListener('click', () => void loadAndRenderActivityLogs());
-  host.querySelector('#ops-logs-status')?.addEventListener('change', () => { logsOffset = 0; void loadAndRenderActivityLogs(); });
-  host.querySelector('#ops-logs-module')?.addEventListener('change', () => { logsOffset = 0; void loadAndRenderActivityLogs(); });
-  host.querySelector('#ops-logs-limit')?.addEventListener('change', () => { logsOffset = 0; void loadAndRenderActivityLogs(); });
-  bindDebouncedInput(host.querySelector('#ops-logs-search'), () => {
-    logsOffset = 0;
-    void loadAndRenderActivityLogs();
-  }, 220);
-  host.querySelector('#ops-logs-prev')?.addEventListener('click', () => {
-    const limitVal = Number(host.querySelector('#ops-logs-limit')?.value || 50) || 50;
-    logsOffset = Math.max(0, logsOffset - limitVal);
-    void loadAndRenderActivityLogs();
-  });
-  host.querySelector('#ops-logs-next')?.addEventListener('click', () => {
-    const limitVal = Number(host.querySelector('#ops-logs-limit')?.value || 50) || 50;
-    if (logsOffset + limitVal < logsTotal) {
-      logsOffset += limitVal;
+  const bindLogsTab = () => {
+    host.querySelector('#ops-logs-refresh')?.addEventListener('click', () => void loadAndRenderActivityLogs());
+    host.querySelector('#ops-logs-status')?.addEventListener('change', () => { logsOffset = 0; void loadAndRenderActivityLogs(); });
+    host.querySelector('#ops-logs-module')?.addEventListener('change', () => { logsOffset = 0; void loadAndRenderActivityLogs(); });
+    host.querySelector('#ops-logs-limit')?.addEventListener('change', () => { logsOffset = 0; void loadAndRenderActivityLogs(); });
+    bindDebouncedInput(host.querySelector('#ops-logs-search'), () => {
+      logsOffset = 0;
       void loadAndRenderActivityLogs();
-    }
-  });
-
-  if (activeTab === 'logs') {
-    void loadAndRenderActivityLogs();
-  }
-
-  host.querySelectorAll('.tab-btn').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const nextTab = btn.dataset.tab;
-      if (!nextTab) return;
-      host.dataset.opsSetTab = nextTab;
-      host.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === nextTab));
-      host.querySelectorAll('[data-panel]').forEach(panel => panel.classList.toggle('hidden', panel.dataset.panel !== nextTab));
-      if (nextTab === 'logs') {
+    }, 220);
+    host.querySelector('#ops-logs-prev')?.addEventListener('click', () => {
+      const limitVal = Number(host.querySelector('#ops-logs-limit')?.value || 50) || 50;
+      logsOffset = Math.max(0, logsOffset - limitVal);
+      void loadAndRenderActivityLogs();
+    });
+    host.querySelector('#ops-logs-next')?.addEventListener('click', () => {
+      const limitVal = Number(host.querySelector('#ops-logs-limit')?.value || 50) || 50;
+      if (logsOffset + limitVal < logsTotal) {
+        logsOffset += limitVal;
         void loadAndRenderActivityLogs();
-      } else if (nextTab === 'pa') {
-        void paInitPromise.then(() => paintPaEditorForSelected());
       }
     });
-  });
+    host.querySelector('#ops-purge-uploaded-att-btn')?.addEventListener('click', async () => {
+      const { openDangerPasswordModal } = await import('../admin-modals.js?v=20261124-hrga-workspace-22');
+      openDangerPasswordModal({
+        kicker: 'ZONA BERBAHAYA · VERIFIKASI PASSWORD',
+        title: 'Hapus Semua Data Upload Attendance?',
+        message: 'Seluruh riwayat batch upload, log mentah absensi, dan antrean pengecualian akan dihapus permanen. Penyesuaian manual HR yang terkonfirmasi dan pemetaan alias NIK tetap dipertahankan. Masukkan password otorisasi untuk melanjutkan.',
+        confirmLabel: 'Hapus Semua Upload Attendance',
+        onConfirm: async pwd => {
+          try {
+            const res = await purgeUploadedAttendanceData(ctx, pwd);
+            evictDependentIdbCaches(['attendance', 'staff_comp', 'staff_meal', 'monthly_recaps', 'pa']);
+            void recordWorkspaceActivity(ctx, {
+              module: 'settings',
+              action: 'purge_uploaded_attendance',
+              status: 'success',
+              summary: `Menghapus seluruh data upload attendance (${Number(res?.deleted_events || 0)} log, ${Number(res?.deleted_batches || 0)} batch)`,
+              details: res
+            });
+            await renderOpsSettingsView(host, ctx);
+            showInlineBanner(
+              host,
+              `Semua data upload attendance berhasil dihapus (${Number(res?.deleted_events || 0)} log absensi & ${Number(res?.deleted_batches || 0)} batch upload).`,
+              'ok'
+            );
+          } catch (err) {
+            void recordWorkspaceActivity(ctx, {
+              module: 'settings',
+              action: 'purge_uploaded_attendance',
+              status: 'failed',
+              summary: 'Gagal menghapus semua data upload attendance',
+              error_message: formatAppError(err)
+            });
+            throw err;
+          }
+        }
+      });
+    });
+    void loadAndRenderActivityLogs();
+  };
 
-  const prShowApprovedMain = host.querySelector('#set-stk-pr-show-approved');
-  const prShowApprovedTab5 = host.querySelector('#set-stk-pr-show-approved-tab5');
-  const prRightWrap = host.querySelector('#sig-pr-r-wrap');
   const syncPrApprovedToggle = checked => {
     const on = Boolean(checked);
+    draftShowApprovedSignature = on;
+    const prShowApprovedMain = host.querySelector('#set-stk-pr-show-approved');
+    const prShowApprovedTab5 = host.querySelector('#set-stk-pr-show-approved-tab5');
+    const prRightWrap = host.querySelector('#sig-pr-r-wrap');
     if (prShowApprovedMain) prShowApprovedMain.checked = on;
     if (prShowApprovedTab5) prShowApprovedTab5.checked = on;
     if (prRightWrap) prRightWrap.style.opacity = on ? '' : '0.55';
   };
-  prShowApprovedMain?.addEventListener('change', e => syncPrApprovedToggle(e.target.checked));
-  prShowApprovedTab5?.addEventListener('change', e => syncPrApprovedToggle(e.target.checked));
 
-  // Dynamic employee picker for Signatories + searchable dropdowns across Settings
-  host.querySelectorAll('.ops-sig-emp-pick').forEach(sel => {
-    sel.addEventListener('change', () => {
-      const opt = sel.selectedOptions[0];
-      const prefix = sel.dataset.targetPrefix;
-      if (!opt || !opt.value) return;
-      host.querySelector(`#${prefix}-nik`).value = opt.value;
-      host.querySelector(`#${prefix}-name`).value = opt.dataset.name || '';
-      if (opt.dataset.pos) host.querySelector(`#${prefix}-title`).value = opt.dataset.pos;
+  const bindSignatoriesTab = () => {
+    const prShowApprovedMain = host.querySelector('#set-stk-pr-show-approved');
+    if (prShowApprovedMain) prShowApprovedMain.checked = draftShowApprovedSignature;
+    const prRightWrap = host.querySelector('#sig-pr-r-wrap');
+    if (prRightWrap) prRightWrap.style.opacity = draftShowApprovedSignature ? '' : '0.55';
+    prShowApprovedMain?.addEventListener('change', e => syncPrApprovedToggle(e.target.checked));
+    host.querySelectorAll('.ops-sig-emp-pick').forEach(sel => {
+      sel.addEventListener('change', () => {
+        const opt = sel.selectedOptions[0];
+        const prefix = sel.dataset.targetPrefix;
+        if (!opt || !opt.value) return;
+        host.querySelector(`#${prefix}-nik`).value = opt.value;
+        host.querySelector(`#${prefix}-name`).value = opt.dataset.name || '';
+        if (opt.dataset.pos) host.querySelector(`#${prefix}-title`).value = opt.dataset.pos;
+      });
     });
-    enhanceSearchableSelect(sel, { placeholder: 'Cari NIK / nama karyawan…' });
-  });
-  host.querySelectorAll('.ws-kiln-emp, .ws-exc-emp, .meal-exc-emp, .att-excl-emp, .rep-excl-emp-pick').forEach(sel => {
-    enhanceSearchableSelect(sel, { placeholder: 'Ketik NIK / nama karyawan…' });
-  });
-  enhanceSearchableSelect(host.querySelector('#meal-ov-emp'), { placeholder: 'Ketik NIK / nama karyawan…' });
+  };
+
+  const bindStationeryTab = () => {
+    const prShowApprovedTab5 = host.querySelector('#set-stk-pr-show-approved-tab5');
+    if (prShowApprovedTab5) prShowApprovedTab5.checked = draftShowApprovedSignature;
+    prShowApprovedTab5?.addEventListener('change', e => syncPrApprovedToggle(e.target.checked));
+  };
 
   const refreshRepExclCounts = () => {
     let grand = 0;
@@ -2167,6 +2269,7 @@ export async function renderOpsSettingsView(host, ctx) {
     if (navBadge) navBadge.textContent = String(grand);
   };
 
+  const bindReportExclusionsTab = () => {
   host.querySelectorAll('[data-rep-excl-tab]').forEach(btn => {
     btn.addEventListener('click', () => {
       const nextRepKey = btn.dataset.repExclTab;
@@ -2257,8 +2360,10 @@ export async function renderOpsSettingsView(host, ctx) {
     tbody?.appendChild(tr);
     enhanceSearchableSelect(tr.querySelector('.att-excl-emp'), { placeholder: 'Ketik NIK / nama karyawan…' });
   });
+  };
 
-  // Repeater bindings for Custom Personnel Schedules, Manual Exceptions, Tariff tables
+  // Repeater bindings for Custom Personnel Schedules & Manual Exceptions
+  const bindSchedulesTab = () => {
   const bindKilnDel = btn => {
     btn?.addEventListener('click', () => {
       const tbodyEl = btn.closest('#ws-kiln-tbody');
@@ -2269,7 +2374,7 @@ export async function renderOpsSettingsView(host, ctx) {
     });
   };
   host.querySelectorAll('.ws-kiln-del').forEach(bindKilnDel);
-  host.querySelectorAll('.ws-exc-del, .drv-t-del').forEach(btn => {
+  host.querySelectorAll('.ws-exc-del').forEach(btn => {
     btn.addEventListener('click', () => btn.closest('tr')?.remove());
   });
 
@@ -2310,7 +2415,9 @@ export async function renderOpsSettingsView(host, ctx) {
     host.querySelector('#ws-exc-tbody')?.appendChild(tr);
     enhanceSearchableSelect(tr.querySelector('.ws-exc-emp'), { placeholder: 'Ketik NIK / nama karyawan…' });
   });
+  };
 
+  const bindMealTab = () => {
   const bindMealExceptionRow = rowEl => {
     const modeSel = rowEl.querySelector('.meal-exc-mode');
     const wdInp = rowEl.querySelector('.meal-exc-wd');
@@ -2387,6 +2494,105 @@ export async function renderOpsSettingsView(host, ctx) {
     }
   });
 
+  const bindMealTitikDel = btn => {
+    btn?.addEventListener('click', () => {
+      const tbodyEl = btn.closest('#meal-titik-tbody');
+      btn.closest('.meal-titik-row')?.remove();
+      if (tbodyEl && !tbodyEl.querySelector('.meal-titik-row')) {
+        tbodyEl.innerHTML = '<tr class="meal-titik-empty"><td colspan="3" class="empty">Belum ada kelompok Titik Pembagian. Klik "+ Tambah Titik".</td></tr>';
+      }
+    });
+  };
+  host.querySelectorAll('.meal-titik-del').forEach(bindMealTitikDel);
+  host.querySelector('#meal-titik-add')?.addEventListener('click', () => {
+    const tbody = host.querySelector('#meal-titik-tbody');
+    tbody?.querySelector('.meal-titik-empty')?.remove();
+    const wrap = document.createElement('tbody');
+    wrap.innerHTML = buildMealTitikRowHtml({ name: '', members: [] });
+    const tr = wrap.firstElementChild;
+    if (!tr || !tbody) return;
+    bindMealTitikDel(tr.querySelector('.meal-titik-del'));
+    tbody.appendChild(tr);
+  });
+
+  // Meal override actions
+  host.querySelector('#meal-ov-add')?.addEventListener('click', async () => {
+    const empSel = host.querySelector('#meal-ov-emp');
+    const nik = empSel?.value;
+    const empName = empSel?.selectedOptions?.[0]?.dataset?.name || '';
+    const workDate = host.querySelector('#meal-ov-date')?.value;
+    const eligible = host.querySelector('#meal-ov-eligible')?.value === 'true';
+    const reason = host.querySelector('#meal-ov-reason')?.value?.trim() || '';
+    if (!nik || !workDate) {
+      showInlineBanner(host, 'Pilih karyawan dan tanggal untuk adjust uang makan.', 'error');
+      return;
+    }
+    const row = {
+      id: `meal-${compactNik(nik)}-${workDate}`,
+      employee_no: nik,
+      employee_name: empName,
+      work_date: workDate,
+      eligible,
+      reason,
+      updated_at: new Date().toISOString()
+    };
+    const nextList = [...(state.staffMealOverrides || [])];
+    const idx = nextList.findIndex(x => compactNik(x.employee_no) === compactNik(nik) && x.work_date === workDate);
+    if (idx >= 0) nextList[idx] = row;
+    else nextList.push(row);
+    state.staffMealOverrides = nextList;
+    if (ctx.isDemoMode) saveDemoOpsState(state);
+    else {
+      const { error } = await ctx.supabase.from('staff_meal_overrides').upsert(row, { onConflict: 'employee_no,work_date' });
+      if (error) {
+        const msg = formatAppError(error, 'Gagal menyimpan adjust uang makan.');
+        void recordWorkspaceActivity(ctx, { module: 'settings', action: 'save_meal_override', status: 'failed', target_id: nik, summary: `Gagal adjust uang makan ${empName}`, error_message: msg });
+        showInlineBanner(host, msg, 'error');
+        return;
+      }
+      syncOpsStateCache(state, ctx);
+      invalidateStaffRpcCaches();
+      evictDependentIdbCaches(['settings', 'staff_meal']);
+    }
+    void recordWorkspaceActivity(ctx, {
+      module: 'settings',
+      action: 'save_meal_override',
+      status: 'success',
+      target_type: 'staff_meal_overrides',
+      target_id: row.id,
+      summary: `Adjust uang makan ${empName} (${workDate}): ${eligible ? 'Dapat' : 'Tidak Dapat'}`
+    });
+    await renderOpsSettingsView(host, ctx);
+    showInlineBanner(host, `Adjust uang makan ${empName} (${workDate}) tersimpan.`, 'ok');
+  });
+
+  host.querySelectorAll('.meal-ov-del').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const id = btn.dataset.id;
+      state.staffMealOverrides = (state.staffMealOverrides || []).filter(m => m.id !== id);
+      if (ctx.isDemoMode) saveDemoOpsState(state);
+      else {
+        const { error } = await ctx.supabase.from('staff_meal_overrides').delete().eq('id', id);
+        if (error) {
+          void recordWorkspaceActivity(ctx, { module: 'settings', action: 'delete_meal_override', status: 'failed', target_id: id, summary: 'Gagal menghapus adjust uang makan', error_message: formatAppError(error) });
+          showInlineBanner(host, formatAppError(error, 'Gagal menghapus adjust uang makan.'), 'error');
+          return;
+        }
+        syncOpsStateCache(state, ctx);
+        invalidateStaffRpcCaches();
+        evictDependentIdbCaches(['settings', 'staff_meal']);
+      }
+      void recordWorkspaceActivity(ctx, { module: 'settings', action: 'delete_meal_override', status: 'success', target_id: id, summary: `Menghapus adjust uang makan (${id})` });
+      renderOpsSettingsView(host, ctx);
+    });
+  });
+  };
+
+  const bindDriverTab = () => {
+  host.querySelectorAll('.drv-t-del').forEach(btn => {
+    btn.addEventListener('click', () => btn.closest('tr')?.remove());
+  });
+
   const addTariffRow = (tbodyId, rowClass) => {
     const tr = document.createElement('tr');
     tr.className = rowClass;
@@ -2427,28 +2633,9 @@ export async function renderOpsSettingsView(host, ctx) {
     tbody.appendChild(tr);
     tr.querySelector('.drv-plot-code')?.focus();
   });
-
-  const bindMealTitikDel = btn => {
-    btn?.addEventListener('click', () => {
-      const tbodyEl = btn.closest('#meal-titik-tbody');
-      btn.closest('.meal-titik-row')?.remove();
-      if (tbodyEl && !tbodyEl.querySelector('.meal-titik-row')) {
-        tbodyEl.innerHTML = '<tr class="meal-titik-empty"><td colspan="3" class="empty">Belum ada kelompok Titik Pembagian. Klik "+ Tambah Titik".</td></tr>';
-      }
-    });
   };
-  host.querySelectorAll('.meal-titik-del').forEach(bindMealTitikDel);
-  host.querySelector('#meal-titik-add')?.addEventListener('click', () => {
-    const tbody = host.querySelector('#meal-titik-tbody');
-    tbody?.querySelector('.meal-titik-empty')?.remove();
-    const wrap = document.createElement('tbody');
-    wrap.innerHTML = buildMealTitikRowHtml({ name: '', members: [] });
-    const tr = wrap.firstElementChild;
-    if (!tr || !tbody) return;
-    bindMealTitikDel(tr.querySelector('.meal-titik-del'));
-    tbody.appendChild(tr);
-  });
 
+  const bindCodebookTab = () => {
   host.querySelector('#set-cuti-pull-hrms')?.addEventListener('click', async e => {
     const btn = e.currentTarget;
     if (!btn || btn.disabled) return;
@@ -2497,74 +2684,48 @@ export async function renderOpsSettingsView(host, ctx) {
       btn.textContent = origText;
     }
   });
+  };
 
-  // Meal override actions
-  host.querySelector('#meal-ov-add')?.addEventListener('click', async () => {
-    const empSel = host.querySelector('#meal-ov-emp');
-    const nik = empSel?.value;
-    const empName = empSel?.selectedOptions?.[0]?.dataset?.name || '';
-    const workDate = host.querySelector('#meal-ov-date')?.value;
-    const eligible = host.querySelector('#meal-ov-eligible')?.value === 'true';
-    const reason = host.querySelector('#meal-ov-reason')?.value?.trim() || '';
-    if (!nik || !workDate) {
-      showInlineBanner(host, 'Pilih karyawan dan tanggal untuk adjust uang makan.', 'error');
-      return;
-    }
-    const row = {
-      id: `meal-${compactNik(nik)}-${workDate}`,
-      employee_no: nik,
-      employee_name: empName,
-      work_date: workDate,
-      eligible,
-      reason,
-      updated_at: new Date().toISOString()
-    };
-    const nextList = [...(state.staffMealOverrides || [])];
-    const idx = nextList.findIndex(x => compactNik(x.employee_no) === compactNik(nik) && x.work_date === workDate);
-    if (idx >= 0) nextList[idx] = row;
-    else nextList.push(row);
-    state.staffMealOverrides = nextList;
-    if (ctx.isDemoMode) saveDemoOpsState(state);
-    else {
-      const { error } = await ctx.supabase.from('staff_meal_overrides').upsert(row, { onConflict: 'employee_no,work_date' });
-      if (error) {
-        const msg = formatAppError(error, 'Gagal menyimpan adjust uang makan.');
-        void recordWorkspaceActivity(ctx, { module: 'settings', action: 'save_meal_override', status: 'failed', target_id: nik, summary: `Gagal adjust uang makan ${empName}`, error_message: msg });
-        showInlineBanner(host, msg, 'error');
-        return;
-      }
-      syncOpsStateCache(state, ctx);
-      invalidateStaffRpcCaches();
-    }
-    void recordWorkspaceActivity(ctx, {
-      module: 'settings',
-      action: 'save_meal_override',
-      status: 'success',
-      target_type: 'staff_meal_overrides',
-      target_id: row.id,
-      summary: `Adjust uang makan ${empName} (${workDate}): ${eligible ? 'Dapat' : 'Tidak Dapat'}`
-    });
-    await renderOpsSettingsView(host, ctx);
-    showInlineBanner(host, `Adjust uang makan ${empName} (${workDate}) tersimpan.`, 'ok');
-  });
+  const TAB_BINDERS = {
+    schedules: bindSchedulesTab,
+    meal: bindMealTab,
+    driver: bindDriverTab,
+    reportExclusions: bindReportExclusionsTab,
+    codebook: bindCodebookTab,
+    signatories: bindSignatoriesTab,
+    stationery: bindStationeryTab,
+    integrations: bindIntegrationsTab,
+    pa: bindPaTab,
+    logs: bindLogsTab
+  };
 
-  host.querySelectorAll('.meal-ov-del').forEach(btn => {
-    btn.addEventListener('click', async () => {
-      const id = btn.dataset.id;
-      state.staffMealOverrides = (state.staffMealOverrides || []).filter(m => m.id !== id);
-      if (ctx.isDemoMode) saveDemoOpsState(state);
-      else {
-        const { error } = await ctx.supabase.from('staff_meal_overrides').delete().eq('id', id);
-        if (error) {
-          void recordWorkspaceActivity(ctx, { module: 'settings', action: 'delete_meal_override', status: 'failed', target_id: id, summary: 'Gagal menghapus adjust uang makan', error_message: formatAppError(error) });
-          showInlineBanner(host, formatAppError(error, 'Gagal menghapus adjust uang makan.'), 'error');
-          return;
-        }
-        syncOpsStateCache(state, ctx);
-        invalidateStaffRpcCaches();
-      }
-      void recordWorkspaceActivity(ctx, { module: 'settings', action: 'delete_meal_override', status: 'success', target_id: id, summary: `Menghapus adjust uang makan (${id})` });
-      renderOpsSettingsView(host, ctx);
+  const mountSettingsTab = async tabKey => {
+    const panel = host.querySelector(`[data-panel="${tabKey}"]`);
+    if (panel && panel.hasAttribute('data-lazy-panel')) {
+      const builder = SETTINGS_PANEL_BUILDERS[tabKey];
+      if (builder) panel.innerHTML = builder();
+      panel.removeAttribute('data-lazy-panel');
+    }
+    if (!mountedTabs.has(tabKey)) {
+      mountedTabs.add(tabKey);
+      const binder = TAB_BINDERS[tabKey];
+      if (binder) await binder(panel);
+    } else if (tabKey === 'logs') {
+      void loadAndRenderActivityLogs();
+    } else if (tabKey === 'pa') {
+      if (paInitPromise) void paInitPromise.then(() => paintPaEditorForSelected());
+      else paintPaEditorForSelected();
+    }
+  };
+
+  host.querySelectorAll('.tab-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const nextTab = btn.dataset.tab;
+      if (!nextTab) return;
+      host.dataset.opsSetTab = nextTab;
+      host.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === nextTab));
+      host.querySelectorAll('[data-panel]').forEach(panel => panel.classList.toggle('hidden', panel.dataset.panel !== nextTab));
+      void mountSettingsTab(nextTab);
     });
   });
 
@@ -2600,6 +2761,7 @@ export async function renderOpsSettingsView(host, ctx) {
       invalidateOpsDomain(['settings', 'attendance', 'driver']);
       syncOpsStateCache(state, ctx);
     }
+    evictDependentIdbCaches(['settings', 'staff_comp', 'staff_meal', 'driver_payroll', 'pa', 'stationery']);
     void recordWorkspaceActivity(ctx, { module: 'settings', action: 'reset_ops_settings', status: 'success', summary: 'Mengembalikan seluruh konfigurasi System Settings ke default' });
     await renderOpsSettingsView(host, ctx);
     showInlineBanner(host, 'Seluruh parameter dikembalikan ke standar default.', 'ok');
@@ -2607,36 +2769,48 @@ export async function renderOpsSettingsView(host, ctx) {
 
   host.querySelector('#ops-set-save')?.addEventListener('click', async () => {
     try {
-      const kilnDryPersonnel = [...host.querySelectorAll('.ws-kiln-row')].map(tr => {
-        const sel = tr.querySelector('.ws-kiln-emp');
-        const opt = sel?.selectedOptions?.[0];
-        return {
-          employee_no: sel?.value || '',
-          full_name: opt?.dataset?.name || '',
-          position: opt?.dataset?.pos || '',
-          weekdayStart: tr.querySelector('.ws-kiln-wds')?.value || '07:30',
-          weekdayEnd: tr.querySelector('.ws-kiln-wde')?.value || '17:00',
-          saturdayStart: tr.querySelector('.ws-kiln-ss')?.value || '07:30',
-          saturdayEnd: tr.querySelector('.ws-kiln-se')?.value || '12:00',
-          notes: tr.querySelector('.ws-kiln-note')?.value?.trim() || ''
-        };
-      }).filter(x => x.employee_no || x.full_name);
+      const hasSched = mountedTabs.has('schedules');
+      const hasMeal = mountedTabs.has('meal');
+      const hasRepExcl = mountedTabs.has('reportExclusions');
+      const hasDriver = mountedTabs.has('driver');
+      const hasSignatories = mountedTabs.has('signatories');
+      const hasCodebook = mountedTabs.has('codebook');
+      const hasStationery = mountedTabs.has('stationery');
 
-      const manualExceptions = [...host.querySelectorAll('.ws-exc-row')].map((tr, i) => {
-        const sel = tr.querySelector('.ws-exc-emp');
-        const opt = sel?.selectedOptions?.[0];
-        return {
-          id: `exc-${i + 1}`,
-          employee_no: sel?.value || '',
-          full_name: opt?.dataset?.name || '',
-          homeBase: tr.querySelector('.ws-exc-hb')?.value?.trim() || 'Pengecualian Manual',
-          weekdayStart: tr.querySelector('.ws-exc-wds')?.value || '07:30',
-          weekdayEnd: tr.querySelector('.ws-exc-wde')?.value || '17:00',
-          saturdayStart: tr.querySelector('.ws-exc-ss')?.value || '07:30',
-          saturdayEnd: tr.querySelector('.ws-exc-se')?.value || '12:00',
-          reason: tr.querySelector('.ws-exc-reason')?.value?.trim() || ''
-        };
-      }).filter(x => x.employee_no || x.full_name);
+      const kilnDryPersonnel = hasSched
+        ? [...host.querySelectorAll('.ws-kiln-row')].map(tr => {
+            const sel = tr.querySelector('.ws-kiln-emp');
+            const opt = sel?.selectedOptions?.[0];
+            return {
+              employee_no: sel?.value || '',
+              full_name: opt?.dataset?.name || '',
+              position: opt?.dataset?.pos || '',
+              weekdayStart: tr.querySelector('.ws-kiln-wds')?.value || '07:30',
+              weekdayEnd: tr.querySelector('.ws-kiln-wde')?.value || '17:00',
+              saturdayStart: tr.querySelector('.ws-kiln-ss')?.value || '07:30',
+              saturdayEnd: tr.querySelector('.ws-kiln-se')?.value || '12:00',
+              notes: tr.querySelector('.ws-kiln-note')?.value?.trim() || ''
+            };
+          }).filter(x => x.employee_no || x.full_name)
+        : (ws.kilnDryPersonnel || []);
+
+      const manualExceptions = hasSched
+        ? [...host.querySelectorAll('.ws-exc-row')].map((tr, i) => {
+            const sel = tr.querySelector('.ws-exc-emp');
+            const opt = sel?.selectedOptions?.[0];
+            return {
+              id: `exc-${i + 1}`,
+              employee_no: sel?.value || '',
+              full_name: opt?.dataset?.name || '',
+              homeBase: tr.querySelector('.ws-exc-hb')?.value?.trim() || 'Pengecualian Manual',
+              weekdayStart: tr.querySelector('.ws-exc-wds')?.value || '07:30',
+              weekdayEnd: tr.querySelector('.ws-exc-wde')?.value || '17:00',
+              saturdayStart: tr.querySelector('.ws-exc-ss')?.value || '07:30',
+              saturdayEnd: tr.querySelector('.ws-exc-se')?.value || '12:00',
+              reason: tr.querySelector('.ws-exc-reason')?.value?.trim() || ''
+            };
+          }).filter(x => x.employee_no || x.full_name)
+        : (ws.manualExceptions || []);
 
       const readTariffRows = (selector, fb) => {
         const rows = [...host.querySelectorAll(selector)].map(tr => ({
@@ -2662,161 +2836,240 @@ export async function renderOpsSettingsView(host, ctx) {
           rightLabel: r.label, rightNik: r.nik, rightName: r.name, rightTitle: r.title
         };
       };
-      const sumL = readSig('sig-sum-l');
-      const sumR = readSig('sig-sum-r');
-      const supportSig = readThreeSig('sig-sup');
-      const indoorSig = readThreeSig('sig-ind');
-      const outdoorSig = readThreeSig('sig-out');
-      const radinSig = readThreeSig('sig-rad');
-      const csL = readSig('sig-cs-l');
-      const csR = readSig('sig-cs-r');
-      const stfL = readSig('sig-stf-l');
-      const stfR = readSig('sig-stf-r');
-      const prL = readSig('sig-pr-l');
-      const prR = readSig('sig-pr-r');
+      const sumSig = hasSignatories
+        ? (() => {
+            const sumL = readSig('sig-sum-l');
+            const sumR = readSig('sig-sum-r');
+            return {
+              leftLabel: sumL.label, leftNik: sumL.nik, leftName: sumL.name, leftTitle: sumL.title,
+              rightLabel: sumR.label, rightNik: sumR.nik, rightName: sumR.name, rightTitle: sumR.title
+            };
+          })()
+        : sig.summary;
+      const supportSig = hasSignatories ? readThreeSig('sig-sup') : sig.support;
+      const indoorSig = hasSignatories ? readThreeSig('sig-ind') : sig.indoor;
+      const outdoorSig = hasSignatories ? readThreeSig('sig-out') : sig.outdoor;
+      const radinSig = hasSignatories ? readThreeSig('sig-rad') : sig.radin;
+      const csSig = hasSignatories
+        ? (() => {
+            const csL = readSig('sig-cs-l');
+            const csR = readSig('sig-cs-r');
+            return {
+              leftLabel: csL.label, leftNik: csL.nik, leftName: csL.name, leftTitle: csL.title,
+              rightLabel: csR.label, rightNik: csR.nik, rightName: csR.name, rightTitle: csR.title
+            };
+          })()
+        : sig.checksheet;
+      const stfSig = hasSignatories
+        ? (() => {
+            const stfL = readSig('sig-stf-l');
+            const stfR = readSig('sig-stf-r');
+            return {
+              leftLabel: stfL.label, leftNik: stfL.nik, leftName: stfL.name, leftTitle: stfL.title,
+              rightLabel: stfR.label, rightNik: stfR.nik, rightName: stfR.name, rightTitle: stfR.title
+            };
+          })()
+        : sig.staffReport;
+      const prL = hasSignatories
+        ? readSig('sig-pr-l')
+        : {
+            label: s.stationery.prConfig.preparedLabel,
+            nik: s.stationery.prConfig.defaultPreparedNik,
+            name: s.stationery.prConfig.defaultPreparedName,
+            title: s.stationery.prConfig.defaultPreparedTitle
+          };
+      const prR = hasSignatories
+        ? readSig('sig-pr-r')
+        : {
+            label: s.stationery.prConfig.approvedLabel,
+            nik: s.stationery.prConfig.defaultApprovedNik,
+            name: s.stationery.prConfig.defaultApprovedName,
+            title: s.stationery.prConfig.defaultApprovedTitle
+          };
 
       const codebook = {};
-      for (const c of [...STAFF_ATTENDANCE_CODE_ORDER, 'OFF']) {
-        codebook[c] = host.querySelector(`#set-att-cb-${c}`)?.value?.trim() || DEFAULT_STAFF_CODEBOOK[c] || c;
+      if (hasCodebook) {
+        for (const c of [...STAFF_ATTENDANCE_CODE_ORDER, 'OFF']) {
+          codebook[c] = host.querySelector(`#set-att-cb-${c}`)?.value?.trim() || DEFAULT_STAFF_CODEBOOK[c] || c;
+        }
+      } else {
+        for (const c of [...STAFF_ATTENDANCE_CODE_ORDER, 'OFF']) {
+          codebook[c] = s.attendance.codebook?.[c] || DEFAULT_STAFF_CODEBOOK[c] || c;
+        }
       }
-      const rawCodeMappings = {};
-      for (const c of ATTENDANCE_CODE_MAPPING_ORDER) {
-        rawCodeMappings[c] = host.querySelector(`#set-att-map-${c}`)?.value ?? '';
-      }
-      const codeMappings = normalizeAttendanceCodeMappings(rawCodeMappings);
-      const reholzUnknownCodeTarget = host.querySelector('#set-att-reholz-unknown')?.value || DEFAULT_REHOLZ_UNKNOWN_CODE_TARGET;
-      const includeHInReportTotals = Boolean(host.querySelector('#set-att-rep-inc-h')?.checked);
+      const nextCodeMappings = hasCodebook
+        ? (() => {
+            const rawCodeMappings = {};
+            for (const c of ATTENDANCE_CODE_MAPPING_ORDER) {
+              rawCodeMappings[c] = host.querySelector(`#set-att-map-${c}`)?.value ?? '';
+            }
+            return normalizeAttendanceCodeMappings(rawCodeMappings);
+          })()
+        : codeMappings;
+      const reholzUnknownCodeTarget = hasCodebook
+        ? (host.querySelector('#set-att-reholz-unknown')?.value || DEFAULT_REHOLZ_UNKNOWN_CODE_TARGET)
+        : reholzUnknownTarget;
+      const includeHInReportTotals = hasCodebook
+        ? Boolean(host.querySelector('#set-att-rep-inc-h')?.checked)
+        : Boolean(s.attendance.includeHInReportTotals);
       const staffReportTotalColumns = includeHInReportTotals
         ? ['H', 'S', 'I', 'A', 'T', 'PA', 'CT', 'CI', 'PC', 'L', 'DS']
         : ['S', 'I', 'A', 'T', 'PA', 'CT', 'CI', 'PC', 'L', 'DS'];
 
-      const slocArr = host.querySelector('#set-stk-slocs').value.split(',').map(x => x.trim().toUpperCase()).filter(Boolean);
-      const exclArr = host.querySelector('#set-drv-excl').value.split(',').map(x => x.trim().toUpperCase()).filter(Boolean);
+      const slocArr = hasStationery
+        ? (host.querySelector('#set-stk-slocs')?.value || '').split(',').map(x => x.trim().toUpperCase()).filter(Boolean)
+        : [...(s.stationery.canonicalSlocs || DEFAULT_CANONICAL_SLOCS)];
+      const exclArr = hasDriver
+        ? (host.querySelector('#set-drv-excl')?.value || '').split(',').map(x => x.trim().toUpperCase()).filter(Boolean)
+        : [...(s.driver.excludedDriverNames || [])];
 
-      const excludedEmployees = [...host.querySelectorAll('.att-excl-row')].map(tr => {
-        const sel = tr.querySelector('.att-excl-emp');
-        const opt = sel?.selectedOptions?.[0];
-        return {
-          employee_no: sel?.value || '',
-          full_name: opt?.dataset?.name || '',
-          reason: tr.querySelector('.att-excl-reason')?.value?.trim() || ''
-        };
-      }).filter(x => x.employee_no || x.full_name);
+      const excludedEmployees = hasRepExcl
+        ? [...host.querySelectorAll('.att-excl-row')].map(tr => {
+            const sel = tr.querySelector('.att-excl-emp');
+            const opt = sel?.selectedOptions?.[0];
+            return {
+              employee_no: sel?.value || '',
+              full_name: opt?.dataset?.name || '',
+              reason: tr.querySelector('.att-excl-reason')?.value?.trim() || ''
+            };
+          }).filter(x => x.employee_no || x.full_name)
+        : (s.attendance.excludedEmployees || []);
 
-      const mealExceptions = [...host.querySelectorAll('.meal-exc-row')].map((tr, i) => {
-        const sel = tr.querySelector('.meal-exc-emp');
-        const opt = sel?.selectedOptions?.[0];
-        const mode = tr.querySelector('.meal-exc-mode')?.value === 'custom_amount' ? 'custom_amount' : 'none';
-        return {
-          id: `mexc-${i + 1}`,
-          employee_no: sel?.value || '',
-          full_name: opt?.dataset?.name || '',
-          mode,
-          weekdayAmount: mode === 'custom_amount' ? Number(tr.querySelector('.meal-exc-wd')?.value || 0) : 0,
-          saturdayAmount: mode === 'custom_amount' ? Number(tr.querySelector('.meal-exc-sat')?.value || 0) : 0,
-          includeEkstraMeal: Boolean(tr.querySelector('.meal-exc-ekstra')?.checked),
-          excludeAttendance: Boolean(tr.querySelector('.meal-exc-att')?.checked),
-          reason: tr.querySelector('.meal-exc-reason')?.value?.trim() || '',
-          ...(tr.dataset.autoRule ? { autoRule: tr.dataset.autoRule } : {})
-        };
-      }).filter(x => x.employee_no || x.full_name);
+      const mealExceptions = hasMeal
+        ? [...host.querySelectorAll('.meal-exc-row')].map((tr, i) => {
+            const sel = tr.querySelector('.meal-exc-emp');
+            const opt = sel?.selectedOptions?.[0];
+            const mode = tr.querySelector('.meal-exc-mode')?.value === 'custom_amount' ? 'custom_amount' : 'none';
+            return {
+              id: `mexc-${i + 1}`,
+              employee_no: sel?.value || '',
+              full_name: opt?.dataset?.name || '',
+              mode,
+              weekdayAmount: mode === 'custom_amount' ? Number(tr.querySelector('.meal-exc-wd')?.value || 0) : 0,
+              saturdayAmount: mode === 'custom_amount' ? Number(tr.querySelector('.meal-exc-sat')?.value || 0) : 0,
+              includeEkstraMeal: Boolean(tr.querySelector('.meal-exc-ekstra')?.checked),
+              excludeAttendance: Boolean(tr.querySelector('.meal-exc-att')?.checked),
+              reason: tr.querySelector('.meal-exc-reason')?.value?.trim() || '',
+              ...(tr.dataset.autoRule ? { autoRule: tr.dataset.autoRule } : {})
+            };
+          }).filter(x => x.employee_no || x.full_name)
+        : (s.attendance.mealExceptions || []);
 
-      const mealTitikGroups = [...host.querySelectorAll('.meal-titik-row')].map(tr => ({
-        name: tr.querySelector('.meal-titik-name')?.value?.trim() || '',
-        members: String(tr.querySelector('.meal-titik-members')?.value || '')
-          .split(/[\n,;]+/)
-          .map(x => x.trim())
-          .filter(Boolean)
-      })).filter(g => g.name);
+      const mealTitikGroups = hasMeal
+        ? [...host.querySelectorAll('.meal-titik-row')].map(tr => ({
+            name: tr.querySelector('.meal-titik-name')?.value?.trim() || '',
+            members: String(tr.querySelector('.meal-titik-members')?.value || '')
+              .split(/[\n,;]+/)
+              .map(x => x.trim())
+              .filter(Boolean)
+          })).filter(g => g.name)
+        : s.attendance.mealTitikGroups;
 
-      const reportExclusionsRaw = {};
-      for (const meta of REPORT_EXCLUSION_KEYS) {
-        reportExclusionsRaw[meta.key] = [...host.querySelectorAll(`#rep-excl-tbody-${meta.key} .rep-excl-row`)].map((tr, i) => ({
-          id: `repex-${meta.key}-${i + 1}`,
-          employee_no: tr.dataset.empNik || '',
-          full_name: tr.dataset.empName || '',
-          reason: tr.querySelector('.rep-excl-reason')?.value?.trim() || ''
-        })).filter(x => x.employee_no || x.full_name);
-      }
+      const reportExclusionsRaw = hasRepExcl
+        ? (() => {
+            const raw = {};
+            for (const meta of REPORT_EXCLUSION_KEYS) {
+              raw[meta.key] = [...host.querySelectorAll(`#rep-excl-tbody-${meta.key} .rep-excl-row`)].map((tr, i) => ({
+                id: `repex-${meta.key}-${i + 1}`,
+                employee_no: tr.dataset.empNik || '',
+                full_name: tr.dataset.empName || '',
+                reason: tr.querySelector('.rep-excl-reason')?.value?.trim() || ''
+              })).filter(x => x.employee_no || x.full_name);
+            }
+            return raw;
+          })()
+        : (s.attendance.reportExclusions || {});
 
       const next = normalizeOpsSettings({
         attendance: {
           ...s.attendance,
-          cutoffStartDay: host.querySelector('#set-att-start').value,
-          cutoffEndDay: host.querySelector('#set-att-end').value,
-          lateThresholdMinutes: host.querySelector('#set-att-late-min').value,
-          earlyLeaveThresholdMinutes: host.querySelector('#set-att-early-min').value,
-          lateAndEarlyPriority: host.querySelector('#set-att-late-pa-prio').value,
-          mealThresholdMinutes: host.querySelector('#set-att-meal-min').value,
-          mealAllowanceEnabled: Boolean(host.querySelector('#set-att-meal-enabled')?.checked),
-          mealAllowanceAmount: host.querySelector('#set-att-meal-amt').value,
-          earlyLeaveMealForfeitEnabled: Boolean(host.querySelector('#set-att-early-meal-enabled')?.checked),
-          earlyLeaveMealCutoffTime: host.querySelector('#set-att-early-meal-cut')?.value || '15:00',
-          saturdayMealEnabled: Boolean(host.querySelector('#set-att-sat-meal-enabled')?.checked),
-          saturdayMealRequireCutoff: Boolean(host.querySelector('#set-att-sat-meal-req-cut')?.checked),
-          saturdayMealCutoffTime: host.querySelector('#set-att-sat-meal-cut')?.value || '15:00',
-          saturdayMealAllowanceAmount: host.querySelector('#set-att-sat-meal-amt')?.value ?? 7500,
-          holidayMealEnabled: Boolean(host.querySelector('#set-att-hol-meal-enabled')?.checked),
-          holidayMealAmount: host.querySelector('#set-att-hol-meal-amt')?.value ?? 10000,
-          mealRequireCheckout: Boolean(host.querySelector('#set-att-meal-req-out')?.checked),
-          ekstraMealEnabled: Boolean(host.querySelector('#set-att-em-enabled')?.checked),
-          ekstraMealMinHours: host.querySelector('#set-att-em-min-hrs')?.value ?? 2,
-          ekstraMealWeekdayStartTime: host.querySelector('#set-att-em-wd-start')?.value || '17:00',
-          ekstraMealSaturdayStartTime: host.querySelector('#set-att-em-sat-start')?.value || '15:00',
-          ekstraMealFirst2hAmount: host.querySelector('#set-att-em-1')?.value ?? 6000,
-          ekstraMealSecond2hAmount: host.querySelector('#set-att-em-2')?.value ?? 6000,
-          ekstraMealThird2hAmount: host.querySelector('#set-att-em-3')?.value ?? 8000,
-          ekstraMealNext2hAmount: host.querySelector('#set-att-em-4')?.value ?? 10000,
-          mealPeriodStartDay: host.querySelector('#set-att-meal-start').value,
-          mealPeriodLengthDays: host.querySelector('#set-att-meal-len').value,
-          mealAutoOnManualHadir: Boolean(host.querySelector('#set-att-meal-manual-h')?.checked),
+          ...(hasSched ? {
+            cutoffStartDay: host.querySelector('#set-att-start').value,
+            cutoffEndDay: host.querySelector('#set-att-end').value,
+            lateThresholdMinutes: host.querySelector('#set-att-late-min').value,
+            earlyLeaveThresholdMinutes: host.querySelector('#set-att-early-min').value,
+            lateAndEarlyPriority: host.querySelector('#set-att-late-pa-prio').value,
+            mitraLateCutoffTime: host.querySelector('#set-att-mitra-late').value,
+            radinLateCutoffTime: host.querySelector('#set-att-radin-late').value,
+            workingDaysBasis: host.querySelector('#set-att-basis').value,
+            maxPaidDaysCap: host.querySelector('#set-att-cap').value,
+            latePenaltyWeight: host.querySelector('#set-att-tweight').value,
+            holidayCreditWeight: host.querySelector('#set-att-hweight').value,
+            warningAbsenceThreshold: host.querySelector('#set-att-warn').value,
+            autoMarkNoPunchAs: host.querySelector('#set-att-nopunch').value,
+            exemptDriverLateFlag: host.querySelector('#set-att-exempt-drv').checked,
+            preserveConfirmedReviews: host.querySelector('#set-att-lock-rev').checked,
+            workSchedules: {
+              pasuruan: {
+                label: s.attendance.workSchedules.pasuruan.label,
+                weekdayStart: host.querySelector('#ws-pas-wd-s').value,
+                weekdayEnd: host.querySelector('#ws-pas-wd-e').value,
+                saturdayStart: host.querySelector('#ws-pas-sat-s').value,
+                saturdayEnd: host.querySelector('#ws-pas-sat-e').value
+              },
+              surabayaJakarta: {
+                label: s.attendance.workSchedules.surabayaJakarta.label,
+                weekdayStart: host.querySelector('#ws-sby-wd-s').value,
+                weekdayEnd: host.querySelector('#ws-sby-wd-e').value,
+                saturdayStart: host.querySelector('#ws-sby-sat-s').value,
+                saturdayEnd: host.querySelector('#ws-sby-sat-e').value
+              },
+              kilnDryPersonnel,
+              manualExceptions,
+              radinPolicy: s.attendance.workSchedules.radinPolicy
+            }
+          } : {
+            workSchedules: {
+              ...s.attendance.workSchedules,
+              kilnDryPersonnel,
+              manualExceptions
+            }
+          }),
+          ...(hasMeal ? {
+            mealThresholdMinutes: host.querySelector('#set-att-meal-min').value,
+            mealAllowanceEnabled: Boolean(host.querySelector('#set-att-meal-enabled')?.checked),
+            mealAllowanceAmount: host.querySelector('#set-att-meal-amt').value,
+            earlyLeaveMealForfeitEnabled: Boolean(host.querySelector('#set-att-early-meal-enabled')?.checked),
+            earlyLeaveMealCutoffTime: host.querySelector('#set-att-early-meal-cut')?.value || '15:00',
+            saturdayMealEnabled: Boolean(host.querySelector('#set-att-sat-meal-enabled')?.checked),
+            saturdayMealRequireCutoff: Boolean(host.querySelector('#set-att-sat-meal-req-cut')?.checked),
+            saturdayMealCutoffTime: host.querySelector('#set-att-sat-meal-cut')?.value || '15:00',
+            saturdayMealAllowanceAmount: host.querySelector('#set-att-sat-meal-amt')?.value ?? 7500,
+            holidayMealEnabled: Boolean(host.querySelector('#set-att-hol-meal-enabled')?.checked),
+            holidayMealAmount: host.querySelector('#set-att-hol-meal-amt')?.value ?? 10000,
+            mealRequireCheckout: Boolean(host.querySelector('#set-att-meal-req-out')?.checked),
+            ekstraMealEnabled: Boolean(host.querySelector('#set-att-em-enabled')?.checked),
+            ekstraMealMinHours: host.querySelector('#set-att-em-min-hrs')?.value ?? 2,
+            ekstraMealWeekdayStartTime: host.querySelector('#set-att-em-wd-start')?.value || '17:00',
+            ekstraMealSaturdayStartTime: host.querySelector('#set-att-em-sat-start')?.value || '15:00',
+            ekstraMealFirst2hAmount: host.querySelector('#set-att-em-1')?.value ?? 6000,
+            ekstraMealSecond2hAmount: host.querySelector('#set-att-em-2')?.value ?? 6000,
+            ekstraMealThird2hAmount: host.querySelector('#set-att-em-3')?.value ?? 8000,
+            ekstraMealNext2hAmount: host.querySelector('#set-att-em-4')?.value ?? 10000,
+            mealPeriodStartDay: host.querySelector('#set-att-meal-start').value,
+            mealPeriodLengthDays: host.querySelector('#set-att-meal-len').value,
+            mealAutoOnManualHadir: Boolean(host.querySelector('#set-att-meal-manual-h')?.checked),
+            mealExceptions,
+            mealExceptionsManaged: true,
+            exemptReholzSurabayaFromMeal: Boolean(host.querySelector('#set-att-exempt-reholz-sby')?.checked),
+            mealTitikGroups: mealTitikGroups.length ? mealTitikGroups : s.attendance.mealTitikGroups
+          } : {}),
           excludedEmployees,
           reportExclusions: reportExclusionsRaw,
-          mealExceptions,
-          mealExceptionsManaged: true,
-          exemptReholzSurabayaFromMeal: Boolean(host.querySelector('#set-att-exempt-reholz-sby')?.checked),
           includeHInReportTotals,
           staffReportTotalColumns,
-          reportSummaryShowPg: Boolean(host.querySelector('#set-att-rep-sum-pg')?.checked),
-          reportSummaryShowTotL: Boolean(host.querySelector('#set-att-rep-sum-totl')?.checked),
-          reportSummaryShowH: false,
-          reportSummaryShowPot: Boolean(host.querySelector('#set-att-rep-sum-pot')?.checked),
-          reportSummaryShowTotal: false,
-          mealTitikGroups: mealTitikGroups.length ? mealTitikGroups : s.attendance.mealTitikGroups,
-          reportPotMultiplier: host.querySelector('#set-att-pot-mult')?.value ?? 0.5,
-          reportPotPgMultiplier: host.querySelector('#set-att-pot-pg-mult')?.value ?? 1,
+          ...(hasCodebook ? {
+            reportSummaryShowPg: Boolean(host.querySelector('#set-att-rep-sum-pg')?.checked),
+            reportSummaryShowTotL: Boolean(host.querySelector('#set-att-rep-sum-totl')?.checked),
+            reportSummaryShowH: false,
+            reportSummaryShowPot: Boolean(host.querySelector('#set-att-rep-sum-pot')?.checked),
+            reportSummaryShowTotal: false,
+            reportPotMultiplier: host.querySelector('#set-att-pot-mult')?.value ?? 0.5,
+            reportPotPgMultiplier: host.querySelector('#set-att-pot-pg-mult')?.value ?? 1
+          } : {}),
           codebook,
-          codeMappings,
-          reholzUnknownCodeTarget,
-          mitraLateCutoffTime: host.querySelector('#set-att-mitra-late').value,
-          radinLateCutoffTime: host.querySelector('#set-att-radin-late').value,
-          workingDaysBasis: host.querySelector('#set-att-basis').value,
-          maxPaidDaysCap: host.querySelector('#set-att-cap').value,
-          latePenaltyWeight: host.querySelector('#set-att-tweight').value,
-          holidayCreditWeight: host.querySelector('#set-att-hweight').value,
-          warningAbsenceThreshold: host.querySelector('#set-att-warn').value,
-          autoMarkNoPunchAs: host.querySelector('#set-att-nopunch').value,
-          exemptDriverLateFlag: host.querySelector('#set-att-exempt-drv').checked,
-          preserveConfirmedReviews: host.querySelector('#set-att-lock-rev').checked,
-          workSchedules: {
-            pasuruan: {
-              label: s.attendance.workSchedules.pasuruan.label,
-              weekdayStart: host.querySelector('#ws-pas-wd-s').value,
-              weekdayEnd: host.querySelector('#ws-pas-wd-e').value,
-              saturdayStart: host.querySelector('#ws-pas-sat-s').value,
-              saturdayEnd: host.querySelector('#ws-pas-sat-e').value
-            },
-            surabayaJakarta: {
-              label: s.attendance.workSchedules.surabayaJakarta.label,
-              weekdayStart: host.querySelector('#ws-sby-wd-s').value,
-              weekdayEnd: host.querySelector('#ws-sby-wd-e').value,
-              saturdayStart: host.querySelector('#ws-sby-sat-s').value,
-              saturdayEnd: host.querySelector('#ws-sby-sat-e').value
-            },
-            kilnDryPersonnel,
-            manualExceptions,
-            radinPolicy: s.attendance.workSchedules.radinPolicy
-          }
+          codeMappings: nextCodeMappings,
+          reholzUnknownCodeTarget
         },
         reholz: (() => {
           const nextId = host.querySelector('#set-reholz-email')
@@ -2835,109 +3088,108 @@ export async function renderOpsSettingsView(host, ctx) {
             readerPassword: nextPin
           };
         })(),
-        cuti: {
-          ...s.cuti,
-          defaultAnnualQuota: host.querySelector('#set-cuti-quota').value,
-          cutiBersamaDeduction: host.querySelector('#set-cuti-bersama').value,
-          confirmationDaysThreshold: host.querySelector('#set-cuti-days').value,
-          enableConfirmationGate: host.querySelector('#set-cuti-gate').checked
-        },
+        cuti: hasCodebook
+          ? {
+              ...s.cuti,
+              defaultAnnualQuota: host.querySelector('#set-cuti-quota').value,
+              cutiBersamaDeduction: host.querySelector('#set-cuti-bersama').value,
+              confirmationDaysThreshold: host.querySelector('#set-cuti-days').value,
+              enableConfirmationGate: host.querySelector('#set-cuti-gate').checked
+            }
+          : s.cuti,
         driver: {
           ...s.driver,
-          requiredPositionKeyword: host.querySelector('#set-drv-pos').value,
-          excludedDriverNames: exclArr,
-          weekdayNormalHours: host.querySelector('#set-drv-wd-norm').value,
-          saturdayNormalHours: host.querySelector('#set-drv-sat-norm').value,
-          defaultMonthlyWage: host.querySelector('#set-drv-monthly').value,
-          workingDayDivisor: host.querySelector('#set-drv-div').value,
-          defaultDailyWage: host.querySelector('#set-drv-daily').value,
-          bpjsDefaultAmount: host.querySelector('#set-drv-bpjs').value,
-          bpjsPeriodRule: host.querySelector('#set-drv-bpjs-rule').value,
-          overtimeBreakThresholdHours: host.querySelector('#set-drv-brk-thr').value,
-          overtimeBreakDeductionHours: host.querySelector('#set-drv-brk-ded').value,
-          reportLocationLabel: host.querySelector('#set-drv-loc').value,
-          sectionHighlightColor: host.querySelector('#set-drv-sec-hl')?.value || '#ffff00',
-          extraWeekdayHalfHourIncrement: host.querySelector('#set-drv-wk-ext').value,
-          extraHolidayHalfHourIncrement: host.querySelector('#set-drv-hol-ext').value,
-          payrollRulesConfirmed: host.querySelector('#set-drv-confirmed').checked,
-          driverMealEnabled: Boolean(host.querySelector('#set-drv-meal-enabled')?.checked),
-          driverMealAmount: Number(host.querySelector('#set-drv-meal-amt')?.value ?? 7500),
-          driverMealExcludeHolidays: Boolean(host.querySelector('#set-drv-meal-ex-hol')?.checked),
-          driverMealExcludeSaturday: Boolean(host.querySelector('#set-drv-meal-ex-hol')?.checked),
-          driverMealAllowSinglePunch: Boolean(host.querySelector('#set-drv-meal-single')?.checked),
-          driverEkstraMealEnabled: Boolean(host.querySelector('#set-drv-ekstra-meal')?.checked),
-          ...(() => {
-            const seenCodes = new Set();
-            const seenSecs = new Set();
-            const plottingOptions = [];
-            host.querySelectorAll('#drv-plot-tbody .drv-plot-row').forEach(tr => {
-              const code = String(tr.querySelector('.drv-plot-code')?.value || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 2);
-              const section = String(tr.querySelector('.drv-plot-sec')?.value || '').trim();
-              if (!code || !section) return;
-              const secLow = section.toLowerCase();
-              if (seenCodes.has(code) || seenSecs.has(secLow)) return;
-              seenCodes.add(code);
-              seenSecs.add(secLow);
-              plottingOptions.push({ code, section });
-            });
-            const finalOpts = plottingOptions.length ? plottingOptions : getDriverPlottingOptions(s);
-            return {
-              plottingOptions: finalOpts,
-              sections: finalOpts.map(p => p.section),
-              checksheetCodes: Object.fromEntries(finalOpts.map(p => [p.code, p.section.toUpperCase()]))
-            };
-          })(),
-          weekdayOvertimeTariff: readTariffRows('.drv-wk-row', DEFAULT_WEEKDAY_OVERTIME_TARIFF),
-          holidayOvertimeTariff: readTariffRows('.drv-hol-row', DEFAULT_HOLIDAY_OVERTIME_TARIFF),
+          ...(hasDriver ? {
+            requiredPositionKeyword: host.querySelector('#set-drv-pos').value,
+            excludedDriverNames: exclArr,
+            weekdayNormalHours: host.querySelector('#set-drv-wd-norm').value,
+            saturdayNormalHours: host.querySelector('#set-drv-sat-norm').value,
+            defaultMonthlyWage: host.querySelector('#set-drv-monthly').value,
+            workingDayDivisor: host.querySelector('#set-drv-div').value,
+            defaultDailyWage: host.querySelector('#set-drv-daily').value,
+            bpjsDefaultAmount: host.querySelector('#set-drv-bpjs').value,
+            bpjsPeriodRule: host.querySelector('#set-drv-bpjs-rule').value,
+            overtimeBreakThresholdHours: host.querySelector('#set-drv-brk-thr').value,
+            overtimeBreakDeductionHours: host.querySelector('#set-drv-brk-ded').value,
+            reportLocationLabel: host.querySelector('#set-drv-loc').value,
+            sectionHighlightColor: host.querySelector('#set-drv-sec-hl')?.value || '#ffff00',
+            extraWeekdayHalfHourIncrement: host.querySelector('#set-drv-wk-ext').value,
+            extraHolidayHalfHourIncrement: host.querySelector('#set-drv-hol-ext').value,
+            payrollRulesConfirmed: host.querySelector('#set-drv-confirmed').checked,
+            driverMealEnabled: Boolean(host.querySelector('#set-drv-meal-enabled')?.checked),
+            driverMealAmount: Number(host.querySelector('#set-drv-meal-amt')?.value ?? 7500),
+            driverMealExcludeHolidays: Boolean(host.querySelector('#set-drv-meal-ex-hol')?.checked),
+            driverMealExcludeSaturday: Boolean(host.querySelector('#set-drv-meal-ex-hol')?.checked),
+            driverMealAllowSinglePunch: Boolean(host.querySelector('#set-drv-meal-single')?.checked),
+            driverEkstraMealEnabled: Boolean(host.querySelector('#set-drv-ekstra-meal')?.checked),
+            ...(() => {
+              const seenCodes = new Set();
+              const seenSecs = new Set();
+              const plottingOptions = [];
+              host.querySelectorAll('#drv-plot-tbody .drv-plot-row').forEach(tr => {
+                const code = String(tr.querySelector('.drv-plot-code')?.value || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 2);
+                const section = String(tr.querySelector('.drv-plot-sec')?.value || '').trim();
+                if (!code || !section) return;
+                const secLow = section.toLowerCase();
+                if (seenCodes.has(code) || seenSecs.has(secLow)) return;
+                seenCodes.add(code);
+                seenSecs.add(secLow);
+                plottingOptions.push({ code, section });
+              });
+              const finalOpts = plottingOptions.length ? plottingOptions : getDriverPlottingOptions(s);
+              return {
+                plottingOptions: finalOpts,
+                sections: finalOpts.map(p => p.section),
+                checksheetCodes: Object.fromEntries(finalOpts.map(p => [p.code, p.section.toUpperCase()]))
+              };
+            })(),
+            weekdayOvertimeTariff: readTariffRows('.drv-wk-row', DEFAULT_WEEKDAY_OVERTIME_TARIFF),
+            holidayOvertimeTariff: readTariffRows('.drv-hol-row', DEFAULT_HOLIDAY_OVERTIME_TARIFF)
+          } : {}),
           signatories: {
-            summary: {
-              leftLabel: sumL.label, leftNik: sumL.nik, leftName: sumL.name, leftTitle: sumL.title,
-              rightLabel: sumR.label, rightNik: sumR.nik, rightName: sumR.name, rightTitle: sumR.title
-            },
+            summary: sumSig,
             support: supportSig,
             indoor: indoorSig,
             outdoor: outdoorSig,
             department: supportSig,
             radin: radinSig,
-            checksheet: {
-              leftLabel: csL.label, leftNik: csL.nik, leftName: csL.name, leftTitle: csL.title,
-              rightLabel: csR.label, rightNik: csR.nik, rightName: csR.name, rightTitle: csR.title
-            },
-            staffReport: {
-              leftLabel: stfL.label, leftNik: stfL.nik, leftName: stfL.name, leftTitle: stfL.title,
-              rightLabel: stfR.label, rightNik: stfR.nik, rightName: stfR.name, rightTitle: stfR.title
-            }
+            checksheet: csSig,
+            staffReport: stfSig
           }
         },
         stationery: {
           ...s.stationery,
-          purchaseHorizon: host.querySelector('#set-stk-horizon').value,
-          safetyStockMultiplier: host.querySelector('#set-stk-safety').value,
-          fastMovingMinOutQty: host.querySelector('#set-stk-fast-qty').value,
-          fastMovingMinFreq: host.querySelector('#set-stk-fast-freq').value,
-          scoringMode: host.querySelector('#set-stk-score').value,
-          canonicalSlocs: slocArr,
-          frequencyTiers: {
-            veryFastMaxRank: host.querySelector('#set-stk-ft-vf-max')?.value ?? 10,
-            veryFastLabel: host.querySelector('#set-stk-ft-vf-lbl')?.value || 'Very Fast Moving',
-            fastMaxRank: host.querySelector('#set-stk-ft-f-max')?.value ?? 30,
-            fastLabel: host.querySelector('#set-stk-ft-f-lbl')?.value || 'Fast Moving',
-            slowMaxRank: host.querySelector('#set-stk-ft-s-max')?.value ?? 50,
-            slowLabel: host.querySelector('#set-stk-ft-s-lbl')?.value || 'Slow Moving',
-            verySlowLabel: host.querySelector('#set-stk-ft-vs-lbl')?.value || 'Very Slow Moving'
-          },
+          ...(hasStationery ? {
+            purchaseHorizon: host.querySelector('#set-stk-horizon').value,
+            safetyStockMultiplier: host.querySelector('#set-stk-safety').value,
+            fastMovingMinOutQty: host.querySelector('#set-stk-fast-qty').value,
+            fastMovingMinFreq: host.querySelector('#set-stk-fast-freq').value,
+            scoringMode: host.querySelector('#set-stk-score').value,
+            canonicalSlocs: slocArr,
+            frequencyTiers: {
+              veryFastMaxRank: host.querySelector('#set-stk-ft-vf-max')?.value ?? 10,
+              veryFastLabel: host.querySelector('#set-stk-ft-vf-lbl')?.value || 'Very Fast Moving',
+              fastMaxRank: host.querySelector('#set-stk-ft-f-max')?.value ?? 30,
+              fastLabel: host.querySelector('#set-stk-ft-f-lbl')?.value || 'Fast Moving',
+              slowMaxRank: host.querySelector('#set-stk-ft-s-max')?.value ?? 50,
+              slowLabel: host.querySelector('#set-stk-ft-s-lbl')?.value || 'Slow Moving',
+              verySlowLabel: host.querySelector('#set-stk-ft-vs-lbl')?.value || 'Very Slow Moving'
+            }
+          } : {}),
           prConfig: {
             ...s.stationery.prConfig,
-            prTitle: host.querySelector('#set-stk-pr-title')?.value || 'PURCHASE REQUISITION',
-            attachmentTitle: host.querySelector('#set-stk-pr-att-title')?.value || 'LAMPIRAN PURCHASE REQUISITION',
-            defaultDraftTitle: host.querySelector('#set-stk-pr-draft-title')?.value || 'Purchase Requisition ATK',
-            draftPrefix: host.querySelector('#set-stk-pr-prefix')?.value || 'PR',
-            locationLabel: host.querySelector('#set-stk-pr-loc')?.value || 'Pasuruan',
+            ...(hasStationery ? {
+              prTitle: host.querySelector('#set-stk-pr-title')?.value || 'PURCHASE REQUISITION',
+              attachmentTitle: host.querySelector('#set-stk-pr-att-title')?.value || 'LAMPIRAN PURCHASE REQUISITION',
+              defaultDraftTitle: host.querySelector('#set-stk-pr-draft-title')?.value || 'Purchase Requisition ATK',
+              draftPrefix: host.querySelector('#set-stk-pr-prefix')?.value || 'PR',
+              locationLabel: host.querySelector('#set-stk-pr-loc')?.value || 'Pasuruan',
+              qtyPrintMode: host.querySelector('#set-stk-pr-qty-mode')?.value || 'purchase_unit'
+            } : {}),
             preparedLabel: prL.label || 'Dibuat oleh,',
             approvedLabel: prR.label || 'Menyetujui,',
-            showApprovedSignature: Boolean(host.querySelector('#set-stk-pr-show-approved')?.checked),
+            showApprovedSignature: Boolean(draftShowApprovedSignature),
             signatureLayout: 'columns',
-            qtyPrintMode: host.querySelector('#set-stk-pr-qty-mode')?.value || 'purchase_unit',
             defaultPreparedNik: prL.nik || '',
             defaultPreparedName: prL.name || 'AYUK NUR KHOTIFAH',
             defaultPreparedTitle: prL.title || 'STAFF HR & GA',
@@ -2977,6 +3229,7 @@ export async function renderOpsSettingsView(host, ctx) {
         invalidatePaWorkspaceCaches();
         syncOpsStateCache(state, ctx);
       }
+      evictDependentIdbCaches(['settings', 'staff_comp', 'staff_meal', 'driver_payroll', 'pa', 'stationery']);
       if (isCallerRoot && paConfigLoaded && paConfigDirty) {
         await commitPaScopeSave({ silentBanner: true });
       }
@@ -3008,42 +3261,7 @@ export async function renderOpsSettingsView(host, ctx) {
     }
   });
 
-  host.querySelector('#ops-purge-uploaded-att-btn')?.addEventListener('click', async () => {
-    const { openDangerPasswordModal } = await import('../admin-modals.js?v=20261124-hrga-workspace-22');
-    openDangerPasswordModal({
-      kicker: 'ZONA BERBAHAYA · VERIFIKASI PASSWORD',
-      title: 'Hapus Semua Data Upload Attendance?',
-      message: 'Seluruh riwayat batch upload, log mentah absensi, dan antrean pengecualian akan dihapus permanen. Penyesuaian manual HR yang terkonfirmasi dan pemetaan alias NIK tetap dipertahankan. Masukkan password otorisasi untuk melanjutkan.',
-      confirmLabel: 'Hapus Semua Upload Attendance',
-      onConfirm: async pwd => {
-        try {
-          const res = await purgeUploadedAttendanceData(ctx, pwd);
-          void recordWorkspaceActivity(ctx, {
-            module: 'settings',
-            action: 'purge_uploaded_attendance',
-            status: 'success',
-            summary: `Menghapus seluruh data upload attendance (${Number(res?.deleted_events || 0)} log, ${Number(res?.deleted_batches || 0)} batch)`,
-            details: res
-          });
-          await renderOpsSettingsView(host, ctx);
-          showInlineBanner(
-            host,
-            `Semua data upload attendance berhasil dihapus (${Number(res?.deleted_events || 0)} log absensi & ${Number(res?.deleted_batches || 0)} batch upload).`,
-            'ok'
-          );
-        } catch (err) {
-          void recordWorkspaceActivity(ctx, {
-            module: 'settings',
-            action: 'purge_uploaded_attendance',
-            status: 'failed',
-            summary: 'Gagal menghapus semua data upload attendance',
-            error_message: formatAppError(err)
-          });
-          throw err;
-        }
-      }
-    });
-  });
+  await mountSettingsTab(activeTab);
 }
 
 export async function purgeUploadedAttendanceData(ctx, password = '') {

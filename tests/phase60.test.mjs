@@ -58,9 +58,9 @@ test('Phase 60: aggregateReholzMonitoringRecords aggregates punches, handles pen
 test('Phase 60: reholz-sync uses login_pin & hr_get_* read RPCs, guards lockout, and skips caching errors', () => {
   const src = readFile('assets/js/reholz-sync.js');
   assert.match(src, /callReholzReadRpc\('login_pin'/);
-  assert.match(src, /callReholzReadRpc\('hr_get_employee_directory'/);
-  assert.match(src, /callReholzReadRpc\('hr_get_attendance_monitoring'/);
-  assert.match(src, /callReholzReadRpc\('hr_get_leave_list_v2'/);
+  assert.match(src, /(callReholzReadRpc|callDedupRpc)\([^)]*'hr_get_employee_directory'/);
+  assert.match(src, /(callReholzReadRpc|callDedupRpc)\([^)]*'hr_get_attendance_monitoring'/);
+  assert.match(src, /(callReholzReadRpc|callDedupRpc)\([^)]*'hr_get_leave_list_v2'/);
   assert.match(src, /reholzFailedAuthKey === credKey/);
   assert.match(src, /if \(!queryErrors\.length\)\s*\{\s*reholzWindowCache\.set/);
   assert.doesNotMatch(src, /\.from\([^)]+\)\.(insert|update|upsert|delete)\s*\(/);

@@ -143,8 +143,9 @@ export async function renderStaffManagementView(host, ctx) {
   let entityFilter = host.dataset.staffEntity || 'ALL';
   const useLiveRpc = !ctx.isDemoMode && typeof ctx.supabase?.rpc === 'function';
   let state;
+  let initialPrefetchedComputed = null;
   if (useLiveRpc) {
-    const [loadedState] = await Promise.all([
+    const [loadedState, , prefetchedComp] = await Promise.all([
       loadOpsState(ctx, false, { domain: 'settings' }),
       loadOutboxQueue().catch(() => []),
       callStaffComputedRpc(ctx.supabase, {
@@ -155,6 +156,7 @@ export async function renderStaffManagementView(host, ctx) {
       })
     ]);
     state = loadedState;
+    initialPrefetchedComputed = prefetchedComp;
   } else {
     state = await loadOpsState(ctx, false, { domain: 'attendance' });
   }
@@ -201,7 +203,7 @@ export async function renderStaffManagementView(host, ctx) {
     d && !d.is_confirmed && d.code === 'PERLU_PEMERIKSAAN_HR'
   );
 
-  const recomputeStaffRangeData = async () => {
+  const recomputeStaffRangeData = async ({ prefetchedComputed = null } = {}) => {
     const seq = ++staffComputeSeq;
     dateFrom = host.dataset.staffDateFrom || todayIso;
     dateTo = host.dataset.staffDateTo || dateFrom;
@@ -219,12 +221,14 @@ export async function renderStaffManagementView(host, ctx) {
     let nextComputed = null;
     if (useLiveRpc) {
       const [rpcComputed, reholzRes] = await Promise.all([
-        callStaffComputedRpc(ctx.supabase, {
-          startDate: dateFrom,
-          endDate: dateTo,
-          entity: entityFilter,
-          mode: 'manage'
-        }),
+        prefetchedComputed
+          ? Promise.resolve(prefetchedComputed)
+          : callStaffComputedRpc(ctx.supabase, {
+              startDate: dateFrom,
+              endDate: dateTo,
+              entity: entityFilter,
+              mode: 'manage'
+            }),
         state?.settings?.reholz?.enabled !== false && (!entityFilter || entityFilter === 'ALL' || entityFilter === 'REHOLZ')
           ? enrichOpsStateWithReholzLive(state, ctx, { startDate: dateFrom, endDate: dateTo })
           : Promise.resolve({ ok: false, events: [] })
@@ -354,7 +358,47 @@ export async function renderStaffManagementView(host, ctx) {
     }
   };
 
-  await recomputeStaffRangeData();
+  await recomputeStaffRangeData({ prefetchedComputed: initialPrefetchedComputed });
+  initialPrefetchedComputed = null;
+
+  let neighborPrefetchTimer = 0;
+  const prefetchedWindows = [];
+  const scheduleNeighborWindowPrefetch = () => {
+    if (!useLiveRpc) return;
+    if (neighborPrefetchTimer) clearTimeout(neighborPrefetchTimer);
+    neighborPrefetchTimer = setTimeout(() => {
+      neighborPrefetchTimer = 0;
+      if (!host.isConnected) return;
+      if (typeof ctx?.isNavCurrent === 'function' && !ctx.isNavCurrent()) return;
+      const curSpanDays = Math.max(1, Math.round((Date.parse(`${dateTo}T00:00:00Z`) - Date.parse(`${dateFrom}T00:00:00Z`)) / 86400000) + 1);
+      if (curSpanDays > 14) return;
+      const needEndCandidate = shiftIsoDate(dateTo, 1);
+      const needEnd = needEndCandidate > todayIso ? todayIso : needEndCandidate;
+      const needStart = shiftIsoDate(dateFrom, -4);
+      const alreadyCovered = prefetchedWindows.some(w =>
+        w.entity === entityFilter && w.start <= needStart && w.end >= needEnd
+      );
+      if (alreadyCovered) return;
+      const pfEnd = needEnd;
+      const pfStart = shiftIsoDate(pfEnd, -13);
+      const entry = { start: pfStart, end: pfEnd, entity: entityFilter };
+      prefetchedWindows.push(entry);
+      if (prefetchedWindows.length > 6) prefetchedWindows.shift();
+      const dropEntry = () => {
+        const idx = prefetchedWindows.indexOf(entry);
+        if (idx >= 0) prefetchedWindows.splice(idx, 1);
+      };
+      void callStaffComputedRpc(ctx.supabase, {
+        startDate: pfStart,
+        endDate: pfEnd,
+        entity: entityFilter,
+        mode: 'manage'
+      }).catch(dropEntry);
+      if (state?.settings?.reholz?.enabled !== false && (!entityFilter || entityFilter === 'ALL' || entityFilter === 'REHOLZ')) {
+        void enrichOpsStateWithReholzLive(state, ctx, { startDate: pfStart, endDate: pfEnd }).catch(() => {});
+      }
+    }, 180);
+  };
 
   const nextMorningPunchCache = new Map();
   const findNextMorningLocal = (nik, workDate) => {
@@ -499,30 +543,32 @@ export async function renderStaffManagementView(host, ctx) {
     bulkBtn.textContent = count > 0 ? `Simpan Penyesuaian (${count})` : 'Simpan Penyesuaian';
   };
 
-  const updateKpiCards = () => {
+  const updateKpiCards = (counts = null) => {
     const rangeLabel = dateFrom === dateTo
       ? formatDmyDash(dateFrom)
       : `${formatDmyDash(dateFrom)} s/d ${formatDmyDash(dateTo)}`;
-    let totalUnifiedAttention = 0;
-    let totalReholzPending = 0;
-    let totalLateEarly = 0;
-    let totalConfirmed = 0;
-    for (const r of computed.summaries) {
-      let hasAtt = false;
-      let hasRhzPend = false;
-      let hasLe = false;
-      let hasConf = false;
-      for (const d of r.days) {
-        if (!isDateInRange(d)) continue;
-        if (isStaffDayAttention(d)) hasAtt = true;
-        if (d.code === 'MENUNGGU_PERSETUJUAN') hasRhzPend = true;
-        if (!d.is_confirmed && !d.isOffDay && (d.code === 'T' || d.code === 'PA')) hasLe = true;
-        if (d.is_confirmed) hasConf = true;
+    let totalUnifiedAttention = counts?.totalUnifiedAttention ?? 0;
+    let totalReholzPending = counts?.totalReholzPending ?? 0;
+    let totalLateEarly = counts?.totalLateEarly ?? 0;
+    let totalConfirmed = counts?.totalConfirmed ?? 0;
+    if (!counts) {
+      for (const r of computed.summaries) {
+        let hasAtt = false;
+        let hasRhzPend = false;
+        let hasLe = false;
+        let hasConf = false;
+        for (const d of r.days) {
+          if (!isDateInRange(d)) continue;
+          if (isStaffDayAttention(d)) hasAtt = true;
+          if (d.code === 'MENUNGGU_PERSETUJUAN') hasRhzPend = true;
+          if (!d.is_confirmed && !d.isOffDay && (d.code === 'T' || d.code === 'PA')) hasLe = true;
+          if (d.is_confirmed) hasConf = true;
+        }
+        if (hasAtt) totalUnifiedAttention++;
+        if (hasRhzPend) totalReholzPending++;
+        if (hasLe) totalLateEarly++;
+        if (hasConf) totalConfirmed++;
       }
-      if (hasAtt) totalUnifiedAttention++;
-      if (hasRhzPend) totalReholzPending++;
-      if (hasLe) totalLateEarly++;
-      if (hasConf) totalConfirmed++;
     }
 
     const kpiBox = host.querySelector('#ops-staff-kpis');
@@ -680,8 +726,10 @@ export async function renderStaffManagementView(host, ctx) {
       mealReason = String(dInfo.serverMealReason || '');
       otHours = Number(dInfo.serverOtHours || 0);
       ekstraAmt = Number(dInfo.serverEkstraAmount || 0);
-      const sched = resolveStaffWorkSchedule(empObj, workDate, state.settings);
-      cutoffHm = effIn ? (evaluateStaffArrivalStatus({ checkInTime: effIn, scheduleStart: sched.startTime, settings: state.settings })?.mealCutoff || '').slice(0, 5) : '';
+      if (effIn && !mealEligible && mealReason && /Tap >|melewati batas/i.test(mealReason)) {
+        const sched = resolveStaffWorkSchedule(empObj, workDate, state.settings);
+        cutoffHm = (evaluateStaffArrivalStatus({ checkInTime: effIn, scheduleStart: sched.startTime, settings: state.settings })?.mealCutoff || '').slice(0, 5);
+      }
     } else {
       const mealOverride = effMealMode === 'allow'
         ? { eligible: true, reason: 'Override Manual: Dapat' }
@@ -768,10 +816,13 @@ export async function renderStaffManagementView(host, ctx) {
   const buildStaffRowHtml = entry => {
     const { row, validDays, defaultDay } = entry;
     const selDate = defaultDay?.work_date || dateFrom;
-    const selDay = row.days.find(d => d.work_date === selDate) || {};
-    const dayRec = dayLookup[compactNik(row.employee_no)]?.[selDate] || selDay;
-    const selOv = mealOvMap.get(`${compactNik(row.employee_no)}|${selDate}`);
-    const pendingOv = pendingEditsByKey.get(`${compactNik(row.employee_no)}|${selDate}`) || null;
+    const selDay = (defaultDay && defaultDay.work_date === selDate)
+      ? defaultDay
+      : (row.days.find(d => d.work_date === selDate) || {});
+    const nk = compactNik(row.employee_no);
+    const dayRec = dayLookup[nk]?.[selDate] || selDay;
+    const selOv = mealOvMap.get(`${nk}|${selDate}`);
+    const pendingOv = pendingEditsByKey.get(`${nk}|${selDate}`) || null;
     const isRowLewatHari = Boolean(dayRec.isLewatHari || selDay.isLewatHari);
     const effectiveCode = pendingOv ? pendingOv.code : (isRowLewatHari ? 'LEWAT_HARI' : selDay.code);
     const effectiveMealMode = pendingOv ? pendingOv.mealMode : (selOv ? (selOv.eligible ? 'allow' : 'deny') : (dayRec.mealMode || 'auto'));
@@ -824,51 +875,62 @@ export async function renderStaffManagementView(host, ctx) {
       ? 'PENDING'
       : (host.dataset.staffStatus || 'PENDING');
 
-    let filteredSummaries = computed.summaries;
-    if (q) {
-      filteredSummaries = filteredSummaries.filter(r =>
-        String(r.employee_name || '').toLowerCase().includes(q) ||
-        String(r.employee_no || '').toLowerCase().includes(q) ||
-        String(r.department || '').toLowerCase().includes(q)
-      );
-    }
-    if (statusFilter === 'PENDING') {
-      filteredSummaries = filteredSummaries.filter(r =>
-        r.days.some(d => isDateInRange(d) && isStaffDayAttention(d))
-      );
-    } else if (statusFilter === 'REHOLZ_PENDING') {
-      filteredSummaries = filteredSummaries.filter(r =>
-        r.days.some(d => isDateInRange(d) && d.code === 'MENUNGGU_PERSETUJUAN')
-      );
-    } else if (statusFilter === 'PIKET') {
-      filteredSummaries = filteredSummaries.filter(r =>
-        r.days.some(d => isDateInRange(d) && d.code === 'P')
-      );
-    } else if (statusFilter === 'CONFIRMED') {
-      filteredSummaries = filteredSummaries.filter(r =>
-        r.days.some(d => isDateInRange(d) && d.is_confirmed)
-      );
-    }
-
+    let totalUnifiedAttention = 0;
+    let totalReholzPending = 0;
+    let totalLateEarly = 0;
+    let totalConfirmed = 0;
     const preparedEntries = [];
-    for (const row of filteredSummaries) {
-      const rangeValidDays = (row.days || []).filter(d => d.code !== '-' && isDateInRange(d));
-      const fallbackPick = pickEmployeePriorityDay(row, statusFilter);
-      const validDays = rangeValidDays.length ? rangeValidDays : fallbackPick.validDays;
-      let matchingDays = [];
-      if (statusFilter === 'PENDING') {
-        matchingDays = rangeValidDays.filter(d => isStaffDayAttention(d));
-      } else if (statusFilter === 'REHOLZ_PENDING') {
-        matchingDays = rangeValidDays.filter(d => d.code === 'MENUNGGU_PERSETUJUAN');
-      } else if (statusFilter === 'PIKET') {
-        matchingDays = rangeValidDays.filter(d => d.code === 'P');
-      } else if (statusFilter === 'CONFIRMED') {
-        matchingDays = rangeValidDays.filter(d => d.is_confirmed);
-      } else {
-        matchingDays = rangeValidDays.length ? rangeValidDays : (fallbackPick.defaultDay ? [fallbackPick.defaultDay] : []);
+    for (const row of computed.summaries) {
+      let hasAtt = false;
+      let hasRhzPend = false;
+      let hasLe = false;
+      let hasConf = false;
+      const rangeValidDays = [];
+      const matchingDays = [];
+      const daysList = row.days || [];
+      for (let i = 0; i < daysList.length; i++) {
+        const d = daysList[i];
+        if (!d || !isDateInRange(d)) continue;
+        if (isStaffDayAttention(d)) hasAtt = true;
+        if (d.code === 'MENUNGGU_PERSETUJUAN') hasRhzPend = true;
+        if (!d.is_confirmed && !d.isOffDay && (d.code === 'T' || d.code === 'PA')) hasLe = true;
+        if (d.is_confirmed) hasConf = true;
+        if (d.code !== '-') {
+          rangeValidDays.push(d);
+          if (statusFilter === 'PENDING') {
+            if (isStaffDayAttention(d)) matchingDays.push(d);
+          } else if (statusFilter === 'REHOLZ_PENDING') {
+            if (d.code === 'MENUNGGU_PERSETUJUAN') matchingDays.push(d);
+          } else if (statusFilter === 'PIKET') {
+            if (d.code === 'P') matchingDays.push(d);
+          } else if (statusFilter === 'CONFIRMED') {
+            if (d.is_confirmed) matchingDays.push(d);
+          } else {
+            matchingDays.push(d);
+          }
+        }
       }
-      if (!matchingDays.length && statusFilter === 'ALL' && fallbackPick.defaultDay) {
-        matchingDays = [fallbackPick.defaultDay];
+      if (hasAtt) totalUnifiedAttention++;
+      if (hasRhzPend) totalReholzPending++;
+      if (hasLe) totalLateEarly++;
+      if (hasConf) totalConfirmed++;
+
+      if (q) {
+        const hit = String(row.employee_name || '').toLowerCase().includes(q)
+          || String(row.employee_no || '').toLowerCase().includes(q)
+          || String(row.department || '').toLowerCase().includes(q);
+        if (!hit) continue;
+      }
+      if (statusFilter === 'PENDING' && !hasAtt) continue;
+      if (statusFilter === 'REHOLZ_PENDING' && !hasRhzPend) continue;
+      if (statusFilter === 'PIKET' && !matchingDays.length) continue;
+      if (statusFilter === 'CONFIRMED' && !hasConf) continue;
+
+      let validDays = rangeValidDays;
+      if (!matchingDays.length && statusFilter === 'ALL') {
+        const fallbackPick = pickEmployeePriorityDay(row, statusFilter);
+        if (!validDays.length) validDays = fallbackPick.validDays;
+        if (fallbackPick.defaultDay) matchingDays.push(fallbackPick.defaultDay);
       }
       for (const dayObj of matchingDays) {
         preparedEntries.push({
@@ -886,18 +948,19 @@ export async function renderStaffManagementView(host, ctx) {
       String(a.row.employee_name || '').localeCompare(String(b.row.employee_name || ''), 'id')
     );
 
-    updateKpiCards();
+    updateKpiCards({ totalUnifiedAttention, totalReholzPending, totalLateEarly, totalConfirmed });
 
     const staffPage = Number(host.dataset.staffPage || 1) || 1;
-    const staffSizeRaw = host.dataset.staffPageSize || 'all';
-    const staffSize = staffSizeRaw === 'all' ? 'all' : (Number(staffSizeRaw) || 'all');
+    const staffSizeRaw = host.dataset.staffPageSize || '50';
+    const staffSize = staffSizeRaw === 'all' ? 'all' : (Number(staffSizeRaw) || 50);
     const staffPaged = paginateRows(preparedEntries, staffPage, staffSize);
     const tbody = host.querySelector('#ops-staff-tbody');
 
     if (tbody) {
+      const batchInit = staffSize === 'all' ? 25 : Math.min(50, staffPaged.items.length || 50);
       renderChunkedRows(tbody, staffPaged.items, buildStaffRowHtml, {
-        initialCount: 15,
-        chunkSize: 15,
+        initialCount: batchInit,
+        chunkSize: 50,
         emptyHtml: '<tr><td colspan="8" class="empty">Tidak ada data karyawan sesuai filter saat ini.</td></tr>'
       });
     }
@@ -911,10 +974,12 @@ export async function renderStaffManagementView(host, ctx) {
   };
 
   paintStaffRowsOnly();
+  scheduleNeighborWindowPrefetch();
 
   const applyDateRangeInPlace = async (nextFrom, nextTo) => {
     const cleanFrom = nextFrom || todayIso;
     const cleanTo = !nextTo || nextTo < cleanFrom ? cleanFrom : nextTo;
+    if (cleanFrom === dateFrom && cleanTo === dateTo) return;
     host.dataset.staffDateFrom = cleanFrom;
     host.dataset.staffDateTo = cleanTo;
     host.dataset.staffPage = '1';
@@ -929,6 +994,7 @@ export async function renderStaffManagementView(host, ctx) {
       await recomputeStaffRangeData();
       ctx?.setSubProgress?.(82);
       paintStaffRowsOnly();
+      scheduleNeighborWindowPrefetch();
     } finally {
       if (tbody) tbody.style.opacity = '';
       ctx?.finishSubProgress?.();
@@ -1490,6 +1556,7 @@ export async function renderStaffManagementView(host, ctx) {
     try {
       invalidateOpsDomain(['attendance']);
       invalidateStaffRpcCaches();
+      prefetchedWindows.length = 0;
       await loadOpsState(ctx, true, { domain: 'attendance' });
       await renderStaffManagementView(host, ctx);
     } finally {

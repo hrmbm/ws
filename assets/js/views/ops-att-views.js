@@ -553,10 +553,53 @@ export async function renderAttendanceUploadView(host, ctx) {
     }
   );
 
+  const empLabelByNik = new Map();
+  for (const emp of employees) {
+    empLabelByNik.set(String(emp.employee_no || ''), `${emp.employee_no} — ${emp.full_name}`);
+  }
   const EXC_PAGE_SIZE = 20;
   let excPage = 1;
+  const suggestedByEvId = new Map();
+  const getSuggestedNik = ev => {
+    const key = String(ev?.id || `${ev?.employee_no}|${ev?.employee_name}`);
+    if (suggestedByEvId.has(key)) return suggestedByEvId.get(key);
+    const suggested = resolveAttendanceEmployeeFallback(ev.employee_no, ev.employee_name, employees, []);
+    const nik = suggested?.employee_no || '';
+    suggestedByEvId.set(key, nik);
+    return nik;
+  };
   const excTbody = host.querySelector('#ops-att-exc-tbody');
   const excPager = host.querySelector('#ops-att-exc-pager');
+  const upgradeExcSelect = (sel, autoOpen = false) => {
+    if (!sel) return null;
+    if (sel.dataset.optionsHydrated !== '1') {
+      const curVal = sel.value || sel.dataset.suggestedNik || '';
+      sel.innerHTML = empMapOptionsHtml;
+      if (curVal) sel.value = curVal;
+      sel.dataset.optionsHydrated = '1';
+    }
+    if (sel._searchable) {
+      if (autoOpen && sel._searchable.open) sel._searchable.open();
+      return sel._searchable;
+    }
+    const api = enhanceSearchableSelect(sel, { placeholder: 'Cari NIK / nama karyawan…' });
+    if (autoOpen && api?.open) api.open();
+    return api;
+  };
+  excTbody?.addEventListener('pointerdown', ev => {
+    const sel = ev.target.closest('select.ops-map-emp');
+    if (!sel || sel._searchable) return;
+    ev.preventDefault();
+    upgradeExcSelect(sel, true);
+  });
+  excTbody?.addEventListener('keydown', ev => {
+    const sel = ev.target.closest('select.ops-map-emp');
+    if (!sel || sel._searchable) return;
+    if (ev.key === 'Enter' || ev.key === ' ' || ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+      ev.preventDefault();
+      upgradeExcSelect(sel, true);
+    }
+  });
   const paintExcPage = () => {
     const totalExc = exceptions.length;
     const totalPages = Math.max(1, Math.ceil(totalExc / EXC_PAGE_SIZE));
@@ -568,8 +611,9 @@ export async function renderAttendanceUploadView(host, ctx) {
       excTbody,
       pageItems,
       ev => {
-        const suggested = resolveAttendanceEmployeeFallback(ev.employee_no, ev.employee_name, employees, []);
-        const suggestedNik = suggested?.employee_no || '';
+        const suggestedNik = getSuggestedNik(ev);
+        const suggestedLabel = suggestedNik ? (empLabelByNik.get(suggestedNik) || suggestedNik) : '-- Pilih Karyawan --';
+        const singleOptionHtml = `<option value="${esc(suggestedNik)}" selected>${esc(suggestedLabel)}</option>`;
         return `
         <tr>
           <td data-sort-value="${esc(ev.work_date || '')}">${esc(formatDmyDash(ev.work_date))}</td>
@@ -578,7 +622,7 @@ export async function renderAttendanceUploadView(host, ctx) {
           <td><span class="pill gold">${esc(ev.exception_reason || 'Perlu pemetaan')}</span></td>
           <td>
             <select class="input ops-map-emp" data-ev-id="${esc(ev.id)}" data-suggested-nik="${esc(suggestedNik)}" aria-label="Pilih karyawan untuk ${esc(ev.employee_no)}">
-              ${empMapOptionsHtml}
+              ${singleOptionHtml}
             </select>
           </td>
           <td>
@@ -590,14 +634,7 @@ export async function renderAttendanceUploadView(host, ctx) {
       {
         initialCount: EXC_PAGE_SIZE,
         chunkSize: EXC_PAGE_SIZE,
-        emptyHtml: '<tr><td colspan="6" class="empty">Tidak ada anomali. Semua data terpetakan bersih.</td></tr>',
-        onComplete: () => {
-          excTbody?.querySelectorAll('.ops-map-emp').forEach(sel => {
-            const suggestedNik = sel.dataset.suggestedNik || '';
-            if (suggestedNik && !sel.value) sel.value = suggestedNik;
-            enhanceSearchableSelect(sel, { placeholder: 'Cari NIK / nama karyawan…' });
-          });
-        }
+        emptyHtml: '<tr><td colspan="6" class="empty">Tidak ada anomali. Semua data terpetakan bersih.</td></tr>'
       }
     );
     if (excPager) {

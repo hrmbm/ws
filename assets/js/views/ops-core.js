@@ -1155,6 +1155,68 @@ const staffCompStore = createSwrResourceStore({
   serializeForIdb: compactStaffCompForIdb,
   deserializeFromIdb: expandStaffCompFromIdb
 });
+const STAFF_COMP_WINDOW_CACHE_MAX = 8;
+const _staffCompWindowCache = new Map();
+const _staffCompWindowInflight = new Map();
+
+function recordStaffCompWindowCache(cacheKey, value, metaSig) {
+  if (!value || !Array.isArray(value.summaries)) return;
+  const parts = String(cacheKey || '').split('|');
+  const startDate = parts[0] || '';
+  const endDate = parts[1] || '';
+  const entity = parts[2] || 'ALL';
+  const mode = parts[3] || 'full';
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate) || !/^\d{4}-\d{2}-\d{2}$/.test(endDate)) return;
+  if (_staffCompWindowCache.has(cacheKey)) _staffCompWindowCache.delete(cacheKey);
+  _staffCompWindowCache.set(cacheKey, {
+    startDate,
+    endDate,
+    entity,
+    mode,
+    metaSig,
+    savedAt: Date.now(),
+    value
+  });
+  while (_staffCompWindowCache.size > STAFF_COMP_WINDOW_CACHE_MAX) {
+    const oldest = _staffCompWindowCache.keys().next().value;
+    if (oldest === undefined) break;
+    _staffCompWindowCache.delete(oldest);
+  }
+}
+
+function sliceStaffCompFromWindowCache({ startDate, endDate, entity, mode, metaSig }) {
+  const now = Date.now();
+  let best = null;
+  let bestSpan = Infinity;
+  for (const entry of _staffCompWindowCache.values()) {
+    if (entry.entity !== entity || entry.mode !== mode) continue;
+    if (entry.metaSig !== metaSig) continue;
+    if ((now - entry.savedAt) >= STAFF_RPC_TTL_MS) continue;
+    if (entry.startDate <= startDate && entry.endDate >= endDate) {
+      const span = Math.round((Date.parse(`${entry.endDate}T00:00:00Z`) - Date.parse(`${entry.startDate}T00:00:00Z`)) / 86400000);
+      if (span < bestSpan) {
+        bestSpan = span;
+        best = entry;
+      }
+    }
+  }
+  if (!best) return null;
+  const src = best.value;
+  return {
+    ...src,
+    window: {
+      ...(src.window || {}),
+      startDate,
+      endDate
+    },
+    summaries: src.summaries.map(sum => ({
+      ...sum,
+      days: (sum.days || [])
+        .filter(d => d && d.work_date >= startDate && d.work_date <= endDate)
+        .map(d => ({ ...d }))
+    }))
+  };
+}
 const staffMealStore = createSwrResourceStore({
   ttlMs: STAFF_RPC_TTL_MS,
   swrMaxMs: STAFF_RPC_IDB_MAX_AGE_MS,
@@ -1254,9 +1316,17 @@ export function invalidateStaffRpcCaches({ periodKeys = null, evictIdb = true, p
   if (targets && targets.length || preserveCold) {
     staffCompStore.invalidate(isTargetKey, { evictIdb });
     staffMealStore.invalidate(isTargetKey, { evictIdb });
+    for (const k of [..._staffCompWindowCache.keys()]) {
+      if (isTargetKey(k)) _staffCompWindowCache.delete(k);
+    }
+    for (const k of [..._staffCompWindowInflight.keys()]) {
+      if (isTargetKey(k)) _staffCompWindowInflight.delete(k);
+    }
   } else {
     staffCompStore.clear({ evictIdb });
     staffMealStore.clear({ evictIdb });
+    _staffCompWindowCache.clear();
+    _staffCompWindowInflight.clear();
   }
   lewatHariStore.clear();
   bumpOpsDataRevision();
@@ -1270,6 +1340,12 @@ export function invalidateStaffReportAndMealCaches({ periodKeys = null, evictIdb
     if (targets && targets.length) return staffCacheKeyMatchesPeriods(k, targets, effSettings);
     return true;
   }, { evictIdb });
+  for (const k of [..._staffCompWindowCache.keys()]) {
+    if (k.endsWith('|manage')) continue;
+    if (!targets || !targets.length || staffCacheKeyMatchesPeriods(k, targets, effSettings)) {
+      _staffCompWindowCache.delete(k);
+    }
+  }
   if (targets && targets.length) {
     staffMealStore.invalidate(k => staffCacheKeyMatchesPeriods(k, targets, effSettings), { evictIdb });
   } else {
@@ -2010,7 +2086,39 @@ export async function callStaffComputedRpc(sb, { startDate, endDate, entity = 'A
   const targetPk = (startPk === endPk || normMode === 'report') ? endPk : '';
   const periodRev = targetPk ? getDomainPeriodRev('staff_comp', targetPk) : '';
   const coldImmutable = Boolean(targetPk && normMode === 'report' && isDomainPeriodCold('staff_comp', targetPk));
-  const res = await staffCompStore.getOrFetch(key, async () => {
+  const wmSig = getDomainWatermarkSig('staff_comp');
+  const calcSetSig = getStaffCalcSettingsSig(effSettings);
+  const windowMetaSig = `${wmSig}|${calcSetSig}`;
+  if (!force) {
+    const sliced = sliceStaffCompFromWindowCache({
+      startDate,
+      endDate,
+      entity: normEntity,
+      mode: normMode,
+      metaSig: windowMetaSig
+    });
+    if (sliced) {
+      return applyOutboxToStaffComputed(sliced);
+    }
+    for (const [inKey, inEntry] of _staffCompWindowInflight.entries()) {
+      if (inKey === key) continue;
+      if (inEntry.entity === normEntity && inEntry.mode === normMode && inEntry.metaSig === windowMetaSig
+        && inEntry.startDate <= startDate && inEntry.endDate >= endDate) {
+        const awaited = await inEntry.promise.catch(() => null);
+        if (awaited && Array.isArray(awaited.summaries)) {
+          const slicedAwaited = sliceStaffCompFromWindowCache({
+            startDate,
+            endDate,
+            entity: normEntity,
+            mode: normMode,
+            metaSig: windowMetaSig
+          });
+          if (slicedAwaited) return applyOutboxToStaffComputed(slicedAwaited);
+        }
+      }
+    }
+  }
+  const fetchPromise = staffCompStore.getOrFetch(key, async () => {
     let rpcRes = await safeRpcCall(sb, 'get_staff_attendance_computed_rpc', {
       p_start_date: startDate,
       p_end_date: endDate,
@@ -2035,14 +2143,32 @@ export async function callStaffComputedRpc(sb, { startDate, endDate, entity = 'A
     return null;
   }, {
     force,
-    watermarkSig: getDomainWatermarkSig('staff_comp'),
-    settingsSig: getStaffCalcSettingsSig(effSettings),
+    watermarkSig: wmSig,
+    settingsSig: calcSetSig,
     periodRev,
     coldImmutable,
     onBackgroundUpdate,
     shouldPersist: val => Boolean(val && Array.isArray(val.summaries))
   });
-  return res ? applyOutboxToStaffComputed(res) : null;
+  _staffCompWindowInflight.set(key, {
+    startDate,
+    endDate,
+    entity: normEntity,
+    mode: normMode,
+    metaSig: windowMetaSig,
+    promise: fetchPromise
+  });
+  const res = await fetchPromise.finally(() => {
+    const cur = _staffCompWindowInflight.get(key);
+    if (cur && cur.promise === fetchPromise) _staffCompWindowInflight.delete(key);
+  });
+  if (res && Array.isArray(res.summaries)) {
+    recordStaffCompWindowCache(key, res, windowMetaSig);
+  }
+  return res ? applyOutboxToStaffComputed({
+    ...res,
+    summaries: res.summaries.map(sum => ({ ...sum, days: (sum.days || []).map(d => ({ ...d })) }))
+  }) : null;
 }
 
 export async function callStaffMealRpc(sb, { anchorDate, endDate = '', entity = 'ALL', force = false, timeoutMs = DEFAULT_RPC_TIMEOUT_MS, onBackgroundUpdate = null } = {}) {
@@ -3093,10 +3219,11 @@ export async function fetchFreshLiveOpsState(sb, domain = 'all', baseState = nul
         if (Array.isArray(bundle.uploadBatches)) state.uploadBatches = bundle.uploadBatches;
         if (Array.isArray(bundle.rawEvents)) {
           if (bundle.rawEvents.length) {
-            const rawMonths = await persistRawEventPartitions(bundle.rawEvents);
-            if (rawMonths.length) {
-              state._rawEventMonths = [...new Set([...(state._rawEventMonths || []), ...rawMonths])].sort();
-            }
+            void persistRawEventPartitions(bundle.rawEvents).then(rawMonths => {
+              if (rawMonths.length && opsStateCache) {
+                opsStateCache._rawEventMonths = [...new Set([...(opsStateCache._rawEventMonths || []), ...rawMonths])].sort();
+              }
+            }).catch(() => {});
           }
           if (includeRawEvents || targetDomain === 'attendance_upload') {
             state.rawEvents = bundle.rawEvents;
@@ -3326,7 +3453,9 @@ export async function loadOpsState(ctx, force = false, options = {}) {
     return demoState;
   }
   const inflightKey = includeRawEvents ? `${domain}::raw` : domain;
-  const inflight = opsStateInflight.get(inflightKey) || opsStateInflight.get('all');
+  const inflight = opsStateInflight.get(inflightKey)
+    || opsStateInflight.get('all')
+    || (domain === 'settings' ? (opsStateInflight.get('attendance_upload::raw') || opsStateInflight.get('attendance::raw') || opsStateInflight.get('attendance')) : null);
   if (!force && inflight) {
     onProgress?.(60, 'Menyinkronkan data...');
     const res = await inflight;
@@ -3616,7 +3745,7 @@ export function overlayReholzLiveOntoComputed(computed, reholzEvents = [], setti
       const evIsPending = Boolean(ev.raw_payload?.isPendingApproval || ev.raw_code === 'MENUNGGU_PERSETUJUAN' || rawEvToken === 'MENUNGGU_PERSETUJUAN');
       const evCode = evIsPending
         ? 'MENUNGGU_PERSETUJUAN'
-        : normalizeStaffAttendanceCode(rawEvToken, { isReholz: true, settings: effSettings });
+        : normalizeStaffAttendanceCode(rawEvToken, { isReholz: true, settings: effSettings, lookup: codeLookup });
       const dayHasStatus = Boolean(d.code && !['-', '—', 'PERLU_PEMERIKSAAN_HR'].includes(d.code));
       const dayHasPunch = Boolean(d.check_in || d.check_out);
       if (evCode === 'MENUNGGU_PERSETUJUAN' && (dayHasStatus || dayHasPunch)) {
@@ -3649,6 +3778,7 @@ export function overlayReholzLiveOntoComputed(computed, reholzEvents = [], setti
 export function overlayReholzLiveOntoMeal(mealReport, reholzEvents = [], settings = null) {
   if (!mealReport || !Array.isArray(mealReport.rows)) return mealReport;
   const effSettings = normalizeOpsSettings(settings || getCachedOpsSettings());
+  const codeLookup = buildAttendanceCodeAliasLookup(effSettings);
   const nonWorkingCodes = new Set(['S', 'I', 'A', 'CT', 'CI', 'PC', 'DS', 'PG', 'L', 'OFF']);
   const byEmpDate = new Map();
   for (const ev of reholzEvents || []) {
@@ -3675,7 +3805,8 @@ export function overlayReholzLiveOntoMeal(mealReport, reholzEvents = [], setting
         const isReholzRow = Boolean(d.source_type === 'radin_xlsx' || d.source_type === 'reholz_live' || isReholzEmp);
         const normAtt = normalizeStaffAttendanceCode(rawAtt, {
           isReholz: isReholzRow,
-          settings: effSettings
+          settings: effSettings,
+          lookup: codeLookup
         });
         if (normAtt && normAtt !== rawAtt) {
           d.attCode = normAtt;

@@ -1,0 +1,44 @@
+[1/6] Cold unauthenticated load...
+[2/6] Logging in & measuring dashboard bootstrap...
+Discovered 34 menu views in #admin-nav
+[3/6] Cold pass across all views...
+  cold invited                       2282ms | req:13 |   177KB | LT:130ms | rows:50
+  cold stage1                        3925ms | req:10 |   384KB | LT:396ms | rows:50
+  cold stage2                        2120ms | req: 1 |   275KB | LT:705ms | rows:50
+  cold stage3                        1820ms | req: 1 |    41KB | LT:0ms | rows:50
+  cold interview                     1526ms | req: 0 |     0KB | LT:0ms | rows:1
+  cold tracking                      1625ms | req: 0 |     0KB | LT:187ms | rows:50
+  cold print                         1516ms | req: 1 |     0KB | LT:0ms | rows:50
+  cold employees                     1522ms | req: 1 |     0KB | LT:57ms | rows:50
+  cold contracts                     1671ms | req: 8 |     6KB | LT:0ms | rows:19
+  cold attendanceStaffLeave          2428ms | req: 2 |   256KB | LT:449ms | rows:164
+  cold attendanceUpload              1519ms | req: 0 |     0KB | LT:314ms | rows:50
+  cold attendanceStaffManagement     2875ms | req:13 |    28KB | LT:0ms | rows:1
+  cold employeeAssistance            3025ms | req: 3 |     9KB | LT:0ms | rows:1
+  cold attendanceReport              3786ms | req: 7 |   140KB | LT:1477ms | rows:163
+  cold mealAllowanceReport           2876ms | req: 3 |    28KB | LT:301ms | rows:146
+  cold driverChecksheetReport        2137ms | req: 6 |    43KB | LT:209ms | rows:147
+  cold driverSalaryReport            1529ms | req: 0 |     0KB | LT:0ms | rows:7
+  cold holidayDutyReport             1519ms | req: 0 |     0KB | LT:0ms | rows:0
+  cold performanceAppraisal          5438ms | req: 5 |   427KB | LT:493ms | rows:172
+  cold vehicleDatabase               1520ms | req: 0 |     0KB | LT:0ms | rows:0
+  cold vehicleExpenses               1509ms | req: 0 |     0KB | LT:0ms | rows:0
+  cold vehicleReports                1511ms | req: 0 |     0KB | LT:0ms | rows:1
+  cold stationeryInput               1512ms | req: 2 |     0KB | LT:0ms | rows:206
+  cold stationeryStock               1545ms | req: 0 |     0KB | LT:70ms | rows:118
+  cold stationeryReports             1523ms | req: 0 |     0KB | LT:0ms | rows:118
+  cold userManagement                1833ms | req: 3 |     1KB | LT:0ms | rows:3
+  cold contractSettings              1529ms | req: 3 |     0KB | LT:156ms | rows:11
+  cold recruitmentSettings           3041ms | req: 5 |     2KB | LT:0ms | rows:0
+  cold opsSettings                   1517ms | req: 1 |     0KB | LT:74ms | rows:4
+  cold stationeryMaterials           1541ms | req: 0 |     0KB | LT:270ms | rows:118
+  cold attendanceCalendar            1538ms | req: 0 |     0KB | LT:0ms | rows:31
+  cold attendanceStaffHoliday        1538ms | req: 0 |     0KB | LT:0ms | rows:1
+  cold systemImport                  1526ms | req: 1 |     0KB | LT:0ms | rows:0
+[4/6] Warm pass across all views...
+  warm pass done (33 views)
+[5/6] Memory/listener leak stress (3 cycles) across: attendanceReport, performanceAppraisal, stage1, stage2, mealAllowanceReport
+[5b] Rapid navigation stress...
+[6/6] Warm reload / (authenticated)...
+[6b] Sub-portal /pa/ check...
+DONE! Saved audit/_data/runtime-after.json and requests-after.json

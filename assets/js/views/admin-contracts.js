@@ -801,13 +801,23 @@ export async function loadContractWorkspaceData(ctx, force = false) {
       return;
     }
     try {
-      const [settingsRes, tplOverrideRes, histSettingRes, histTableRes, pkwtTypeRes] = await Promise.all([
-        ctx.supabase.from('portal_settings').select('value').eq('key', 'contract_settings').maybeSingle(),
-        ctx.supabase.from('portal_settings').select('value').eq('key', 'contract_template_overrides').maybeSingle(),
-        ctx.supabase.from('portal_settings').select('value').eq('key', 'contract_history').maybeSingle(),
-        ctx.supabase.from('contract_history').select('*').order('created_at', { ascending: false }).limit(200),
-        ctx.supabase.from('portal_settings').select('value').eq('key', PKWT_TYPE_SETTINGS_KEY).maybeSingle()
+      const [psBatchRes, histTableRes] = await Promise.all([
+        ctx.supabase.from('portal_settings').select('key,value').in('key', [
+          'contract_settings',
+          'contract_template_overrides',
+          'contract_history',
+          PKWT_TYPE_SETTINGS_KEY
+        ]),
+        ctx.supabase.from('contract_history').select('*').order('created_at', { ascending: false }).limit(200)
       ]);
+      const psByKey = new Map();
+      for (const row of Array.isArray(psBatchRes?.data) ? psBatchRes.data : []) {
+        if (row?.key) psByKey.set(row.key, row.value);
+      }
+      const settingsRes = { data: psByKey.has('contract_settings') ? { value: psByKey.get('contract_settings') } : null };
+      const tplOverrideRes = { data: psByKey.has('contract_template_overrides') ? { value: psByKey.get('contract_template_overrides') } : null };
+      const histSettingRes = { data: psByKey.has('contract_history') ? { value: psByKey.get('contract_history') } : null };
+      const pkwtTypeRes = { data: psByKey.has(PKWT_TYPE_SETTINGS_KEY) ? { value: psByKey.get(PKWT_TYPE_SETTINGS_KEY) } : null };
 
       const remoteOverrides = tplOverrideRes?.data?.value && typeof tplOverrideRes.data.value === 'object'
         ? normalizeContractTemplateOverrides(tplOverrideRes.data.value)

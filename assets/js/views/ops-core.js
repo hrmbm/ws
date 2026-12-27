@@ -10,7 +10,8 @@ import {
   normalizeOpsSettings,
   normalizePaSettings,
   calculateEkstraMeal,
-  calculateEkstraMealUnits
+  calculateEkstraMealUnits,
+  buildAttendanceCodeAliasLookup
 } from '../ops-settings-logic.js?v=20261124-hrga-workspace-22';
 import {
   compactNik,
@@ -48,6 +49,7 @@ import {
   isEmployeeActive
 } from '../workspace-logic.js?v=20261124-hrga-workspace-22';
 import {
+  fetchPortalSettingCached,
   savePortalSettingsBatch
 } from '../common.js?v=20261124-hrga-workspace-22';
 import {
@@ -1559,6 +1561,7 @@ function recomputeStaffSummaryCounts(days = []) {
 export function hydrateStaffComputedRpcPayload(data, settings = null, lewatHariMap = null) {
   if (!data || typeof data !== 'object' || !Array.isArray(data.summaries)) return data;
   const effSettings = normalizeOpsSettings(settings || getCachedOpsSettings());
+  const codeLookup = buildAttendanceCodeAliasLookup(effSettings);
   const win = data.window && typeof data.window === 'object' ? data.window : {};
   const holidaySet = new Set(Array.isArray(win.holidayDates) ? win.holidayDates : []);
   const dayMetaByDate = new Map();
@@ -1637,7 +1640,8 @@ export function hydrateStaffComputedRpcPayload(data, settings = null, lewatHariM
         const isReholzRow = Boolean(d.source_type === 'radin_xlsx' || d.source_type === 'reholz_live' || isReholzEmp);
         const normCode = normalizeStaffAttendanceCode(rawCode, {
           isReholz: isReholzRow && !d.is_confirmed,
-          settings: effSettings
+          settings: effSettings,
+          lookup: codeLookup
         });
         if (normCode && normCode !== rawCode) {
           d.code = normCode;
@@ -3572,6 +3576,7 @@ export async function enrichOpsStateWithReholzLive(state, ctx, { startDate = '',
 export function overlayReholzLiveOntoComputed(computed, reholzEvents = [], settings = null) {
   if (!computed || !Array.isArray(computed.summaries)) return computed;
   const effSettings = normalizeOpsSettings(settings || getCachedOpsSettings());
+  const codeLookup = buildAttendanceCodeAliasLookup(effSettings);
   const byEmpDate = new Map();
   for (const ev of reholzEvents || []) {
     if (!ev || !ev.work_date) continue;
@@ -3596,7 +3601,8 @@ export function overlayReholzLiveOntoComputed(computed, reholzEvents = [], setti
         const isReholzRow = Boolean(d.source_type === 'radin_xlsx' || d.source_type === 'reholz_live' || isReholzEmp);
         const normCur = normalizeStaffAttendanceCode(curRaw, {
           isReholz: isReholzRow && !d.is_confirmed,
-          settings: effSettings
+          settings: effSettings,
+          lookup: codeLookup
         });
         if (normCur && normCur !== curRaw) {
           d.code = normCur;
@@ -4150,7 +4156,7 @@ export async function pullAndSaveMonthlyRecapsFromHrms(ctx, {
   if (!rawCfg && !ctx?.isDemoMode && ctx?.supabase) {
     try {
       const sRes = await withTimeoutRace(
-        ctx.supabase.from('portal_settings').select('value').eq('key', HRMS_CONNECTOR_SETTINGS_KEY).maybeSingle(),
+        fetchPortalSettingCached(ctx.supabase, HRMS_CONNECTOR_SETTINGS_KEY, { ttlMs: 120000 }),
         8000,
         null
       );
@@ -4590,7 +4596,7 @@ export async function loadPaWorkspaceBundle(ctx, { year = 2026, force = false } 
   } else {
     try {
       const [setRes, eaRes] = await Promise.all([
-        withTimeoutRace(ctx.supabase.from('portal_settings').select('value').eq('key', OPS_SETTINGS_KEY).maybeSingle(), DEFAULT_RPC_TIMEOUT_MS, null),
+        withTimeoutRace(fetchPortalSettingCached(ctx.supabase, OPS_SETTINGS_KEY, { ttlMs: 120000 }), DEFAULT_RPC_TIMEOUT_MS, null),
         withTimeoutRace(ctx.supabase.from('employee_assistance_records').select('*').neq('status', 'dismissed'), DEFAULT_RPC_TIMEOUT_MS, null)
       ]);
       if (setRes?.data?.value) opsSettings = normalizeOpsSettings(setRes.data.value);

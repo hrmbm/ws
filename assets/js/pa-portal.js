@@ -1,6 +1,6 @@
 import { supabase, isConfigured } from './supabase.js?v=20261124-hrga-workspace-22';
 import { SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY } from './config.js?v=20261124-hrga-workspace-22';
-import { $, esc, formatAppError } from './common.js?v=20261124-hrga-workspace-22';
+import { $, esc, formatAppError, fetchPortalSettingCached } from './common.js?v=20261124-hrga-workspace-22';
 import { compactNik, getStaffPayrollPeriodWindow } from './attendance-logic.js?v=20261124-hrga-workspace-22';
 import {
   normalizeLoginIdentifier,
@@ -275,7 +275,7 @@ async function loadScopedEmployeesAndPa(force = false) {
   } else {
     try {
       const [{ data: setRow }, { data: eaRows }] = await Promise.all([
-        supabase.from('portal_settings').select('value').eq('key', OPS_SETTINGS_KEY).maybeSingle(),
+        fetchPortalSettingCached(supabase, OPS_SETTINGS_KEY, { ttlMs: 120000 }),
         supabase.from('employee_assistance_records').select('norm_nik,employee_no,status,follow_ups,period_key').neq('status', 'dismissed')
       ]);
       opsSettingsFull = normalizeOpsSettings(setRow?.value || {});

@@ -1,0 +1,35 @@
+{
+  "project": "HR&GA Workspace (hrmbm/ws) — Post-Audit Fixes",
+  "mode": "FIX (NO PROD DATA MUTATION, CLEAN UI)",
+  "baseline": "audit/FULL_RUNTIME_AUDIT.md",
+  "updated_at": "2026-12-27T13:50:00Z",
+  "active_wave": "DONE",
+  "last_completed": "FX3-005",
+  "checkpoints": [
+    { "id": "FX1-001", "wave": "W1", "judul": "Inisialisasi fix/PLAN.md, PROGRESS.md, checkpoints.json, log.md", "status": "done", "files": ["fix/PLAN.md", "fix/PROGRESS.md", "fix/checkpoints.json", "fix/log.md"], "catatan": "Selesai." },
+    { "id": "FX1-002", "wave": "W1", "judul": "Hapus referensi gambar .webp 404 di index.html & admin.js", "status": "done", "files": ["index.html", "assets/js/admin.js"], "catatan": "HTTP 404 turun 10 -> 0; console error 10 -> 0." },
+    { "id": "FX1-003", "wave": "W1", "judul": "Samakan import ES module bare vs ?v= di attendance/stationery/driver logic", "status": "done", "files": ["assets/js/attendance-logic.js", "assets/js/stationery-logic.js", "assets/js/driver-logic.js", "assets/js/ops-seed-data.js"], "catatan": "Fetch ops-settings-logic.js turun 6 -> 3 (-50%)." },
+    { "id": "FX1-004", "wave": "W1", "judul": "Memoize normalizeOpsSettings, normalizeMealTitikGroups & buildAttendanceCodeAliasLookup", "status": "done", "files": ["assets/js/ops-settings-logic.js"], "catatan": "WeakMap memoization + Map lookup O(1) untuk titik makan." },
+    { "id": "FX1-005", "wave": "W1", "judul": "Memoize resolveCodeLookupArg & optimasi calculateEkstraMealUnits", "status": "done", "files": ["assets/js/attendance-logic.js", "assets/js/ops-settings-logic.js", "assets/js/vacancy-logic.js"], "catatan": "WeakMap lookup + bounded Map cache inspectTimeValue & normalizeDistrictCompare." },
+    { "id": "FX1-006", "wave": "W1", "judul": "Oper lookup sekali di luar loop ops-core.js & stationery-logic.js", "status": "done", "files": ["assets/js/views/ops-core.js"], "catatan": "Hoist buildAttendanceCodeAliasLookup ke luar loop hidrasi RPC & overlay Reholz." },
+    { "id": "FX1-007", "wave": "W1", "judul": "Batalkan background prefetch driver-reports.js saat pindah view", "status": "done", "files": ["assets/js/driver-reports.js"], "catatan": "Guard host.dataset.drvPrefetchStamp & keberadaan DOM." },
+    { "id": "FX1-008", "wave": "W1", "judul": "In-flight dedupe + TTL cache terpusat untuk portal_settings", "status": "done", "files": ["assets/js/common.js", "assets/js/views/admin-contracts.js", "assets/js/admin.js", "assets/js/views/ops-core.js", "assets/js/pa-portal.js"], "catatan": "portal_settings GET turun 22 -> 13 (-40,9%), total incl. OPTIONS 35 -> 23." },
+    { "id": "FX1-009", "wave": "W1", "judul": "Memoize parseExternalDateToIso di workspace-logic.js", "status": "done", "files": ["assets/js/workspace-logic.js"], "catatan": "Bounded Map cache (maks 4.000 entri)." },
+    { "id": "FX1-010", "wave": "W1", "judul": "Verifikasi runtime read-only Gelombang 1 vs baseline audit/", "status": "done", "files": ["fix/RESULTS.md"], "catatan": "Digabung & diverifikasi ulang pada laporan final fix/RESULTS.md." },
+
+    { "id": "FX2-001", "wave": "W2", "judul": "Ringankan render awal tabel attendanceUpload (1,63 MB HTML)", "status": "done", "files": ["assets/js/views/ops-att-views.js"], "catatan": "Paginasi Exception Queue 20 baris/halaman; LT 1.865 -> 169 ms (-91%)." },
+    { "id": "FX2-002", "wave": "W2", "judul": "Paginasi bersih tracking (710 baris) & invited (825 baris)", "status": "done", "files": ["assets/js/views/admin-recruit-stages.js"], "catatan": "Default PageSize 50; tracking 1.584 -> 195 ms, invited 835 -> 205 ms." },
+    { "id": "FX2-003", "wave": "W2", "judul": "Paginasi/ringankan render stage1 & stage2", "status": "done", "files": ["assets/js/views/admin-recruit-stages.js", "assets/js/views/admin-employees.js", "assets/js/views/admin-print.js"], "catatan": "Default PageSize 50 pada stage1/2/3, screening, employees & print." },
+    { "id": "FX2-004", "wave": "W2", "judul": "Pembatalan chunked render di common.js & cegah double dashboard bundle", "status": "done", "files": ["assets/js/common.js", "assets/js/admin.js"], "catatan": "common.js sudah membatalkan node detached; tambah dashboardBundleInflight dedupe (RPC 3 -> 2)." },
+    { "id": "FX2-005", "wave": "W2", "judul": "Cache hasil hidrasi computed di ops-core.js untuk warm switch instan", "status": "deferred", "files": ["assets/js/views/ops-core.js"], "catatan": "Ditunda agar terhindar dari risiko staleness; sesudah WeakMap warm attendanceReport sudah 1.583 -> 536 ms." },
+    { "id": "FX2-006", "wave": "W2", "judul": "Perbaiki double-fetch sw.js & header Cache-Control immutable di server.js", "status": "done", "files": ["sw.js", "server.js"], "catatan": "server.js immutable header aktif; sw.js isImmutableMediaOrVendor cache-first tanpa refetch latar." },
+    { "id": "FX2-007", "wave": "W2", "judul": "Lengkapi stamp-version.mjs untuk seluruh sub-portal", "status": "done", "files": ["scripts/stamp-version.mjs"], "catatan": "Terverifikasi sudah mencakup 7 sub-portal (pa, apply, form, disc, reholz/*) dalam hash." },
+    { "id": "FX2-008", "wave": "W2", "judul": "Verifikasi runtime read-only Gelombang 2 vs baseline", "status": "done", "files": ["fix/RESULTS.md"], "catatan": "Digabung & diverifikasi ulang pada laporan final fix/RESULTS.md." },
+
+    { "id": "FX3-001", "wave": "W3", "judul": "Pisahkan outbox dari cache epemeral kv di cache.js & amankan logout", "status": "done", "files": ["assets/js/cache.js", "assets/js/admin.js"], "catatan": "clearAllWorkspaceCache({ preserveOutbox: true }) melindungi ops_outbox_*." },
+    { "id": "FX3-002", "wave": "W3", "judul": "Batas LRU & epoch invalidation pada reholz-sync.js", "status": "done", "files": ["assets/js/reholz-sync.js"], "catatan": "lruSet pada 6 Map + batas 120 hari/cred + guard reholzCacheEpoch." },
+    { "id": "FX3-003", "wave": "W3", "judul": "Perbaiki memoization Promise rejected pada lazy loader admin.js", "status": "done", "files": ["assets/js/admin.js"], "catatan": "memoizeImport menghapus entry gagal dari _lazyModPromises agar retry berhasil." },
+    { "id": "FX3-004", "wave": "W3", "judul": "Hardening minimal hrms-proxy & batas body/kompresi server.js", "status": "deferred", "files": ["supabase/functions/hrms-proxy/index.ts", "server.js"], "catatan": "Ditunda: Edge Function perlu deploy terpisah; /api/public/candidate-upload raw 250mb sengaja untuk dokumen besar." },
+    { "id": "FX3-005", "wave": "W3", "judul": "Verifikasi final runtime, unit test, build/lint & laporan RESULTS.md", "status": "done", "files": ["fix/RESULTS.md", "fix/_data/runtime-after.json", "fix/_data/requests-after.json"], "catatan": "Cold LT -73,4%, Warm LT -76,0%, Rapid maxLT 2.138->288 ms, DOM -68,4%, 404 10->0, Console Error 10->0." }
+  ]
+}

@@ -213,7 +213,15 @@ function parseMappingTokenList(val) {
   return out;
 }
 
+const _codeMappingsCache = new WeakMap();
+let _defaultCodeMappings = null;
+
 export function normalizeAttendanceCodeMappings(raw = null) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    if (_defaultCodeMappings) return _defaultCodeMappings;
+  } else if (_codeMappingsCache.has(raw)) {
+    return _codeMappingsCache.get(raw);
+  }
   const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const explicitKeys = new Set(
     ATTENDANCE_CODE_MAPPING_ORDER.filter(code => src[code] !== undefined)
@@ -243,6 +251,11 @@ export function normalizeAttendanceCodeMappings(raw = null) {
         .filter(tok => tok && !claimed.has(tok));
     }
   }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    _defaultCodeMappings = out;
+  } else {
+    _codeMappingsCache.set(raw, out);
+  }
   return out;
 }
 
@@ -251,7 +264,15 @@ export function getAttendanceCodeMappings(settings = null) {
   return normalizeAttendanceCodeMappings(rawMappings);
 }
 
+const _aliasLookupCache = new WeakMap();
+let _defaultAliasLookup = null;
+
 export function buildAttendanceCodeAliasLookup(settingsOrMappings = null) {
+  if (!settingsOrMappings || typeof settingsOrMappings !== 'object') {
+    if (_defaultAliasLookup) return _defaultAliasLookup;
+  } else if (_aliasLookupCache.has(settingsOrMappings)) {
+    return _aliasLookupCache.get(settingsOrMappings);
+  }
   const isWrappedSettings = Boolean(settingsOrMappings && typeof settingsOrMappings === 'object' && 'attendance' in settingsOrMappings);
   const rawAtt = isWrappedSettings ? settingsOrMappings.attendance : settingsOrMappings;
   const mappings = normalizeAttendanceCodeMappings(rawAtt?.codeMappings ?? rawAtt ?? null);
@@ -277,12 +298,18 @@ export function buildAttendanceCodeAliasLookup(settingsOrMappings = null) {
     }
     setsByCode.set(targetCode, set);
   }
-  return {
+  const result = {
     mappings,
     aliasToCanonical,
     setsByCode,
     unknownReholzTarget
   };
+  if (!settingsOrMappings || typeof settingsOrMappings !== 'object') {
+    _defaultAliasLookup = result;
+  } else {
+    _aliasLookupCache.set(settingsOrMappings, result);
+  }
+  return result;
 }
 
 
@@ -434,8 +461,18 @@ export const DEFAULT_MEAL_TITIK_GROUPS = [
   { name: 'QC INDOOR', members: ['AHMAD SAIKHU', 'ROCHAMIM', 'SUTADI', 'HENDIK PUSPITO', 'MOHAMAD ARIF RAHMAN'] }
 ];
 
+const _mealTitikGroupsCache = new WeakMap();
+let _defaultMealTitikGroups = null;
+const _titikMemberIndexCache = new WeakMap();
+
 export function normalizeMealTitikGroups(raw = []) {
-  const src = Array.isArray(raw) && raw.length ? raw : DEFAULT_MEAL_TITIK_GROUPS;
+  const useDefault = !Array.isArray(raw) || raw.length === 0;
+  if (useDefault) {
+    if (_defaultMealTitikGroups) return _defaultMealTitikGroups;
+  } else if (_mealTitikGroupsCache.has(raw)) {
+    return _mealTitikGroupsCache.get(raw);
+  }
+  const src = useDefault ? DEFAULT_MEAL_TITIK_GROUPS : raw;
   const out = [];
   const seenGroup = new Set();
   for (const g of src) {
@@ -456,7 +493,31 @@ export function normalizeMealTitikGroups(raw = []) {
     }
     out.push({ name, members });
   }
-  return out.length ? out : structuredClone(DEFAULT_MEAL_TITIK_GROUPS);
+  const result = out.length ? out : structuredClone(DEFAULT_MEAL_TITIK_GROUPS);
+  if (useDefault) {
+    _defaultMealTitikGroups = result;
+  } else {
+    _mealTitikGroupsCache.set(raw, result);
+  }
+  return result;
+}
+
+function getTitikMemberIndex(list) {
+  if (_titikMemberIndexCache.has(list)) return _titikMemberIndexCache.get(list);
+  const byName = new Map();
+  const byCompact = new Map();
+  for (const grp of list) {
+    for (const member of grp.members || []) {
+      const cleanMem = String(member || '').trim().replace(/\s+/g, ' ').toUpperCase();
+      if (!cleanMem) continue;
+      if (!byName.has(cleanMem)) byName.set(cleanMem, grp.name);
+      const compactMem = cleanMem.replace(/[^A-Z0-9]/g, '');
+      if (compactMem && !byCompact.has(compactMem)) byCompact.set(compactMem, grp.name);
+    }
+  }
+  const idx = { byName, byCompact };
+  _titikMemberIndexCache.set(list, idx);
+  return idx;
 }
 
 export function resolveEmployeeTitikGroupName(empOrRow = {}, titikGroups = DEFAULT_MEAL_TITIK_GROUPS) {
@@ -464,18 +525,12 @@ export function resolveEmployeeTitikGroupName(empOrRow = {}, titikGroups = DEFAU
     .trim()
     .replace(/\s+/g, ' ')
     .toUpperCase();
-  const compactName = nameKey.replace(/[^A-Z0-9]/g, '');
-  const list = normalizeMealTitikGroups(titikGroups);
   if (nameKey) {
-    for (const grp of list) {
-      for (const member of grp.members || []) {
-        const cleanMem = String(member || '').trim().replace(/\s+/g, ' ').toUpperCase();
-        if (!cleanMem) continue;
-        if (cleanMem === nameKey) return grp.name;
-        const compactMem = cleanMem.replace(/[^A-Z0-9]/g, '');
-        if (compactMem && compactMem === compactName) return grp.name;
-      }
-    }
+    const list = normalizeMealTitikGroups(titikGroups);
+    const { byName, byCompact } = getTitikMemberIndex(list);
+    if (byName.has(nameKey)) return byName.get(nameKey);
+    const compactName = nameKey.replace(/[^A-Z0-9]/g, '');
+    if (compactName && byCompact.has(compactName)) return byCompact.get(compactName);
   }
   const fallbackDept = String(empOrRow?.department || '').trim().toUpperCase() || 'LAINNYA';
   return fallbackDept;
@@ -986,8 +1041,18 @@ export function normalizePaSettings(rawPa = {}) {
   };
 }
 
+const _normOpsSettingsCache = new WeakMap();
+let _defaultNormOpsSettings = null;
+
 export function normalizeOpsSettings(raw = {}) {
-  const src = raw && typeof raw === 'object' ? raw : {};
+  const isObj = Boolean(raw && typeof raw === 'object');
+  if (!isObj) {
+    if (_defaultNormOpsSettings) return _defaultNormOpsSettings;
+  } else {
+    if (raw._isNormalizedOpsSettings === true) return raw;
+    if (_normOpsSettingsCache.has(raw)) return _normOpsSettingsCache.get(raw);
+  }
+  const src = isObj ? raw : {};
   const att = src.attendance || {};
   const cuti = src.cuti || {};
   const drv = src.driver || {};
@@ -1034,7 +1099,7 @@ export function normalizeOpsSettings(raw = {}) {
     rawCols = withNewCodes;
   }
 
-  return {
+  const normalizedResult = {
     attendance: {
       timezone: String(att.timezone || defAtt.timezone).trim() || 'Asia/Jakarta',
       cutoffStartDay: Math.round(sanitizeNum(att.cutoffStartDay, defAtt.cutoffStartDay, 1, 28)),
@@ -1249,6 +1314,15 @@ export function normalizeOpsSettings(raw = {}) {
       };
     })()
   };
+  try {
+    Object.defineProperty(normalizedResult, '_isNormalizedOpsSettings', { value: true, enumerable: false });
+  } catch {}
+  if (!isObj) {
+    _defaultNormOpsSettings = normalizedResult;
+  } else {
+    _normOpsSettingsCache.set(raw, normalizedResult);
+  }
+  return normalizedResult;
 }
 
 export function calculateEkstraMeal(overtimeHours = 0, settingsOrAttCfg = DEFAULT_OPS_SETTINGS) {
@@ -1257,7 +1331,7 @@ export function calculateEkstraMeal(overtimeHours = 0, settingsOrAttCfg = DEFAUL
     ? settingsOrAttCfg.attendance
     : (settingsOrAttCfg && typeof settingsOrAttCfg === 'object' ? settingsOrAttCfg : {});
   const att = isWrapped
-    ? normalizeOpsSettings(settingsOrAttCfg).attendance
+    ? (settingsOrAttCfg._isNormalizedOpsSettings ? settingsOrAttCfg.attendance : normalizeOpsSettings(settingsOrAttCfg).attendance)
     : {
         ...DEFAULT_OPS_SETTINGS.attendance,
         ...rawAtt,
@@ -1284,7 +1358,7 @@ export function calculateEkstraMeal(overtimeHours = 0, settingsOrAttCfg = DEFAUL
 export function calculateEkstraMealUnits(day = {}, settingsOrAttCfg = DEFAULT_OPS_SETTINGS) {
   if (!day || typeof day !== 'object') return 0;
   const att = settingsOrAttCfg?.attendance
-    ? normalizeOpsSettings(settingsOrAttCfg).attendance
+    ? (settingsOrAttCfg._isNormalizedOpsSettings ? settingsOrAttCfg.attendance : normalizeOpsSettings(settingsOrAttCfg).attendance)
     : {
         ...DEFAULT_OPS_SETTINGS.attendance,
         ...(settingsOrAttCfg && typeof settingsOrAttCfg === 'object' ? settingsOrAttCfg : {})

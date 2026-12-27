@@ -353,7 +353,7 @@ export function renderEmployeesView(ctx) {
 
   let empQuery = '';
   let empPage = 1;
-  let empPageSize = 'all';
+  let empPageSize = 50;
   let empSortCol = null;
   let empSortDir = 'asc';
 

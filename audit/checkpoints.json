@@ -1,0 +1,43 @@
+{
+  "project": "HR&GA Workspace (hrmbm/ws) — Runtime Performance Audit",
+  "mode": "READ-ONLY (app code & prod data)",
+  "target": "http://127.0.0.1:3000/",
+  "updated_at": "2026-12-27T13:26:00Z",
+  "active_phase": "DONE",
+  "last_completed": "R6-003",
+  "checkpoints": [
+    { "id": "R1-001", "judul": "Reset folder audit/, init PROGRESS/checkpoints/log & cek environment browser", "status": "done", "hasil_file": "audit/PROGRESS.md", "catatan": "Chromium headless-shell 1247 & server port 3000 siap." },
+    { "id": "R1-002", "judul": "Profiling cold load halaman login / (tanpa sesi)", "status": "done", "hasil_file": "audit/R1/cold-unauth-load.md", "catatan": "52 req, 358 KB, FCP 312 ms, double-fetch SW 2x-3x, 2x 404 .webp." },
+    { "id": "R1-003", "judul": "Profiling login admin nyata & bootstrap dashboard", "status": "done", "hasil_file": "audit/R1/login-bootstrap.md", "catatan": "timeToShellMs 4.723 ms; admin-login 3.145 ms; 7x 404 dash_*.webp." },
+    { "id": "R1-004", "judul": "Profiling warm reload / (sesi aktif & cache terisi)", "status": "done", "hasil_file": "audit/R1/warm-reload.md", "catatan": "33/33 aset statis dari SW (2,1 KB); 5x GET portal_settings; 27.917 DOM nodes." },
+
+    { "id": "R2-001", "judul": "Inventaris seluruh menu [data-view] di #admin-nav", "status": "done", "hasil_file": "audit/R2/menu-inventory.md", "catatan": "34 menu terdeteksi (dashboard + 33 view cold & warm)." },
+    { "id": "R2-002", "judul": "Profiling runtime menu Rekrutmen & Core", "status": "done", "hasil_file": "audit/R2/views-recruitment.md", "catatan": "stage1 1.593 ms LT (787 KB HTML), tracking 1.584 ms LT (854 KB), stage2 1.308 ms LT." },
+    { "id": "R2-003", "judul": "Profiling runtime menu Karyawan, Kontrak & Users", "status": "done", "hasil_file": "audit/R2/views-hr-admin.md", "catatan": "contracts 4x portal_settings + prefetch bocor 186 ms; systemImport 283.175 nodes." },
+    { "id": "R2-004", "judul": "Profiling runtime menu Ops Absensi, Staf, Cuti & Kalender", "status": "done", "hasil_file": "audit/R2/views-ops-attendance.md", "catatan": "attendanceReport 3.493 ms LT, mealAllowanceReport 2.368 ms LT, attendanceUpload 1.627 KB HTML." },
+    { "id": "R2-005", "judul": "Profiling runtime menu Ops Driver & Kendaraan", "status": "done", "hasil_file": "audit/R2/views-ops-driver.md", "catatan": "driverChecksheetReport warm 1.099 ms LT; normalizeOpsSettings 256,6 ms CPU." },
+    { "id": "R2-006", "judul": "Profiling runtime menu Ops ATK, Assistance, PA & Settings", "status": "done", "hasil_file": "audit/R2/views-ops-other.md", "catatan": "PA 427 KB / warm 2.215 ms LT; stationeryStock 85,4% CPU di normalizeOpsSettings." },
+    { "id": "R2-007", "judul": "Profiling pass kedua (warm view switching)", "status": "done", "hasil_file": "audit/R2/warm-switching.md", "catatan": "18/33 view tetap LT saat warm (total 11.981 ms); 3 view lebih lambat dari cold." },
+    { "id": "R2-008", "judul": "Peringkat view paling lambat & bottleneck utama", "status": "done", "hasil_file": "audit/R2/SUMMARY.md", "catatan": "Top 12 view diringkas berdasarkan LT, Net Span, HTML KB & CPU." },
+
+    { "id": "R3-001", "judul": "Breakdown seluruh request Supabase (tabel/RPC/Edge Fn)", "status": "done", "hasil_file": "audit/R3/supabase-breakdown.md", "catatan": "297 total req; Primary + ReHolz backend kedua terukur lengkap." },
+    { "id": "R3-002", "judul": "Deteksi request duplikat & redundan saat runtime", "status": "done", "hasil_file": "audit/R3/duplicate-requests.md", "catatan": "portal_settings 22x (7.804 ms); 41 pola duplikasi intra-phase." },
+    { "id": "R3-003", "judul": "Ukuran & isi metadata IndexedDB & localStorage runtime", "status": "done", "hasil_file": "audit/R3/idb-storage-usage.md", "catatan": "localStorage 7,4 KB; IDB kv 66 entry / 6,81 MB." },
+    { "id": "R3-004", "judul": "Audit runtime WebSocket Realtime Supabase", "status": "done", "hasil_file": "audit/R3/realtime-runtime.md", "catatan": "Decoder Phoenix v2: join ok hrga-inv-recruit (4 tabel), 0 subscription Ops, 0 event." },
+    { "id": "R3-005", "judul": "Audit runtime Service Worker, header cache & kompresi", "status": "done", "hasil_file": "audit/R3/sw-cache-headers.md", "catatan": "Brotli 40/40; SW warm 33/33 (2,1 KB); no-cache pada aset ?v=; Cache API 4 entry." },
+
+    { "id": "R4-001", "judul": "Metrik CDP Long Tasks, Script, Layout & RecalcStyle", "status": "done", "hasil_file": "audit/R4/cdp-long-tasks.md", "catatan": "CDP Profiler mengisolasi CPU normalization loop vs HTML/Layout freeze." },
+    { "id": "R4-002", "judul": "Stress test kebocoran memori, DOM & listener (3 siklus)", "status": "done", "hasil_file": "audit/R4/memory-listener-leak.md", "catatan": "Stabil 28,5 MB / 63.775 nodes pasca GC; puncak 283.175 nodes." },
+    { "id": "R4-003", "judul": "Stress test navigasi cepat & request cancellation", "status": "done", "hasil_file": "audit/R4/rapid-navigation.md", "catatan": "72 LT, max 2.138 ms freeze; 0 abort/cancel." },
+    { "id": "R4-004", "judul": "Profiling runtime sub-portal /pa/ & halaman publik", "status": "done", "hasil_file": "audit/R4/subportals-runtime.md", "catatan": "/pa/ 4.448 ms (51 req, 3 LT 958 ms); 5/5 sub-portal tanpa meta asset version." },
+
+    { "id": "R5-001", "judul": "Korelasi akar masalah startup/login/dashboard ke baris kode", "status": "done", "hasil_file": "audit/R5/root-cause-startup.md", "catatan": "404 .webp, SW double-fetch, split ESM import, stamp-version gap." },
+    { "id": "R5-002", "judul": "Korelasi akar masalah view lambat ke baris kode", "status": "done", "hasil_file": "audit/R5/root-cause-views.md", "catatan": "Bukti baris eksak ops-settings-logic, attendance-logic, ops-core, stationery-logic, driver-reports." },
+    { "id": "R5-003", "judul": "Korelasi duplikasi request, cache/IDB & realtime ke kode", "status": "done", "hasil_file": "audit/R5/root-cause-network-cache.md", "catatan": "Korelasi portal_settings, cache.js kv/outbox, reholz-sync Map, data-store epoch." },
+    { "id": "R5-004", "judul": "Catatan keamanan & integritas terkait yang teramati saat runtime", "status": "done", "hasil_file": "audit/R5/security-integrity-notes.md", "catatan": "0 mutasi prod; catatan backend kedua ReHolz, hrms-proxy, /api/hrms/*, outbox." },
+
+    { "id": "R6-001", "judul": "Register bottleneck terprioritas berbasis bukti runtime", "status": "done", "hasil_file": "audit/R6/bottleneck-register.md", "catatan": "14 bottleneck (BN-01 s/d BN-14) terprioritas P0-P3." },
+    { "id": "R6-002", "judul": "Laporan eksekutif & spesialis lengkap", "status": "done", "hasil_file": "audit/FULL_RUNTIME_AUDIT.md", "catatan": "Termasuk VIEW_BENCHMARK_TABLE, NETWORK_AND_SUPABASE, MEMORY_AND_LONG_TASK, PROPOSED_SPEEDUP_PLAN." },
+    { "id": "R6-003", "judul": "Finalisasi PROGRESS/checkpoints/log & verifikasi redaksi", "status": "done", "hasil_file": "audit/PROGRESS.md", "catatan": "28/28 checkpoint done; scan redaksi & integritas file selesai." }
+  ]
+}

@@ -358,13 +358,26 @@ export async function cacheDeleteMany(keys = []) {
   });
 }
 
-export async function clearAllWorkspaceCache() {
+export async function clearAllWorkspaceCache({ preserveOutbox = true } = {}) {
   const db = await openDb();
   if (db) {
     await new Promise(resolve => {
       try {
         const tx = db.transaction(STORE_NAME, 'readwrite');
-        tx.objectStore(STORE_NAME).clear();
+        const store = tx.objectStore(STORE_NAME);
+        if (!preserveOutbox) {
+          store.clear();
+        } else {
+          const keysReq = store.getAllKeys();
+          keysReq.onsuccess = () => {
+            const keys = Array.isArray(keysReq.result) ? keysReq.result : [];
+            for (const k of keys) {
+              if (!String(k).startsWith('ops_outbox_')) {
+                store.delete(k);
+              }
+            }
+          };
+        }
         tx.oncomplete = () => resolve();
         tx.onerror = () => resolve();
       } catch {

@@ -611,7 +611,7 @@ function renderStage1RecordCard(ctx, host, entries, activeVacancies) {
 
   let currentQuery = '';
   let currentPage = 1;
-  let currentPageSize = 'all';
+  let currentPageSize = 50;
 
   let qHeadersHtml = '';
   for (let i = 0; i < maxQCount; i++) qHeadersHtml += `<th>Q${i + 1}</th>`;
@@ -1645,7 +1645,7 @@ export function renderStage2View(ctx) {
 
   let currentQuery = '';
   let currentPage = 1;
-  let currentPageSize = 'all';
+  let currentPageSize = 50;
 
   const paint = () => {
     const filtered = currentQuery
@@ -1702,7 +1702,7 @@ export function renderStage3View(ctx) {
 
   let currentQuery = '';
   let currentPage = 1;
-  let currentPageSize = 'all';
+  let currentPageSize = 50;
 
   const paint = () => {
     const filtered = currentQuery
@@ -2116,10 +2116,10 @@ export function renderInvitedViewModule(ctx) {
 
   let invQuery = '';
   let invPage = 1;
-  let invPageSize = 'all';
+  let invPageSize = 50;
   let scrQuery = '';
   let scrPage = 1;
-  let scrPageSize = 'all';
+  let scrPageSize = 50;
 
   const renderInvitedCardHost = () => {
     const host = $('#invited-card-host');
@@ -2896,7 +2896,7 @@ export function renderTrackingViewModule(ctx) {
   let activeFilteredRows = filterTrackingRowsByDateRange(allRows, trackingDateRange);
   let trkQuery = '';
   let trkPage = 1;
-  let trkPageSize = 'all';
+  let trkPageSize = 50;
 
   const hasTrkRange = Boolean(trackingDateRange.startDate || trackingDateRange.endDate);
   const trackingDateFilterHtml = `<div class="date-range-filter" aria-label="Rentang tanggal Tracking & Report">

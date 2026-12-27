@@ -15,7 +15,7 @@ import {
   resolveEmployeeTitikGroupName,
   REPORT_EXCLUSION_KEYS,
   normalizeReportExclusions
-} from './ops-settings-logic.js';
+} from './ops-settings-logic.js?v=20261124-hrga-workspace-22';
 import {
   normalizeCompanyEntity,
   isReholzCompanyEntity,
@@ -23,7 +23,7 @@ import {
   isEmployeeActive,
   parseExternalDateToIso,
   formatDmyDash
-} from './workspace-logic.js';
+} from './workspace-logic.js?v=20261124-hrga-workspace-22';
 
 export {
   normalizeCompanyEntity,
@@ -199,9 +199,26 @@ export function parseAttendanceDateTime(raw, { minYear = 2000, maxYear = 2100, p
   return null;
 }
 
+const _EMPTY_TIME_RES = Object.freeze({ kind: 'empty', value: '' });
+const _inspectTimeCache = new Map();
+const _INSPECT_TIME_CACHE_MAX = 4000;
+
 export function inspectTimeValue(raw) {
   if (raw === null || raw === undefined || raw === '') {
-    return { kind: 'empty', value: '' };
+    return _EMPTY_TIME_RES;
+  }
+  if (typeof raw === 'string') {
+    if (raw.length <= 32) {
+      const hit = _inspectTimeCache.get(raw);
+      if (hit) return hit;
+      const parsed = _inspectTimeString(raw);
+      if (_inspectTimeCache.size >= _INSPECT_TIME_CACHE_MAX) {
+        _inspectTimeCache.delete(_inspectTimeCache.keys().next().value);
+      }
+      _inspectTimeCache.set(raw, parsed);
+      return parsed;
+    }
+    return _inspectTimeString(raw);
   }
   if (raw instanceof Date) {
     if (Number.isNaN(raw.getTime())) {
@@ -222,9 +239,13 @@ export function inspectTimeValue(raw) {
     const ss = totalSec % 60;
     return { kind: 'valid', value: `${pad2(hh)}:${pad2(mm)}:${pad2(ss)}` };
   }
-  const s = String(raw).trim();
+  return _inspectTimeString(String(raw));
+}
+
+function _inspectTimeString(raw) {
+  const s = raw.trim();
   if (!s || s === '-' || s === '—' || /^belum\s+clock\s*(in|out)$/i.test(s)) {
-    return { kind: 'empty', value: '' };
+    return _EMPTY_TIME_RES;
   }
   const m = s.match(/^(\d{1,2})[:.](\d{2})(?:[:.](\d{2}))?(?:\s*(AM|PM))?$/i);
   if (!m) {
@@ -244,7 +265,7 @@ export function inspectTimeValue(raw) {
   if (hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59) {
     return { kind: 'invalid', value: '', raw: s };
   }
-  return { kind: 'valid', value: `${pad2(hh)}:${pad2(mm)}:${pad2(ss)}` };
+  return Object.freeze({ kind: 'valid', value: `${pad2(hh)}:${pad2(mm)}:${pad2(ss)}` });
 }
 
 export function normalizeTimeString(raw) {
@@ -285,6 +306,8 @@ export const REHOLZ_CI_CODES = new Set(DEFAULT_ATTENDANCE_CODE_MAPPINGS.CI);
 
 const DEFAULT_CODE_LOOKUP = buildAttendanceCodeAliasLookup(DEFAULT_OPS_SETTINGS);
 
+const _resolvedCodeLookupCache = new WeakMap();
+
 function resolveCodeLookupArg(settingsOrOptions = null) {
   if (!settingsOrOptions || settingsOrOptions === DEFAULT_OPS_SETTINGS) {
     return DEFAULT_CODE_LOOKUP;
@@ -298,11 +321,16 @@ function resolveCodeLookupArg(settingsOrOptions = null) {
   const settingsObj = settingsOrOptions.attendance
     ? settingsOrOptions
     : (settingsOrOptions.settings || settingsOrOptions);
-  if (!settingsObj || settingsObj === DEFAULT_OPS_SETTINGS) return DEFAULT_CODE_LOOKUP;
+  if (!settingsObj || settingsObj === DEFAULT_OPS_SETTINGS || typeof settingsObj !== 'object') return DEFAULT_CODE_LOOKUP;
   if (!settingsObj.attendance && !settingsObj.codeMappings && !settingsObj.reholzUnknownCodeTarget) {
     return DEFAULT_CODE_LOOKUP;
   }
-  return buildAttendanceCodeAliasLookup(settingsObj);
+  if (_resolvedCodeLookupCache.has(settingsObj)) {
+    return _resolvedCodeLookupCache.get(settingsObj);
+  }
+  const built = buildAttendanceCodeAliasLookup(settingsObj);
+  _resolvedCodeLookupCache.set(settingsObj, built);
+  return built;
 }
 
 export function isMappedKnownAttendanceCode(raw = '', settings = null, lookup = null) {

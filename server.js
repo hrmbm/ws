@@ -134,6 +134,9 @@ function resolveCacheControl(req) {
     return 'no-store, no-cache, must-revalidate, max-age=0';
   }
   if (reqPath.startsWith('/assets/js/') || reqPath.startsWith('/assets/css/')) {
+    if (req.query?.v) {
+      return 'public, max-age=31536000, immutable';
+    }
     return 'no-cache, must-revalidate, max-age=0';
   }
   return 'no-cache, must-revalidate, max-age=0';

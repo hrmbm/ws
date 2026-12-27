@@ -2030,11 +2030,15 @@ export async function renderDriverReportsView(host, ctx, helpers) {
   mountAuditBodyIfActive(resolvedUpahTabInitial, payroll);
   bindChecksheetFilterControl();
 
+  const prefetchStamp = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  host.dataset.drvPrefetchStamp = prefetchStamp;
   const scheduleAdjacentDriverPrefetch = (curMonth, curHalf, curCard) => {
     if (typeof getOrComputeDriverPayrollCached !== 'function') return;
     const siblingHalf = curHalf === 'P1' ? 'P2' : 'P1';
     const runPrefetch = () => {
       if (!host.isConnected) return;
+      if (host.dataset.drvPrefetchStamp !== prefetchStamp) return;
+      if (!host.querySelector('#drv-upah-body-slot, [data-upah-tab], #drv-cs-filter')) return;
       void computePayrollFor(curMonth, siblingHalf, curCard, false).catch(() => {});
     };
     if (typeof requestIdleCallback === 'function') {

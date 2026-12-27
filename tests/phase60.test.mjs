@@ -62,7 +62,7 @@ test('Phase 60: reholz-sync uses login_pin & hr_get_* read RPCs, guards lockout,
   assert.match(src, /(callReholzReadRpc|callDedupRpc)\([^)]*'hr_get_attendance_monitoring'/);
   assert.match(src, /(callReholzReadRpc|callDedupRpc)\([^)]*'hr_get_leave_list_v2'/);
   assert.match(src, /reholzFailedAuthKey === credKey/);
-  assert.match(src, /if \(!queryErrors\.length\)\s*\{\s*reholzWindowCache\.set/);
+  assert.match(src, /if \(!queryErrors\.length\)\s*\{[\s\S]{0,120}(reholzWindowCache\.set|lruSet\(reholzWindowCache)/);
   assert.doesNotMatch(src, /\.from\([^)]+\)\.(insert|update|upsert|delete)\s*\(/);
   assert.doesNotMatch(src, /\.rpc\s*\(/);
 });

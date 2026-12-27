@@ -1,5 +1,5 @@
 // Deterministic demo seed data grounded in DK/Data_Karyawan_2026-11-24.xlsx (174 employees) & ATK master
-import { lookupStationeryPresetPrice } from './stationery-logic.js';
+import { lookupStationeryPresetPrice } from './stationery-logic.js?v=20261124-hrga-workspace-22';
 
 const ATK_COMPACT_121 = [
   [1, 'AMPLOP COKLAT UKURAN A3', 'PCS', 69],

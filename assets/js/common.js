@@ -139,6 +139,54 @@ export function formatAppError(err, fallback = 'Terjadi kesalahan sistem.') {
   return raw || fallback;
 }
 
+const _psCache = new Map();
+const _psInflight = new Map();
+const DEFAULT_PS_TTL_MS = 60000;
+
+export function invalidatePortalSettingsCache(keys = null) {
+  if (!keys) {
+    _psCache.clear();
+    _psInflight.clear();
+    return;
+  }
+  const arr = Array.isArray(keys) ? keys : [keys];
+  for (const k of arr) {
+    const clean = String(k || '').trim();
+    if (!clean) continue;
+    _psCache.delete(clean);
+    _psInflight.delete(clean);
+  }
+}
+
+export async function fetchPortalSettingCached(supabase, key, { ttlMs = DEFAULT_PS_TTL_MS, force = false } = {}) {
+  const cleanKey = String(key || '').trim();
+  if (!supabase || !cleanKey) return { data: null, error: null };
+  const now = Date.now();
+  if (!force && _psCache.has(cleanKey)) {
+    const entry = _psCache.get(cleanKey);
+    if (now - entry.savedAt < ttlMs) {
+      return entry.res;
+    }
+  }
+  if (!force && _psInflight.has(cleanKey)) {
+    return _psInflight.get(cleanKey);
+  }
+  const promise = Promise.resolve(
+    supabase.from('portal_settings').select('value').eq('key', cleanKey).maybeSingle()
+  )
+    .then(res => {
+      if (!res?.error) {
+        _psCache.set(cleanKey, { savedAt: Date.now(), res });
+      }
+      return res;
+    })
+    .finally(() => {
+      if (_psInflight.get(cleanKey) === promise) _psInflight.delete(cleanKey);
+    });
+  _psInflight.set(cleanKey, promise);
+  return promise;
+}
+
 export async function savePortalSettingsBatch(supabase, entries) {
   if (!supabase) {
     return { error: new Error('Koneksi Supabase tidak tersedia.') };
@@ -157,6 +205,7 @@ export async function savePortalSettingsBatch(supabase, entries) {
     .upsert(rows, { onConflict: 'key' });
 
   if (!res?.error) {
+    invalidatePortalSettingsCache(rows.map(r => r.key));
     return { error: null };
   }
 
@@ -166,6 +215,7 @@ export async function savePortalSettingsBatch(supabase, entries) {
     try {
       const rpcRes = await supabase.rpc('upsert_portal_settings_batch', { p_entries: rows });
       if (!rpcRes?.error) {
+        invalidatePortalSettingsCache(rows.map(r => r.key));
         return { error: null, viaRpc: true };
       }
       return { error: rpcRes.error || res.error };

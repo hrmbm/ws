@@ -1,6 +1,6 @@
 // Pure Driver Eligibility, Period Window, Schedule & Reconciliation, Checksheet Grid, Tariff Lookup, Payroll & Audit Engine
-import { DEFAULT_OPS_SETTINGS, normalizeOpsSettings, calculateEkstraMeal, getDriverPlottingOptions } from './ops-settings-logic.js';
-import { compactNik, normKey, pad2, parseExcelOrTextDate, isEmployeeExcludedFromReport } from './attendance-logic.js';
+import { DEFAULT_OPS_SETTINGS, normalizeOpsSettings, calculateEkstraMeal, getDriverPlottingOptions } from './ops-settings-logic.js?v=20261124-hrga-workspace-22';
+import { compactNik, normKey, pad2, parseExcelOrTextDate, isEmployeeExcludedFromReport } from './attendance-logic.js?v=20261124-hrga-workspace-22';
 
 export { getDriverPlottingOptions };
 

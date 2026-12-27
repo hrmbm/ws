@@ -1,0 +1,8 @@
+# Log Perbaikan Pasca-Audit
+
+- `2026-12-27T13:37:00Z` — **`FX1-001` done**: Membuat `fix/PLAN.md`, `fix/PROGRESS.md`, `fix/checkpoints.json` (23 checkpoint kecil, 3 gelombang), dan `fix/log.md`. Baseline `audit/` dibiarkan utuh.
+- `2026-12-27T13:40:00Z` — **`FX1-002`–`FX1-009` done**: Hapus `.webp` 404 (`index.html`, `admin.js`), samakan `?v=` ES imports, memoize `ops-settings-logic.js`/`attendance-logic.js`/`vacancy-logic.js`/`workspace-logic.js`, hoist lookup `ops-core.js`, guard prefetch `driver-reports.js`, dan dedupe/TTL `portal_settings` (`common.js`, `admin-contracts.js`, `admin.js`).
+- `2026-12-27T13:43:00Z` — **`FX2-001`–`FX2-003`, `FX3-001`, `FX3-003` done**: Paginasi Exception Queue `attendanceUpload` (20 baris/halaman), default `PageSize=50` pada stage/tracking/invited/employees/print, header `Cache-Control: immutable` di `server.js`, proteksi `ops_outbox_*` pada `clearAllWorkspaceCache`, dan retryable lazy loader `memoizeImport` di `admin.js`.
+- `2026-12-27T13:47:00Z` — **`FX2-004`, `FX2-006`, `FX2-007`, `FX3-002`, `FX1-008` polish done**: Tambah `dashboardBundleInflight` di `admin.js`, ubah `isImmutableMediaOrVendor` `sw.js` menjadi cache-first tanpa refetch latar, verifikasi cakupan 7 sub-portal di `scripts/stamp-version.mjs`, tambah `lruSet` + guard `reholzCacheEpoch` di `reholz-sync.js`, dan pakai `fetchPortalSettingCached` di `ops-core.js` & `pa-portal.js`.
+- `2026-12-27T13:50:00Z` — **`FX2-005` & `FX3-004` deferred; `FX1-010`, `FX2-008`, `FX3-005` done**: Verifikasi runtime final read-only tersimpan di `fix/_data/runtime-after.json` & `fix/_data/requests-after.json`; laporan ringkas before→after di `fix/RESULTS.md` (Cold LT −73,4%, Warm LT −76,0%, Rapid maxLT 2.138→288 ms, DOM −68,4%, 404 10→0, console error 10→0).
+

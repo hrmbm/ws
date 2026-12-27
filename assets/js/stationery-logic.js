@@ -1,6 +1,6 @@
 // Pure Stationery & ATK Inventory, Material/Department Management, Batch Ledger, 4 ATK Reports & Purchase Plan Engine
-import { DEFAULT_CANONICAL_SLOCS, DEFAULT_OPS_SETTINGS, normalizeOpsSettings } from './ops-settings-logic.js';
-import { formatDmyDash, parseExternalDateToIso } from './workspace-logic.js';
+import { DEFAULT_CANONICAL_SLOCS, DEFAULT_OPS_SETTINGS, normalizeOpsSettings } from './ops-settings-logic.js?v=20261124-hrga-workspace-22';
+import { formatDmyDash, parseExternalDateToIso } from './workspace-logic.js?v=20261124-hrga-workspace-22';
 
 export function normText(v = '') {
   return String(v || '').trim().replace(/\s+/g, ' ').toUpperCase();

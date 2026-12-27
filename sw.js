@@ -88,18 +88,13 @@ self.addEventListener('fetch', event => {
     event.respondWith((async () => {
       const cache = await caches.open(APP_ASSET_CACHE);
       const cached = await cache.match(request);
-      const networkFetch = fetch(request).then(response => {
-        const ctype = (response.headers.get('content-type') || '').toLowerCase();
-        if (response.ok && response.type !== 'opaque' && !ctype.includes('text/html')) {
-          cache.put(request, response.clone()).catch(() => {});
-        }
-        return response;
-      });
-      if (cached) {
-        event.waitUntil(networkFetch.catch(() => {}));
-        return cached;
+      if (cached) return cached;
+      const response = await fetch(request);
+      const ctype = (response.headers.get('content-type') || '').toLowerCase();
+      if (response.ok && response.type !== 'opaque' && !ctype.includes('text/html')) {
+        cache.put(request, response.clone()).catch(() => {});
       }
-      return networkFetch;
+      return response;
     })());
     return;
   }

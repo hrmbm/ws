@@ -1066,11 +1066,18 @@ export function mergeVacanciesWithPositions(vacancies = [], positionNames = []) 
   return merged;
 }
 
+const _districtCompareCache = new Map();
+
 function normalizeDistrictCompare(value = '') {
-  return String(value || '')
-    .trim()
-    .toLocaleLowerCase('id')
-    .replace(/\s+/g, ' ');
+  const raw = value == null ? '' : String(value);
+  if (!raw) return '';
+  if (_districtCompareCache.has(raw)) return _districtCompareCache.get(raw);
+  const out = raw.trim().toLowerCase().replace(/\s+/g, ' ');
+  if (_districtCompareCache.size >= 2000) {
+    _districtCompareCache.delete(_districtCompareCache.keys().next().value);
+  }
+  _districtCompareCache.set(raw, out);
+  return out;
 }
 
 export function isPrimaryDistrictMatch(primaryDistricts = [], city = '', district = '') {

@@ -1,6 +1,6 @@
 import { supabase, isConfigured } from './supabase.js?v=20261124-hrga-workspace-22';
 import { SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY } from './config.js?v=20261124-hrga-workspace-22';
-import { $, $$, esc, idDate, formatAppError, savePortalSettingsBatch, renderChunkedRows } from './common.js?v=20261124-hrga-workspace-22';
+import { $, $$, esc, idDate, formatAppError, fetchPortalSettingCached, invalidatePortalSettingsCache, savePortalSettingsBatch, renderChunkedRows } from './common.js?v=20261124-hrga-workspace-22';
 import { DEMO_KEYS, DEMO_STAGE1_SEED_IDS, detectDemoMode, readDemoJson } from './demo-adapter.js?v=20261124-hrga-workspace-22';
 import { createRealtimeInvalidator } from './realtime.js?v=20261124-hrga-workspace-22';
 import {
@@ -147,92 +147,65 @@ function writeSavedContractSettings(settings = {}) {
   } catch {}
 }
 
-let adminModalsPromise = null;
-const loadAdminModalsModule = () => {
-  if (!adminModalsPromise) {
-    adminModalsPromise = import('./admin-modals.js?v=20261124-hrga-workspace-22').catch(err => {
-      adminModalsPromise = null;
-      throw err;
-    });
+const _lazyModPromises = new Map();
+const memoizeImport = (specifier, onLoad) => () => {
+  if (!_lazyModPromises.has(specifier)) {
+    const p = import(specifier)
+      .then(mod => (typeof onLoad === 'function' ? onLoad(mod) : mod))
+      .catch(err => {
+        _lazyModPromises.delete(specifier);
+        throw err;
+      });
+    _lazyModPromises.set(specifier, p);
   }
-  return adminModalsPromise;
+  return _lazyModPromises.get(specifier);
 };
 
-let opsSeedDataPromise = null;
-const loadOpsSeedDataModule = () => (opsSeedDataPromise ??= import('./ops-seed-data.js?v=20261124-hrga-workspace-22'));
+const loadAdminModalsModule = memoizeImport('./admin-modals.js?v=20261124-hrga-workspace-22');
+const loadOpsSeedDataModule = memoizeImport('./ops-seed-data.js?v=20261124-hrga-workspace-22');
+const loadStationeryLogicModule = memoizeImport('./stationery-logic.js?v=20261124-hrga-workspace-22');
+const loadDriverLogicModule = memoizeImport('./driver-logic.js?v=20261124-hrga-workspace-22');
 
-let stationeryLogicPromise = null;
-const loadStationeryLogicModule = () => (stationeryLogicPromise ??= import('./stationery-logic.js?v=20261124-hrga-workspace-22'));
-
-let driverLogicPromise = null;
-const loadDriverLogicModule = () => (driverLogicPromise ??= import('./driver-logic.js?v=20261124-hrga-workspace-22'));
-
-let leadMapModPromise = null;
 let leadMapModRef = null;
-const loadLeadMapModule = () => (leadMapModPromise ??= import('./lead-map-logic.js?v=20261124-hrga-workspace-22').then(mod => {
+const loadLeadMapModule = memoizeImport('./lead-map-logic.js?v=20261124-hrga-workspace-22', mod => {
   leadMapModRef = mod;
   return mod;
-}));
+});
 
-let printModPromise = null;
-const loadPrintModule = () => (printModPromise ??= import('./print.js?v=20261124-hrga-workspace-22'));
+const loadPrintModule = memoizeImport('./print.js?v=20261124-hrga-workspace-22');
+const loadTrackingXlsxClientModule = memoizeImport('./tracking-xlsx-client.js?v=20261124-hrga-workspace-22');
+const loadApplicantModule = memoizeImport('./applicant.js?v=20261124-hrga-workspace-22');
+const loadContractModalModule = memoizeImport('./contract-modal.js?v=20261124-hrga-workspace-22');
 
-let trackingXlsxClientPromise = null;
-const loadTrackingXlsxClientModule = () => (trackingXlsxClientPromise ??= import('./tracking-xlsx-client.js?v=20261124-hrga-workspace-22'));
-
-let applicantModPromise = null;
-const loadApplicantModule = () => (applicantModPromise ??= import('./applicant.js?v=20261124-hrga-workspace-22'));
-
-let contractModalPromise = null;
-const loadContractModalModule = () => (contractModalPromise ??= import('./contract-modal.js?v=20261124-hrga-workspace-22'));
-
-let opsViewsPromise = null;
 let opsViewsModuleRef = null;
-const loadOpsViewsModule = () => (opsViewsPromise ??= import('./ops-views.js?v=20261124-hrga-workspace-22').then(mod => {
+const loadOpsViewsModule = memoizeImport('./ops-views.js?v=20261124-hrga-workspace-22', mod => {
   opsViewsModuleRef = mod;
   return mod;
-}));
+});
 
-let opsAssistancePromise = null;
-const loadOpsAssistanceModule = () => (opsAssistancePromise ??= import('./views/ops-assistance-views.js?v=20261124-hrga-workspace-22'));
+const loadOpsAssistanceModule = memoizeImport('./views/ops-assistance-views.js?v=20261124-hrga-workspace-22');
+const loadAdminContractsModule = memoizeImport('./views/admin-contracts.js?v=20261124-hrga-workspace-22');
+const loadAdminContractSettingsModule = memoizeImport('./views/admin-contract-settings.js?v=20261124-hrga-workspace-22');
+const loadAdminSystemImportModule = memoizeImport('./views/admin-system-import.js?v=20261124-hrga-workspace-22');
+const loadAdminRecruitmentSettingsModule = memoizeImport('./views/admin-recruitment-settings.js?v=20261124-hrga-workspace-22');
 
-let adminContractsPromise = null;
-const loadAdminContractsModule = () => (adminContractsPromise ??= import('./views/admin-contracts.js?v=20261124-hrga-workspace-22'));
-
-let adminContractSettingsPromise = null;
-const loadAdminContractSettingsModule = () => (adminContractSettingsPromise ??= import('./views/admin-contract-settings.js?v=20261124-hrga-workspace-22'));
-
-let adminSystemImportPromise = null;
-const loadAdminSystemImportModule = () => (adminSystemImportPromise ??= import('./views/admin-system-import.js?v=20261124-hrga-workspace-22'));
-
-let adminRecruitmentSettingsPromise = null;
-const loadAdminRecruitmentSettingsModule = () => (adminRecruitmentSettingsPromise ??= import('./views/admin-recruitment-settings.js?v=20261124-hrga-workspace-22'));
-
-let adminPrintPromise = null;
 let adminPrintModRef = null;
-const loadAdminPrintModule = () => (adminPrintPromise ??= import('./views/admin-print.js?v=20261124-hrga-workspace-22').then(mod => {
+const loadAdminPrintModule = memoizeImport('./views/admin-print.js?v=20261124-hrga-workspace-22', mod => {
   adminPrintModRef = mod;
   return mod;
-}));
+});
 
-let adminUsersPromise = null;
-const loadAdminUsersModule = () => (adminUsersPromise ??= import('./views/admin-users.js?v=20261124-hrga-workspace-22'));
+const loadAdminUsersModule = memoizeImport('./views/admin-users.js?v=20261124-hrga-workspace-22');
 
-let adminRecruitStagesPromise = null;
 let adminRecruitStagesRef = null;
-const loadAdminRecruitStagesModule = () => (adminRecruitStagesPromise ??= import('./views/admin-recruit-stages.js?v=20261124-hrga-workspace-22').then(mod => {
+const loadAdminRecruitStagesModule = memoizeImport('./views/admin-recruit-stages.js?v=20261124-hrga-workspace-22', mod => {
   adminRecruitStagesRef = mod;
   return mod;
-}));
+});
 
-let adminEmployeesPromise = null;
-const loadAdminEmployeesModule = () => (adminEmployeesPromise ??= import('./views/admin-employees.js?v=20261124-hrga-workspace-22'));
-
-let hrmsSyncLogicPromise = null;
-const loadHrmsSyncLogicModule = () => (hrmsSyncLogicPromise ??= import('./hrms-sync-logic.js?v=20261124-hrga-workspace-22'));
-
-let activityLogPromise = null;
-const loadActivityLogModule = () => (activityLogPromise ??= import('./activity-log.js?v=20261124-hrga-workspace-22'));
+const loadAdminEmployeesModule = memoizeImport('./views/admin-employees.js?v=20261124-hrga-workspace-22');
+const loadHrmsSyncLogicModule = memoizeImport('./hrms-sync-logic.js?v=20261124-hrga-workspace-22');
+const loadActivityLogModule = memoizeImport('./activity-log.js?v=20261124-hrga-workspace-22');
 function logWorkspaceActivity(opts = {}, actorOverride = null) {
   const ctxArg = actorOverride || { isDemoMode, supabase, profile: currentAdminProfile };
   loadActivityLogModule().then(mod => mod.recordWorkspaceActivity(ctxArg, opts)).catch(() => {});
@@ -252,11 +225,7 @@ async function loadHrmsConnectorConfig(force = false) {
     return hrmsConnectorConfig;
   }
   try {
-    const { data, error } = await supabase
-      .from('portal_settings')
-      .select('value')
-      .eq('key', mod.HRMS_CONNECTOR_SETTINGS_KEY)
-      .maybeSingle();
+    const { data, error } = await fetchPortalSettingCached(supabase, mod.HRMS_CONNECTOR_SETTINGS_KEY, { ttlMs: 120000 });
     if (!error && data?.value && typeof data.value === 'object') {
       hrmsConnectorConfig = mod.normalizeHrmsConnectorConfig(data.value);
       return hrmsConnectorConfig;
@@ -688,6 +657,7 @@ async function syncWorkspaceSliceCache(targetSlices = null) {
 
 const sliceFetchEpoch = new Map();
 let dashboardBundleEpoch = 0;
+let dashboardBundleInflight = null;
 
 function bumpSliceFetchEpoch(sliceNames = []) {
   const list = Array.isArray(sliceNames) && sliceNames.length ? sliceNames : ALL_RECRUIT_SLICES;
@@ -718,6 +688,7 @@ function invalidateWorkspaceSlices(sliceNames = [], { invalidateContractWorkspac
   dashboardBundleSnapshot = null;
   dashboardBundleFetchedAt = 0;
   dashboardBundleEpoch += 1;
+  dashboardBundleInflight = null;
   bumpDataRevision();
   if (invalidateContractWorkspace) {
     contractWorkspaceLoaded = false;
@@ -728,6 +699,7 @@ function invalidateWorkspaceSlices(sliceNames = [], { invalidateContractWorkspac
 function invalidateDataCache() {
   bumpSliceFetchEpoch(ALL_RECRUIT_SLICES);
   dashboardBundleEpoch += 1;
+  dashboardBundleInflight = null;
   lastDataFetchedAt = 0;
   lastSavedSliceSigs = {};
   loadedSlices = new Set();
@@ -1213,7 +1185,7 @@ async function fetchCvScreeningsSafe() {
 
 async function fetchDismissedInvitedSafe() {
   try {
-    const { data, error } = await supabase.from('portal_settings').select('value').eq('key', 'invited_dismissed_keys').maybeSingle();
+    const { data, error } = await fetchPortalSettingCached(supabase, 'invited_dismissed_keys', { ttlMs: 120000 });
     if (error) return [];
     return Array.isArray(data?.value) ? data.value.map(v => String(v || '').trim()).filter(Boolean) : [];
   } catch {
@@ -1614,24 +1586,31 @@ async function refreshWorkspaceSlices(sliceNames = [], options = {}) {
 
 async function fetchDashboardBundleRpc() {
   if (isDemoMode || !supabase || typeof supabase.rpc !== 'function') return null;
+  if (dashboardBundleInflight) return dashboardBundleInflight;
   const myEpoch = ++dashboardBundleEpoch;
-  try {
-    const { data, error } = await supabase.rpc('get_workspace_dashboard_bundle', {
-      p_month: getLocalCurrentMonthKey()
-    });
-    if (error || !data || typeof data !== 'object') return null;
-    if (myEpoch !== dashboardBundleEpoch) return null;
-    dashboardBundleSnapshot = data;
-    dashboardBundleFetchedAt = Date.now();
-    if (data.opsSummary && typeof data.opsSummary === 'object') {
-      writeCachedDashboardSummary(data.opsSummary);
+  const p = (async () => {
+    try {
+      const { data, error } = await supabase.rpc('get_workspace_dashboard_bundle', {
+        p_month: getLocalCurrentMonthKey()
+      });
+      if (error || !data || typeof data !== 'object') return null;
+      if (myEpoch !== dashboardBundleEpoch) return null;
+      dashboardBundleSnapshot = data;
+      dashboardBundleFetchedAt = Date.now();
+      if (data.opsSummary && typeof data.opsSummary === 'object') {
+        writeCachedDashboardSummary(data.opsSummary);
+      }
+      lastDataFetchedAt = dashboardBundleFetchedAt;
+      void syncWorkspaceSliceCache(['meta']);
+      return data;
+    } catch {
+      return null;
     }
-    lastDataFetchedAt = dashboardBundleFetchedAt;
-    void syncWorkspaceSliceCache(['meta']);
-    return data;
-  } catch {
-    return null;
-  }
+  })().finally(() => {
+    if (dashboardBundleInflight === p) dashboardBundleInflight = null;
+  });
+  dashboardBundleInflight = p;
+  return p;
 }
 
 async function fetchAndCacheFreshSnapshot(options = {}) {
@@ -2127,7 +2106,6 @@ async function renderDashboard(opsCtx = null) {
     <div class="dashboard-onepage">
       <section class="dashboard-atelier-hero" aria-label="Workspace overview">
         <picture class="img-picture-contents">
-          <source srcset="assets/img/interior-atelier-banner.webp" type="image/webp">
           <img class="atelier-hero-img" src="assets/img/interior-atelier-banner.jpg" alt="PT. Mitra Binamandiri Makmur showroom and interior studio" width="1200" height="670" referrerpolicy="no-referrer" fetchpriority="high" decoding="async">
         </picture>
         <div class="atelier-hero-scrim" aria-hidden="true"></div>
@@ -2160,11 +2138,9 @@ async function renderDashboard(opsCtx = null) {
 
       <section class="dashboard-menu-grid" aria-label="Operational Modules">
         ${visibleModuleCards.map(card => {
-          const webpSrc = String(card.imgSrc || '').replace(/\.jpe?g$/i, '.webp');
           return `
           <button type="button" class="dash-module-box ${card.attentionCount > 0 ? 'has-attention' : ''}" data-view="${esc(card.targetView)}" data-module-key="${esc(card.key)}">
             <picture class="img-picture-contents">
-              <source srcset="${esc(webpSrc)}" type="image/webp">
               <img class="dash-module-bg" src="${esc(card.imgSrc)}" alt="${esc(card.imgAlt)}" width="760" height="567" referrerpolicy="no-referrer" decoding="async" ${card.lazyImg ? 'loading="lazy"' : 'fetchpriority="high"'}>
             </picture>
             <div class="dash-module-scrim" aria-hidden="true"></div>
@@ -2280,7 +2256,7 @@ async function loadPositionList() {
     stage2PositionsCache = cached.value;
     return stage2PositionsCache;
   }
-  const { data, error } = await supabase.from('portal_settings').select('value').eq('key', 'job_vacancies_config').maybeSingle();
+  const { data, error } = await fetchPortalSettingCached(supabase, 'job_vacancies_config', { ttlMs: 120000 });
   if (error) throw error;
   const rawVacs = Array.isArray(data?.value) && data.value.length ? data.value : DEFAULT_VACANCIES;
   stage2PositionsCache = extractAllPositionNames(rawVacs);
@@ -3080,11 +3056,7 @@ async function loadUserMenuPermissions(force = false, { backgroundRefresh = fals
   }
 
   const refreshFromServer = async () => {
-    const { data, error } = await supabase
-      .from('portal_settings')
-      .select('value')
-      .eq('key', USER_MENU_PERMISSIONS_KEY)
-      .maybeSingle();
+    const { data, error } = await fetchPortalSettingCached(supabase, USER_MENU_PERMISSIONS_KEY, { ttlMs: 120000 });
     if (!error && data?.value && typeof data.value === 'object') {
       const normalized = normalizeUserMenuPermissions(data.value);
       const changed = JSON.stringify(normalized) !== JSON.stringify(userMenuPermissions);
@@ -3157,11 +3129,7 @@ async function loadUserPaScopes(force = false, { backgroundRefresh = false } = {
   }
 
   const refreshFromServer = async () => {
-    const { data, error } = await supabase
-      .from('portal_settings')
-      .select('value')
-      .eq('key', USER_PA_SCOPES_KEY)
-      .maybeSingle();
+    const { data, error } = await fetchPortalSettingCached(supabase, USER_PA_SCOPES_KEY, { ttlMs: 120000 });
     if (!error && data?.value && typeof data.value === 'object') {
       const normalized = normalizeUserPaScopes(data.value);
       const changed = JSON.stringify(normalized) !== JSON.stringify(userPaScopes);
@@ -4077,7 +4045,8 @@ $('#logout-btn').addEventListener('click', () => {
   void logBeforeSignOut.finally(() => {
     supabase?.auth.signOut({ scope: 'local' }).catch(() => {});
   });
-  clearAllWorkspaceCache().catch(() => {});
+  invalidatePortalSettingsCache();
+  clearAllWorkspaceCache({ preserveOutbox: true }).catch(() => {});
 });
 
 function setupPwaInstallAndAutoUpdate() {

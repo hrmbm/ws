@@ -505,6 +505,7 @@ export async function renderAttendanceUploadView(host, ctx) {
             <tbody id="ops-att-exc-tbody"></tbody>
           </table>
         </div>
+        <div id="ops-att-exc-pager" class="ops-pager-bar" style="display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-top:10px;"></div>
       </div>
     </div>
   `;
@@ -552,42 +553,73 @@ export async function renderAttendanceUploadView(host, ctx) {
     }
   );
 
-  renderChunkedRows(
-    host.querySelector('#ops-att-exc-tbody'),
-    exceptions,
-    ev => {
-      const suggested = resolveAttendanceEmployeeFallback(ev.employee_no, ev.employee_name, employees, []);
-      const suggestedNik = suggested?.employee_no || '';
-      return `
-      <tr>
-        <td data-sort-value="${esc(ev.work_date || '')}">${esc(formatDmyDash(ev.work_date))}</td>
-        <td><code>${esc(ev.employee_no)}</code></td>
-        <td>${esc(ev.employee_name)} <small>(${esc(ev.source_type)})</small></td>
-        <td><span class="pill gold">${esc(ev.exception_reason || 'Perlu pemetaan')}</span></td>
-        <td>
-          <select class="input ops-map-emp" data-ev-id="${esc(ev.id)}" data-suggested-nik="${esc(suggestedNik)}" aria-label="Pilih karyawan untuk ${esc(ev.employee_no)}">
-            ${empMapOptionsHtml}
-          </select>
-        </td>
-        <td>
-          <button type="button" class="btn btn-sm btn-primary ops-resolve-exc" data-ev-id="${esc(ev.id)}">Petakan</button>
-        </td>
-      </tr>
-    `;
-    },
-    {
-      initialCount: 20,
-      chunkSize: 25,
-      emptyHtml: '<tr><td colspan="6" class="empty">Tidak ada anomali. Semua data terpetakan bersih.</td></tr>',
-      onComplete: () => {
-        host.querySelectorAll('.ops-map-emp').forEach(sel => {
-          const suggestedNik = sel.dataset.suggestedNik || '';
-          if (suggestedNik && !sel.value) sel.value = suggestedNik;
-          enhanceSearchableSelect(sel, { placeholder: 'Cari NIK / nama karyawan…' });
-        });
+  const EXC_PAGE_SIZE = 20;
+  let excPage = 1;
+  const excTbody = host.querySelector('#ops-att-exc-tbody');
+  const excPager = host.querySelector('#ops-att-exc-pager');
+  const paintExcPage = () => {
+    const totalExc = exceptions.length;
+    const totalPages = Math.max(1, Math.ceil(totalExc / EXC_PAGE_SIZE));
+    if (excPage > totalPages) excPage = totalPages;
+    if (excPage < 1) excPage = 1;
+    const startIdx = (excPage - 1) * EXC_PAGE_SIZE;
+    const pageItems = exceptions.slice(startIdx, startIdx + EXC_PAGE_SIZE);
+    renderChunkedRows(
+      excTbody,
+      pageItems,
+      ev => {
+        const suggested = resolveAttendanceEmployeeFallback(ev.employee_no, ev.employee_name, employees, []);
+        const suggestedNik = suggested?.employee_no || '';
+        return `
+        <tr>
+          <td data-sort-value="${esc(ev.work_date || '')}">${esc(formatDmyDash(ev.work_date))}</td>
+          <td><code>${esc(ev.employee_no)}</code></td>
+          <td>${esc(ev.employee_name)} <small>(${esc(ev.source_type)})</small></td>
+          <td><span class="pill gold">${esc(ev.exception_reason || 'Perlu pemetaan')}</span></td>
+          <td>
+            <select class="input ops-map-emp" data-ev-id="${esc(ev.id)}" data-suggested-nik="${esc(suggestedNik)}" aria-label="Pilih karyawan untuk ${esc(ev.employee_no)}">
+              ${empMapOptionsHtml}
+            </select>
+          </td>
+          <td>
+            <button type="button" class="btn btn-sm btn-primary ops-resolve-exc" data-ev-id="${esc(ev.id)}">Petakan</button>
+          </td>
+        </tr>
+      `;
+      },
+      {
+        initialCount: EXC_PAGE_SIZE,
+        chunkSize: EXC_PAGE_SIZE,
+        emptyHtml: '<tr><td colspan="6" class="empty">Tidak ada anomali. Semua data terpetakan bersih.</td></tr>',
+        onComplete: () => {
+          excTbody?.querySelectorAll('.ops-map-emp').forEach(sel => {
+            const suggestedNik = sel.dataset.suggestedNik || '';
+            if (suggestedNik && !sel.value) sel.value = suggestedNik;
+            enhanceSearchableSelect(sel, { placeholder: 'Cari NIK / nama karyawan…' });
+          });
+        }
+      }
+    );
+    if (excPager) {
+      if (totalExc <= EXC_PAGE_SIZE) {
+        excPager.innerHTML = '';
+      } else {
+        const shownEnd = Math.min(totalExc, startIdx + pageItems.length);
+        excPager.innerHTML = `
+          <span class="muted" style="font-size:12px;">${startIdx + 1}–${shownEnd} / ${totalExc}</span>
+          <button type="button" class="btn btn-sm btn-secondary" data-exc-nav="prev"${excPage <= 1 ? ' disabled' : ''}>‹</button>
+          <button type="button" class="btn btn-sm btn-secondary" data-exc-nav="next"${excPage >= totalPages ? ' disabled' : ''}>›</button>
+        `;
       }
     }
-  );
+  };
+  excPager?.addEventListener('click', ev => {
+    const btn = ev.target.closest('[data-exc-nav]');
+    if (!btn || btn.disabled) return;
+    excPage += btn.dataset.excNav === 'prev' ? -1 : 1;
+    paintExcPage();
+  });
+  paintExcPage();
 
   host.querySelector('#ops-att-upload-refresh')?.addEventListener('click', async ev => {
     const btn = ev.currentTarget;

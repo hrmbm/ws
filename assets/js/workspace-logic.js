@@ -315,7 +315,29 @@ function buildValidatedIsoDate(year, month, day) {
   return `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
 }
 
+const _parseExternalDateCache = new Map();
+const _PARSE_DATE_CACHE_MAX = 4000;
+
 export function parseExternalDateToIso(raw, { allowExcelSerial = true } = {}) {
+  if (raw === null || raw === undefined || raw === '') return null;
+  if (typeof raw === 'string') {
+    if (raw.length <= 80) {
+      const ck = (allowExcelSerial ? '1:' : '0:') + raw;
+      if (_parseExternalDateCache.has(ck)) return _parseExternalDateCache.get(ck);
+      const parsed = _parseExternalDateToIsoUncached(raw, allowExcelSerial);
+      if (_parseExternalDateCache.size >= _PARSE_DATE_CACHE_MAX) {
+        const firstKey = _parseExternalDateCache.keys().next().value;
+        _parseExternalDateCache.delete(firstKey);
+      }
+      _parseExternalDateCache.set(ck, parsed);
+      return parsed;
+    }
+    return _parseExternalDateToIsoUncached(raw, allowExcelSerial);
+  }
+  return _parseExternalDateToIsoUncached(raw, allowExcelSerial);
+}
+
+function _parseExternalDateToIsoUncached(raw, allowExcelSerial = true) {
   if (raw === null || raw === undefined || raw === '') return null;
   if (raw instanceof Date) {
     if (Number.isNaN(raw.getTime())) return null;

@@ -26,3 +26,18 @@ Mekanisme sinkronisasi inkremental diterapkan lintas modul menggunakan tabel `sy
 
 ## Phase 73 (State Saat Ini): Pembersihan & Reorganisasi Arsitektur Repositori
 Repositori telah dibersihkan dari seluruh file uji sementara, artefak audit, catatan fix/plan usang, tumpukan migrasi SQL yang telah diterapkan di database live, dan sisa berkas tak terpakai, serta struktur kode ditata ulang berdasarkan fungsi dan fitur (`assets/js/core/`, `assets/js/app/`, `assets/js/portals/`, `assets/js/features/*`, `assets/js/views/admin/*`, `assets/js/views/ops/*`, dan `templates/xlsx/`) dengan seluruh jalur impor, template, build, service worker, dan runtime aplikasi aktif terverifikasi utuh.
+
+## Phase 74: Bulk Status Update Invited & Interview + Pagination Recruitment 150 Rows
+- [x] **CP-1**: Perbarui CHECK constraint `invited_candidates.status` di Supabase agar mendukung `Withdrawn from Process`, `Transferred to OS`, dan status/keterangan kustom non-kosong.
+- [x] **CP-2**: Perluas `INVITE_STATUSES` & `INTERVIEW_DECISIONS` di `workspace-logic.js` (`Transferred to OS` dan `Withdrawn from Process` di semua tahap interview), serta hormati status custom/withdrawn/OS di resolver Invited & Tracking.
+- [x] **CP-3**: Perbarui `admin-modals.js` agar modal Edit Invited dan Interview mendukung semua opsi status/keputusan baru tanpa memaksa `No Response`/`Responded`.
+- [x] **CP-4**: Ubah pagination footer (`admin.js`), styling tombol `Prev`/`Next` berwarna (`workspace.css`), dan default `150` rows di semua menu Recruitment (`admin-recruit-stages.js`, `admin-print.js`, `workspace-logic.js`).
+- [x] **CP-5**: Tambahkan checkbox multi-select + bulk status bar pada menu **Invited** (mendukung baris manual & auto-linked).
+- [x] **CP-6**: Tambahkan checkbox multi-select + bulk decision bar pada **semua tahap Interview** (`HR 1`, `HR 2`, `User 1`, `User 2`, `Final Interview`) + sinkronisasi `applicants.stage` untuk `Transferred to OS` / `Withdrawn from Process` di semua tahap.
+- [x] **CP-7**: Verifikasi build, lint, logika resolver, dan smoke check endpoint/aset server (semua lulus tanpa error dan tanpa kredensial di repositori).
+
+## Phase 75: Bulk Transfer Invited ke Tahap Interview
+- [x] **CP-1**: Perluas `INTERVIEW_DECISIONS` di `workspace-logic.js` dengan `Rejected` dan `Holded` agar seluruh titik interview (`HR 1`, `HR 2`, `User 1`, `User 2`, `Final Interview`) mendukung semua opsi status tersebut.
+- [x] **CP-2**: Ubah bulk bar di menu **Invited** menjadi dropdown **Interview** + dropdown **Update status** (tanpa mengubah status invite `Responded`/`No Response`) yang langsung insert/update ke `candidate_interviews` dan sinkronisasi `applicants.stage`.
+- [x] **CP-3**: Perbarui resolver Tracking & progres kandidat agar menampilkan `Withdrawn from Process`, `Rejected`, `Holded` dari tahap non-final serta hasil interview untuk kandidat Invited standalone.
+- [x] **CP-4**: Sinkronkan `Rejected` & `Holded` di simpan tunggal dan bulk pada seluruh tahap Interview (`admin-recruit-stages.js`).

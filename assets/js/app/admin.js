@@ -842,12 +842,13 @@ function renderPaginationFooter(slotEl, paged, onPageChange) {
           <option value="25" ${sizeVal === '25' ? 'selected' : ''}>25</option>
           <option value="50" ${sizeVal === '50' ? 'selected' : ''}>50</option>
           <option value="100" ${sizeVal === '100' ? 'selected' : ''}>100</option>
+          <option value="150" ${sizeVal === '150' ? 'selected' : ''}>150</option>
           <option value="all" ${sizeVal === 'all' ? 'selected' : ''}>All Rows</option>
         </select>
       </label>
-      <button type="button" class="btn btn-sm btn-secondary" data-pg-prev ${paged.page <= 1 ? 'disabled' : ''}>Prev</button>
+      <button type="button" class="btn btn-sm btn-primary pagination-nav-btn" data-pg-prev ${paged.page <= 1 ? 'disabled' : ''}>&larr; Prev</button>
       <span class="pagination-page-label">Page ${paged.page} / ${paged.totalPages}</span>
-      <button type="button" class="btn btn-sm btn-secondary" data-pg-next ${paged.page >= paged.totalPages ? 'disabled' : ''}>Next</button>
+      <button type="button" class="btn btn-sm btn-primary pagination-nav-btn" data-pg-next ${paged.page >= paged.totalPages ? 'disabled' : ''}>Next &rarr;</button>
     </div>
   </div>`;
   slotEl.querySelector('[data-pg-size]')?.addEventListener('change', e => {

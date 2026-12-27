@@ -112,8 +112,18 @@ export const INVITE_SOURCES = [
 
 export const INVITE_STATUSES = [
   'Responded',
-  'No Response'
+  'No Response',
+  'Transferred to OS',
+  'Withdrawn from Process'
 ];
+
+export function resolveInviteStatusTone(status = '') {
+  const key = String(status || '').trim().toLowerCase();
+  if (key === 'responded') return 'green';
+  if (key === 'transferred to os' || key === 'sent to os') return 'gold';
+  if (!key || key === 'no response' || key === 'withdrawn from process' || key === 'withdrawn') return 'gray';
+  return 'blue';
+}
 
 export const INTERVIEW_STAGES = [
   'HR 1',
@@ -135,16 +145,13 @@ export const INTERVIEW_DECISIONS = [
   'Recommended',
   'Considered',
   'Not Recommended',
-  'Withdrawn from Process'
-];
-
-export const HR1_INTERVIEW_DECISIONS = [
-  'Recommended',
-  'Considered',
-  'Not Recommended',
+  'Rejected',
+  'Holded',
   'Transferred to OS',
   'Withdrawn from Process'
 ];
+
+export const HR1_INTERVIEW_DECISIONS = INTERVIEW_DECISIONS;
 
 export const FINAL_INTERVIEW_DECISIONS = [
   'Accepted',
@@ -156,7 +163,6 @@ export const FINAL_INTERVIEW_DECISIONS = [
 
 export function getInterviewDecisionsForStage(stage = '') {
   if (stage === 'Final Interview') return FINAL_INTERVIEW_DECISIONS;
-  if (stage === 'HR 1') return HR1_INTERVIEW_DECISIONS;
   return INTERVIEW_DECISIONS;
 }
 
@@ -924,7 +930,7 @@ export function deriveCandidateProgress(applicant, candidateInterviews = [], emp
       const dec = normalizeInterviewDecision(item.decision);
       const tone = dec === 'Recommended'
         ? 'green'
-        : (dec === 'Not Recommended' || dec === 'Withdrawn from Process')
+        : (dec === 'Not Recommended' || dec === 'Rejected' || dec === 'Withdrawn from Process')
           ? 'gray'
           : 'gold';
       return {
@@ -1089,9 +1095,13 @@ export function buildInvitedCandidatesViewRows({ manualInvites = [], applicants 
       ? (idx.applicantById.get(inv.linked_applicant_id) || null)
       : null;
     const linkedLead = inv.linked_stage1_id ? (idx.stage1ById.get(inv.linked_stage1_id) || null) : null;
-    const resolvedStatus = (linkedApp || linkedLead)
-      ? 'Responded'
-      : (inv.status === 'Responded' ? 'Responded' : 'No Response');
+    const rawInvStatus = String(inv.status || '').trim();
+    const isOverrideStatus = Boolean(rawInvStatus && rawInvStatus !== 'Responded' && rawInvStatus !== 'No Response');
+    const resolvedStatus = isOverrideStatus
+      ? rawInvStatus
+      : (linkedApp || linkedLead)
+        ? 'Responded'
+        : (rawInvStatus === 'Responded' ? 'Responded' : 'No Response');
     const fallbackLeadSource = linkedApp
       ? String(matchedLeadByApplicantId.get(linkedApp.id)?.source || '').trim()
       : String(linkedLead?.source || '').trim();
@@ -1555,19 +1565,28 @@ export function buildUnifiedTrackingRows({
       decisionDate = finalInt
         ? (finalInt.interview_date || String(finalInt.updated_at || finalInt.created_at || '').slice(0, 10))
         : '';
-    } else if (finalDec === 'Rejected' || a.stage === 'rejected') {
+    } else if (finalDec === 'Withdrawn from Process' || latestPreFinalDec === 'Withdrawn from Process') {
+      decisionLabel = 'Withdrawn from Process';
+      decisionTone = 'gray';
+      const wRef = finalDec === 'Withdrawn from Process' ? finalInt : latestPreFinal;
+      decisionDate = wRef
+        ? (wRef.interview_date || String(wRef.updated_at || wRef.created_at || '').slice(0, 10))
+        : '';
+    } else if (finalDec === 'Rejected' || latestPreFinalDec === 'Rejected' || a.stage === 'rejected') {
       decisionLabel = 'Rejected';
       decisionTone = 'gray';
-      rejectionReason = [finalInt?.rejection_reason_category, finalInt?.rejection_reason_detail]
+      const rRef = finalDec === 'Rejected' ? finalInt : latestPreFinal;
+      rejectionReason = [rRef?.rejection_reason_category, rRef?.rejection_reason_detail]
         .filter(Boolean).join(' · ');
-      decisionDate = finalInt
-        ? (finalInt.interview_date || String(finalInt.updated_at || finalInt.created_at || '').slice(0, 10))
+      decisionDate = rRef
+        ? (rRef.interview_date || String(rRef.updated_at || rRef.created_at || '').slice(0, 10))
         : '';
-    } else if (finalDec === 'Holded') {
+    } else if (finalDec === 'Holded' || latestPreFinalDec === 'Holded') {
       decisionLabel = 'Holded';
       decisionTone = 'gold';
-      decisionDate = finalInt
-        ? (finalInt.interview_date || String(finalInt.updated_at || finalInt.created_at || '').slice(0, 10))
+      const hRef = finalDec === 'Holded' ? finalInt : latestPreFinal;
+      decisionDate = hRef
+        ? (hRef.interview_date || String(hRef.updated_at || hRef.created_at || '').slice(0, 10))
         : '';
     } else if (finalDec === 'Transferred to OS' || latestPreFinalDec === 'Transferred to OS' || a.stage === 'os_sent') {
       decisionLabel = 'Transferred to OS';
@@ -1575,13 +1594,6 @@ export function buildUnifiedTrackingRows({
       const osRef = finalDec === 'Transferred to OS' ? finalInt : latestPreFinal;
       decisionDate = osRef
         ? (osRef.interview_date || String(osRef.updated_at || osRef.created_at || '').slice(0, 10))
-        : '';
-    } else if (finalDec === 'Withdrawn from Process' || latestPreFinalDec === 'Withdrawn from Process') {
-      decisionLabel = 'Withdrawn from Process';
-      decisionTone = 'gray';
-      const wRef = finalDec === 'Withdrawn from Process' ? finalInt : latestPreFinal;
-      decisionDate = wRef
-        ? (wRef.interview_date || String(wRef.updated_at || wRef.created_at || '').slice(0, 10))
         : '';
     } else if (latestPreFinalDec === 'Not Recommended' || (!latestPreFinal && leadRec === 'Not Recommended')) {
       decisionLabel = 'Not Recommended';
@@ -1599,13 +1611,22 @@ export function buildUnifiedTrackingRows({
     const hrTestTone = hrTestDone ? 'green' : pretestMeta.tone;
     const hrTestDate = hrTestDone ? discDate : pretestMeta.date;
 
+    const linkedInvRawStatus = String(linkedInv?.status || '').trim();
+    const resolvedAppInviteStatus = (linkedInvRawStatus && linkedInvRawStatus !== 'No Response' && linkedInvRawStatus !== 'Responded')
+      ? linkedInvRawStatus
+      : 'Responded';
+    if (decisionLabel === 'In Progress' && linkedInvRawStatus && linkedInvRawStatus !== 'Responded' && linkedInvRawStatus !== 'No Response') {
+      decisionLabel = linkedInvRawStatus;
+      decisionTone = resolveInviteStatusTone(linkedInvRawStatus);
+    }
+
     rows.push({
       id: `app:${a.id}`,
       name: a.full_name || '—',
       position: a.position || a.application_data?.posisi || '',
       sub: '',
       inviteDate: linkedInv?.invite_date || String(a.created_at || '').slice(0, 10),
-      inviteStatus: 'Responded',
+      inviteStatus: resolvedAppInviteStatus,
       inviteSource: resolvedSource,
       formSubmittedDate: String(a.created_at || '').slice(0, 10),
       hrTestDate,
@@ -1633,7 +1654,11 @@ export function buildUnifiedTrackingRows({
     const ints = idx.interviewsByStage1Id.get(s.id) || [];
     const byStage = getLatestInterviewsByStage(ints);
     const linkedInv = inviteByStage1Id.get(s.id) || null;
-    const invStatus = linkedInv ? (linkedInv.status === 'Responded' ? 'Responded' : 'No Response') : 'Responded';
+    const rawLeadInvStatus = String(linkedInv?.status || '').trim();
+    const isLeadInvOverride = Boolean(rawLeadInvStatus && rawLeadInvStatus !== 'Responded' && rawLeadInvStatus !== 'No Response');
+    const invStatus = linkedInv
+      ? (isLeadInvOverride ? rawLeadInvStatus : (rawLeadInvStatus === 'Responded' ? 'Responded' : 'No Response'))
+      : 'Responded';
     const finalInt = byStage['Final Interview'];
     const finalDec = finalInt ? normalizeInterviewDecision(finalInt.decision) : '';
     const latestPreFinal = resolveLatestStageDecision(byStage);
@@ -1648,15 +1673,17 @@ export function buildUnifiedTrackingRows({
       decisionLabel = 'Accepted';
       decisionTone = 'green';
       decisionDate = finalInt ? (finalInt.interview_date || String(finalInt.updated_at || finalInt.created_at || '').slice(0, 10)) : '';
-    } else if (finalDec === 'Rejected') {
+    } else if (finalDec === 'Rejected' || latestPreFinalDec === 'Rejected') {
       decisionLabel = 'Rejected';
       decisionTone = 'gray';
-      rejectionReason = [finalInt?.rejection_reason_category, finalInt?.rejection_reason_detail].filter(Boolean).join(' · ');
-      decisionDate = finalInt ? (finalInt.interview_date || String(finalInt.updated_at || finalInt.created_at || '').slice(0, 10)) : '';
-    } else if (finalDec === 'Holded') {
+      const rRef = finalDec === 'Rejected' ? finalInt : latestPreFinal;
+      rejectionReason = [rRef?.rejection_reason_category, rRef?.rejection_reason_detail].filter(Boolean).join(' · ');
+      decisionDate = rRef ? (rRef.interview_date || String(rRef.updated_at || rRef.created_at || '').slice(0, 10)) : '';
+    } else if (finalDec === 'Holded' || latestPreFinalDec === 'Holded') {
       decisionLabel = 'Holded';
       decisionTone = 'gold';
-      decisionDate = finalInt ? (finalInt.interview_date || String(finalInt.updated_at || finalInt.created_at || '').slice(0, 10)) : '';
+      const hRef = finalDec === 'Holded' ? finalInt : latestPreFinal;
+      decisionDate = hRef ? (hRef.interview_date || String(hRef.updated_at || hRef.created_at || '').slice(0, 10)) : '';
     } else if (finalDec === 'Transferred to OS' || latestPreFinalDec === 'Transferred to OS') {
       decisionLabel = 'Transferred to OS';
       decisionTone = 'gold';
@@ -1671,6 +1698,9 @@ export function buildUnifiedTrackingRows({
       decisionLabel = 'Not Recommended';
       decisionTone = 'gray';
       decisionDate = latestPreFinal ? (latestPreFinal.interview_date || String(latestPreFinal.updated_at || latestPreFinal.created_at || '').slice(0, 10)) : '';
+    } else if (isLeadInvOverride) {
+      decisionLabel = invStatus;
+      decisionTone = resolveInviteStatusTone(invStatus);
     } else if (invStatus === 'No Response') {
       decisionLabel = 'No Response';
       decisionTone = 'gray';
@@ -1707,17 +1737,77 @@ export function buildUnifiedTrackingRows({
     });
   }
 
+  const standaloneInterviewsByName = new Map();
+  for (const row of (interviews || [])) {
+    if (!row || row.applicant_id || row.stage1_id) continue;
+    const normName = normalizePersonName(row.candidate_name || '');
+    if (!normName) continue;
+    const bucket = standaloneInterviewsByName.get(normName) || [];
+    bucket.push(row);
+    standaloneInterviewsByName.set(normName, bucket);
+  }
+
   for (const inv of (invitedCandidates || [])) {
     if (inv.linked_applicant_id) continue;
     if (inv.linked_stage1_id && seenStage1Ids.has(inv.linked_stage1_id)) continue;
-    const isResponded = inv.status === 'Responded';
+    const rawStandaloneStatus = String(inv.status || '').trim() || 'No Response';
+    const isResponded = rawStandaloneStatus === 'Responded';
+    const invNormName = normalizePersonName(inv.candidate_name || '');
+    const invNormPos = normalizeAppliedPositionKey(inv.applied_position || '');
+    const matchedInts = invNormName
+      ? (standaloneInterviewsByName.get(invNormName) || []).filter(i => {
+          const iPos = normalizeAppliedPositionKey(i.applied_position || '');
+          return !invNormPos || !iPos || iPos === invNormPos;
+        })
+      : [];
+    const byStage = getLatestInterviewsByStage(matchedInts);
+    const finalInt = byStage['Final Interview'];
+    const finalDec = finalInt ? normalizeInterviewDecision(finalInt.decision) : '';
+    const latestPreFinal = resolveLatestStageDecision(byStage);
+    const latestPreFinalDec = latestPreFinal ? normalizeInterviewDecision(latestPreFinal.decision) : '';
+
+    let decisionLabel = isResponded ? 'In Progress' : rawStandaloneStatus;
+    let decisionTone = isResponded ? 'gold' : resolveInviteStatusTone(rawStandaloneStatus);
+    let rejectionReason = '';
+    let decisionDate = '';
+    if (finalDec === 'Accepted') {
+      decisionLabel = 'Accepted';
+      decisionTone = 'green';
+      decisionDate = finalInt ? (finalInt.interview_date || String(finalInt.updated_at || finalInt.created_at || '').slice(0, 10)) : '';
+    } else if (finalDec === 'Withdrawn from Process' || latestPreFinalDec === 'Withdrawn from Process') {
+      decisionLabel = 'Withdrawn from Process';
+      decisionTone = 'gray';
+      const wRef = finalDec === 'Withdrawn from Process' ? finalInt : latestPreFinal;
+      decisionDate = wRef ? (wRef.interview_date || String(wRef.updated_at || wRef.created_at || '').slice(0, 10)) : '';
+    } else if (finalDec === 'Rejected' || latestPreFinalDec === 'Rejected') {
+      decisionLabel = 'Rejected';
+      decisionTone = 'gray';
+      const rRef = finalDec === 'Rejected' ? finalInt : latestPreFinal;
+      rejectionReason = [rRef?.rejection_reason_category, rRef?.rejection_reason_detail].filter(Boolean).join(' · ');
+      decisionDate = rRef ? (rRef.interview_date || String(rRef.updated_at || rRef.created_at || '').slice(0, 10)) : '';
+    } else if (finalDec === 'Holded' || latestPreFinalDec === 'Holded') {
+      decisionLabel = 'Holded';
+      decisionTone = 'gold';
+      const hRef = finalDec === 'Holded' ? finalInt : latestPreFinal;
+      decisionDate = hRef ? (hRef.interview_date || String(hRef.updated_at || hRef.created_at || '').slice(0, 10)) : '';
+    } else if (finalDec === 'Transferred to OS' || latestPreFinalDec === 'Transferred to OS') {
+      decisionLabel = 'Transferred to OS';
+      decisionTone = 'gold';
+      const osRef = finalDec === 'Transferred to OS' ? finalInt : latestPreFinal;
+      decisionDate = osRef ? (osRef.interview_date || String(osRef.updated_at || osRef.created_at || '').slice(0, 10)) : '';
+    } else if (latestPreFinalDec === 'Not Recommended') {
+      decisionLabel = 'Not Recommended';
+      decisionTone = 'gray';
+      decisionDate = latestPreFinal ? (latestPreFinal.interview_date || String(latestPreFinal.updated_at || latestPreFinal.created_at || '').slice(0, 10)) : '';
+    }
+
     rows.push({
       id: `inv:${inv.id}`,
       name: inv.candidate_name || '—',
       position: inv.applied_position || '',
       sub: '',
       inviteDate: inv.invite_date || String(inv.created_at || '').slice(0, 10),
-      inviteStatus: isResponded ? 'Responded' : 'No Response',
+      inviteStatus: rawStandaloneStatus,
       inviteSource: inv.source || '—',
       formSubmittedDate: '',
       hrTestDate: '',
@@ -1727,16 +1817,16 @@ export function buildUnifiedTrackingRows({
       hrPretestLabel: '',
       hrPretestTone: 'gray',
       hrPretestDate: '',
-      hr1: null,
-      hr2: null,
-      user1: null,
-      user2: null,
-      finalInt: null,
-      decision: isResponded ? 'In Progress' : 'No Response',
-      decisionTone: isResponded ? 'gold' : 'gray',
-      rejectionReason: '',
-      decisionDate: '',
-      joinDate: ''
+      hr1: formatInterviewStageCell(byStage['HR 1']),
+      hr2: formatInterviewStageCell(byStage['HR 2']),
+      user1: formatInterviewStageCell(byStage['User 1']),
+      user2: formatInterviewStageCell(byStage['User 2']),
+      finalInt: formatInterviewStageCell(finalInt),
+      decision: decisionLabel,
+      decisionTone,
+      rejectionReason,
+      decisionDate,
+      joinDate: finalInt?.work_start_date || ''
     });
   }
 
@@ -3290,7 +3380,7 @@ export function paginateRows(rows = [], page = 1, pageSize = 'all') {
       endIndex: totalItems
     };
   }
-  const size = Math.max(1, Number.parseInt(pageSize, 10) || 50);
+  const size = Math.max(1, Number.parseInt(pageSize, 10) || 150);
   const totalPages = Math.max(1, Math.ceil(totalItems / size));
   const safePage = Math.min(Math.max(1, Number.parseInt(page, 10) || 1), totalPages);
   const offset = (safePage - 1) * size;

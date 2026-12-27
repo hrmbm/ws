@@ -387,10 +387,7 @@ export function openInterviewModal({
     const base = slotStage === 'Final Interview'
       ? [...FINAL_INTERVIEW_DECISIONS].map(d => d === 'Sent to OS' ? 'Transferred to OS' : d)
       : [...INTERVIEW_DECISIONS];
-    if (slotStage === 'HR 1' && !base.includes('Transferred to OS')) {
-      base.push('Transferred to OS');
-    }
-    if (slotStage === 'Final Interview' && !base.includes('Transferred to OS')) {
+    if (!base.includes('Transferred to OS')) {
       base.push('Transferred to OS');
     }
     if (!base.includes('Withdrawn from Process')) {
@@ -939,6 +936,9 @@ export function openInvitedCandidateModal({
           <label class="employee-notes">Status
             <select class="select" name="status" required></select>
           </label>
+          <label id="inv-custom-status-wrap" class="employee-notes hidden">Status Kustom
+            <input class="input" type="text" name="custom_status" maxlength="80" placeholder="Keterangan status…">
+          </label>
           <label id="inv-link-wrap" class="employee-notes hidden">Link to Candidate List Record
             <select class="select" name="linked_applicant_id"></select>
           </label>
@@ -983,7 +983,15 @@ export function openInvitedCandidateModal({
 
   const sourceChoices = [...new Set([...INVITE_SOURCES, ...(existing?.source && existing.source !== '—' ? [existing.source] : [])])];
   sourceSelect.innerHTML = sourceChoices.map(src => `<option value="${esc(src)}">${esc(src)}</option>`).join('');
-  statusSelect.innerHTML = INVITE_STATUSES.map(st => `<option value="${esc(st)}">${esc(st)}</option>`).join('');
+  const statusChoices = [...INVITE_STATUSES];
+  const existingStatus = String(existing?.status || '').trim();
+  const isExistingCustom = Boolean(existingStatus && !statusChoices.includes(existingStatus));
+  statusSelect.innerHTML = [
+    ...statusChoices.map(st => `<option value="${esc(st)}">${esc(st)}</option>`),
+    '<option value="__custom__">Other…</option>'
+  ].join('');
+  const customStatusWrap = $('#inv-custom-status-wrap', modal);
+  const customStatusInput = form.elements.custom_status;
 
   const availableApplicants = (applicants || []).filter(a => a.stage !== 'stage1_pending');
   linkSelect.innerHTML = `<option value="">Select candidate from Candidate List…</option>` +
@@ -997,7 +1005,13 @@ export function openInvitedCandidateModal({
   form.elements.candidate_name.value = existing?.candidateName && existing.candidateName !== '—' ? existing.candidateName : '';
   posSelect.value = currentPos && currentPos !== '—' ? currentPos : '';
   sourceSelect.value = sourceChoices.includes(existing?.source) ? existing.source : 'Jobstreet';
-  statusSelect.value = existing?.status === 'Responded' ? 'Responded' : 'No Response';
+  if (isExistingCustom) {
+    statusSelect.value = '__custom__';
+    if (customStatusInput) customStatusInput.value = existingStatus;
+  } else {
+    statusSelect.value = statusChoices.includes(existingStatus) ? existingStatus : 'No Response';
+    if (customStatusInput) customStatusInput.value = '';
+  }
   linkSelect.value = existing?.linkedApplicantId || '';
   form.elements.notes.value = existing?.notes || '';
   enhanceSearchableSelect(posSelect, { placeholder: 'Ketik atau pilih posisi…' });
@@ -1006,8 +1020,11 @@ export function openInvitedCandidateModal({
   const hasStage1Link = Boolean(existing?.linkedStage1Id);
   const syncLinkVisibility = () => {
     const isResponded = statusSelect.value === 'Responded';
+    const isCustom = statusSelect.value === '__custom__';
     linkWrap.classList.toggle('hidden', !isResponded);
     linkSelect.required = isResponded && !hasStage1Link;
+    if (customStatusWrap) customStatusWrap.classList.toggle('hidden', !isCustom);
+    if (customStatusInput) customStatusInput.required = isCustom;
   };
   statusSelect.onchange = syncLinkVisibility;
 
@@ -1031,13 +1048,19 @@ export function openInvitedCandidateModal({
     const candidateName = form.elements.candidate_name.value.trim();
     const appliedPosition = posSelect.value.trim();
     const source = sourceSelect.value;
-    const status = statusSelect.value;
-    const linkedApplicantId = status === 'Responded' ? (linkSelect.value || null) : null;
+    const status = statusSelect.value === '__custom__'
+      ? String(customStatusInput?.value || '').trim()
+      : statusSelect.value;
+    const preserveExistingLink = Boolean(existing?.linkedApplicantId && status !== 'Responded' && status !== 'No Response');
+    const linkedApplicantId = status === 'Responded'
+      ? (linkSelect.value || null)
+      : (preserveExistingLink ? existing.linkedApplicantId : null);
     const linkedStage1Id = existing?.linkedStage1Id || null;
 
     if (!inviteDate) { errorBox.textContent = 'Please select an invitation date.'; return; }
     if (!candidateName) { errorBox.textContent = 'Candidate name is required.'; return; }
     if (!appliedPosition) { errorBox.textContent = 'Please select the applied position.'; return; }
+    if (!status) { errorBox.textContent = 'Status is required.'; customStatusInput?.focus(); return; }
     if (status === 'Responded' && !linkedApplicantId && !linkedStage1Id) {
       errorBox.textContent = 'Please connect this Responded entry to a candidate in Candidate List to avoid duplicates.';
       linkSelect.focus();

@@ -491,7 +491,7 @@ export function renderPrintView(ctx) {
 
   let printQuery = '';
   let printPage = 1;
-  let printPageSize = 50;
+  let printPageSize = 150;
 
   const paintPrint = () => {
     currentFiltered = printQuery

@@ -3,6 +3,10 @@ import { DEMO_KEYS, DEMO_STAGE1_SEED_IDS, writeDemoJson } from '../../core/demo-
 import {
   INTERVIEW_STAGES,
   INTERVIEW_STAGE_LABELS,
+  DEFAULT_INTERVIEW_PICS,
+  findDefaultInterviewer,
+  resolveInviteStatusTone,
+  getInterviewDecisionsForStage,
   normalizeInterviewDecision,
   normalizeLeadRecommendation,
   buildDuplicateCandidatePayload,
@@ -64,6 +68,8 @@ let adminEditorBinding = null;
 
 const leadScoreMemo = new WeakMap();
 const interviewRowSearchCache = new WeakMap();
+const selectedInvitedRowKeys = new Set();
+const selectedInterviewIds = new Set();
 let stage2FieldKeysMemo = null;
 let unifiedInterviewCandidatesMemo = null;
 let interviewByIdMapMemo = null;
@@ -86,6 +92,8 @@ export function resetRecruitStageUiState() {
   stage1MapFilters = { query: '', position: '', city: '', tone: '' };
   editingApplicantId = null;
   adminEditorBinding = null;
+  selectedInvitedRowKeys.clear();
+  selectedInterviewIds.clear();
   stage2FieldKeysMemo = null;
   unifiedInterviewCandidatesMemo = null;
   interviewByIdMapMemo = null;
@@ -620,7 +628,7 @@ function renderStage1RecordCard(ctx, host, entries, activeVacancies) {
 
   let currentQuery = '';
   let currentPage = 1;
-  let currentPageSize = 50;
+  let currentPageSize = 150;
 
   let qHeadersHtml = '';
   for (let i = 0; i < maxQCount; i++) qHeadersHtml += `<th>Q${i + 1}</th>`;
@@ -1669,7 +1677,7 @@ export function renderStage2View(ctx) {
 
   let currentQuery = '';
   let currentPage = 1;
-  let currentPageSize = 50;
+  let currentPageSize = 150;
 
   const paint = () => {
     const filtered = currentQuery
@@ -1726,7 +1734,7 @@ export function renderStage3View(ctx) {
 
   let currentQuery = '';
   let currentPage = 1;
-  let currentPageSize = 50;
+  let currentPageSize = 150;
 
   const paint = () => {
     const filtered = currentQuery
@@ -1757,9 +1765,10 @@ export function renderStage3View(ctx) {
 /* ============================================================================
  * INVITED VIEW — 2-Card Switcher (Invited Candidates / CV Screening)
  * ============================================================================ */
-function invitedCandidateRowHtml(row) {
-  const statusTone = row.status === 'Responded' ? 'green' : 'gray';
-  return `<tr>
+function invitedCandidateRowHtml(row, selected = false) {
+  const statusTone = resolveInviteStatusTone(row.status);
+  return `<tr data-inv-row="${esc(row.rowKey)}">
+    <td class="recruit-col-check"><input type="checkbox" data-inv-check="${esc(row.rowKey)}"${selected ? ' checked' : ''} aria-label="Pilih ${esc(row.candidateName)}"></td>
     <td style="white-space:nowrap" data-sort-value="${esc(row.inviteDate || '')}"><span class="interview-date-meta">${esc(formatDmyDash(row.inviteDate || ''))}</span></td>
     <td><b>${esc(row.candidateName)}</b>${row.notes ? `<small class="table-subline">${esc(row.notes)}</small>` : ''}</td>
     <td>${esc(row.appliedPosition)}${row.isDuplicated ? '<small class="table-subline">Duplicated position</small>' : ''}</td>
@@ -2178,10 +2187,10 @@ export function renderInvitedViewModule(ctx) {
 
   let invQuery = '';
   let invPage = 1;
-  let invPageSize = 50;
+  let invPageSize = 150;
   let scrQuery = '';
   let scrPage = 1;
-  let scrPageSize = 50;
+  let scrPageSize = 150;
 
   const renderInvitedCardHost = () => {
     const host = $('#invited-card-host');
@@ -2291,11 +2300,36 @@ export function renderInvitedViewModule(ctx) {
       return;
     }
 
+    const allStageDecisions = [
+      ...new Set(
+        INTERVIEW_STAGES.flatMap(st => getInterviewDecisionsForStage(st))
+          .filter(d => d !== 'Accepted')
+      )
+    ];
+    const buildBulkDecisionOptionsHtml = (selectedStage = '') => {
+      const list = selectedStage
+        ? getInterviewDecisionsForStage(selectedStage).filter(d => !(selectedStage === 'Final Interview' && d === 'Accepted'))
+        : allStageDecisions;
+      return `<option value="">Update status…</option>${list.map(d => `<option value="${esc(d)}">${esc(d)}</option>`).join('')}`;
+    };
     host.innerHTML = `<section class="panel table-panel">
       ${ctx.tableToolbar('Search date / name / position / source / status…', 'Invited Candidates')}
+      <div id="invited-bulk-bar" class="bulk-action-bar hidden">
+        <span class="bulk-action-count" id="invited-bulk-count">0 dipilih</span>
+        <select id="invited-bulk-stage" class="select" aria-label="Pilih Interview">
+          <option value="">Interview…</option>
+          ${INTERVIEW_STAGES.map(st => `<option value="${esc(st)}">${esc(INTERVIEW_STAGE_LABELS[st] || st)}</option>`).join('')}
+        </select>
+        <select id="invited-bulk-decision" class="select" aria-label="Update status">
+          ${buildBulkDecisionOptionsHtml('')}
+        </select>
+        <input id="invited-bulk-notes" class="input bulk-note-input" type="text" maxlength="300" placeholder="Keterangan (opsional)…">
+        <button type="button" class="btn btn-primary btn-sm" id="invited-bulk-apply">Apply</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="invited-bulk-clear">Clear</button>
+      </div>
       <div class="table-wrap">
         <table class="data-table">
-          <thead><tr><th>DATE</th><th>NAME</th><th>APPLIED POSITION</th><th>SOURCE</th><th>STATUS</th><th>ACTIONS</th></tr></thead>
+          <thead><tr><th class="recruit-col-check"><input type="checkbox" id="invited-select-all" aria-label="Pilih semua"></th><th>DATE</th><th>NAME</th><th>APPLIED POSITION</th><th>SOURCE</th><th>STATUS</th><th>ACTIONS</th></tr></thead>
           <tbody id="invited-rows"></tbody>
         </table>
       </div>
@@ -2303,17 +2337,320 @@ export function renderInvitedViewModule(ctx) {
     </section>`;
     if ($('#table-search') && invQuery) $('#table-search').value = invQuery;
 
+    for (const k of [...selectedInvitedRowKeys]) {
+      if (!inviteRowByKey.has(k)) selectedInvitedRowKeys.delete(k);
+    }
+
+    let currentVisibleInviteRows = [];
+    const syncInvitedBulkUi = () => {
+      const bar = $('#invited-bulk-bar');
+      const countEl = $('#invited-bulk-count');
+      const selectAll = $('#invited-select-all');
+      const totalSelected = selectedInvitedRowKeys.size;
+      if (bar) bar.classList.toggle('hidden', totalSelected === 0);
+      if (countEl) countEl.textContent = `${totalSelected} dipilih`;
+      if (selectAll) {
+        const visibleKeys = currentVisibleInviteRows.map(r => r.rowKey);
+        const checkedOnPage = visibleKeys.filter(k => selectedInvitedRowKeys.has(k)).length;
+        selectAll.checked = visibleKeys.length > 0 && checkedOnPage === visibleKeys.length;
+        selectAll.indeterminate = checkedOnPage > 0 && checkedOnPage < visibleKeys.length;
+      }
+    };
+
+    const bulkStageSel = $('#invited-bulk-stage');
+    const bulkDecisionSel = $('#invited-bulk-decision');
+    bulkStageSel?.addEventListener('change', () => {
+      if (!bulkDecisionSel) return;
+      const prev = bulkDecisionSel.value;
+      bulkDecisionSel.innerHTML = buildBulkDecisionOptionsHtml(bulkStageSel.value || '');
+      if (prev && [...bulkDecisionSel.options].some(o => o.value === prev)) {
+        bulkDecisionSel.value = prev;
+      }
+    });
+
+    $('#invited-select-all')?.addEventListener('change', e => {
+      const checked = Boolean(e.target.checked);
+      for (const row of currentVisibleInviteRows) {
+        if (checked) selectedInvitedRowKeys.add(row.rowKey);
+        else selectedInvitedRowKeys.delete(row.rowKey);
+      }
+      $$('#invited-rows input[data-inv-check]').forEach(cb => {
+        cb.checked = checked;
+      });
+      syncInvitedBulkUi();
+    });
+
+    $('#invited-bulk-clear')?.addEventListener('click', () => {
+      selectedInvitedRowKeys.clear();
+      $$('#invited-rows input[data-inv-check]').forEach(cb => {
+        cb.checked = false;
+      });
+      syncInvitedBulkUi();
+    });
+
+    const normMatchName = v => String(v || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    const normMatchPos = v => String(v || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    const findExistingInterviewForInviteRow = (interviewsList, target, stageName) => {
+      const tName = normMatchName(target.candidateName);
+      const tPos = normMatchPos(target.appliedPosition && target.appliedPosition !== '—' ? target.appliedPosition : '');
+      return interviewsList.find(item => {
+        if (!item || item.interview_stage !== stageName) return false;
+        if (target.linkedApplicantId && item.applicant_id && String(item.applicant_id) === String(target.linkedApplicantId)) {
+          return true;
+        }
+        if (target.linkedStage1Id && item.stage1_id && String(item.stage1_id) === String(target.linkedStage1Id)) {
+          return true;
+        }
+        if (!target.linkedApplicantId && !target.linkedStage1Id && !item.applicant_id && !item.stage1_id) {
+          const iName = normMatchName(item.candidate_name);
+          const iPos = normMatchPos(item.applied_position);
+          return Boolean(tName && iName === tName && (!tPos || !iPos || iPos === tPos));
+        }
+        return false;
+      }) || null;
+    };
+
+    $('#invited-bulk-apply')?.addEventListener('click', async () => {
+      const targets = [...selectedInvitedRowKeys].map(k => inviteRowByKey.get(k)).filter(Boolean);
+      if (!targets.length) return;
+      const nextStage = String(bulkStageSel?.value || '').trim();
+      const nextDec = normalizeInterviewDecision(bulkDecisionSel?.value || '');
+      const noteInput = String($('#invited-bulk-notes')?.value || '').trim();
+      if (!nextStage) {
+        ctx.say('Pilih tahap interview terlebih dahulu.', true);
+        bulkStageSel?.focus();
+        return;
+      }
+      if (!nextDec) {
+        ctx.say('Pilih update status terlebih dahulu.', true);
+        bulkDecisionSel?.focus();
+        return;
+      }
+      const stageLabel = INTERVIEW_STAGE_LABELS[nextStage] || nextStage;
+      const applyBtn = $('#invited-bulk-apply');
+      if (applyBtn) { applyBtn.disabled = true; applyBtn.textContent = 'Saving…'; }
+      try {
+        const nowIso = new Date().toISOString();
+        const todayIso = getLocalTodayIso();
+        const employees = typeof ctx.getEmployees === 'function' ? ctx.getEmployees() : [];
+        const defaultPic = findDefaultInterviewer(nextStage, employees);
+        const fallbackPicName = defaultPic?.name || DEFAULT_INTERVIEW_PICS[nextStage]?.name || '';
+        const curInterviews = [...ctx.getInterviews()];
+        const curApps = [...ctx.getApplicants()];
+        const appStageSyncMap = new Map();
+
+        const resolveNextApplicantStage = (currentStage = '') => {
+          if (currentStage === 'hired') return '';
+          if (nextDec === 'Transferred to OS' || nextDec === 'Sent to OS') return 'os_sent';
+          if (nextDec === 'Withdrawn from Process' || nextDec === 'Rejected') return 'rejected';
+          if (nextDec === 'Holded') return 'stage4_pending';
+          if (['application_submitted', 'disc_completed'].includes(currentStage)) return 'stage4_pending';
+          return '';
+        };
+
+        const buildInterviewPayloadForTarget = (target, existing) => {
+          const appRef = target.applicantRef || (target.linkedApplicantId ? curApps.find(a => a.id === target.linkedApplicantId) : null);
+          const stage1Ref = target.stage1Ref || null;
+          const cleanPos = target.appliedPosition && target.appliedPosition !== '—'
+            ? target.appliedPosition
+            : (appRef?.position || stage1Ref?.position || '');
+          return {
+            source_type: target.linkedApplicantId ? 'applicant' : 'stage1',
+            applicant_id: target.linkedApplicantId || existing?.applicant_id || null,
+            stage1_id: target.linkedStage1Id || existing?.stage1_id || null,
+            candidate_name: String(target.candidateName && target.candidateName !== '—' ? target.candidateName : (appRef?.full_name || stage1Ref?.full_name || existing?.candidate_name || '—')).trim(),
+            candidate_nik: String(appRef?.nik || existing?.candidate_nik || '').trim(),
+            candidate_whatsapp: String(appRef?.application_data?.telepon || stage1Ref?.whatsapp || existing?.candidate_whatsapp || '').trim(),
+            applied_position: String(cleanPos || existing?.applied_position || '').trim(),
+            interview_stage: nextStage,
+            interview_date: existing?.interview_date || todayIso,
+            pic_employee_id: existing?.pic_employee_id || defaultPic?.employeeId || null,
+            pic_nik: existing?.pic_nik || defaultPic?.nik || '',
+            pic_name: existing?.pic_name || fallbackPicName,
+            notes: noteInput || existing?.notes || '',
+            decision: nextDec,
+            rejection_reason_category: existing?.rejection_reason_category || '',
+            rejection_reason_detail: existing?.rejection_reason_detail || '',
+            work_start_date: existing?.work_start_date || null,
+            salary: existing?.salary ?? null,
+            salary_tier: existing?.salary_tier || 'umk_or_above',
+            contract_duration_months: existing?.contract_duration_months ?? null,
+            contract_start_date: existing?.contract_start_date || null,
+            contract_end_date: existing?.contract_end_date || null,
+            official_position: existing?.official_position || '',
+            official_department: existing?.official_department || '',
+            assigned_nik: existing?.assigned_nik || '',
+            contract_number: existing?.contract_number || '',
+            updated_at: nowIso
+          };
+        };
+
+        if (ctx.isDemoMode || !ctx.supabase) {
+          targets.forEach((t, idx) => {
+            const existing = findExistingInterviewForInviteRow(curInterviews, t, nextStage);
+            if (existing) {
+              const iIdx = curInterviews.findIndex(item => String(item.id) === String(existing.id));
+              if (iIdx >= 0) {
+                curInterviews[iIdx] = {
+                  ...curInterviews[iIdx],
+                  decision: nextDec,
+                  notes: noteInput || existing.notes || '',
+                  updated_at: nowIso
+                };
+              }
+            } else {
+              const payload = buildInterviewPayloadForTarget(t, null);
+              curInterviews.unshift({
+                id: `intv-demo-inv-${Date.now()}-${idx}`,
+                ...payload,
+                created_at: nowIso
+              });
+            }
+            if (t.linkedApplicantId) {
+              const aIdx = curApps.findIndex(a => a.id === t.linkedApplicantId);
+              if (aIdx >= 0) {
+                const nextAppStage = resolveNextApplicantStage(curApps[aIdx].stage);
+                if (nextAppStage) curApps[aIdx] = { ...curApps[aIdx], stage: nextAppStage, updated_at: nowIso };
+              }
+            }
+          });
+          ctx.setInterviews(curInterviews);
+          ctx.setApplicants(curApps);
+          selectedInvitedRowKeys.clear();
+          ctx.bumpDataRevision();
+          ctx.say(`${targets.length} kandidat ditransfer ke ${stageLabel} → ${nextDec}.`);
+          renderInvitedViewModule(ctx);
+          return;
+        }
+
+        if (flags.interviewsTableMissing) {
+          throw new Error('Table candidate_interviews is not available in Supabase yet.');
+        }
+
+        const updates = [];
+        const inserts = [];
+        for (const t of targets) {
+          const existing = findExistingInterviewForInviteRow(curInterviews, t, nextStage);
+          if (existing?.id) {
+            updates.push({
+              id: existing.id,
+              patch: {
+                decision: nextDec,
+                notes: noteInput || existing.notes || '',
+                updated_at: nowIso
+              }
+            });
+          } else {
+            inserts.push({
+              ...buildInterviewPayloadForTarget(t, null),
+              created_by: ctx.currentUserId
+            });
+          }
+          if (t.linkedApplicantId) {
+            const appRef = curApps.find(a => a.id === t.linkedApplicantId);
+            const nextAppStage = appRef ? resolveNextApplicantStage(appRef.stage) : '';
+            if (nextAppStage) {
+              const bucket = appStageSyncMap.get(nextAppStage) || [];
+              bucket.push(t.linkedApplicantId);
+              appStageSyncMap.set(nextAppStage, bucket);
+            }
+          }
+        }
+
+        if (updates.length) {
+          await Promise.all(updates.map(async u => {
+            const { data: updRow, error } = await ctx.supabase
+              .from('candidate_interviews')
+              .update(u.patch)
+              .eq('id', u.id)
+              .select('*')
+              .maybeSingle();
+            if (error) throw error;
+            const iIdx = curInterviews.findIndex(item => String(item.id) === String(u.id));
+            if (iIdx >= 0) curInterviews[iIdx] = { ...curInterviews[iIdx], ...(updRow || u.patch) };
+          }));
+        }
+
+        if (inserts.length) {
+          const { data: insRows, error } = await ctx.supabase
+            .from('candidate_interviews')
+            .insert(inserts)
+            .select('*');
+          if (error) throw error;
+          if (Array.isArray(insRows) && insRows.length) {
+            curInterviews.unshift(...insRows);
+          }
+        }
+
+        let didSyncApplicants = false;
+        for (const [nextAppStage, ids] of appStageSyncMap.entries()) {
+          const uniqueIds = [...new Set(ids)];
+          if (!uniqueIds.length) continue;
+          const { error: appErr } = await ctx.supabase
+            .from('applicants')
+            .update({ stage: nextAppStage, updated_at: nowIso })
+            .in('id', uniqueIds);
+          if (!appErr) {
+            didSyncApplicants = true;
+            for (const appId of uniqueIds) {
+              const aIdx = curApps.findIndex(a => a.id === appId);
+              if (aIdx >= 0 && curApps[aIdx].stage !== 'hired') {
+                curApps[aIdx] = { ...curApps[aIdx], stage: nextAppStage, updated_at: nowIso };
+              }
+            }
+          }
+        }
+
+        ctx.setInterviews(curInterviews);
+        if (didSyncApplicants) ctx.setApplicants(curApps);
+        selectedInvitedRowKeys.clear();
+        ctx.bumpDataRevision();
+        void ctx.syncWorkspaceSliceCache(didSyncApplicants ? ['interviews', 'applicants', 'meta'] : ['interviews', 'meta']);
+        ctx.say(`${targets.length} kandidat ditransfer ke ${stageLabel} → ${nextDec}.`);
+        renderInvitedViewModule(ctx);
+      } catch (err) {
+        ctx.say(formatAppError(err, 'Gagal mentransfer kandidat ke tahap interview.'), true);
+      } finally {
+        if (applyBtn) { applyBtn.disabled = false; applyBtn.textContent = 'Apply'; }
+      }
+    });
+
     const paintInvited = () => {
       const filtered = invQuery
         ? indexedInviteRows.filter(item => getInviteSearch(item).includes(invQuery)).map(item => item.row)
         : allRows;
       const paged = paginateRows(filtered, invPage, invPageSize);
       invPage = paged.page;
-      renderChunkedRows($('#invited-rows'), paged.items, invitedCandidateRowHtml, {
-        initialCount: 25,
-        chunkSize: 40,
-        emptyHtml: ctx.emptyRow(6, effectiveInviteMonth === 'all' ? 'No invited candidates recorded yet' : 'No invited candidates in this period')
+      currentVisibleInviteRows = paged.items;
+      renderChunkedRows($('#invited-rows'), paged.items, row => invitedCandidateRowHtml(row, selectedInvitedRowKeys.has(row.rowKey)), {
+        initialCount: 40,
+        chunkSize: 55,
+        emptyHtml: ctx.emptyRow(7, effectiveInviteMonth === 'all' ? 'No invited candidates recorded yet' : 'No invited candidates in this period'),
+        onComplete: syncInvitedBulkUi
       });
+      const invTbody = $('#invited-rows');
+      if (invTbody && invTbody.dataset.invCheckBound !== '1') {
+        invTbody.dataset.invCheckBound = '1';
+        invTbody.addEventListener('click', event => {
+          if (event.target.closest('input[data-inv-check], button, a')) return;
+          const cell = event.target.closest('td.recruit-col-check');
+          if (!cell) return;
+          const cb = cell.querySelector('input[data-inv-check]');
+          if (!cb) return;
+          cb.checked = !cb.checked;
+          cb.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        invTbody.addEventListener('change', event => {
+          const cb = event.target.closest('input[data-inv-check]');
+          if (!cb) return;
+          const key = String(cb.dataset.invCheck || '');
+          if (!key) return;
+          if (cb.checked) selectedInvitedRowKeys.add(key);
+          else selectedInvitedRowKeys.delete(key);
+          syncInvitedBulkUi();
+        });
+      }
+      syncInvitedBulkUi();
       ctx.renderPaginationFooter($('#invited-pager'), paged, (nextPage, nextSize) => {
         invPage = nextPage;
         invPageSize = nextSize;
@@ -2415,11 +2752,11 @@ function getInterviewRowSearchText(ctx, r) {
   return text;
 }
 
-function interviewStageRowHtml(row, isFinal) {
+function interviewStageRowHtml(row, isFinal, selected = false) {
   const dec = normalizeInterviewDecision(row.decision);
   const tone = dec === 'Recommended' || dec === 'Accepted'
     ? 'green'
-    : dec === 'Not Recommended' || dec === 'Rejected'
+    : dec === 'Not Recommended' || dec === 'Rejected' || dec === 'Withdrawn from Process'
       ? 'gray'
       : 'gold';
   const dateRaw = row.interview_date || String(row.created_at || '').slice(0, 10);
@@ -2445,7 +2782,8 @@ function interviewStageRowHtml(row, isFinal) {
   }
   actionButtons.push(`<button type="button" class="icon-btn danger" data-interview-delete="${esc(row.id)}">Delete</button>`);
   const actionHtml = `<div class="row-actions">${actionButtons.join('')}</div>`;
-  return `<tr>
+  return `<tr data-int-row="${esc(row.id)}">
+    <td class="recruit-col-check"><input type="checkbox" data-int-check="${esc(row.id)}"${selected ? ' checked' : ''} aria-label="Pilih ${esc(row.candidate_name)}"></td>
     <td><b>${esc(row.candidate_name)}</b></td>
     <td>${esc(row.applied_position || '-')}</td>
     <td style="white-space:nowrap" data-sort-value="${esc(dateRaw)}"><span class="interview-date-meta">${esc(dateLabel)}</span></td>
@@ -2628,10 +2966,10 @@ export function renderInterviewViewModule(ctx) {
                     : 'stage4_pending';
                 const appIdx = curApplicants.findIndex(a => a.id === payload.applicant_id);
                 if (appIdx >= 0) curApplicants[appIdx] = { ...curApplicants[appIdx], stage: nextAppStage };
-              } else if (rowStage === 'HR 1' && payload.applicant_id && (dec === 'Transferred to OS' || dec === 'Sent to OS')) {
+              } else if (payload.applicant_id && (dec === 'Transferred to OS' || dec === 'Sent to OS')) {
                 const appIdx = curApplicants.findIndex(a => a.id === payload.applicant_id);
                 if (appIdx >= 0 && curApplicants[appIdx].stage !== 'hired') curApplicants[appIdx] = { ...curApplicants[appIdx], stage: 'os_sent' };
-              } else if (payload.applicant_id && dec === 'Withdrawn from Process') {
+              } else if (payload.applicant_id && (dec === 'Withdrawn from Process' || dec === 'Rejected')) {
                 const appIdx = curApplicants.findIndex(a => a.id === payload.applicant_id);
                 if (appIdx >= 0 && curApplicants[appIdx].stage !== 'hired') curApplicants[appIdx] = { ...curApplicants[appIdx], stage: 'rejected' };
               }
@@ -2737,15 +3075,15 @@ export function renderInterviewViewModule(ctx) {
               }
             } else if (payload.applicant_id && !hasFinalEntry) {
               const decPre = normalizeInterviewDecision(payload.decision);
-              if (rowStage === 'HR 1' && (decPre === 'Transferred to OS' || decPre === 'Sent to OS')) {
+              if (decPre === 'Transferred to OS' || decPre === 'Sent to OS') {
                 const { error: osErr } = await ctx.supabase.from('applicants').update({ stage: 'os_sent', updated_at: nowIso }).eq('id', payload.applicant_id);
                 if (osErr) {
                   await ctx.supabase.from('applicants').update({ stage: 'stage4_pending', updated_at: nowIso }).eq('id', payload.applicant_id);
                 }
                 toastMessage = `${payload.candidate_name} marked as Transferred to OS.`;
-              } else if (decPre === 'Withdrawn from Process') {
+              } else if (decPre === 'Withdrawn from Process' || decPre === 'Rejected') {
                 await ctx.supabase.from('applicants').update({ stage: 'rejected', updated_at: nowIso }).eq('id', payload.applicant_id);
-                toastMessage = `${payload.candidate_name} marked as Withdrawn from Process.`;
+                toastMessage = `${payload.candidate_name} marked as ${decPre}.`;
               } else {
                 const app = curApplicants.find(a => a.id === payload.applicant_id);
                 if (app && ['application_submitted', 'disc_completed'].includes(app.stage)) {
@@ -2770,7 +3108,7 @@ export function renderInterviewViewModule(ctx) {
   };
 
   let interviewPage = 1;
-  let interviewPageSize = 'all';
+  let interviewPageSize = 150;
 
   const renderActiveInterviewStageHost = () => {
     const host = $('#interview-card-host');
@@ -2784,13 +3122,28 @@ export function renderInterviewViewModule(ctx) {
     const isFinal = stage === 'Final Interview';
     const stageRows = stageRowsMap.get(stage) || [];
     const byId = getInterviewByIdMap(ctx);
+    const stageRowIdSet = new Set(stageRows.map(r => String(r.id)));
+    for (const id of [...selectedInterviewIds]) {
+      if (!stageRowIdSet.has(id)) selectedInterviewIds.delete(id);
+    }
 
+    const bulkDecisions = getInterviewDecisionsForStage(stage).filter(d => !(isFinal && d === 'Accepted'));
     const addBtnHtml = `<button type="button" class="btn btn-primary btn-xs" data-interview-add="${esc(stage)}">+ Add Candidate</button>`;
     host.innerHTML = `<section class="panel table-panel ${isFinal ? 'is-final' : ''}">
       ${ctx.tableToolbar('Search candidate / position / PIC / decision / notes…', INTERVIEW_STAGE_LABELS[stage], addBtnHtml)}
+      <div id="interview-bulk-bar" class="bulk-action-bar hidden">
+        <span class="bulk-action-count" id="interview-bulk-count">0 dipilih</span>
+        <select id="interview-bulk-decision" class="select" aria-label="Keputusan massal">
+          <option value="">Ubah keputusan…</option>
+          ${bulkDecisions.map(d => `<option value="${esc(d)}">${esc(d)}</option>`).join('')}
+        </select>
+        <input id="interview-bulk-notes" class="input bulk-note-input" type="text" maxlength="300" placeholder="Keterangan (opsional)…">
+        <button type="button" class="btn btn-primary btn-sm" id="interview-bulk-apply">Apply</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="interview-bulk-clear">Clear</button>
+      </div>
       <div class="table-wrap recruitment-data-scroll">
         <table class="data-table">
-          <thead><tr><th>CANDIDATE</th><th>POSITION</th><th>DATE</th><th>PIC</th><th>DECISION</th><th>NOTES</th><th>ACTION</th></tr></thead>
+          <thead><tr><th class="recruit-col-check"><input type="checkbox" id="interview-select-all" aria-label="Pilih semua"></th><th>CANDIDATE</th><th>POSITION</th><th>DATE</th><th>PIC</th><th>DECISION</th><th>NOTES</th><th>ACTION</th></tr></thead>
           <tbody id="interview-rows"></tbody>
         </table>
       </div>
@@ -2798,11 +3151,171 @@ export function renderInterviewViewModule(ctx) {
     </section>`;
     if ($('#table-search') && interviewSearchQuery) $('#table-search').value = interviewSearchQuery;
 
+    let currentVisibleIntRows = [];
+    const syncInterviewBulkUi = () => {
+      const bar = $('#interview-bulk-bar');
+      const countEl = $('#interview-bulk-count');
+      const selectAll = $('#interview-select-all');
+      const totalSelected = selectedInterviewIds.size;
+      if (bar) bar.classList.toggle('hidden', totalSelected === 0);
+      if (countEl) countEl.textContent = `${totalSelected} dipilih`;
+      if (selectAll) {
+        const visibleIds = currentVisibleIntRows.map(r => String(r.id));
+        const checkedOnPage = visibleIds.filter(id => selectedInterviewIds.has(id)).length;
+        selectAll.checked = visibleIds.length > 0 && checkedOnPage === visibleIds.length;
+        selectAll.indeterminate = checkedOnPage > 0 && checkedOnPage < visibleIds.length;
+      }
+    };
+
     host.querySelector('[data-interview-add]')?.addEventListener('click', ev => {
       const btn = ev.currentTarget;
       void openForStage(btn.dataset.interviewAdd || stage, null);
     });
+
+    $('#interview-select-all')?.addEventListener('change', e => {
+      const checked = Boolean(e.target.checked);
+      for (const row of currentVisibleIntRows) {
+        const id = String(row.id);
+        if (checked) selectedInterviewIds.add(id);
+        else selectedInterviewIds.delete(id);
+      }
+      $$('#interview-rows input[data-int-check]').forEach(cb => {
+        cb.checked = checked;
+      });
+      syncInterviewBulkUi();
+    });
+
+    $('#interview-bulk-clear')?.addEventListener('click', () => {
+      selectedInterviewIds.clear();
+      $$('#interview-rows input[data-int-check]').forEach(cb => {
+        cb.checked = false;
+      });
+      syncInterviewBulkUi();
+    });
+
+    $('#interview-bulk-apply')?.addEventListener('click', async () => {
+      const targets = [...selectedInterviewIds].map(id => byId.get(id)).filter(Boolean);
+      if (!targets.length) return;
+      const nextDec = normalizeInterviewDecision($('#interview-bulk-decision')?.value || '');
+      const noteInput = String($('#interview-bulk-notes')?.value || '').trim();
+      if (!nextDec) {
+        ctx.say('Pilih keputusan terlebih dahulu.', true);
+        $('#interview-bulk-decision')?.focus();
+        return;
+      }
+      const applyBtn = $('#interview-bulk-apply');
+      if (applyBtn) { applyBtn.disabled = true; applyBtn.textContent = 'Saving…'; }
+      try {
+        const nowIso = new Date().toISOString();
+        const curInterviews = [...ctx.getInterviews()];
+        const curApplicants = [...ctx.getApplicants()];
+        const nextAppStage = (nextDec === 'Transferred to OS' || nextDec === 'Sent to OS')
+          ? 'os_sent'
+          : (nextDec === 'Withdrawn from Process' || nextDec === 'Rejected')
+            ? 'rejected'
+            : (nextDec === 'Holded')
+              ? 'stage4_pending'
+              : '';
+        const appIdsToSync = [];
+
+        if (ctx.isDemoMode || !ctx.supabase) {
+          for (const t of targets) {
+            const mergedNote = noteInput || t.notes || '';
+            const iIdx = curInterviews.findIndex(item => String(item.id) === String(t.id));
+            if (iIdx >= 0) curInterviews[iIdx] = { ...curInterviews[iIdx], decision: nextDec, notes: mergedNote, updated_at: nowIso };
+            if (nextAppStage && t.applicant_id) {
+              const aIdx = curApplicants.findIndex(a => a.id === t.applicant_id);
+              if (aIdx >= 0 && curApplicants[aIdx].stage !== 'hired') {
+                curApplicants[aIdx] = { ...curApplicants[aIdx], stage: nextAppStage, updated_at: nowIso };
+              }
+            }
+          }
+          ctx.setInterviews(curInterviews);
+          ctx.setApplicants(curApplicants);
+          selectedInterviewIds.clear();
+          ctx.bumpDataRevision();
+          ctx.say(`${targets.length} kandidat diperbarui → ${nextDec}.`);
+          renderInterviewViewModule(ctx);
+          return;
+        }
+
+        if (flags.interviewsTableMissing) {
+          throw new Error('Table candidate_interviews is not available in Supabase yet.');
+        }
+
+        await Promise.all(targets.map(async t => {
+          const patch = {
+            decision: nextDec,
+            notes: noteInput || t.notes || '',
+            updated_at: nowIso
+          };
+          const { data: updRow, error } = await ctx.supabase
+            .from('candidate_interviews')
+            .update(patch)
+            .eq('id', t.id)
+            .select('*')
+            .maybeSingle();
+          if (error) throw error;
+          const iIdx = curInterviews.findIndex(item => String(item.id) === String(t.id));
+          if (iIdx >= 0) curInterviews[iIdx] = { ...curInterviews[iIdx], ...(updRow || patch) };
+          if (nextAppStage && t.applicant_id) {
+            const appRef = curApplicants.find(a => a.id === t.applicant_id);
+            if (appRef && appRef.stage !== 'hired') appIdsToSync.push(t.applicant_id);
+          }
+        }));
+
+        const uniqueAppIds = [...new Set(appIdsToSync)];
+        if (uniqueAppIds.length && nextAppStage) {
+          const { error: appErr } = await ctx.supabase
+            .from('applicants')
+            .update({ stage: nextAppStage, updated_at: nowIso })
+            .in('id', uniqueAppIds);
+          if (!appErr) {
+            for (const appId of uniqueAppIds) {
+              const aIdx = curApplicants.findIndex(a => a.id === appId);
+              if (aIdx >= 0 && curApplicants[aIdx].stage !== 'hired') {
+                curApplicants[aIdx] = { ...curApplicants[aIdx], stage: nextAppStage, updated_at: nowIso };
+              }
+            }
+          }
+        }
+
+        ctx.setInterviews(curInterviews);
+        if (uniqueAppIds.length) ctx.setApplicants(curApplicants);
+        selectedInterviewIds.clear();
+        ctx.bumpDataRevision();
+        void ctx.syncWorkspaceSliceCache(uniqueAppIds.length ? ['interviews', 'applicants', 'meta'] : ['interviews', 'meta']);
+        ctx.say(`${targets.length} kandidat diperbarui → ${nextDec}.`);
+        renderInterviewViewModule(ctx);
+      } catch (err) {
+        ctx.say(formatAppError(err, 'Gagal memperbarui keputusan massal.'), true);
+      } finally {
+        if (applyBtn) { applyBtn.disabled = false; applyBtn.textContent = 'Apply'; }
+      }
+    });
+
+    $('#interview-rows')?.addEventListener('change', event => {
+      const cb = event.target.closest('input[data-int-check]');
+      if (!cb) return;
+      const id = String(cb.dataset.intCheck || '');
+      if (!id) return;
+      if (cb.checked) selectedInterviewIds.add(id);
+      else selectedInterviewIds.delete(id);
+      syncInterviewBulkUi();
+    });
+
     $('#interview-rows')?.addEventListener('click', async event => {
+      if (!event.target.closest('input[data-int-check], button, a')) {
+        const cell = event.target.closest('td.recruit-col-check');
+        if (cell) {
+          const cb = cell.querySelector('input[data-int-check]');
+          if (cb) {
+            cb.checked = !cb.checked;
+            cb.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+          return;
+        }
+      }
       const editBtn = event.target.closest('[data-interview-edit]');
       if (editBtn) {
         const existing = byId.get(String(editBtn.dataset.interviewEdit || ''));
@@ -2843,6 +3356,7 @@ export function renderInterviewViewModule(ctx) {
             ctx.bumpDataRevision();
             void ctx.syncWorkspaceSliceCache(['interviews', 'meta']);
           }
+          selectedInterviewIds.delete(String(targetRow.id));
           renderInterviewViewModule(ctx);
           ctx.say(`${targetRow.candidate_name || 'Candidate'} removed from ${stageLabel}.`);
         } catch (err) {
@@ -2858,11 +3372,14 @@ export function renderInterviewViewModule(ctx) {
         : stageRows;
       const paged = paginateRows(filtered, interviewPage, interviewPageSize);
       interviewPage = paged.page;
-      renderChunkedRows($('#interview-rows'), paged.items, row => interviewStageRowHtml(row, isFinal), {
-        initialCount: 25,
-        chunkSize: 35,
-        emptyHtml: ctx.emptyRow(7, interviewPeriodMonth === 'all' ? 'No candidates recorded' : 'No candidates recorded in this month')
+      currentVisibleIntRows = paged.items;
+      renderChunkedRows($('#interview-rows'), paged.items, row => interviewStageRowHtml(row, isFinal, selectedInterviewIds.has(String(row.id))), {
+        initialCount: 40,
+        chunkSize: 55,
+        emptyHtml: ctx.emptyRow(8, interviewPeriodMonth === 'all' ? 'No candidates recorded' : 'No candidates recorded in this month'),
+        onComplete: syncInterviewBulkUi
       });
+      syncInterviewBulkUi();
       ctx.renderPaginationFooter($('#interview-pager'), paged, (nextPage, nextSize) => {
         interviewPage = nextPage;
         interviewPageSize = nextSize;
@@ -2883,6 +3400,7 @@ export function renderInterviewViewModule(ctx) {
       const nextStage = btn.dataset.interviewStageCard;
       if (!nextStage || !INTERVIEW_STAGES.includes(nextStage) || interviewActiveStage === nextStage) return;
       interviewActiveStage = nextStage;
+      selectedInterviewIds.clear();
       interviewPage = 1;
       renderActiveInterviewStageHost();
     });
@@ -2899,7 +3417,7 @@ function trackingStageCellHtml(cell) {
   const dec = normalizeInterviewDecision(cell.decision);
   const tone = ['Recommended', 'Accepted'].includes(dec)
     ? 'green'
-    : ['Not Recommended', 'Rejected'].includes(dec)
+    : ['Not Recommended', 'Rejected', 'Withdrawn from Process'].includes(dec)
       ? 'gray'
       : 'gold';
   const dateText = cell.date ? formatDmyDash(cell.date) : '';
@@ -2925,7 +3443,7 @@ function trackingRowHtml(r) {
     <td>${esc(r.position || '-')}</td>
     <td>${esc(r.inviteSource || '-')}</td>
     <td data-sort-value="${esc(r.inviteDate || '')}"><div class="tracking-stage-cell">
-      <span class="status-pill ${r.inviteStatus === 'Responded' ? 'green' : r.inviteStatus === 'Lead Register' ? 'blue' : 'gray'}">${esc(r.inviteStatus)}</span>
+      <span class="status-pill ${resolveInviteStatusTone(r.inviteStatus === 'Lead Register' ? 'custom' : r.inviteStatus)}">${esc(r.inviteStatus)}</span>
       ${r.inviteDate ? `<small class="tracking-date-sub">${esc(formatDmyDash(r.inviteDate))}</small>` : ''}
     </div></td>
     <td data-sort-value="${esc(r.formSubmittedDate || '')}">${r.formSubmittedDate
@@ -2960,7 +3478,7 @@ export function renderTrackingViewModule(ctx) {
   let activeFilteredRows = filterTrackingRowsByDateRange(allRows, trackingDateRange);
   let trkQuery = '';
   let trkPage = 1;
-  let trkPageSize = 50;
+  let trkPageSize = 150;
 
   const hasTrkRange = Boolean(trackingDateRange.startDate || trackingDateRange.endDate);
   const trackingDateFilterHtml = `<div class="date-range-filter" aria-label="Rentang tanggal Tracking & Report">

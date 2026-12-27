@@ -9,7 +9,7 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="apple-mobile-web-app-title" content="HR&amp;GA">
   <meta name="pk-build" content="20261124-hrga-workspace-22">
-  <meta name="pk-asset-version" content="20261124-hrga-workspace-22-7288f31221">
+  <meta name="pk-asset-version" content="20261124-hrga-workspace-22-1efa5b891e">
   <title>HR&GA Workspace</title>
   <meta name="description" content="Integrated HR &amp; GA operations, recruitment, contracts, attendance, fleet, and stationery workspace.">
   <meta property="og:title" content="HR&amp;GA Workspace">
@@ -25,12 +25,12 @@
   <link rel="stylesheet" href="assets/css/app.css?v=20261124-hrga-workspace-22">
   <link rel="stylesheet" href="assets/css/mitra-theme.css?v=20261124-hrga-workspace-22">
   <link rel="stylesheet" href="assets/css/workspace.css?v=20261124-hrga-workspace-22">
-  <link rel="modulepreload" href="assets/js/admin.js?v=20261124-hrga-workspace-22">
-  <link rel="modulepreload" href="assets/js/supabase.js?v=20261124-hrga-workspace-22">
+  <link rel="modulepreload" href="assets/js/app/admin.js?v=20261124-hrga-workspace-22">
+  <link rel="modulepreload" href="assets/js/core/supabase.js?v=20261124-hrga-workspace-22">
   <link rel="modulepreload" href="assets/vendor/supabase-js.esm.js?v=20261124-hrga-workspace-22">
-  <link rel="modulepreload" href="assets/js/config.js?v=20261124-hrga-workspace-22">
-  <link rel="modulepreload" href="assets/js/common.js?v=20261124-hrga-workspace-22">
-  <link rel="modulepreload" href="assets/js/cache.js?v=20261124-hrga-workspace-22">
+  <link rel="modulepreload" href="assets/js/core/config.js?v=20261124-hrga-workspace-22">
+  <link rel="modulepreload" href="assets/js/core/common.js?v=20261124-hrga-workspace-22">
+  <link rel="modulepreload" href="assets/js/core/cache.js?v=20261124-hrga-workspace-22">
   <link rel="preload" as="image" href="assets/img/login-architecture.jpg" fetchpriority="high">
 </head>
 <body class="admin-page">
@@ -357,8 +357,8 @@
     document.getElementById('login-form')?.addEventListener('submit', event => event.preventDefault());
 
     const freshSuffix = freshToken ? `&_fresh=${encodeURIComponent(freshToken)}` : '';
-    const cacheModUrl = `./assets/js/cache.js?v=${BUILD}${freshSuffix}`;
-    const adminUrl = `./assets/js/admin.js?v=${BUILD}${freshSuffix}`;
+    const cacheModUrl = `./assets/js/core/cache.js?v=${BUILD}${freshSuffix}`;
+    const adminUrl = `./assets/js/app/admin.js?v=${BUILD}${freshSuffix}`;
     const [cacheMod] = await Promise.all([
       import(cacheModUrl),
       import(adminUrl)

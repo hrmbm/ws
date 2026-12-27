@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { buildZipBuffer, parseZipEntries } from './pa-xlsx-exporter.mjs';
-import { applyTrackingDataToEntries } from '../assets/js/tracking-xlsx-client.js';
+import { applyTrackingDataToEntries } from '../assets/js/features/recruitment/tracking-xlsx-client.js';
 
 const templateCache = new Map();
 
@@ -30,7 +30,7 @@ export async function buildTrackingWorkbookBuffer(
   { rootDir = process.cwd() } = {}
 ) {
   const format = String(templateFormat || 'lengkap').trim().toLowerCase() === 'ringkas' ? 'ringkas' : 'lengkap';
-  const templateFileName = format === 'ringkas' ? 'Ringkas.xlsx' : 'Lengkap.xlsx';
+  const templateFileName = path.join('templates', 'xlsx', format === 'ringkas' ? 'Ringkas.xlsx' : 'Lengkap.xlsx');
   const entries = loadTemplateZipEntries(templateFileName, rootDir);
   applyTrackingDataToEntries(entries, {
     summary,

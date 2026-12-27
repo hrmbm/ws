@@ -30,7 +30,7 @@ const MIME_TYPES = {
 };
 
 const COMPRESSIBLE_EXTS = new Set(['.html', '.js', '.mjs', '.css', '.json', '.webmanifest', '.svg']);
-const BLOCKED_PREFIXES = ['/server.js', '/package.json', '/package-lock.json', '/metadata.json', '/tests/', '/database/', '/scripts/', '/supabase/', '/.git', '/.env', '/.aistudio/', '/DK/'];
+const BLOCKED_PREFIXES = ['/server.js', '/package.json', '/package-lock.json', '/metadata.json', '/scripts/', '/supabase/', '/docs/', '/.git', '/.env', '/.aistudio/'];
 
 function resolveStaticFilePath(reqPath) {
   let cleanPath = String(reqPath || '/').split('?')[0];
@@ -1789,8 +1789,8 @@ export function createApp({ warmOnStart = true } = {}) {
         fetchJson(`${supabaseUrl}/rest/v1/portal_settings?key=eq.hrga_ops_settings_v1&select=value&limit=1`).catch(() => [])
       ]);
 
-      const { reconcileAnnualLeaveRecords } = await import('./assets/js/attendance-logic.js');
-      const { buildHrmsLeavePostPayload } = await import('./assets/js/hrms-sync-logic.js');
+      const { reconcileAnnualLeaveRecords } = await import('./assets/js/features/attendance/attendance-logic.js');
+      const { buildHrmsLeavePostPayload } = await import('./assets/js/features/attendance/hrms-sync-logic.js');
       const opsSettings = Array.isArray(opsSettingsRows) && opsSettingsRows[0]?.value ? opsSettingsRows[0].value : undefined;
       const pcReviews = await fetchJson(`${supabaseUrl}/rest/v1/staff_attendance_reviews?final_code=eq.PC&is_confirmed=eq.true&select=employee_no,work_date,final_code,reason,is_confirmed`).catch(() => []);
 
@@ -2080,7 +2080,7 @@ export function createApp({ warmOnStart = true } = {}) {
     }
 
     try {
-      const cfgPath = path.join(__dirname, 'assets', 'js', 'config.js');
+      const cfgPath = path.join(__dirname, 'assets', 'js', 'core', 'config.js');
       const cfgText = fs.existsSync(cfgPath) ? fs.readFileSync(cfgPath, 'utf8') : '';
       const urlMatch = cfgText.match(/SUPABASE_URL\s*=\s*'([^']+)'/);
       const keyMatch = cfgText.match(/SUPABASE_PUBLISHABLE_KEY\s*=\s*'([^']+)'/);
@@ -2140,7 +2140,7 @@ export function createApp({ warmOnStart = true } = {}) {
     }
 
     try {
-      const cfgPath = path.join(__dirname, 'assets', 'js', 'config.js');
+      const cfgPath = path.join(__dirname, 'assets', 'js', 'core', 'config.js');
       const cfgText = fs.existsSync(cfgPath) ? fs.readFileSync(cfgPath, 'utf8') : '';
       const urlMatch = cfgText.match(/SUPABASE_URL\s*=\s*'([^']+)'/);
       const keyMatch = cfgText.match(/SUPABASE_PUBLISHABLE_KEY\s*=\s*'([^']+)'/);
@@ -2195,7 +2195,7 @@ export function createApp({ warmOnStart = true } = {}) {
     }
 
     try {
-      const cfgPath = path.join(__dirname, 'assets', 'js', 'config.js');
+      const cfgPath = path.join(__dirname, 'assets', 'js', 'core', 'config.js');
       const cfgText = fs.existsSync(cfgPath) ? fs.readFileSync(cfgPath, 'utf8') : '';
       const urlMatch = cfgText.match(/SUPABASE_URL\s*=\s*'([^']+)'/);
       const keyMatch = cfgText.match(/SUPABASE_PUBLISHABLE_KEY\s*=\s*'([^']+)'/);
@@ -2259,7 +2259,7 @@ export function createApp({ warmOnStart = true } = {}) {
     }
 
     try {
-      const cfgPath = path.join(__dirname, 'assets', 'js', 'config.js');
+      const cfgPath = path.join(__dirname, 'assets', 'js', 'core', 'config.js');
       const cfgText = fs.existsSync(cfgPath) ? fs.readFileSync(cfgPath, 'utf8') : '';
       const urlMatch = cfgText.match(/SUPABASE_URL\s*=\s*'([^']+)'/);
       const keyMatch = cfgText.match(/SUPABASE_PUBLISHABLE_KEY\s*=\s*'([^']+)'/);
@@ -2305,7 +2305,7 @@ export function createApp({ warmOnStart = true } = {}) {
   });
 
   const getPublicSupabaseCfg = () => {
-    const cfgPath = path.join(__dirname, 'assets', 'js', 'config.js');
+    const cfgPath = path.join(__dirname, 'assets', 'js', 'core', 'config.js');
     const cfgText = fs.existsSync(cfgPath) ? fs.readFileSync(cfgPath, 'utf8') : '';
     const urlMatch = cfgText.match(/SUPABASE_URL\s*=\s*'([^']+)'/);
     const keyMatch = cfgText.match(/SUPABASE_PUBLISHABLE_KEY\s*=\s*'([^']+)'/);

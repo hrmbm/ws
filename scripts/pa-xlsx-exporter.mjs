@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 
-const DEFAULT_TEMPLATE_REL_PATH = path.join('Master Form PA', 'Form (2).xlsx');
+const DEFAULT_TEMPLATE_REL_PATH = path.join('templates', 'xlsx', 'Form (2).xlsx');
 
 const CRC_TABLE = (() => {
   const tbl = new Uint32Array(256);

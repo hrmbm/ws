@@ -2627,8 +2627,12 @@ export function getEmployeeEffectiveWindow(employee = null) {
   const statusUpper = String(employee.employment_status || '').trim().toUpperCase();
   const isPermanent = statusUpper === 'TETAP';
 
-  let startDate = contractStart || joinDate || '';
-  if (!manuallyInactivated && meta.reactivatedDate && (!contractStart || meta.reactivatedDate > contractStart)) {
+  // For renewals, contract_start_date advances to the new period while join_date keeps the original start.
+  // Using the earliest date avoids treating a renewed employee like a brand-new hire.
+  let startDate = joinDate && contractStart
+    ? (joinDate < contractStart ? joinDate : contractStart)
+    : (joinDate || contractStart || '');
+  if (!manuallyInactivated && meta.reactivatedDate && (!startDate || meta.reactivatedDate > startDate)) {
     startDate = meta.reactivatedDate;
   }
 
@@ -2649,8 +2653,10 @@ export function classifyEmployeeDirectoryBucket(employee = null, todayIso = getL
   const contractStart = toLifecycleIsoDate(employee.contract_start_date);
   const joinDate = toLifecycleIsoDate(employee.join_date);
   const meta = getEmployeeInactivationMeta(employee);
-  let effectiveStart = contractStart || joinDate || '';
-  if (meta.reactivatedDate && (!contractStart || meta.reactivatedDate > contractStart)) {
+  let effectiveStart = joinDate && contractStart
+    ? (joinDate < contractStart ? joinDate : contractStart)
+    : (joinDate || contractStart || '');
+  if (meta.reactivatedDate && (!effectiveStart || meta.reactivatedDate > effectiveStart)) {
     effectiveStart = meta.reactivatedDate;
   }
   if (effectiveStart && effectiveStart > refToday) {

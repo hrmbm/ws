@@ -198,6 +198,8 @@ export async function postContractWorkflow({
     employee_id: synced?.employeeId || existing.employeeId || null,
     employee_nik: synced?.employeeNik || existing.employeeNik || '',
     contract_number: synced?.contractNumber || existing.contractNumber || '',
+    contract_start_date: synced?.contractStartDate || existing.contractStartDate || null,
+    contract_end_date: synced?.contractEndDate || existing.contractEndDate || null,
     posted_at: nowIso,
     posted_by: actorName
   };

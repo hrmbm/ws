@@ -735,9 +735,11 @@ export function createContractSnapshot(employee = null, interview = null) {
           position: employee.position || '',
           address: employee.address || '',
           employment_status: employee.employment_status || 'KONTRAK',
+          join_date: employee.join_date || null,
           contract_start_date: employee.contract_start_date || null,
           contract_end_date: employee.contract_end_date || null,
-          salary: employee.salary ?? null
+          salary: employee.salary ?? null,
+          notes: employee.notes || ''
         }
       : null,
     interview: interview
@@ -1201,7 +1203,7 @@ export function buildDirectContractSyncPayloads({
     employee_no: resolvedEmpNo,
     full_name: fullName,
     department,
-    join_date: currentEmployee?.join_date || startDate,
+    join_date: currentEmployee?.join_date || currentEmployee?.contract_start_date || startDate,
     position,
     contract_start_date: startDate,
     contract_end_date: endDate,
@@ -1429,6 +1431,56 @@ function formatContractSpanDuration(startIso = '', endIso = '') {
   return `${totalDays} hr`;
 }
 
+function isoDateDiffDays(a = '', b = '') {
+  if (!a || !b) return Infinity;
+  const ta = Date.parse(`${a}T00:00:00Z`);
+  const tb = Date.parse(`${b}T00:00:00Z`);
+  if (!Number.isFinite(ta) || !Number.isFinite(tb)) return Infinity;
+  return Math.abs(Math.round((ta - tb) / 86400000));
+}
+
+function normalizeContractNoKey(raw = '') {
+  return String(raw || '').trim().toUpperCase().replace(/\s+/g, '');
+}
+
+function extractContractNoFromNotes(notes = '') {
+  const m = String(notes || '').match(/CONTRACT\s+NO\.?\s*([^\n|;]+)/i);
+  return m ? String(m[1] || '').trim() : '';
+}
+
+function spanSourceRank(source = '') {
+  if (source === 'history') return 4;
+  if (source === 'workflow') return 3;
+  if (source === 'snapshot') return 2;
+  return 1; // directory
+}
+
+function isSameContractSpan(prev, next) {
+  const prevNo = normalizeContractNoKey(prev.contractNumber);
+  const nextNo = normalizeContractNoKey(next.contractNumber);
+  if (prevNo && nextNo && prevNo === nextNo) return true;
+
+  const pStart = prev.contractStartDate || '';
+  const pEnd = prev.contractEndDate || '';
+  const nStart = next.contractStartDate || '';
+  const nEnd = next.contractEndDate || '';
+
+  if ((pStart || pEnd) && pStart === nStart && pEnd === nEnd) return true;
+
+  // Guard against minor edits (e.g. off-by-1-day end date or manual directory adjustment)
+  // creating a phantom duplicate contract for a first-time employee.
+  const hasSoftSource = prev.source !== 'history' || next.source !== 'history';
+  if (hasSoftSource) {
+    const startDiff = isoDateDiffDays(pStart, nStart);
+    const endDiff = isoDateDiffDays(pEnd, nEnd);
+    const isDirOrSnap = ['directory', 'snapshot'].includes(prev.source) || ['directory', 'snapshot'].includes(next.source);
+    if (isDirOrSnap && pStart && nStart && pStart === nStart && (!prevNo || !nextNo)) return true;
+    if (isDirOrSnap && pEnd && nEnd && pEnd === nEnd && startDiff <= 3 && (!prevNo || !nextNo)) return true;
+    if (startDiff <= 2 && endDiff <= 2 && (!prevNo || !nextNo)) return true;
+  }
+  return false;
+}
+
 export function buildContractHistoryMatrix({
   employees = [],
   contractHistory = [],
@@ -1501,12 +1553,7 @@ export function buildContractHistoryMatrix({
     const endIso = toContractIsoDate(span.contractEndDate);
     const contractNumber = String(span.contractNumber || '').trim();
     if (!startIso && !endIso && !contractNumber) return;
-    const dedupKey = (startIso || endIso)
-      ? `${startIso}|${endIso}`
-      : `no:${contractNumber.toUpperCase()}`;
-    const existingIdx = group.spans.findIndex(item => item._dedupKey === dedupKey);
     const normalized = {
-      _dedupKey: dedupKey,
       contractStartDate: startIso,
       contractEndDate: endIso,
       contractNumber,
@@ -1516,30 +1563,43 @@ export function buildContractHistoryMatrix({
       appliedAt: String(span.appliedAt || ''),
       status: 'completed'
     };
+    const existingIdx = group.spans.findIndex(item => isSameContractSpan(item, normalized));
     if (existingIdx >= 0) {
       const prev = group.spans[existingIdx];
-      const prevScore = (prev.contractNumber ? 2 : 0) + (prev.source === 'history' ? 2 : prev.source === 'workflow' ? 1 : 0);
-      const nextScore = (normalized.contractNumber ? 2 : 0) + (normalized.source === 'history' ? 2 : normalized.source === 'workflow' ? 1 : 0);
+      const prevScore = (prev.contractNumber ? 10 : 0) + spanSourceRank(prev.source);
+      const nextScore = (normalized.contractNumber ? 10 : 0) + spanSourceRank(normalized.source);
       if (nextScore > prevScore) {
         group.spans[existingIdx] = {
           ...prev,
           ...normalized,
+          contractStartDate: normalized.contractStartDate || prev.contractStartDate,
+          contractEndDate: normalized.contractEndDate || prev.contractEndDate,
           contractNumber: normalized.contractNumber || prev.contractNumber,
+          durationLabel: normalized.durationLabel || prev.durationLabel,
           appliedAt: normalized.appliedAt || prev.appliedAt
         };
-      } else if (!prev.contractNumber && normalized.contractNumber) {
-        prev.contractNumber = normalized.contractNumber;
+      } else {
+        if (!prev.contractNumber && normalized.contractNumber) prev.contractNumber = normalized.contractNumber;
+        if (!prev.contractStartDate && normalized.contractStartDate) prev.contractStartDate = normalized.contractStartDate;
+        if (!prev.contractEndDate && normalized.contractEndDate) prev.contractEndDate = normalized.contractEndDate;
+        if (!prev.durationLabel && normalized.durationLabel) prev.durationLabel = normalized.durationLabel;
       }
       return;
     }
     group.spans.push(normalized);
   };
 
+  // Track applied contract_history IDs so workflow records linked to them aren't re-added.
+  const seenHistoryIds = new Set();
+
   // 1) Non-cancelled contract_history rows (authoritative record of posted contracts & renewals).
+  //    Pass A: insert actual posted contracts first so they hold priority over snapshots.
+  const deferredSnapshots = [];
   for (const h of histList) {
     if (!h) continue;
     const st = String(h.status || 'applied').trim().toLowerCase();
     if (st === 'cancelled' || st === 'canceled') continue;
+    if (h.id !== undefined && h.id !== null) seenHistoryIds.add(String(h.id));
     const resolved = resolveGroup({
       employeeId: h.employeeId ?? h.employee_id,
       createdEmployeeId: h.createdEmployeeId ?? h.created_employee_id,
@@ -1553,19 +1613,51 @@ export function buildContractHistoryMatrix({
       employeeNik: h.employeeNik ?? h.employee_nik,
       position: h.position
     });
+    const newStart = toContractIsoDate(h.contractStartDate ?? h.contract_start_date);
+    const newEnd = toContractIsoDate(h.contractEndDate ?? h.contract_end_date);
     upsertSpan(group, {
-      contractStartDate: h.contractStartDate ?? h.contract_start_date,
-      contractEndDate: h.contractEndDate ?? h.contract_end_date,
+      contractStartDate: newStart,
+      contractEndDate: newEnd,
       contractNumber: h.contractNumber ?? h.contract_number,
       position: h.position,
       source: 'history',
       appliedAt: h.appliedAt ?? h.created_at ?? ''
     });
+
+    // Recover the employee's prior contract span (before renewal overwrote employees.contract_*_date).
+    // Only read previousSnapshot.employee (never interview-only draft dates on new hires).
+    const prevEmp = (h.previousSnapshot ?? h.previous_snapshot)?.employee || null;
+    if (prevEmp && typeof prevEmp === 'object') {
+      const prevStart = toContractIsoDate(prevEmp.contract_start_date || prevEmp.contractStartDate || '');
+      const prevEnd = toContractIsoDate(prevEmp.contract_end_date || prevEmp.contractEndDate || '');
+      const isSameAsNew = prevStart === newStart && prevEnd === newEnd;
+      const isAlmostSameAsNew = isoDateDiffDays(prevStart, newStart) <= 3 && isoDateDiffDays(prevEnd, newEnd) <= 3;
+      if ((prevStart || prevEnd) && !isSameAsNew && !isAlmostSameAsNew) {
+        deferredSnapshots.push({
+          group,
+          span: {
+            contractStartDate: prevStart,
+            contractEndDate: prevEnd,
+            contractNumber: extractContractNoFromNotes(prevEmp.notes || ''),
+            position: prevEmp.position || h.position || '',
+            source: 'snapshot',
+            appliedAt: ''
+          }
+        });
+      }
+    }
   }
 
-  // 2) Posted workflow records fallback (in case any posted contract isn't yet present in contract_history).
+  //    Pass B: insert recovered prior contract snapshots (deduplicated against all history rows).
+  for (const item of deferredSnapshots) {
+    upsertSpan(item.group, item.span);
+  }
+
+  // 2) Posted workflow records fallback (ONLY if not already linked to a loaded contract_history row).
   for (const wf of wfList) {
     if (!wf || String(wf.workflowStatus || wf.workflow_status || '').toLowerCase() !== 'posted') continue;
+    const wfHistId = wf.historyId ?? wf.history_id;
+    if (wfHistId !== undefined && wfHistId !== null && seenHistoryIds.has(String(wfHistId))) continue;
     const resolved = resolveGroup({
       employeeId: wf.employeeId ?? wf.employee_id,
       employeeNik: wf.employeeNik ?? wf.employee_nik,
@@ -1636,8 +1728,7 @@ export function buildContractHistoryMatrix({
         else if (span.contractStartDate && span.contractStartDate > today) status = 'upcoming';
         else status = 'active';
       }
-      const { _dedupKey, ...clean } = span;
-      return { ...clean, index: idx + 1, status };
+      return { ...span, index: idx + 1, status };
     });
     if (group.spans.length > maxContracts) maxContracts = group.spans.length;
     totalSpans += group.spans.length;

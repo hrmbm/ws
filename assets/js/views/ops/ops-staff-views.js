@@ -42,7 +42,8 @@ import {
   paginateRows,
   getLocalTodayIso,
   isRootAdminAccount,
-  formatDmyDash
+  formatDmyDash,
+  getEmployeeEffectiveWindow
 } from '../../app/workspace-logic.js?v=20261124-hrga-workspace-22';
 import {
   formatAppError,
@@ -57,6 +58,7 @@ import {
 import { isConfigured as isSupabaseConfigured } from '../../core/supabase.js?v=20261124-hrga-workspace-22';
 import { recordWorkspaceActivity } from '../../core/activity-log.js?v=20261124-hrga-workspace-22';
 import {
+  HRMS_RELAY_POST_ENABLED,
   canUserPostToHrms,
   buildHrmsAttendanceRecapPostPayload,
   normalizeHrmsConnectorConfig,
@@ -2774,12 +2776,24 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
       }
 
       if (fullComputed) {
-        const hasKnownDirectory = getAllKnownEmployees(ctx).length > 0;
+        const allKnownEmps = getAllKnownEmployees(ctx);
+        const hasKnownDirectory = allKnownEmps.length > 0;
+        const empWinByNikLocal = new Map(
+          allKnownEmps.map(e => [compactNik(e?.employee_no || ''), getEmployeeEffectiveWindow(e)])
+        );
         const activeStaffNiks = hasKnownDirectory
           ? new Set(getStaffEmployeesList(ctx, state.settings, entityFilter, true, { reportKey: 'attendance' }).map(e => compactNik(e.employee_no)))
           : null;
         const activeSummaries = fullComputed.summaries.filter(r => {
-          if (activeStaffNiks && !activeStaffNiks.has(compactNik(r.employee_no))) return false;
+          const nk = compactNik(r.employee_no);
+          const empWin = empWinByNikLocal.get(nk);
+          if (empWin) {
+            if (empWin.startDate && empWin.startDate > absWin.endDate) return false;
+            if (empWin.endDate && empWin.endDate < absWin.startDate) return false;
+            if (empWin.manuallyInactivated && !empWin.endDate) return false;
+          } else if (activeStaffNiks && !activeStaffNiks.has(nk)) {
+            return false;
+          }
           return !isEmployeeExcludedFromReport({ employee_no: r.employee_no, full_name: r.employee_name }, state.settings, 'attendance');
         });
         const filteredSummaries = query
@@ -3095,19 +3109,33 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
 
     const absColMeta = computed ? resolveAbsHolidayAndOffCols(computed) : { holSet: calHolidayDates, offColDates: new Set() };
     const yesterdayIso = shiftIsoDate(todayIso, -1);
-    const empJoinByNik = new Map(
-      getAllKnownEmployees(ctx).map(e => [compactNik(e?.employee_no || ''), String(e?.join_date || '').slice(0, 10)])
+    const empWinByNik = new Map(
+      getAllKnownEmployees(ctx).map(e => [compactNik(e?.employee_no || ''), getEmployeeEffectiveWindow(e)])
     );
 
     const buildAbsRowHtml = (r, forPrint = false, colMeta = absColMeta) => {
       const nameTd = forPrint ? 'l' : 'stf-sticky-name l';
       const nikTd = forPrint ? '' : 'stf-sticky-nik nowrap';
       const sunCls = forPrint ? 'stf-print-sun' : 'stf-col-sun';
-      const empJoinDate = empJoinByNik.get(compactNik(r.employee_no)) || '';
+      const empWin = empWinByNik.get(compactNik(r.employee_no)) || { startDate: '', endDate: '', manuallyInactivated: false };
       const days = r.days || [];
       let dayCells = '';
       for (let i = 0; i < days.length; i++) {
         const d = days[i];
+        const isOutOfWindow = Boolean(
+          d.isBlocked ||
+          d.note === 'Belum bergabung' ||
+          d.note === 'Belum aktif' ||
+          d.note === 'Di luar masa kerja' ||
+          d.source_type === 'pre_join' ||
+          d.source_type === 'post_exit' ||
+          (empWin.startDate && d.work_date && d.work_date < empWin.startDate) ||
+          (empWin.endDate && d.work_date && d.work_date > empWin.endDate)
+        );
+        if (isOutOfWindow) {
+          dayCells += `<td class="att-cell-blocked-black" title="${esc(formatDmyFast(d.work_date))} · Inactive"></td>`;
+          continue;
+        }
         const rawCode = String(d.code || '').trim().toUpperCase();
         const isMissingMarker = !rawCode || rawCode === '-' || rawCode === '—' || rawCode === 'PERLU_PEMERIKSAAN_HR';
         const disp = isMissingMarker
@@ -3128,12 +3156,7 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
           dayCells += `<td class="${bgCls} ${STAFF_CODE_CLASS_MAP.MENUNGGU_PERSETUJUAN || 'stf-code-reholz-pending'} att-cell-pending-reholz" title="${esc(formatDmyFast(d.work_date))} · Menunggu Persetujuan">⏳</td>`;
           continue;
         }
-        const isPreJoin = Boolean(
-          d.note === 'Belum bergabung' ||
-          d.source_type === 'pre_join' ||
-          (empJoinDate && d.work_date && d.work_date < empJoinDate)
-        );
-        const isMissingRed = Boolean(!isPreJoin && isMissingMarker && d.work_date && d.work_date <= yesterdayIso);
+        const isMissingRed = Boolean(isMissingMarker && d.work_date && d.work_date <= yesterdayIso);
         const codeCls = STAFF_CODE_CLASS_MAP[disp] || 'stf-code-muted';
         dayCells += `<td class="${bgCls} ${codeCls}${isMissingRed ? ' att-cell-missing-red' : ''}" title="${esc(formatDmyFast(d.work_date))} · ${esc(disp || 'Belum diisi')}">${esc(disp || '-')}</td>`;
       }
@@ -3500,7 +3523,7 @@ export async function renderStaffReportsView(host, ctx, options = {}) {
     const printSlot = host.querySelector('#ops-srep-print-slot');
     if (printSlot) {
       printSlot.innerHTML = activeCard === 'absensi'
-        ? `${!isHistoricalView && canPostAtt ? '<button type="button" class="btn btn-secondary" id="ops-srep-post-hrms">Post ke HRMS</button>' : ''}${isHistoricalView ? '<button type="button" class="btn btn-secondary" id="ops-srep-pull-hrms">↻ Tarik Rekap HRMS</button>' : ''}<button type="button" class="btn btn-secondary" id="ops-srep-conclusion-pdf">Report PDF</button><button type="button" class="btn btn-primary" id="ops-srep-print">Cetak / PDF</button>`
+        ? `${!isHistoricalView && HRMS_RELAY_POST_ENABLED && canPostAtt ? '<button type="button" class="btn btn-secondary" id="ops-srep-post-hrms">Post ke HRMS</button>' : ''}${isHistoricalView ? '<button type="button" class="btn btn-secondary" id="ops-srep-pull-hrms">↻ Tarik Rekap HRMS</button>' : ''}<button type="button" class="btn btn-secondary" id="ops-srep-conclusion-pdf">Report PDF</button><button type="button" class="btn btn-primary" id="ops-srep-print">Cetak / PDF</button>`
         : `<button type="button" class="btn btn-primary" id="ops-srep-print-dept">Print Per Departemen</button>
            <button type="button" class="btn btn-primary" id="ops-srep-print-global">Print Global</button>`;
     }

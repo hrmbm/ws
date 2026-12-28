@@ -21,6 +21,7 @@ import {
   isReholzCompanyEntity,
   normalizeHomeBase,
   isEmployeeActive,
+  getEmployeeEffectiveWindow,
   parseExternalDateToIso,
   formatDmyDash
 } from '../../app/workspace-logic.js?v=20261124-hrga-workspace-22';
@@ -2249,7 +2250,11 @@ export function processStaffAttendancePeriod({
   const dailyRecords = [];
 
   for (const emp of employees) {
-    if (!emp || !isEmployeeActive(emp)) continue;
+    if (!emp) continue;
+    const empWin = getEmployeeEffectiveWindow(emp);
+    if (empWin.startDate && empWin.startDate > rangeEnd) continue;
+    if (empWin.endDate && empWin.endDate < rangeStart) continue;
+    if (empWin.manuallyInactivated && !empWin.endDate) continue;
     const nikKey = compactNik(emp.employee_no);
     const isDriver = /SOPIR|DRIVER/i.test(String(emp.position || '')) || /SOPIR|DRIVER/i.test(String(emp.department || ''));
     const isReholzEmp = isReholzEmployeeRecord(emp, null);
@@ -2281,7 +2286,9 @@ export function processStaffAttendancePeriod({
       const dateStr = win.dates[di];
       if (dateStr < rangeStart || dateStr > rangeEnd) continue;
       const meta = win.dayMeta[di];
-      if (emp.join_date && dateStr < emp.join_date) {
+      const isBeforeStart = Boolean(empWin.startDate && dateStr < empWin.startDate);
+      const isAfterEnd = Boolean(empWin.endDate && dateStr > empWin.endDate);
+      if (isBeforeStart || isAfterEnd) {
         empDays.push({
           work_date: dateStr,
           dayNum: meta.dayNum,
@@ -2293,9 +2300,10 @@ export function processStaffAttendancePeriod({
           uploaded_check_out: '',
           code: '-',
           locked: true,
-          source_type: '',
+          isBlocked: true,
+          source_type: isBeforeStart ? 'pre_join' : 'post_exit',
           ruleFlags: [],
-          note: 'Belum bergabung'
+          note: isBeforeStart ? 'Belum aktif' : 'Di luar masa kerja'
         });
         continue;
       }
@@ -4432,7 +4440,9 @@ export const CUTI_HRMS_SHEET_MERGES = [
   { s: { r: 0, c: 8 }, e: { r: 0, c: 13 } },
   { s: { r: 0, c: 14 }, e: { r: 1, c: 14 } },
   { s: { r: 0, c: 15 }, e: { r: 1, c: 15 } },
-  { s: { r: 0, c: 16 }, e: { r: 1, c: 16 } }
+  { s: { r: 0, c: 16 }, e: { r: 1, c: 16 } },
+  { s: { r: 0, c: 17 }, e: { r: 1, c: 17 } },
+  { s: { r: 0, c: 18 }, e: { r: 1, c: 18 } }
 ];
 
 export const CUTI_HRMS_COL_WIDTHS = [
@@ -4442,39 +4452,43 @@ export const CUTI_HRMS_COL_WIDTHS = [
   { wch: 15 },
   { wch: 14 },
   { wch: 13 },
-  { wch: 15 },
-  { wch: 22 },
   { wch: 13 },
-  { wch: 13 },
-  { wch: 13 },
-  { wch: 13 },
-  { wch: 13 },
-  { wch: 13 },
-  { wch: 12 },
   { wch: 16 },
-  { wch: 26 }
+  { wch: 13 },
+  { wch: 13 },
+  { wch: 13 },
+  { wch: 13 },
+  { wch: 13 },
+  { wch: 13 },
+  { wch: 14 },
+  { wch: 15 },
+  { wch: 24 },
+  { wch: 10 },
+  { wch: 28 }
 ];
 
 export function buildCutiHrmsExportAoa(records = [], settings = DEFAULT_OPS_SETTINGS) {
   const cfg = normalizeSettingsFast(settings).cuti;
   const headerRow1 = [
     'NIK',
-    'NAMA',
-    'Plant',
-    'TANGGAL MASUK',
-    'BULAN MASUK',
-    'JUMLAH CUTI',
-    'CUTI BERJALAN',
-    'CUTI YANG BISA DIAMBIL',
-    'TANGGAL CUTI YANG DIAMBIL',
+    'NAME',
+    'PLANT',
+    'JOIN DATE',
+    'JOIN MONTH',
+    'ANNUAL QUOTA',
+    'JOINT LEAVE',
+    'AVAILABLE LEAVE',
+    'LEAVE TAKEN DATES',
     '',
     '',
     '',
     '',
     '',
-    'SISA CUTI',
-    'TERBIT CUTI BARU',
-    'PERIODE CUTI'
+    'REMAINING LEAVE',
+    'NEXT RENEWAL',
+    'LEAVE PERIOD',
+    'PC COUNT',
+    'PC DATES'
   ];
   const headerRow2 = [
     '',
@@ -4485,12 +4499,14 @@ export function buildCutiHrmsExportAoa(records = [], settings = DEFAULT_OPS_SETT
     '',
     '',
     '',
-    'CT1',
-    'CT2',
-    'CT3',
-    'CT4',
-    'CT5',
-    'CT6',
+    'CT 1',
+    'CT 2',
+    'CT 3',
+    'CT 4',
+    'CT 5',
+    'CT 6',
+    '',
+    '',
     '',
     '',
     ''
@@ -4514,11 +4530,29 @@ export function buildCutiHrmsExportAoa(records = [], settings = DEFAULT_OPS_SETT
     const plantLabel = resolveLeavePlantDisplay(null, rec, rec.pt_entity || rec.company_entity || 'MITRA');
 
     const rawCt = Array.isArray(rec.diambil_dates) ? rec.diambil_dates : [];
-    const ctDates = [...new Set(
-      rawCt
-        .map(d => parseExcelOrTextDate(typeof d === 'object' ? d?.date : d))
-        .filter(Boolean)
-    )].sort().slice(0, 6);
+    const ctIsoSet = new Set();
+    for (const d of rawCt) {
+      if (typeof d === 'object' && d && String(d.source || '').toUpperCase() === 'PC') continue;
+      const iso = parseExcelOrTextDate(typeof d === 'object' ? d?.date : d);
+      if (iso) ctIsoSet.add(iso);
+    }
+    const ctDates = [...ctIsoSet].sort();
+
+    // Preserve ALL PC entries from pc_dates and taken_entries
+    const pcIsoSet = new Set();
+    for (const d of (Array.isArray(rec.pc_dates) ? rec.pc_dates : [])) {
+      const iso = parseExcelOrTextDate(typeof d === 'object' ? d?.date : d);
+      if (iso) pcIsoSet.add(iso);
+    }
+    for (const d of (Array.isArray(rec.taken_entries) ? rec.taken_entries : [])) {
+      if (d && typeof d === 'object' && String(d.source || '').toUpperCase() === 'PC') {
+        const iso = parseExcelOrTextDate(d.date);
+        if (iso) pcIsoSet.add(iso);
+      }
+    }
+    const pcDates = [...pcIsoSet].sort();
+    const pcCount = pcDates.length;
+    const pcDatesDisplay = pcDates.map(d => formatDmyDash(d)).join(', ');
 
     const eligible = rec.eligible_for_leave !== undefined
       ? Boolean(rec.eligible_for_leave)
@@ -4534,7 +4568,7 @@ export function buildCutiHrmsExportAoa(records = [], settings = DEFAULT_OPS_SETT
       0,
       Number.isFinite(Number(rec.remaining_leave))
         ? Number(rec.remaining_leave)
-        : (cutiBisaDiambil - ctDates.length)
+        : (cutiBisaDiambil - ctDates.length - pcCount)
     );
 
     rows.push([
@@ -4554,7 +4588,9 @@ export function buildCutiHrmsExportAoa(records = [], settings = DEFAULT_OPS_SETT
       ctDates[5] ? formatDmyDash(ctDates[5]) : '',
       sisaCuti,
       terbitCutiBaru,
-      String(rec.period_label || '')
+      String(rec.period_label || ''),
+      pcCount,
+      pcDatesDisplay
     ]);
   }
 

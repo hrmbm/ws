@@ -9,6 +9,7 @@ import {
   DEMO_PKWT_TYPE_SETTINGS_KEY,
   DOC_TRACKING_FIELDS,
   buildContractWorkspaceQueue,
+  buildContractHistoryMatrix,
   formatContractCode,
   getContractPackageInfo,
   getPkwtTypeLabel,
@@ -398,6 +399,7 @@ export async function renderContractsViewModule(content, ctx) {
     getApplicants,
     getContractPkwtTypes,
     getContractWorkflowMap,
+    getContractHistory = () => [],
     getActiveUmkThreshold,
     openPkwtForRecord,
     postContractWorkflowRecord,
@@ -409,17 +411,24 @@ export async function renderContractsViewModule(content, ctx) {
     onRerender
   } = ctx;
 
+  const employees = getEmployees();
   const queue = buildContractWorkspaceQueue({
-    employees: getEmployees(),
+    employees,
     interviews: getInterviews(),
     applicants: getApplicants(),
     pkwtTypesMap: getContractPkwtTypes()
   });
   const workflowMap = getContractWorkflowMap();
+  const contractHistory = typeof getContractHistory === 'function' ? getContractHistory() : [];
   const mergedRows = buildMergedDraftRows(queue.rows, workflowMap);
   const rowByKey = new Map(mergedRows.map(r => [r.queueKey, r]));
   const trackingRows = buildTrackingRows(workflowMap);
   const trackingByKey = new Map(trackingRows.map(r => [r.queueKey, r]));
+  const historyMatrix = buildContractHistoryMatrix({
+    employees,
+    contractHistory,
+    workflowRecords: [...workflowMap.values()]
+  });
   const activeUmk = getActiveUmkThreshold();
 
   const expiringCount = mergedRows.filter(r => r.sourceType === 'expiring_contract').length;
@@ -430,6 +439,7 @@ export async function renderContractsViewModule(content, ctx) {
   let currentFilter = 'all';
   let currentQuery = '';
   let trackingQuery = '';
+  let historyQuery = '';
 
   const cardSelectorHtml = `
     <div class="drv-report-cards contracts-mode-cards" role="tablist" aria-label="Contracts views">
@@ -444,6 +454,12 @@ export async function renderContractsViewModule(content, ctx) {
         <div class="drv-report-card-eyebrow">TRACKING MANUAL</div>
         <div class="drv-report-card-title">Tracking Kontrak</div>
         <div class="drv-report-card-meta">${postedCount} posted</div>
+      </button>
+      <button type="button" role="tab" class="drv-report-card ${activeContractCard === 'history' ? 'is-active' : ''}"
+        aria-selected="${activeContractCard === 'history'}" data-contracts-card="history">
+        <div class="drv-report-card-eyebrow">RIWAYAT</div>
+        <div class="drv-report-card-title">Riwayat Kontrak</div>
+        <div class="drv-report-card-meta">${historyMatrix.rows.length} karyawan</div>
       </button>
     </div>
   `;
@@ -503,15 +519,52 @@ export async function renderContractsViewModule(content, ctx) {
     </section>
   `;
 
+  const historyHeaders = Array.from(
+    { length: historyMatrix.maxContracts },
+    (_, i) => `<th class="ch-col-span">KONTRAK ${i + 1}</th>`
+  ).join('');
+
+  const historyPanelHtml = `
+    <section class="panel table-panel" id="contracts-history-panel">
+      <div class="table-toolbar contracts-toolbar">
+        <div class="table-search">
+          <input id="contract-history-search" type="search" placeholder="Search name / NIK / dept / No PKWT…">
+        </div>
+      </div>
+      <div class="table-wrap contract-history-wrap">
+        <table class="data-table contract-history-table">
+          <thead>
+            <tr>
+              <th class="ch-col-emp">EMPLOYEE</th>
+              <th class="ch-col-meta">DEPT / POSITION</th>
+              ${historyHeaders}
+            </tr>
+          </thead>
+          <tbody id="contract-history-rows"></tbody>
+        </table>
+      </div>
+    </section>
+  `;
+
+  const activePanelHtml = activeContractCard === 'tracking'
+    ? trackingPanelHtml
+    : activeContractCard === 'history'
+      ? historyPanelHtml
+      : draftPanelHtml;
+
   content.innerHTML = header('Contracts', '', '<button class="btn btn-secondary" id="refresh-contracts">Refresh ↻</button>')
     + cardSelectorHtml
-    + (activeContractCard === 'tracking' ? trackingPanelHtml : draftPanelHtml);
+    + activePanelHtml;
 
   $('#refresh-contracts')?.addEventListener('click', () => onRefresh());
 
   $$('[data-contracts-card]').forEach(btn => {
     btn.addEventListener('click', () => {
-      const nextCard = btn.dataset.contractsCard === 'tracking' ? 'tracking' : 'draft';
+      const nextCard = btn.dataset.contractsCard === 'tracking'
+        ? 'tracking'
+        : btn.dataset.contractsCard === 'history'
+          ? 'history'
+          : 'draft';
       if (nextCard === activeContractCard) return;
       activeContractCard = nextCard;
       onRerender();
@@ -573,6 +626,77 @@ export async function renderContractsViewModule(content, ctx) {
     }, 160));
 
     applyTrackingFilter();
+    return;
+  }
+
+  if (activeContractCard === 'history') {
+    const statusLabelMap = {
+      active: { text: 'Active', tone: 'blue' },
+      upcoming: { text: 'Upcoming', tone: 'green' },
+      expired: { text: 'Expired', tone: 'red' },
+      completed: { text: 'Ended', tone: 'gray' }
+    };
+    const renderSpanCell = span => {
+      if (!span) return '<td class="ch-col-span ch-empty-cell">—</td>';
+      const rangeText = span.contractStartDate && span.contractEndDate
+        ? `${formatDmyDash(span.contractStartDate)} → ${formatDmyDash(span.contractEndDate)}`
+        : (span.contractStartDate ? `${formatDmyDash(span.contractStartDate)} → —` : (span.contractEndDate ? `— → ${formatDmyDash(span.contractEndDate)}` : '—'));
+      const badge = statusLabelMap[span.status] || statusLabelMap.completed;
+      const pkwtLine = span.contractNumber
+        ? `<div class="ch-span-no" title="${esc(span.contractNumber)}">${esc(span.contractNumber)}</div>`
+        : '';
+      return `<td class="ch-col-span">
+        <div class="ch-span-card is-${esc(span.status)}">
+          <div class="ch-span-range">${esc(rangeText)}</div>
+          ${pkwtLine}
+          <div class="ch-span-foot">
+            <span class="status-pill ${badge.tone}">${esc(badge.text)}</span>
+            <span class="ch-span-dur">${esc(span.durationLabel || '')}</span>
+          </div>
+        </div>
+      </td>`;
+    };
+
+    const historyRowHtml = row => {
+      const cells = Array.from(
+        { length: historyMatrix.maxContracts },
+        (_, i) => renderSpanCell(row.spans[i] || null)
+      ).join('');
+      const metaParts = [row.department, row.position].filter(Boolean);
+      return `<tr>
+        <td class="ch-col-emp">
+          <div class="ch-emp-name" title="${esc(row.fullName)}">${esc(row.fullName)}</div>
+          <div class="ch-emp-nik">${esc(row.employeeNik || '—')}</div>
+        </td>
+        <td class="ch-col-meta">${esc(metaParts.join(' · ') || '—')}</td>
+        ${cells}
+      </tr>`;
+    };
+
+    const colSpan = 2 + historyMatrix.maxContracts;
+    const applyHistoryFilter = () => {
+      const filtered = historyMatrix.rows.filter(row => {
+        if (!historyQuery) return true;
+        const numbers = row.spans.map(s => `${s.contractNumber} ${s.contractStartDate} ${s.contractEndDate}`).join(' ');
+        const hay = `${row.fullName} ${row.employeeNik} ${row.department} ${row.position} ${numbers}`.toLowerCase();
+        return hay.includes(historyQuery);
+      });
+      const tbody = $('#contract-history-rows');
+      if (tbody) {
+        renderChunkedRows(tbody, filtered, historyRowHtml, {
+          initialCount: 30,
+          chunkSize: 50,
+          emptyHtml: emptyRow(colSpan, 'No contract history yet')
+        });
+      }
+    };
+
+    $('#contract-history-search')?.addEventListener('input', debounce(event => {
+      historyQuery = event.target.value.trim().toLowerCase();
+      applyHistoryFilter();
+    }, 160));
+
+    applyHistoryFilter();
     return;
   }
 
@@ -873,7 +997,7 @@ export async function loadContractWorkspaceData(ctx, force = false) {
           'contract_history',
           PKWT_TYPE_SETTINGS_KEY
         ]),
-        ctx.supabase.from('contract_history').select('*').order('created_at', { ascending: false }).limit(200),
+        ctx.supabase.from('contract_history').select('*').order('created_at', { ascending: false }).limit(2000),
         fetchContractWorkflowMap({ isDemoMode: false, supabase: ctx.supabase }),
         fetchWorkspaceDeltas({ supabase: ctx.supabase, sinceSeq: 0, limit: 1 }).catch(() => null)
       ]);
@@ -1346,6 +1470,7 @@ export async function renderContractsEntry(ctx, forceRefresh = false) {
     getApplicants: ctx.getApplicants,
     getContractPkwtTypes: ctx.getContractPkwtTypes,
     getContractWorkflowMap: () => contractWorkflowMap,
+    getContractHistory: ctx.getContractHistory,
     getActiveUmkThreshold: ctx.getActiveUmkThreshold,
     openPkwtForRecord: (rec, wf) => openPkwtForRecordData(ctx, rec, wf),
     postContractWorkflowRecord: async queueKey => {

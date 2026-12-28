@@ -1401,6 +1401,253 @@ export function adjustSignatureSpacingInHtml(bodyHtml = '', deltaLines = 1) {
   return html;
 }
 
+function toContractIsoDate(raw = '') {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+  const dmy = s.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/);
+  if (dmy) return `${dmy[3]}-${dmy[2].padStart(2, '0')}-${dmy[1].padStart(2, '0')}`;
+  return '';
+}
+
+function normalizeCompactNikKey(raw = '') {
+  const disp = normalizeDisplayNik(raw || '');
+  return String(disp || raw || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+function formatContractSpanDuration(startIso = '', endIso = '') {
+  if (!startIso || !endIso) return '';
+  const start = Date.parse(`${startIso}T00:00:00Z`);
+  const end = Date.parse(`${endIso}T00:00:00Z`);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return '';
+  const totalDays = Math.round((end - start) / 86400000) + 1;
+  if (totalDays >= 355 && totalDays <= 375) return '12 bln';
+  if (totalDays >= 50) {
+    const months = Math.max(1, Math.round(totalDays / 30.4375));
+    return `${months} bln`;
+  }
+  return `${totalDays} hr`;
+}
+
+export function buildContractHistoryMatrix({
+  employees = [],
+  contractHistory = [],
+  workflowRecords = [],
+  todayIso = ''
+} = {}) {
+  const today = toContractIsoDate(todayIso) || new Date().toISOString().slice(0, 10);
+  const empList = Array.isArray(employees) ? employees : [];
+  const histList = Array.isArray(contractHistory) ? contractHistory : [];
+  const wfList = Array.isArray(workflowRecords) ? workflowRecords : [];
+
+  const empById = new Map();
+  const empByNik = new Map();
+  const empByName = new Map();
+
+  for (const emp of empList) {
+    if (!emp || emp.id === undefined || emp.id === null) continue;
+    const idKey = String(emp.id).trim();
+    if (idKey) empById.set(idKey, emp);
+    const nikKey = normalizeCompactNikKey(emp.employee_no || emp.employeeNik || '');
+    if (nikKey) empByNik.set(nikKey, emp);
+    const nameKey = String(emp.full_name || emp.fullName || '').trim().toUpperCase();
+    if (nameKey && !empByName.has(nameKey)) empByName.set(nameKey, emp);
+  }
+
+  const resolveGroup = ({ employeeId, createdEmployeeId, employeeNik, fullName, position, department }) => {
+    const ids = [createdEmployeeId, employeeId].map(v => (v !== undefined && v !== null ? String(v).trim() : '')).filter(Boolean);
+    for (const id of ids) {
+      if (empById.has(id)) {
+        const emp = empById.get(id);
+        return { key: `emp:${emp.id}`, emp };
+      }
+    }
+    const nikKey = normalizeCompactNikKey(employeeNik || '');
+    if (nikKey && empByNik.has(nikKey)) {
+      const emp = empByNik.get(nikKey);
+      return { key: `emp:${emp.id}`, emp };
+    }
+    const nameKey = String(fullName || '').trim().toUpperCase();
+    if (nameKey && empByName.has(nameKey)) {
+      const emp = empByName.get(nameKey);
+      return { key: `emp:${emp.id}`, emp };
+    }
+    if (ids.length) return { key: `ext:${ids[0]}`, emp: null };
+    if (nikKey) return { key: `nik:${nikKey}`, emp: null };
+    return { key: `name:${nameKey || 'UNKNOWN'}|${String(position || department || '').trim().toUpperCase()}`, emp: null };
+  };
+
+  const groups = new Map();
+  const ensureGroup = (resolved, fallback = {}) => {
+    if (!groups.has(resolved.key)) {
+      const emp = resolved.emp;
+      groups.set(resolved.key, {
+        key: resolved.key,
+        employeeId: emp?.id ?? fallback.employeeId ?? null,
+        fullName: String(emp?.full_name || fallback.fullName || '—').trim(),
+        employeeNik: String(emp?.employee_no || fallback.employeeNik || '').trim(),
+        department: String(emp?.department || fallback.department || '').trim(),
+        position: String(emp?.position || fallback.position || '').trim(),
+        plant: normalizeCompanyEntity(emp?.company || emp?.plant || fallback.plant || 'MITRA'),
+        isActive: emp ? isEmployeeActive(emp) : false,
+        spans: []
+      });
+    }
+    return groups.get(resolved.key);
+  };
+
+  const upsertSpan = (group, span) => {
+    const startIso = toContractIsoDate(span.contractStartDate);
+    const endIso = toContractIsoDate(span.contractEndDate);
+    const contractNumber = String(span.contractNumber || '').trim();
+    if (!startIso && !endIso && !contractNumber) return;
+    const dedupKey = (startIso || endIso)
+      ? `${startIso}|${endIso}`
+      : `no:${contractNumber.toUpperCase()}`;
+    const existingIdx = group.spans.findIndex(item => item._dedupKey === dedupKey);
+    const normalized = {
+      _dedupKey: dedupKey,
+      contractStartDate: startIso,
+      contractEndDate: endIso,
+      contractNumber,
+      position: String(span.position || group.position || '').trim(),
+      durationLabel: formatContractSpanDuration(startIso, endIso),
+      source: span.source || 'history',
+      appliedAt: String(span.appliedAt || ''),
+      status: 'completed'
+    };
+    if (existingIdx >= 0) {
+      const prev = group.spans[existingIdx];
+      const prevScore = (prev.contractNumber ? 2 : 0) + (prev.source === 'history' ? 2 : prev.source === 'workflow' ? 1 : 0);
+      const nextScore = (normalized.contractNumber ? 2 : 0) + (normalized.source === 'history' ? 2 : normalized.source === 'workflow' ? 1 : 0);
+      if (nextScore > prevScore) {
+        group.spans[existingIdx] = {
+          ...prev,
+          ...normalized,
+          contractNumber: normalized.contractNumber || prev.contractNumber,
+          appliedAt: normalized.appliedAt || prev.appliedAt
+        };
+      } else if (!prev.contractNumber && normalized.contractNumber) {
+        prev.contractNumber = normalized.contractNumber;
+      }
+      return;
+    }
+    group.spans.push(normalized);
+  };
+
+  // 1) Non-cancelled contract_history rows (authoritative record of posted contracts & renewals).
+  for (const h of histList) {
+    if (!h) continue;
+    const st = String(h.status || 'applied').trim().toLowerCase();
+    if (st === 'cancelled' || st === 'canceled') continue;
+    const resolved = resolveGroup({
+      employeeId: h.employeeId ?? h.employee_id,
+      createdEmployeeId: h.createdEmployeeId ?? h.created_employee_id,
+      employeeNik: h.employeeNik ?? h.employee_nik,
+      fullName: h.fullName ?? h.full_name,
+      position: h.position
+    });
+    const group = ensureGroup(resolved, {
+      employeeId: h.createdEmployeeId ?? h.employeeId ?? h.employee_id,
+      fullName: h.fullName ?? h.full_name,
+      employeeNik: h.employeeNik ?? h.employee_nik,
+      position: h.position
+    });
+    upsertSpan(group, {
+      contractStartDate: h.contractStartDate ?? h.contract_start_date,
+      contractEndDate: h.contractEndDate ?? h.contract_end_date,
+      contractNumber: h.contractNumber ?? h.contract_number,
+      position: h.position,
+      source: 'history',
+      appliedAt: h.appliedAt ?? h.created_at ?? ''
+    });
+  }
+
+  // 2) Posted workflow records fallback (in case any posted contract isn't yet present in contract_history).
+  for (const wf of wfList) {
+    if (!wf || String(wf.workflowStatus || wf.workflow_status || '').toLowerCase() !== 'posted') continue;
+    const resolved = resolveGroup({
+      employeeId: wf.employeeId ?? wf.employee_id,
+      employeeNik: wf.employeeNik ?? wf.employee_nik,
+      fullName: wf.fullName ?? wf.full_name,
+      position: wf.position,
+      department: wf.department
+    });
+    const group = ensureGroup(resolved, {
+      employeeId: wf.employeeId ?? wf.employee_id,
+      fullName: wf.fullName ?? wf.full_name,
+      employeeNik: wf.employeeNik ?? wf.employee_nik,
+      position: wf.position,
+      department: wf.department,
+      plant: wf.recordSnapshot?.companyEntity
+    });
+    upsertSpan(group, {
+      contractStartDate: wf.contractStartDate ?? wf.contract_start_date,
+      contractEndDate: wf.contractEndDate ?? wf.contract_end_date,
+      contractNumber: wf.contractNumber ?? wf.contract_number,
+      position: wf.position,
+      source: 'workflow',
+      appliedAt: wf.postedAt ?? wf.updatedAt ?? ''
+    });
+  }
+
+  // 3) Current contract range on each employee directory record (seeds Kontrak 1 when history is empty).
+  for (const emp of empList) {
+    if (!emp) continue;
+    const startIso = toContractIsoDate(emp.contract_start_date || emp.contractStartDate || '');
+    const endIso = toContractIsoDate(emp.contract_end_date || emp.contractEndDate || '');
+    if (!startIso && !endIso) continue;
+    const resolved = resolveGroup({
+      employeeId: emp.id,
+      employeeNik: emp.employee_no || emp.employeeNik,
+      fullName: emp.full_name || emp.fullName
+    });
+    const group = ensureGroup(resolved, {});
+    upsertSpan(group, {
+      contractStartDate: startIso,
+      contractEndDate: endIso,
+      contractNumber: '',
+      position: emp.position || '',
+      source: 'directory',
+      appliedAt: emp.updated_at || emp.created_at || ''
+    });
+  }
+
+  let maxContracts = 1;
+  let totalSpans = 0;
+  const rows = [];
+  for (const group of groups.values()) {
+    if (!group.spans.length) continue;
+    group.spans.sort((a, b) => {
+      const ka = a.contractStartDate || a.contractEndDate || a.appliedAt.slice(0, 10) || '9999-99-99';
+      const kb = b.contractStartDate || b.contractEndDate || b.appliedAt.slice(0, 10) || '9999-99-99';
+      if (ka !== kb) return ka.localeCompare(kb);
+      const ea = a.contractEndDate || '9999-99-99';
+      const eb = b.contractEndDate || '9999-99-99';
+      if (ea !== eb) return ea.localeCompare(eb);
+      if (a.appliedAt !== b.appliedAt) return a.appliedAt.localeCompare(b.appliedAt);
+      return String(a.contractNumber).localeCompare(String(b.contractNumber));
+    });
+    const lastIdx = group.spans.length - 1;
+    group.spans = group.spans.map((span, idx) => {
+      let status = 'completed';
+      if (idx === lastIdx) {
+        if (span.contractEndDate && span.contractEndDate < today) status = 'expired';
+        else if (span.contractStartDate && span.contractStartDate > today) status = 'upcoming';
+        else status = 'active';
+      }
+      const { _dedupKey, ...clean } = span;
+      return { ...clean, index: idx + 1, status };
+    });
+    if (group.spans.length > maxContracts) maxContracts = group.spans.length;
+    totalSpans += group.spans.length;
+    rows.push(group);
+  }
+
+  rows.sort((a, b) => a.fullName.localeCompare(b.fullName, 'id', { sensitivity: 'base' }));
+  return { rows, maxContracts, totalSpans };
+}
+
 
 
 

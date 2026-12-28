@@ -1953,7 +1953,9 @@ export function createApp({ warmOnStart = true } = {}) {
     }
   };
 
-  if (warmOnStart && !runtimeSyncState.reconcileTimer) {
+  const hrmsAutoRelayEnabled = String(process.env.HRMS_AUTO_RELAY_ENABLED || '').toLowerCase() === 'true';
+
+  if (hrmsAutoRelayEnabled && warmOnStart && !runtimeSyncState.reconcileTimer) {
     runtimeSyncState.reconcileTimer = setInterval(() => {
       const wib = formatWibParts(new Date());
       if (wib.hour === 0 && wib.minute === 0 && runtimeSyncState.lastMidnightRunWibDate !== wib.isoDate) {
@@ -1968,6 +1970,14 @@ export function createApp({ warmOnStart = true } = {}) {
 
   app.post('/api/hrms/leave-sync-delta', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
+    if (!hrmsAutoRelayEnabled) {
+      return res.status(200).json({
+        ok: false,
+        skipped: true,
+        disabled: true,
+        error: 'HRMS auto-relay is disabled pending GS bridge deployment.'
+      });
+    }
     const authHeader = String(req.headers.authorization || '').trim();
     const bearerToken = authHeader.replace(/^Bearer\s+/i, '').trim();
     const body = req.body && typeof req.body === 'object' ? req.body : {};
@@ -2013,6 +2023,14 @@ export function createApp({ warmOnStart = true } = {}) {
 
   app.post('/api/hrms/leave-reconcile-now', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
+    if (!hrmsAutoRelayEnabled) {
+      return res.status(200).json({
+        ok: false,
+        skipped: true,
+        disabled: true,
+        error: 'HRMS auto-relay is disabled pending GS bridge deployment.'
+      });
+    }
     const authHeader = String(req.headers.authorization || '').trim();
     const bearerToken = authHeader.replace(/^Bearer\s+/i, '').trim();
     const body = req.body && typeof req.body === 'object' ? req.body : {};

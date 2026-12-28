@@ -2503,7 +2503,8 @@ function buildAdminEmployeesCtx() {
     loadAdminModalsModule,
     loadHrmsSyncLogicModule,
     loadHrmsConnectorConfig,
-    saveHrmsConnectorConfig
+    saveHrmsConnectorConfig,
+    openPkwtForRecord
   };
 }
 

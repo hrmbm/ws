@@ -7,6 +7,9 @@ import {
   FINAL_REJECTION_REASONS,
   CONTRACT_DURATION_OPTIONS,
   EMPLOYEE_TABLE_HEADERS,
+  EMPLOYEE_INACTIVATION_REASONS,
+  parseEmployeeLifecycleNotes,
+  getLocalDateIso,
   INVITE_SOURCES,
   INVITE_STATUSES,
   calculateContractDates,
@@ -1506,7 +1509,7 @@ export function openFullEmployeeModal({ employee = null, applicant = null, onSav
             <option value="JAKARTA">JAKARTA</option>
             <option value="KILN DRY">KILN DRY</option>
           </select></label>
-          <label>Company<select class="select" name="company_entity">
+          <label>Plant<select class="select" name="company_entity">
             <option value="MITRA">MITRA — PT. Mitra Binamandiri Makmur</option>
             <option value="REHOLZ">REHOLZ — PT Radin Mitra Lestari</option>
           </select></label>
@@ -1568,7 +1571,8 @@ export function openFullEmployeeModal({ employee = null, applicant = null, onSav
   }
   form.elements.home_base.value = hbVal;
   form.elements.company_entity.value = normalizeCompanyEntity(employee?.company_entity || 'MITRA');
-  form.elements.notes.value = employee?.notes || '';
+  const { userNotes: visibleNotes } = parseEmployeeLifecycleNotes(employee?.notes || '');
+  form.elements.notes.value = visibleNotes;
 
   $('#employee-modal-title', modal).textContent = employee ? `Edit Employee · ${form.elements.full_name.value}` : 'Add Employee';
 
@@ -1618,6 +1622,129 @@ export function openFullEmployeeModal({ employee = null, applicant = null, onSav
 
   modal.classList.remove('hidden');
   form.elements.full_name.focus();
+}
+
+export function openInactivateEmployeeModal({ employee = {}, onConfirm }) {
+  document.getElementById('employee-inactivate-modal')?.remove();
+  const modal = document.createElement('div');
+  modal.id = 'employee-inactivate-modal';
+  modal.className = 'modal-backdrop';
+  const todayIso = getLocalDateIso();
+  const reasonOptions = EMPLOYEE_INACTIVATION_REASONS
+    .map(r => `<option value="${esc(r)}">${esc(r)}</option>`)
+    .join('');
+  modal.innerHTML = `<section class="employee-modal-card" style="width:min(460px,100%)" role="dialog" aria-modal="true" aria-labelledby="emp-inact-title">
+    <div class="employee-modal-head">
+      <div><small>INACTIVATE EMPLOYEE</small><h2 id="emp-inact-title">${esc(employee.full_name || 'Employee')}</h2></div>
+      <button type="button" class="modal-close" id="emp-inact-close" aria-label="Close">×</button>
+    </div>
+    <form id="emp-inact-form" class="ops-stack" autocomplete="off">
+      <label class="ops-field"><span>Inactivated Date</span>
+        <input class="input" type="date" name="inactivated_date" required value="${esc(todayIso)}">
+      </label>
+      <label class="ops-field"><span>Reason</span>
+        <select class="select" name="reason" required>${reasonOptions}</select>
+      </label>
+      <label class="ops-field"><span>Remarks</span>
+        <textarea class="input" name="remarks" rows="3" maxlength="300" placeholder="Optional remarks"></textarea>
+      </label>
+      <div id="emp-inact-error" class="form-error" role="alert"></div>
+      <div class="employee-modal-actions" style="justify-content:flex-end">
+        <button type="button" class="btn btn-secondary" id="emp-inact-cancel">Cancel</button>
+        <button type="submit" class="btn btn-danger" id="emp-inact-submit">Inactivate</button>
+      </div>
+    </form>
+  </section>`;
+  document.body.append(modal);
+  const close = () => modal.remove();
+  $('#emp-inact-close', modal).addEventListener('click', close);
+  $('#emp-inact-cancel', modal).addEventListener('click', close);
+  bindSafeModalClose(modal, close, { closeOnBackdrop: true });
+
+  const form = $('#emp-inact-form', modal);
+  const errBox = $('#emp-inact-error', modal);
+  const submitBtn = $('#emp-inact-submit', modal);
+  form.onsubmit = async event => {
+    event.preventDefault();
+    errBox.textContent = '';
+    const fd = new FormData(form);
+    const inactivatedDate = String(fd.get('inactivated_date') || '').trim();
+    const reason = String(fd.get('reason') || '').trim();
+    const remarks = String(fd.get('remarks') || '').trim();
+    if (!inactivatedDate || !reason) {
+      errBox.textContent = 'Inactivated Date and Reason are required.';
+      return;
+    }
+    submitBtn.disabled = true;
+    submitBtn.textContent = 'Saving…';
+    try {
+      await onConfirm({ inactivatedDate, reason, remarks });
+      close();
+    } catch (err) {
+      errBox.textContent = formatAppError(err, 'Failed to inactivate employee.');
+      submitBtn.disabled = false;
+      submitBtn.textContent = 'Inactivate';
+    }
+  };
+  form.elements.inactivated_date.focus();
+}
+
+export function openReactivateEmployeeModal({ employee = {}, onConfirm }) {
+  document.getElementById('employee-reactivate-modal')?.remove();
+  const modal = document.createElement('div');
+  modal.id = 'employee-reactivate-modal';
+  modal.className = 'modal-backdrop';
+  const todayIso = getLocalDateIso();
+  modal.innerHTML = `<section class="employee-modal-card" style="width:min(460px,100%)" role="dialog" aria-modal="true" aria-labelledby="emp-react-title">
+    <div class="employee-modal-head">
+      <div><small>REACTIVATE EMPLOYEE</small><h2 id="emp-react-title">${esc(employee.full_name || 'Employee')}</h2></div>
+      <button type="button" class="modal-close" id="emp-react-close" aria-label="Close">×</button>
+    </div>
+    <form id="emp-react-form" class="ops-stack" autocomplete="off">
+      <label class="ops-field"><span>Rejoin Date</span>
+        <input class="input" type="date" name="rejoin_date" required value="${esc(todayIso)}">
+      </label>
+      <label class="ops-field"><span>Remarks (Optional)</span>
+        <textarea class="input" name="remarks" rows="3" maxlength="300" placeholder="Optional remarks"></textarea>
+      </label>
+      <div id="emp-react-error" class="form-error" role="alert"></div>
+      <div class="employee-modal-actions" style="justify-content:flex-end">
+        <button type="button" class="btn btn-secondary" id="emp-react-cancel">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="emp-react-submit">Reactivate</button>
+      </div>
+    </form>
+  </section>`;
+  document.body.append(modal);
+  const close = () => modal.remove();
+  $('#emp-react-close', modal).addEventListener('click', close);
+  $('#emp-react-cancel', modal).addEventListener('click', close);
+  bindSafeModalClose(modal, close, { closeOnBackdrop: true });
+
+  const form = $('#emp-react-form', modal);
+  const errBox = $('#emp-react-error', modal);
+  const submitBtn = $('#emp-react-submit', modal);
+  form.onsubmit = async event => {
+    event.preventDefault();
+    errBox.textContent = '';
+    const fd = new FormData(form);
+    const rejoinDate = String(fd.get('rejoin_date') || '').trim();
+    const remarks = String(fd.get('remarks') || '').trim();
+    if (!rejoinDate) {
+      errBox.textContent = 'Rejoin Date is required.';
+      return;
+    }
+    submitBtn.disabled = true;
+    submitBtn.textContent = 'Saving…';
+    try {
+      await onConfirm({ rejoinDate, remarks });
+      close();
+    } catch (err) {
+      errBox.textContent = formatAppError(err, 'Failed to reactivate employee.');
+      submitBtn.disabled = false;
+      submitBtn.textContent = 'Reactivate';
+    }
+  };
+  form.elements.rejoin_date.focus();
 }
 
 export function openEmployeeUploadModal({ onImport, onDownloadTemplate }) {

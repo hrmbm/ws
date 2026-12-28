@@ -94,7 +94,7 @@ export const EMPLOYEE_UI_HEADERS = [
   'Gender',
   'Religion',
   'Home Base',
-  'Company'
+  'Plant'
 ];
 
 export const INVITE_SOURCES = [
@@ -2490,6 +2490,7 @@ const EMPLOYEE_HEADER_MAP = {
   lokasi: 'home_base',
   location: 'home_base',
   perusahaan: 'company_entity',
+  plant: 'company_entity',
   company: 'company_entity',
   companyentity: 'company_entity',
   pt: 'company_entity',
@@ -2537,6 +2538,130 @@ export function isEmployeeActive(employee = null) {
 
 export function filterActiveEmployees(employees = []) {
   return (employees || []).filter(emp => isEmployeeActive(emp));
+}
+
+export const EMPLOYEE_INACTIVATION_REASONS = [
+  'Resign',
+  'Contract Expired',
+  'Terminated',
+  'Other'
+];
+
+const HRGA_STATUS_MARKER_RE = /\s*\[HRGA_STATUS:(\{[\s\S]*?\})\]\s*/g;
+
+function toLifecycleIsoDate(raw = '') {
+  const s = String(raw ?? '').trim().slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : '';
+}
+
+export function getLocalDateIso() {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function parseEmployeeLifecycleNotes(rawNotes = '') {
+  const text = String(rawNotes ?? '');
+  let meta = {};
+  const matches = [...text.matchAll(HRGA_STATUS_MARKER_RE)];
+  if (matches.length) {
+    try {
+      const parsed = JSON.parse(matches[matches.length - 1][1]);
+      if (parsed && typeof parsed === 'object') meta = parsed;
+    } catch {
+      meta = {};
+    }
+  }
+  const userNotes = text.replace(HRGA_STATUS_MARKER_RE, ' ').replace(/\s+/g, ' ').trim();
+  return { userNotes, meta };
+}
+
+export function buildEmployeeNotesWithMeta(userNotes = '', meta = {}) {
+  const cleanNotes = String(userNotes ?? '').replace(HRGA_STATUS_MARKER_RE, ' ').replace(/\s+/g, ' ').trim();
+  const cleanMeta = {};
+  if (meta && typeof meta === 'object') {
+    const inactDate = toLifecycleIsoDate(meta.inactivatedDate);
+    const reason = String(meta.reason || '').trim();
+    const remarks = String(meta.remarks || '').trim();
+    const reactDate = toLifecycleIsoDate(meta.reactivatedDate);
+    const reactRemarks = String(meta.reactivatedRemarks || '').trim();
+    const prevStatus = String(meta.previousStatus || '').trim().toUpperCase();
+    if (inactDate) cleanMeta.inactivatedDate = inactDate;
+    if (reason) cleanMeta.reason = reason;
+    if (remarks) cleanMeta.remarks = remarks;
+    if (reactDate) cleanMeta.reactivatedDate = reactDate;
+    if (reactRemarks) cleanMeta.reactivatedRemarks = reactRemarks;
+    if (prevStatus) cleanMeta.previousStatus = prevStatus;
+  }
+  const marker = Object.keys(cleanMeta).length ? `[HRGA_STATUS:${JSON.stringify(cleanMeta)}]` : '';
+  return [cleanNotes, marker].filter(Boolean).join(' ').trim();
+}
+
+export function getEmployeeInactivationMeta(employee = null) {
+  if (!employee || typeof employee !== 'object') {
+    return { inactivatedDate: '', reason: '', remarks: '', reactivatedDate: '', reactivatedRemarks: '', previousStatus: '', userNotes: '' };
+  }
+  const { userNotes, meta } = parseEmployeeLifecycleNotes(employee.notes);
+  return {
+    inactivatedDate: toLifecycleIsoDate(employee.inactivated_date || meta.inactivatedDate || ''),
+    reason: String(employee.inactivation_reason || meta.reason || '').trim(),
+    remarks: String(employee.inactivation_remarks || meta.remarks || '').trim(),
+    reactivatedDate: toLifecycleIsoDate(employee.reactivated_date || meta.reactivatedDate || ''),
+    reactivatedRemarks: String(employee.reactivated_remarks || meta.reactivatedRemarks || '').trim(),
+    previousStatus: String(meta.previousStatus || '').trim().toUpperCase(),
+    userNotes
+  };
+}
+
+export function getEmployeeEffectiveWindow(employee = null) {
+  if (!employee || typeof employee !== 'object') {
+    return { startDate: '', endDate: '', manuallyInactivated: false };
+  }
+  const manuallyInactivated = !isEmployeeActive(employee);
+  const meta = getEmployeeInactivationMeta(employee);
+  const contractStart = toLifecycleIsoDate(employee.contract_start_date);
+  const joinDate = toLifecycleIsoDate(employee.join_date);
+  const contractEnd = toLifecycleIsoDate(employee.contract_end_date);
+  const statusUpper = String(employee.employment_status || '').trim().toUpperCase();
+  const isPermanent = statusUpper === 'TETAP';
+
+  let startDate = contractStart || joinDate || '';
+  if (!manuallyInactivated && meta.reactivatedDate && (!contractStart || meta.reactivatedDate > contractStart)) {
+    startDate = meta.reactivatedDate;
+  }
+
+  let endDate = '';
+  if (manuallyInactivated) {
+    endDate = meta.inactivatedDate || contractEnd || '';
+  } else if (!isPermanent && contractEnd) {
+    endDate = contractEnd;
+  }
+
+  return { startDate, endDate, manuallyInactivated };
+}
+
+export function classifyEmployeeDirectoryBucket(employee = null, todayIso = getLocalDateIso()) {
+  if (!employee || typeof employee !== 'object') return 'inactive';
+  if (!isEmployeeActive(employee)) return 'inactive';
+  const refToday = toLifecycleIsoDate(todayIso) || getLocalDateIso();
+  const contractStart = toLifecycleIsoDate(employee.contract_start_date);
+  const joinDate = toLifecycleIsoDate(employee.join_date);
+  const meta = getEmployeeInactivationMeta(employee);
+  let effectiveStart = contractStart || joinDate || '';
+  if (meta.reactivatedDate && (!contractStart || meta.reactivatedDate > contractStart)) {
+    effectiveStart = meta.reactivatedDate;
+  }
+  if (effectiveStart && effectiveStart > refToday) {
+    return 'not_yet_active';
+  }
+  const statusUpper = String(employee.employment_status || '').trim().toUpperCase();
+  const contractEnd = toLifecycleIsoDate(employee.contract_end_date);
+  if (statusUpper !== 'TETAP' && contractEnd && contractEnd < refToday) {
+    return 'contract_expired';
+  }
+  return 'active';
 }
 
 export function parseEmployeeSpreadsheetRows(rawRows = []) {

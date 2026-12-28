@@ -17,6 +17,11 @@ export const HRMS_DEFAULT_WEB_APP_URL =
 export const HRMS_CONNECTOR_SETTINGS_KEY = 'hrms_connector_config_v1';
 export const DEMO_HRMS_CONNECTOR_KEY = 'hrga_demo_hrms_connector_v1';
 
+// Cloud Relay auto-sync and leave posting are disabled pending the updated GS Bridge deployment.
+export const HRMS_AUTO_RELAY_ENABLED = false;
+export const HRMS_RELAY_POST_ENABLED = false;
+export const HRMS_LEAVE_POST_ENABLED = false;
+
 const ABSENSI_MONTHS_UPPER = [
   'JANUARI', 'FEBRUARI', 'MARET', 'APRIL', 'MEI', 'JUNI',
   'JULI', 'AGUSTUS', 'SEPTEMBER', 'OKTOBER', 'NOVEMBER', 'DESEMBER'
@@ -90,7 +95,7 @@ export const HRMS_SYNC_FIELDS = [
   { key: 'gender', hrmsHeader: 'JENIS KELAMIN', label: 'Jenis Kelamin', kind: 'gender' },
   { key: 'religion', hrmsHeader: 'AGAMA', label: 'Agama', kind: 'text_ci' },
   { key: 'home_base', hrmsHeader: 'HOME BASE', label: 'Home Base', kind: 'home_base' },
-  { key: 'company_entity', hrmsHeader: 'PERUSAHAAN', label: 'Perusahaan', kind: 'company' }
+  { key: 'company_entity', hrmsHeader: 'PERUSAHAAN', label: 'Plant', kind: 'company' }
 ];
 
 const HEADER_TO_FIELD_MAP = new Map([
@@ -141,6 +146,7 @@ const HEADER_TO_FIELD_MAP = new Map([
   ['religion', 'religion'],
   ['homebase', 'home_base'],
   ['perusahaan', 'company_entity'],
+  ['plant', 'company_entity'],
   ['company', 'company_entity'],
   ['companyentity', 'company_entity']
 ]);
@@ -772,11 +778,41 @@ export function buildHrmsLeavePostPayload(leaveRecords = []) {
       ? `${renewalIso.slice(8, 10)}/${renewalIso.slice(5, 7)}/${renewalIso.slice(2, 4)}`
       : '';
 
-    const ctDates = [...new Set(
-      (Array.isArray(rec.diambil_dates) ? rec.diambil_dates : [])
-        .map(d => parseSpreadsheetDateToIso(typeof d === 'object' ? d?.date : d))
-        .filter(Boolean)
-    )].sort().slice(0, 6);
+    const rawCtList = Array.isArray(rec.diambil_dates) ? rec.diambil_dates : [];
+    const ctIsoSet = new Set();
+    for (const d of rawCtList) {
+      if (typeof d === 'object' && d && String(d.source || '').toUpperCase() === 'PC') continue;
+      const iso = parseSpreadsheetDateToIso(typeof d === 'object' ? d?.date : d);
+      if (iso) ctIsoSet.add(iso);
+    }
+    const ctDates = [...ctIsoSet].sort();
+
+    const rawPcList = Array.isArray(rec.pc_dates) ? rec.pc_dates : [];
+    const pcEntriesMap = new Map();
+    for (const d of rawPcList) {
+      const iso = parseSpreadsheetDateToIso(typeof d === 'object' ? d?.date : d);
+      if (!iso) continue;
+      const reason = typeof d === 'object' && d ? String(d.reason || 'Potong Cuti (PC)').trim() : 'Potong Cuti (PC)';
+      if (!pcEntriesMap.has(iso)) pcEntriesMap.set(iso, { date: iso, source: 'PC', reason });
+    }
+    if (Array.isArray(rec.taken_entries)) {
+      for (const item of rec.taken_entries) {
+        if (!item || typeof item !== 'object') continue;
+        const iso = parseSpreadsheetDateToIso(item.date);
+        if (!iso) continue;
+        if (String(item.source || '').toUpperCase() === 'PC' && !pcEntriesMap.has(iso)) {
+          pcEntriesMap.set(iso, { date: iso, source: 'PC', reason: String(item.reason || 'Potong Cuti (PC)').trim() });
+        }
+      }
+    }
+    const pcEntries = [...pcEntriesMap.values()].sort((a, b) => a.date.localeCompare(b.date));
+    const pcDates = pcEntries.map(e => e.date);
+
+    const combinedByKey = new Map();
+    for (const iso of ctDates) combinedByKey.set(`${iso}|CT`, { date: iso, source: 'CT', reason: 'Cuti Tahunan (CT)' });
+    for (const pe of pcEntries) combinedByKey.set(`${pe.date}|PC`, pe);
+    const takenEntries = [...combinedByKey.values()].sort((a, b) => a.date.localeCompare(b.date) || a.source.localeCompare(b.source));
+    const ctSlots = ctDates.slice(0, 6);
 
     const jumlahCuti = Math.max(0, Number(rec.annual_quota || 0));
     const cutiBerjalan = Math.max(0, Number(rec.cuti_bersama_used || 0));
@@ -795,16 +831,20 @@ export function buildHrmsLeavePostPayload(leaveRecords = []) {
       jumlahCuti,
       cutiBerjalan,
       cutiBisaDiambil,
-      ct1: ctDates[0] || '',
-      ct2: ctDates[1] || '',
-      ct3: ctDates[2] || '',
-      ct4: ctDates[3] || '',
-      ct5: ctDates[4] || '',
-      ct6: ctDates[5] || '',
+      ct1: ctSlots[0] || '',
+      ct2: ctSlots[1] || '',
+      ct3: ctSlots[2] || '',
+      ct4: ctSlots[3] || '',
+      ct5: ctSlots[4] || '',
+      ct6: ctSlots[5] || '',
+      ctDates,
+      pcCount: pcEntries.length,
+      pcDates,
+      pcEntries,
+      takenEntries,
       sisaCuti,
       terbitCutiBaru,
       periodeCuti: String(rec.period_label || ''),
-      pcDates: Array.isArray(rec.pc_dates) ? rec.pc_dates : [],
       notes: String(rec.notes || '')
     });
   }
@@ -824,6 +864,15 @@ export async function queueAnnualLeaveDeltaToHrms({
   actor = {},
   fetchFn = fetch
 } = {}) {
+  if (!HRMS_AUTO_RELAY_ENABLED) {
+    return {
+      ok: false,
+      skipped: true,
+      disabled: true,
+      count: 0,
+      reason: 'HRMS auto-relay disabled pending GS bridge update.'
+    };
+  }
   const { entries = [] } = buildHrmsLeavePostPayload(changedRecords);
   if (!entries.length) return { ok: true, skipped: true, count: 0 };
 
@@ -958,6 +1007,7 @@ export async function invokeEdgeHrmsProxy({
 }
 
 export function warmHrmsCloudRelay(supabaseUrl = '', { isSupabaseConfigured = false, fetchFn = fetch } = {}) {
+  if (!HRMS_AUTO_RELAY_ENABLED) return;
   if (!isSupabaseConfigured || !supabaseUrl) return;
   if (typeof window === 'undefined' || !/\.github\.io$/i.test(String(window.location?.hostname || ''))) return;
   fetchFn(`${String(supabaseUrl).replace(/\/$/, '')}/functions/v1/hrms-proxy`, {
@@ -992,6 +1042,13 @@ export async function callHrmsCloudRelayEndpoint({
             ? 'post'
             : (pathLower.includes('pull-leave') ? 'pull_leave' : 'pull'))))
   );
+
+  if (resolvedAction === 'post_leave' && !HRMS_LEAVE_POST_ENABLED) {
+    throw new Error('Annual Leave post to HRMS is disabled pending GS bridge validation.');
+  }
+  if ((resolvedAction === 'post' || resolvedAction === 'post_attendance') && !HRMS_RELAY_POST_ENABLED) {
+    throw new Error('HRMS Cloud Relay posting is disabled pending GS bridge deployment.');
+  }
 
   if (!isStaticPagesHost && proxyPath) {
     let proxyUrl = '';

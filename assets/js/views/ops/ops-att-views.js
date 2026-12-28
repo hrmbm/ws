@@ -44,6 +44,7 @@ import {
 } from '../../core/common.js?v=20261124-hrga-workspace-22';
 import {
   HRMS_DEFAULT_WEB_APP_URL,
+  HRMS_LEAVE_POST_ENABLED,
   normalizeHrmsConnectorConfig,
   hasCompleteHrmsConnectorConfig,
   callHrmsCloudRelayEndpoint,
@@ -2037,31 +2038,31 @@ export async function renderStaffLeaveView(host, ctx) {
           </div>
           <div class="ops-actions">
             <button type="button" class="btn btn-secondary" id="ops-leave-refresh">&#8635; Refresh</button>
-            <button type="button" class="btn btn-secondary" id="ops-leave-add-toggle">+ Input Cuti (CT)</button>
-            ${canPostLeave ? '<button type="button" class="btn btn-secondary" id="ops-leave-post-hrms">Post Cuti HRMS</button>' : ''}
+            <button type="button" class="btn btn-secondary" id="ops-leave-add-toggle">+ Input CT</button>
+            ${HRMS_LEAVE_POST_ENABLED && canPostLeave ? '<button type="button" class="btn btn-secondary" id="ops-leave-post-hrms">Post Leave to HRMS</button>' : ''}
             <button type="button" class="btn btn-primary" id="ops-leave-export-xlsx">Export XLSX &#8595;</button>
           </div>
         </div>
         <div class="ops-staff-controls-row" style="margin-top:12px">
-          <label class="ops-field"><span>Perusahaan</span>
+          <label class="ops-field"><span>Plant</span>
             <select id="ops-leave-entity" class="input">
               ${buildEntitySelectOptionsHtml(entityFilter)}
             </select>
           </label>
-          <label class="ops-field"><span>Hak Cuti</span>
+          <label class="ops-field"><span>Eligibility</span>
             <select id="ops-leave-status" class="input">
-              <option value="ALL" ${statusFilter === 'ALL' ? 'selected' : ''}>Semua Staff</option>
-              <option value="ELIGIBLE" ${statusFilter === 'ELIGIBLE' ? 'selected' : ''}>Sudah Hak Cuti (&ge; 1 Tahun)</option>
-              <option value="BELUM_1_TAHUN" ${statusFilter === 'BELUM_1_TAHUN' ? 'selected' : ''}>Belum 1 Tahun Kerja</option>
+              <option value="ALL" ${statusFilter === 'ALL' ? 'selected' : ''}>All Staff</option>
+              <option value="ELIGIBLE" ${statusFilter === 'ELIGIBLE' ? 'selected' : ''}>Eligible (&ge; 1 Year)</option>
+              <option value="BELUM_1_TAHUN" ${statusFilter === 'BELUM_1_TAHUN' ? 'selected' : ''}>Under 1 Year</option>
             </select>
           </label>
-          <label class="ops-field"><span>Cari NIK / Nama / Plant</span>
-            <input id="ops-leave-search" type="search" class="input" value="${esc(query)}" placeholder="Ketik NIK, nama, atau plant...">
+          <label class="ops-field"><span>Search NIK / Name / Plant</span>
+            <input id="ops-leave-search" type="search" class="input" value="${esc(query)}" placeholder="Search NIK, name, or plant...">
           </label>
         </div>
         <div id="ops-leave-hrms-progress" class="hrms-progress-wrap hidden" role="status" aria-live="polite">
           <div class="hrms-progress-head">
-            <span id="ops-leave-progress-label" class="hrms-progress-label">Menghubungi Cloud Relay &amp; HRMS…</span>
+            <span id="ops-leave-progress-label" class="hrms-progress-label">Syncing…</span>
             <span id="ops-leave-progress-pct" class="hrms-progress-pct">0%</span>
           </div>
           <div class="hrms-progress-track">
@@ -2073,20 +2074,27 @@ export async function renderStaffLeaveView(host, ctx) {
       <div id="ops-leave-kpis" class="kpi-grid ops-kpi-4"></div>
 
       <div class="card ops-card">
-        <div class="table-wrap">
-          <table>
+        <div class="table-wrap ops-leave-table-wrap">
+          <table class="ops-leave-table-fit">
             <thead>
               <tr>
-                <th>NIK</th>
-                <th>Nama Karyawan</th>
+                <th>No</th>
+                <th class="l">Name</th>
                 <th>Plant</th>
-                <th>Tgl Masuk</th>
-                <th>Masa Kerja / Periode</th>
-                <th class="num">Hak</th>
-                <th class="num">Bersama</th>
-                <th>Diambil (CT &amp; PC)</th>
-                <th class="num">Sisa Cuti</th>
-                <th data-no-filter="true">Aksi</th>
+                <th>Join Date</th>
+                <th>Join Month</th>
+                <th class="num">Annual Quota</th>
+                <th class="num">Joint Leave</th>
+                <th class="num">Available Leave</th>
+                <th>CT 1</th>
+                <th>CT 2</th>
+                <th>CT 3</th>
+                <th>CT 4</th>
+                <th>CT 5</th>
+                <th>CT 6</th>
+                <th class="num">Remaining Leave</th>
+                <th>Next Renewal</th>
+                <th>Leave Period</th>
               </tr>
             </thead>
             <tbody id="ops-leave-tbody"></tbody>
@@ -2170,9 +2178,9 @@ export async function renderStaffLeaveView(host, ctx) {
     if (kpiBox) {
       kpiBox.innerHTML = `
         <div class="card kpi-card"><div class="kpi-label">Total Staff</div><div class="kpi-val">${allRecords.length}</div></div>
-        <div class="card kpi-card"><div class="kpi-label">Hak Cuti Aktif (&ge; 1 Thn)</div><div class="kpi-val">${eligibleCount}</div></div>
-        <div class="card kpi-card"><div class="kpi-label">Belum 1 Tahun</div><div class="kpi-val">${underOneYearCount}</div></div>
-        <div class="card kpi-card"><div class="kpi-label">Potong Cuti (PC)</div><div class="kpi-val">${totalPcCount}</div></div>
+        <div class="card kpi-card"><div class="kpi-label">Eligible (&ge; 1 Year)</div><div class="kpi-val">${eligibleCount}</div></div>
+        <div class="card kpi-card"><div class="kpi-label">Under 1 Year</div><div class="kpi-val">${underOneYearCount}</div></div>
+        <div class="card kpi-card"><div class="kpi-label">Leave Deduction (PC)</div><div class="kpi-val">${totalPcCount}</div></div>
       `;
     }
 
@@ -2199,45 +2207,62 @@ export async function renderStaffLeaveView(host, ctx) {
     const sizeRaw = host.dataset.leavePageSize || 'all';
     const pageSize = sizeRaw === 'all' ? 'all' : (Number(sizeRaw) || 'all');
     const paged = paginateRows(list, page, pageSize);
+    const startIdx = (paged.page - 1) * (paged.pageSize === 'all' ? 0 : Number(paged.pageSize || 0));
+    const MONTH_NAMES_EN = [
+      'January', 'February', 'March', 'April', 'May', 'June',
+      'July', 'August', 'September', 'October', 'November', 'December'
+    ];
 
     renderChunkedRows(
       host.querySelector('#ops-leave-tbody'),
       paged.items,
-      r => {
-        const yrs = Number(r.service_years || 0);
-        const mos = Number(r.service_months || 0);
-        const tenureStr = r.join_date
-          ? (yrs >= 1 ? `${yrs} thn (${mos} bln)` : `${mos} bln (< 1 thn)`)
-          : 'Tgl Masuk Kosong';
-        const entriesHtml = (r.taken_entries || []).length
-          ? `<div class="ops-leave-dates">${r.taken_entries.map(en => renderDateChipHtml(r.employee_no, en)).join('')}</div>`
-          : '<span class="stf-code-muted">-</span>';
-        const statusCell = r.eligible_for_leave
-          ? `<small>${esc(tenureStr)}</small><br><small class="stf-code-muted">${esc(r.period_label)}</small>`
-          : `<span class="pill gold">${esc(tenureStr)}</span><br><small class="stf-code-muted">${esc(r.period_label)}</small>`;
+      (r, idx) => {
+        const rowNo = startIdx + idx + 1;
         const plantLabel = resolveLeavePlantDisplay(null, r, r.pt_entity);
-        const plantCellHtml = `<b>${esc(plantLabel)}</b>`;
+        const plantShort = normalizeCompanyEntity(r.pt_entity || 'MITRA') === 'REHOLZ' ? 'REHOLZ' : 'MITRA';
+        const joinIso = String(r.join_date || '').slice(0, 10);
+        const joinMonthIdx = /^\d{4}-\d{2}-\d{2}$/.test(joinIso) ? Math.max(0, Math.min(11, Number(joinIso.slice(5, 7)) - 1)) : -1;
+        const joinMonthName = joinMonthIdx >= 0 ? MONTH_NAMES_EN[joinMonthIdx] : '—';
+        const availableLeave = Math.max(0, Number(r.annual_quota || 0) - Number(r.cuti_bersama_used || 0));
+        const takenList = Array.isArray(r.taken_entries) ? r.taken_entries : [];
+        let slotCells = '';
+        for (let s = 0; s < 6; s++) {
+          const entry = takenList[s];
+          if (entry) {
+            const overflowNote = s === 5 && takenList.length > 6
+              ? ` <span class="ops-leave-chip-tag" title="${esc(takenList.slice(6).map(x => `${formatDmyDash(x.date)}${x.source === 'PC' ? ' (PC)' : ''}`).join(', '))}">+${takenList.length - 6}</span>`
+              : '';
+            slotCells += `<td class="c">${renderDateChipHtml(r.employee_no, entry)}${overflowNote}</td>`;
+          } else {
+            slotCells += '<td class="c stf-code-muted">—</td>';
+          }
+        }
+        const renewalIso = String(r.renewal_date || '').slice(0, 10);
+        const renewalDisp = renewalIso ? formatDmyDash(renewalIso) : '—';
         return `
           <tr>
-            <td class="nowrap"><code>${esc(r.employee_no || '-')}</code></td>
-            <td><b>${esc(r.employee_name)}</b></td>
-            <td class="nowrap">${plantCellHtml}</td>
-            <td class="nowrap" data-sort-value="${esc(r.join_date || '')}">${esc(r.join_date ? formatDmyDash(r.join_date) : '-')}</td>
-            <td>${statusCell}</td>
-            <td class="num">${r.annual_quota}</td>
-            <td class="num">${r.cuti_bersama_used}</td>
-            <td>${entriesHtml}</td>
-            <td class="num"><b>${r.remaining_leave}</b></td>
-            <td class="nowrap">
-              <button type="button" class="btn btn-sm btn-secondary ops-leave-row-add" data-nik="${esc(r.employee_no)}">+ Input CT</button>
+            <td class="num">${rowNo}</td>
+            <td class="l">
+              <button type="button" class="ops-leave-row-add" data-nik="${esc(r.employee_no)}" style="background:none;border:0;padding:0;text-align:left;cursor:pointer;color:inherit;font:inherit;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block" title="${esc(r.employee_name)} (${esc(r.employee_no)}) — click to add CT"><b>${esc(r.employee_name)}</b></button>
+              <small class="stf-code-muted" style="font-family:var(--font-mono)">${esc(r.employee_no || '—')}</small>
             </td>
+            <td class="c nowrap" title="${esc(plantLabel)}"><b>${esc(plantShort)}</b></td>
+            <td class="c nowrap" data-sort-value="${esc(joinIso)}">${esc(joinIso ? formatDmyDash(joinIso) : '—')}</td>
+            <td class="c nowrap">${esc(joinMonthName)}</td>
+            <td class="num">${Number(r.annual_quota || 0)}</td>
+            <td class="num">${Number(r.cuti_bersama_used || 0)}</td>
+            <td class="num">${availableLeave}</td>
+            ${slotCells}
+            <td class="num"><b>${Number(r.remaining_leave || 0)}</b></td>
+            <td class="c nowrap" data-sort-value="${esc(renewalIso)}">${esc(renewalDisp)}</td>
+            <td class="c nowrap" title="${esc(r.period_label || '')}">${esc(r.period_label || '—')}</td>
           </tr>
         `;
       },
       {
         initialCount: 25,
         chunkSize: 35,
-        emptyHtml: '<tr><td colspan="10" class="empty">Belum ada data cuti sesuai filter.</td></tr>'
+        emptyHtml: '<tr><td colspan="17" class="empty">No annual leave records match the current filter.</td></tr>'
       }
     );
 
@@ -2423,7 +2448,7 @@ export async function renderStaffLeaveView(host, ctx) {
         });
         closeModal();
         paintLeaveTable();
-        showInlineBanner(host, `Cuti (CT) ${targetRec.employee_name} (${datesToAdd.map(formatDmyDash).join(', ')}) tersimpan & otomatis disinkronkan ke Attendance & HRMS.`, 'ok');
+        showInlineBanner(host, `Leave (CT) ${targetRec.employee_name} (${datesToAdd.map(formatDmyDash).join(', ')}) saved.`, 'ok');
       } catch (err) {
         const msg = formatAppError(err);
         void recordWorkspaceActivity(ctx, { module: 'leave', action: 'save_leave_ct', status: 'failed', target_id: targetRec.employee_no, summary: `Gagal menyimpan cuti ${targetRec.employee_name}`, error_message: msg });

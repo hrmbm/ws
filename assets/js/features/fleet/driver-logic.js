@@ -652,6 +652,7 @@ export function reconcileDriverSchedulesAndAttendance({
   schedules = [],
   rawEvents = [],
   reconciliations = [],
+  staffReviews = [],
   calendarDays = [],
   settings = DEFAULT_OPS_SETTINGS
 }) {
@@ -662,6 +663,26 @@ export function reconcileDriverSchedulesAndAttendance({
       .filter(r => r && r.work_date && r.employee_no)
       .map(r => [`${compactNik(r.employee_no)}|${r.work_date}`, r])
   );
+  const revMap = new Map();
+  for (const rev of staffReviews || []) {
+    if (!rev || !rev.work_date || !rev.employee_no) continue;
+    const rk = `${compactNik(rev.employee_no)}|${rev.work_date}`;
+    const prev = revMap.get(rk);
+    const prevConf = Boolean(prev?.is_confirmed);
+    const nextConf = Boolean(rev.is_confirmed);
+    const prevTs = String(prev?.confirmed_at || prev?.updated_at || '');
+    const nextTs = String(rev.confirmed_at || rev.updated_at || '');
+    if (!prev || (nextConf && !prevConf) || (nextConf === prevConf && nextTs >= prevTs)) {
+      revMap.set(rk, rev);
+    }
+  }
+  const nonWorkingReviewCodes = new Set(['S', 'I', 'A', 'CT', 'CI', 'PC', 'L', 'DS', 'PG', 'OFF']);
+  const nextIsoDay = iso => {
+    const dt = new Date(`${iso}T00:00:00Z`);
+    if (Number.isNaN(dt.getTime())) return iso;
+    dt.setUTCDate(dt.getUTCDate() + 1);
+    return dt.toISOString().slice(0, 10);
+  };
 
   // Deduplicate rawEvents per (nik, work_date) using source priority
   const attPriority = normalizeOpsSettings(settings).attendance.sourcePriority;
@@ -697,8 +718,54 @@ export function reconcileDriverSchedulesAndAttendance({
       const daySchedules = schedMap.get(`${nikKey}|${workDate}`) || [];
       const ev = eventMap.get(`${nikKey}|${workDate}`) || null;
       const rec = recMap.get(`${nikKey}|${workDate}`) || null;
+      const rev = revMap.get(`${nikKey}|${workDate}`) || null;
+      const revConfirmed = Boolean(rev?.is_confirmed);
+      const revCode = String(rev?.final_code || '').trim().toUpperCase();
+      const revIn = rev?.check_in_time ? String(rev.check_in_time).slice(0, 5) : '';
+      const revOut = rev?.check_out_time ? String(rev.check_out_time).slice(0, 5) : '';
+      const revIsNonWorking = revConfirmed && nonWorkingReviewCodes.has(revCode) && !revIn && !revOut;
 
-      if (!daySchedules.length && !ev && !rec) continue;
+      if (!daySchedules.length && !ev && !rec && !revConfirmed) continue;
+      if (revIsNonWorking && !rec?.resolved) {
+        const dayRuleZero = getDriverDayRule(workDate, calMap, settings);
+        rows.push({
+          key: `${nikKey}|${workDate}`,
+          work_date: workDate,
+          employee_no: drv.employee_no,
+          driver_name: drv.full_name,
+          schedules: daySchedules,
+          rawEvent: ev,
+          reconciliation: rec,
+          staffReview: rev,
+          punchIn: ev?.check_in ? String(ev.check_in).slice(0, 5) : '',
+          punchOut: ev?.check_out ? String(ev.check_out).slice(0, 5) : '',
+          scheduleStart: daySchedules[0] ? normalizeScheduleActivities(daySchedules[0])[0]?.start_time : '',
+          scheduleEnd: '',
+          effectiveIn: '',
+          effectiveOut: '',
+          checkoutDate: workDate,
+          isOvernight: false,
+          sourceUsed: 'staff_review',
+          anomalyType: '',
+          anomalyMessage: '',
+          isResolved: true,
+          metrics: {
+            dayRule: dayRuleZero,
+            totalMinutes: 0,
+            breakDeductionHours: 0,
+            presentDays: 0,
+            normalHours: 0,
+            overtimeHours: 0,
+            normalPay: 0,
+            overtimePay: 0,
+            ekstraMealPay: 0,
+            driverMealDays: 0,
+            driverMealPay: 0
+          },
+          bySection: {}
+        });
+        continue;
+      }
 
       const schStart = daySchedules[0] ? normalizeScheduleActivities(daySchedules[0])[0]?.start_time : '';
       const lastSch = daySchedules[daySchedules.length - 1];
@@ -707,11 +774,14 @@ export function reconcileDriverSchedulesAndAttendance({
 
       const punchIn = ev?.check_in ? String(ev.check_in).slice(0, 5) : '';
       const punchOut = ev?.check_out ? String(ev.check_out).slice(0, 5) : '';
+      const hasReviewPunch = revConfirmed && Boolean(revIn || revOut);
+      const revPendingCode = !revCode || revCode === 'PERLU_PEMERIKSAAN_HR' || revCode === 'PENDING' || revCode === 'MENUNGGU_PERSETUJUAN';
+      const isResolvedByStaffReview = revConfirmed && !revPendingCode;
 
       let anomalyType = '';
       let anomalyMessage = '';
       const dayRuleForAnomaly = getDriverDayRule(workDate, calMap, settings);
-      if (rec?.resolved) {
+      if (rec?.resolved || isResolvedByStaffReview) {
         anomalyType = '';
       } else if (punchIn && !punchOut) {
         anomalyType = 'MISSING_CHECKOUT';
@@ -724,10 +794,15 @@ export function reconcileDriverSchedulesAndAttendance({
         anomalyMessage = 'Tidak ada Clock-In & Clock-Out (perlu disesuaikan di Attendance Management)';
       }
 
-      const effIn = rec?.actual_check_in || punchIn || schStart || '';
-      const effOut = rec?.actual_check_out || punchOut || schEnd || '';
-      const effOutDate = rec?.checkout_date || workDate;
-      const isOvernight = Boolean(rec?.is_overnight || (effOutDate && effOutDate > workDate));
+      const effIn = (rec?.resolved && rec?.actual_check_in) || (hasReviewPunch && revIn) || punchIn || schStart || '';
+      const effOut = (rec?.resolved && rec?.actual_check_out) || (hasReviewPunch && revOut) || punchOut || schEnd || '';
+      const revLooksOvernight = Boolean(
+        !rec?.resolved && hasReviewPunch && effIn && effOut &&
+        timeToMinutes(effOut) !== null && timeToMinutes(effIn) !== null &&
+        timeToMinutes(effOut) < timeToMinutes(effIn)
+      );
+      const effOutDate = rec?.checkout_date || (revLooksOvernight ? nextIsoDay(workDate) : workDate);
+      const isOvernight = Boolean(rec?.is_overnight || revLooksOvernight || (effOutDate && effOutDate > workDate));
 
       const metrics = computeDriverDayMetrics({
         workDate,
@@ -735,8 +810,8 @@ export function reconcileDriverSchedulesAndAttendance({
         endTime: effOut,
         checkoutDate: effOutDate,
         isOvernight,
-        hasPunchIn: Boolean(punchIn || (rec?.resolved && effIn)),
-        hasPunchOut: Boolean(punchOut || (rec?.resolved && effOut)),
+        hasPunchIn: Boolean((rec?.resolved && effIn) || (revConfirmed && revIn) || punchIn || (isResolvedByStaffReview && effIn)),
+        hasPunchOut: Boolean((rec?.resolved && effOut) || (revConfirmed && revOut) || punchOut || (isResolvedByStaffReview && effOut)),
         calendarMap: calMap,
         settings
       });
@@ -760,6 +835,7 @@ export function reconcileDriverSchedulesAndAttendance({
         schedules: daySchedules,
         rawEvent: ev,
         reconciliation: rec,
+        staffReview: rev,
         punchIn,
         punchOut,
         scheduleStart: schStart,
@@ -768,10 +844,10 @@ export function reconcileDriverSchedulesAndAttendance({
         effectiveOut: effOut,
         checkoutDate: effOutDate,
         isOvernight,
-        sourceUsed: rec?.resolved ? 'abnormal_override' : (ev ? 'attendance_machine' : 'manual_schedule'),
+        sourceUsed: rec?.resolved ? 'abnormal_override' : (isResolvedByStaffReview ? 'staff_review' : (ev ? 'attendance_machine' : 'manual_schedule')),
         anomalyType,
         anomalyMessage,
-        isResolved: Boolean(rec?.resolved),
+        isResolved: Boolean(rec?.resolved || isResolvedByStaffReview),
         metrics,
         bySection
       };
@@ -1224,6 +1300,7 @@ export function calculateDriverPayrollPeriod({
   schedules = [],
   rawEvents = [],
   reconciliations = [],
+  staffReviews = [],
   adjustmentsByPeriod = {},
   checksheetOverrides = {},
   calendarDays = [],
@@ -1242,6 +1319,7 @@ export function calculateDriverPayrollPeriod({
     schedules,
     rawEvents,
     reconciliations,
+    staffReviews,
     calendarDays,
     settings
   });

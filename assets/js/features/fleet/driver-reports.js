@@ -1548,10 +1548,29 @@ export async function renderDriverReportsView(host, ctx, helpers) {
   const isSingleReportMode = Boolean(forcedMode);
   const forceRefresh = host.dataset.drvForceRefresh === '1';
   delete host.dataset.drvForceRefresh;
-  const state = await loadOpsState(ctx, forceRefresh, { domain: 'driver' });
+  const monthKeyEarly = host.dataset.drvRepMonth || getLocalCurrentMonthKey();
+  const [yE, mE] = String(monthKeyEarly).split('-').map(Number);
+  const revStartIso = Number.isFinite(yE) && Number.isFinite(mE)
+    ? `${String(yE).padStart(4, '0')}-${String(mE).padStart(2, '0')}-01`
+    : '';
+  const revEndIso = Number.isFinite(yE) && Number.isFinite(mE)
+    ? `${String(yE).padStart(4, '0')}-${String(mE).padStart(2, '0')}-${String(new Date(Date.UTC(yE, mE, 0)).getUTCDate()).padStart(2, '0')}`
+    : '';
+  const liveReviewsPromise = (!ctx.isDemoMode && ctx.supabase && revStartIso && revEndIso)
+    ? Promise.resolve(
+        ctx.supabase.from('staff_attendance_reviews').select('*').gte('work_date', revStartIso).lte('work_date', revEndIso)
+      ).catch(() => null)
+    : Promise.resolve(null);
+  const [state, , liveRevRes] = await Promise.all([
+    loadOpsState(ctx, forceRefresh, { domain: 'driver', includeRawEvents: true }),
+    loadOutboxQueue().catch(() => []),
+    liveReviewsPromise
+  ]);
   if (typeof ctx?.isNavCurrent === 'function' && !ctx.isNavCurrent()) return;
+  if (Array.isArray(liveRevRes?.data) && (forceRefresh || !Array.isArray(state.staffReviews) || !state.staffReviews.length || liveRevRes.data.length >= state.staffReviews.length)) {
+    state.staffReviews = liveRevRes.data;
+  }
 
-  await loadOutboxQueue().catch(() => []);
   if (!ctx.isDemoMode && ctx.supabase && state.driverChecksheetOverrides == null) {
     const csPrefix = `${DRIVER_CHECKSHEET_OVERRIDES_KEY}::`;
     try {
@@ -1566,7 +1585,7 @@ export async function renderDriverReportsView(host, ctx, helpers) {
         : Promise.resolve(null);
       const [csRowRes, csMonthsRes] = await Promise.race([
         Promise.all([Promise.resolve(legacyQ).catch(() => null), monthPromise]),
-        new Promise(resolve => setTimeout(() => resolve([null, null]), 10000))
+        new Promise(resolve => setTimeout(() => resolve([null, null]), 8000))
       ]);
       const merged = {};
       if (!state._settingsUpdatedAt || typeof state._settingsUpdatedAt !== 'object') {
@@ -1635,6 +1654,7 @@ export async function renderDriverReportsView(host, ctx, helpers) {
       schedules: state.driverSchedules,
       rawEvents: state.rawEvents,
       reconciliations: state.driverReconciliations || [],
+      staffReviews: state.staffReviews || [],
       adjustmentsByPeriod: state.driverAdjustments,
       checksheetOverrides: state.driverChecksheetOverrides || {},
       calendarDays: state.calendarDays,
@@ -2092,7 +2112,8 @@ export async function renderDriverReportsView(host, ctx, helpers) {
     btn.disabled = true;
     btn.textContent = 'Memuat...';
     try {
-      invalidateDriverPayrollCache?.({ periodKeys: [monthKey, win.periodKey], evictIdb: true });
+      const activePeriodKey = payroll?.window?.periodKey || '';
+      invalidateDriverPayrollCache?.({ periodKeys: [monthKey, activePeriodKey].filter(Boolean), evictIdb: true });
       invalidateOpsDomain?.('driver');
       invalidateOpsStateCache?.();
       host.dataset.drvForceRefresh = '1';

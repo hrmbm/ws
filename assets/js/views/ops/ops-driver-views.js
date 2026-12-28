@@ -47,6 +47,7 @@ function reconcileDriverMemoized({
   schedules,
   rawEvents,
   reconciliations,
+  staffReviews = [],
   calendarDays,
   settings,
   reconcileDriverSchedulesAndAttendance
@@ -54,6 +55,13 @@ function reconcileDriverMemoized({
   const latestRecTs = Array.isArray(reconciliations)
     ? reconciliations.reduce((max, r) => (String(r?.updated_at || '') > max ? String(r.updated_at) : max), '')
     : '';
+  const latestRevTs = Array.isArray(staffReviews) && staffReviews.length
+    ? staffReviews.reduce((max, r) => {
+        const ts = String(r?.confirmed_at || r?.updated_at || '');
+        return ts > max ? ts : max;
+      }, '')
+    : '';
+  const revConf = Array.isArray(staffReviews) ? staffReviews.reduce((n, r) => n + (r?.is_confirmed ? 1 : 0), 0) : 0;
   const key = [
     getOpsDataRevision(),
     getSettingsSig(settings),
@@ -64,6 +72,9 @@ function reconcileDriverMemoized({
     rawEvents?.length || 0,
     reconciliations?.length || 0,
     latestRecTs,
+    staffReviews?.length || 0,
+    revConf,
+    latestRevTs,
     calendarDays?.length || 0
   ].join('|');
   if (_driverRecMemo.has(key)) {
@@ -76,6 +87,7 @@ function reconcileDriverMemoized({
     schedules,
     rawEvents,
     reconciliations,
+    staffReviews,
     calendarDays,
     settings
   });
@@ -571,6 +583,7 @@ export async function renderDriverManagementView(host, ctx) {
     schedules: state.driverSchedules,
     rawEvents: state.rawEvents,
     reconciliations: state.driverReconciliations || [],
+    staffReviews: state.staffReviews || [],
     calendarDays: state.calendarDays,
     settings: state.settings,
     reconcileDriverSchedulesAndAttendance
@@ -718,7 +731,8 @@ export async function renderDriverManagementView(host, ctx) {
     try {
       _driverRecMemo.clear();
       invalidateOpsDomain('driver');
-      await loadOpsState(ctx, true, { domain: 'driver' });
+      invalidateDriverPayrollCache({ evictIdb: true });
+      await loadOpsState(ctx, true, { domain: 'driver', includeRawEvents: true });
       await renderDriverManagementView(host, ctx);
     } catch (err) {
       showInlineBanner(host, `Gagal memperbarui data driver: ${formatAppError(err)}`, 'error');

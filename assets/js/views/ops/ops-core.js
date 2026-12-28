@@ -1434,12 +1434,22 @@ export function computeDriverPayrollDataSig(state = {}, eligibleDrivers = [], { 
     const ts = String(r?.updated_at || '');
     return ts > max ? ts : max;
   }, '');
+  const revAll = Array.isArray(state?.staffReviews) ? state.staffReviews : [];
+  const rev = ym ? revAll.filter(r => String(r?.work_date || '').startsWith(ym)) : revAll;
+  const latestRevTs = rev.reduce((max, r) => {
+    const ts = String(r?.confirmed_at || r?.updated_at || '');
+    return ts > max ? ts : max;
+  }, '');
+  const revConfCount = rev.reduce((n, r) => n + (r?.is_confirmed ? 1 : 0), 0);
   const latestSchId = sch.length ? String(sch[0]?.id || sch[sch.length - 1]?.id || '') : '';
   return stableHashString({
     schLen: sch.length,
     latestSchId,
     recLen: rec.length,
     latestRecTs,
+    revLen: rev.length,
+    revConfCount,
+    latestRevTs,
     rawLen: excludeRawLen ? (state?.rawEventStats?.rawEventCount ?? 'wm') : raw.length,
     calLen: cal.length,
     drvLen: Array.isArray(eligibleDrivers) ? eligibleDrivers.length : 0,
@@ -1461,10 +1471,9 @@ export async function getOrComputeDriverPayrollCached(ctx, state, {
   const runCalc = async () => {
     let scopedRaw = Array.isArray(state?.rawEvents) && state.rawEvents.length ? state.rawEvents : [];
     if (!scopedRaw.length && !ctx?.isDemoMode && ctx?.supabase && monthKey) {
-      const nextMonth = shiftMonthKey(monthKey, 1);
       scopedRaw = await loadRawEventsOnDemand(ctx, {
         state,
-        months: halfPeriod === 'P1' ? [monthKey] : [monthKey, nextMonth],
+        months: [monthKey],
         attachToState: false,
         force
       }).catch(() => []);
@@ -1476,6 +1485,7 @@ export async function getOrComputeDriverPayrollCached(ctx, state, {
       schedules: state?.driverSchedules || [],
       rawEvents: scopedRaw,
       reconciliations: state?.driverReconciliations || [],
+      staffReviews: state?.staffReviews || [],
       adjustmentsByPeriod: state?.driverAdjustments,
       checksheetOverrides: state?.driverChecksheetOverrides || {},
       calendarDays: state?.calendarDays || [],
@@ -2094,8 +2104,9 @@ async function handleOutboxFlushedBatch({ ctx: flushCtx, tables = [], periodKeys
     if (tblSet.has('staff_attendance_reviews')) {
       const years = [...new Set(staffPairs.map(p => p.work_date.slice(0, 4)).filter(y => /^\d{4}$/.test(y)))];
       invalidatePaWorkspaceCaches({ years: years.length ? years : null, evictIdb: true });
+      invalidateDriverPayrollCache({ periodKeys: pKeys, evictIdb: true });
     }
-    broadcastCacheInvalidation(['staff_comp', 'staff_meal', ...(tblSet.has('staff_attendance_reviews') ? ['pa'] : [])], 'outbox-flush');
+    broadcastCacheInvalidation(['staff_comp', 'staff_meal', ...(tblSet.has('staff_attendance_reviews') ? ['pa', 'driver_payroll'] : [])], 'outbox-flush');
   }
   if (hasDriverSettingFlush || tblSet.has('driver_daily_schedules') || tblSet.has('driver_attendance_reconciliations')) {
     invalidateDriverPayrollCache({ periodKeys: pKeys, evictIdb: true });
@@ -2647,8 +2658,9 @@ export function invalidateOpsTables(tables = [], { broadcast = true, periodKeys 
   const broadcastDomains = [];
   if (set.has('staff_attendance_reviews')) {
     invalidateStaffReportAndMealCaches({ periodKeys });
+    invalidateDriverPayrollCache({ periodKeys, preserveCold, evictIdb: true, broadcast: false });
     opsStateLoadedDomains.delete('attendance');
-    broadcastDomains.push('staff_comp', 'staff_meal');
+    broadcastDomains.push('staff_comp', 'staff_meal', 'driver_payroll');
     touched = true;
   }
   if (set.has('staff_meal_overrides')) {
@@ -2984,6 +2996,7 @@ export async function applyOpsRowDeltas(changesByTable, ctx = null) {
     patchedTables.push('staff_attendance_reviews');
     changedDomains.add('staff_comp');
     changedDomains.add('staff_meal');
+    changedDomains.add('driver_payroll');
     changedDomains.add('attendance');
     if (opsStateCache && Array.isArray(opsStateCache.staffReviews)) {
       const r = applyRowDeltasToList(opsStateCache.staffReviews, chs, { keyField: 'id', prepend: false, merge: true });
@@ -4045,10 +4058,15 @@ export async function fetchFreshLiveOpsState(sb, domain = 'all', baseState = nul
   const targetDomain = normalizeOpsDomainKey(domain);
   const loadedTargets = expandOpsDomainTargets(targetDomain);
   const state = baseState && typeof baseState === 'object' ? { ...baseState } : buildEmptyLiveOpsState();
-  const daysBack = (targetDomain === 'attendance' || targetDomain === 'attendance_upload')
-    ? 60
-    : (targetDomain === 'vehicle' ? 90 : 120);
-  const cutoffIso = resolveOpsCutoffIso(daysBack);
+  const currentDayOfMonth = Math.max(1, new Date().getDate());
+  const daysBack = targetDomain === 'driver'
+    ? currentDayOfMonth
+    : (targetDomain === 'attendance' || targetDomain === 'attendance_upload')
+      ? 65
+      : (targetDomain === 'vehicle' ? 90 : 120);
+  const cutoffIso = targetDomain === 'driver'
+    ? `${getLocalCurrentMonthKey()}-01`
+    : resolveOpsCutoffIso(daysBack);
 
   try {
     onProgress?.(52, 'Memuat data operasional...');
@@ -4166,6 +4184,10 @@ export async function fetchFreshLiveOpsState(sb, domain = 'all', baseState = nul
     if (needDriver) {
       const recQuery = sb.from('driver_attendance_reconciliations').select('*');
       runTask('driverReconciliations', typeof recQuery.gte === 'function' ? recQuery.gte('work_date', cutoffIso) : recQuery);
+      if (!needAttendance) {
+        const drvRevQuery = sb.from('staff_attendance_reviews').select('*');
+        runTask('staffReviews', typeof drvRevQuery.gte === 'function' ? drvRevQuery.gte('work_date', cutoffIso) : drvRevQuery);
+      }
     }
 
     if (needStationery) {
@@ -4876,6 +4898,7 @@ export async function getDashboardModuleSummary(ctx) {
     schedules: state.driverSchedules,
     rawEvents: state.rawEvents,
     reconciliations: state.driverReconciliations || [],
+    staffReviews: state.staffReviews || [],
     calendarDays: state.calendarDays,
     settings: state.settings
   });

@@ -18,6 +18,7 @@ import {
   PA_DEFAULT_HRD_REVIEWER,
   resolveConfiguredPaAspects,
   resolvePaWarningsIndex,
+  resolvePaCutoffDate,
   clampAspectScore,
   aggregateOneYearAttendanceForEmployee,
   buildPaRecordSummary,
@@ -255,7 +256,7 @@ async function loadScopedEmployeesAndPa(force = false) {
   } else {
     const { data, error } = await supabase
       .from('employees')
-      .select('id,employee_no,full_name,department,position,employment_status,company_entity')
+      .select('id,employee_no,full_name,department,position,employment_status,company_entity,join_date')
       .order('full_name', { ascending: true });
     if (error) throw error;
     allEmployees = Array.isArray(data) ? data : [];
@@ -288,15 +289,20 @@ async function loadScopedEmployeesAndPa(force = false) {
   configuredAspects = resolveConfiguredPaAspects(paSettings);
   warningsByNik = resolvePaWarningsIndex(assistanceRecords, selectedYear);
 
+  const paCutoff = resolvePaCutoffDate(selectedYear, paSettings);
   const decWindow = getStaffPayrollPeriodWindow(`${selectedYear}-12`, opsSettingsFull);
+  const decEndClamped = (paCutoff.enabled && paCutoff.cutoffDate && paCutoff.cutoffDate < decWindow.endDate)
+    ? paCutoff.cutoffDate
+    : decWindow.endDate;
+  const shouldFetchDec = useLiveRpc && (!paCutoff.enabled || paCutoff.maxMonth >= 12) && decEndClamped >= decWindow.startDate;
   const [loadedMappings, paRows, recapsRes, decRpcRes] = await Promise.all([
     loadPaEvaluatorMappings({ isDemoMode, supabase }, force),
     loadPerformanceAppraisals({ isDemoMode, supabase, profile: currentProfile }, { year: selectedYear, paSettings, force }),
     Promise.resolve(loadMonthlyAttendanceRecaps({ isDemoMode, supabase }, { year: selectedYear, force })).then(r => r, () => []),
-    useLiveRpc
+    shouldFetchDec
       ? Promise.resolve(callStaffComputedRpc(supabase, {
           startDate: decWindow.startDate,
-          endDate: decWindow.endDate,
+          endDate: decEndClamped,
           entity: 'ALL',
           mode: 'report',
           force
@@ -324,12 +330,15 @@ async function loadScopedEmployeesAndPa(force = false) {
             ? decRpcRes.data.summaries
             : (Array.isArray(decRpcRes?.data?.rows) ? decRpcRes.data.rows : [])));
   if (decRows.length) {
-    const decPayload = { window: { ...decWindow, ...(decRpcRes?.window || {}) }, summaries: decRows };
+    const decPayload = {
+      window: { ...decWindow, ...(decRpcRes?.window || {}), endDate: decEndClamped },
+      summaries: decRows
+    };
     hydrateStaffComputedRpcPayload(decPayload, opsSettingsFull, null);
-    if (useLiveRpc && opsSettingsFull?.reholz?.enabled !== false) {
+    if (useLiveRpc && opsSettingsFull?.reholz?.enabled !== false && shouldFetchDec) {
       const rhRes = await fetchReholzLiveAttendanceBundle({
         startDate: decWindow.startDate,
-        endDate: decWindow.endDate,
+        endDate: decEndClamped,
         employees: allEmployees,
         reholzSettings: opsSettingsFull.reholz || {},
         settings: opsSettingsFull,
@@ -385,7 +394,8 @@ function loadDraftForSelected() {
     year: selectedYear,
     monthlyRecaps,
     decemberSummaryRow: decRowByNik.get(selectedNik) || null,
-    opsSettings: opsSettingsFull
+    opsSettings: opsSettingsFull,
+    paSettings
   });
   const syncedWarn = warningsByNik.get(selectedNik) || { tgrn_tertulis: 0, sp1: 0, sp2: 0, sp3: 0 };
   const isFinal = existing?.status === 'finalized';
@@ -393,11 +403,12 @@ function loadDraftForSelected() {
     existing
       ? {
           ...existing,
+          appraisal_year: selectedYear,
           aspect_6: isFinal ? existing.aspect_6 : null,
           attendance_1yr: isFinal ? existing.attendance_1yr : oneYearAtt,
           warnings: isFinal ? existing.warnings : syncedWarn
         }
-      : { warnings: syncedWarn },
+      : { appraisal_year: selectedYear, warnings: syncedWarn },
     emp,
     oneYearAtt,
     evaluatorMappings,

@@ -224,7 +224,14 @@ export function extractPaRubricConfig(paSettingsOrOps = null) {
   if (paSettingsOrOps.pa && typeof paSettingsOrOps.pa === 'object') {
     return normalizePaSettings(paSettingsOrOps.pa);
   }
-  if (paSettingsOrOps.aspects || paSettingsOrOps.disiplinRules || paSettingsOrOps.stepThresholds) {
+  if (
+    paSettingsOrOps.aspects
+    || paSettingsOrOps.disiplinRules
+    || paSettingsOrOps.stepThresholds
+    || paSettingsOrOps.cutoffEnabled !== undefined
+    || paSettingsOrOps.cutoffMonth !== undefined
+    || paSettingsOrOps.cutoffDay !== undefined
+  ) {
     return normalizePaSettings(paSettingsOrOps);
   }
   return DEFAULT_PA_RUBRIC_CONFIG;
@@ -399,92 +406,202 @@ export function suggestPaStepFromScore(totalScore = 0, paSettings = null) {
   return '-1';
 }
 
-function snapAutoDisciplineScore(val) {
-  const n = Math.round(Number(val) || 0);
-  if (n <= 8) return 1;
-  if (n <= 16) return 9;
-  return 20;
+function parseJoinDateParts(raw = '') {
+  const s = String(raw ?? '').trim();
+  if (!s) return null;
+  let m = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (m) {
+    const year = Number(m[1]);
+    const month = Number(m[2]);
+    const day = Number(m[3]);
+    if (year >= 1950 && month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      return { year, month, day, iso: `${m[1]}-${m[2]}-${m[3]}` };
+    }
+  }
+  m = s.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/);
+  if (m) {
+    const day = Number(m[1]);
+    const month = Number(m[2]);
+    const year = Number(m[3]);
+    if (year >= 1950 && month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      return { year, month, day, iso: `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}` };
+    }
+  }
+  return null;
 }
 
-export function calculateDisciplineScore(att1Yr = {}, { monthsWithData = 12, warnings = {}, paSettings = null } = {}) {
+export function resolvePaCutoffDate(year = 2026, paSettingsOrOps = null) {
+  const numYear = Number(year) || 2026;
+  const cfg = extractPaRubricConfig(paSettingsOrOps);
+  const enabled = cfg.cutoffEnabled !== false;
+  if (!enabled) {
+    return {
+      enabled: false,
+      cutoffDate: null,
+      maxMonth: 12,
+      day: 31,
+      label: `Penuh (s.d. 5 Jan ${numYear + 1})`
+    };
+  }
+  const month = Math.max(1, Math.min(12, Math.round(Number(cfg.cutoffMonth) || 12)));
+  const maxDayInMonth = new Date(Date.UTC(numYear, month, 0)).getUTCDate();
+  const day = Math.max(1, Math.min(maxDayInMonth, Math.round(Number(cfg.cutoffDay) || 25)));
+  const cutoffDate = `${numYear}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+  const monthLabel = PA_MONTH_NAMES_DISPLAY[month - 1] || `Bulan ${month}`;
+  return {
+    enabled: true,
+    cutoffDate,
+    maxMonth: month,
+    day,
+    label: `${day} ${monthLabel} ${numYear}`
+  };
+}
+
+export function resolveEmployeeActiveMonths({
+  employee = null,
+  year = 2026,
+  monthsCovered = null,
+  paSettings = null
+} = {}) {
+  const numYear = Number(year) || 2026;
+  const cutoff = resolvePaCutoffDate(numYear, paSettings);
+  const endMonth = cutoff.enabled ? cutoff.maxMonth : 12;
+  const joinParts = parseJoinDateParts(employee?.join_date || employee?.tanggal_masuk || employee?.hire_date || '');
+  if (joinParts) {
+    let monthsActive;
+    if (joinParts.year < numYear) {
+      monthsActive = endMonth;
+    } else if (joinParts.year > numYear) {
+      monthsActive = 1;
+    } else {
+      const includeJoinMonth = joinParts.day <= 15 ? 1 : 0;
+      monthsActive = Math.max(1, Math.min(endMonth, endMonth - joinParts.month + includeJoinMonth));
+    }
+    return {
+      monthsActive,
+      monthsSource: 'join_date',
+      joinDate: joinParts.iso,
+      includeRule: joinParts.year === numYear ? (joinParts.day <= 15 ? 'tgl 1–15 ikut' : 'tgl 16–31 bln berikut') : '',
+      endMonth
+    };
+  }
+  const coveredCount = Array.isArray(monthsCovered) && monthsCovered.length > 0
+    ? monthsCovered.length
+    : endMonth;
+  return {
+    monthsActive: Math.max(1, Math.min(endMonth, coveredCount)),
+    monthsSource: 'attendance_data',
+    joinDate: '',
+    includeRule: '',
+    endMonth
+  };
+}
+
+export function computeDisciplineAudit(
+  att1Yr = {},
+  {
+    employee = null,
+    year = 2026,
+    monthsWithData = null,
+    monthsSource = '',
+    paSettings = null,
+    attendanceSources = null
+  } = {}
+) {
+  const numYear = Number(year) || 2026;
+  const cutoff = resolvePaCutoffDate(numYear, paSettings);
+
   const t = Math.max(0, Number(att1Yr?.terlambat || 0));
-  const a = Math.max(0, Number(att1Yr?.mangkir || 0));
-  const ds = Math.max(0, Number(att1Yr?.ds ?? att1Yr?.itb ?? 0));
   const pgRaw = att1Yr?.p_gaji;
-  const pg = pgRaw === null || pgRaw === undefined || pgRaw === '' ? 0 : Math.max(0, Number(pgRaw) || 0);
-  const pc = Math.max(0, Number(att1Yr?.p_cuti || 0));
+  const itb = pgRaw === null || pgRaw === undefined || pgRaw === '' ? 0 : Math.max(0, Number(pgRaw) || 0);
+  const ds = Math.max(0, Number(att1Yr?.ds ?? att1Yr?.itb ?? 0));
   const pa = Math.max(0, Number(att1Yr?.pulang_awal || 0));
+  const dspa = Math.round((ds + pa) * 100) / 100;
 
-  const w = warnings && typeof warnings === 'object' ? warnings : {};
-  const hasSp3 = Number(w.sp3 || 0) > 0;
-  const hasSp2 = Number(w.sp2 || 0) > 0;
-  const hasSp1 = Number(w.sp1 || 0) > 0;
-  const hasTgrn = Number(w.tgrn_tertulis || 0) > 0;
+  let monthsActive;
+  let resolvedMonthsSource;
+  let joinDate = '';
+  let includeRule = '';
 
-  const cfg = extractPaRubricConfig(paSettings);
-  const bands = cfg.aspects?.aspect_6 || DEFAULT_PA_RUBRIC_CONFIG.aspects.aspect_6;
-  const dr = cfg.disiplinRules || DEFAULT_PA_RUBRIC_CONFIG.disiplinRules;
-  const kMin = Number(bands.kurang.min);
-  const kMax = Number(bands.kurang.max);
-  const cMin = Number(bands.cukup.min);
-  const cMax = Number(bands.cukup.max);
-  const bMin = Number(bands.baik.min);
-  const bMax = Number(bands.baik.max);
-
-  // Rumus Disiplin (Poin 6): Keterlambatan (T), Ijin Tidak Bekerja (I / P. Gaji), Datang Siang (DS), A, PA, PC & SP
-  // Range nilai auto dikunci ke 3 kategori saja: 1 (Kurang), 9 (Cukup), 20 (Baik).
-  const normMonths = Math.max(1, Math.min(12, Number(monthsWithData || 12)));
-  const tRate = t / normMonths;
-  const paRate = pa / normMonths;
-  const dsRate = ds / normMonths;
-  const izinCountRate = (a + ds + pg + pc) / normMonths;
-  const weightedIzinRate = (a * 2 + pg * 1.5 + ds * 1.0 + pc * 0.5) / normMonths;
-
-  const isKurang = (dr.sp2Sp3TriggersKurang !== false && (hasSp3 || hasSp2))
-    || a >= dr.aMinKurang
-    || tRate > dr.tRateKurang
-    || izinCountRate >= dr.izinRateKurang
-    || paRate >= dr.paRateKurang
-    || (hasSp1 && (tRate > 2 || a >= 1 || paRate > 1.5 || dsRate > 1.5));
-
-  if (isKurang) {
-    const kSpan = Math.max(0, kMax - kMin);
-    const load = Math.max(0, (tRate - dr.tRateKurang) / 2.5)
-      + Math.max(0, (paRate - Math.max(0.5, dr.paRateKurang - 0.5)) / 2)
-      + Math.max(0, (izinCountRate - Math.max(0.5, dr.izinRateKurang - 0.5)) / 2)
-      + (a >= dr.aMinKurang ? (a - dr.aMinKurang + 1) * 0.35 : 0)
-      + (hasSp2 ? 1.2 : 0)
-      + (hasSp3 ? 2.5 : 0);
-    return snapAutoDisciplineScore(Math.max(kMin, Math.min(kMax, kMax - Math.min(kSpan, Math.round(load)))));
+  if (Number.isFinite(Number(monthsWithData)) && Number(monthsWithData) > 0) {
+    monthsActive = Math.max(1, Math.min(12, Math.round(Number(monthsWithData))));
+    resolvedMonthsSource = monthsSource || 'manual';
+    const joinParts = parseJoinDateParts(employee?.join_date || employee?.tanggal_masuk || '');
+    if (joinParts) joinDate = joinParts.iso;
+  } else {
+    const info = resolveEmployeeActiveMonths({
+      employee,
+      year: numYear,
+      monthsCovered: att1Yr?.months_covered,
+      paSettings
+    });
+    monthsActive = info.monthsActive;
+    resolvedMonthsSource = info.monthsSource;
+    joinDate = info.joinDate;
+    includeRule = info.includeRule;
   }
 
-  const isBaik = (!dr.tgrnSp1DisallowsBaik || (!hasSp1 && !hasTgrn))
-    && !hasSp2
-    && !hasSp3
-    && a <= dr.aMaxBaik
-    && pg <= dr.pgMaxBaik
-    && ds <= dr.iMaxBaik
-    && tRate <= dr.tRateBaik
-    && paRate <= dr.paRateBaik
-    && weightedIzinRate <= dr.izinRateBaik;
+  const limitT = monthsActive * 5;
+  const limitItb = monthsActive * 3;
+  const limitDspa = monthsActive * 3;
 
-  if (isBaik) {
-    if (t === 0 && a === 0 && ds === 0 && pg === 0 && pc === 0 && pa === 0) return snapAutoDisciplineScore(bMax);
-    const bSpan = Math.max(0, bMax - bMin);
-    const rawPen = (tRate * 1.6) + (paRate * 1.4) + (weightedIzinRate * 4.0);
-    return snapAutoDisciplineScore(Math.max(bMin, Math.min(bMax, bMax - Math.min(bSpan, Math.ceil(rawPen)))));
-  }
+  const redLineT = t >= limitT;
+  const redLineItb = itb >= limitItb;
+  const redLineDspa = dspa >= limitDspa;
+  const redLineTriggered = redLineT || redLineItb || redLineDspa;
+  const redLineReasons = [];
+  if (redLineT) redLineReasons.push(`T (${t}) ≥ ${limitT}`);
+  if (redLineItb) redLineReasons.push(`ITB (${itb}) ≥ ${limitItb}`);
+  if (redLineDspa) redLineReasons.push(`DS+PA (${dspa}) ≥ ${limitDspa}`);
 
-  const cSpan = Math.max(0, cMax - cMin);
-  const cukupLoad = (tRate / Math.max(1, dr.tRateKurang))
-    + (paRate / Math.max(1, dr.paRateKurang))
-    + (izinCountRate / Math.max(1, dr.izinRateKurang))
-    + (a * 0.45)
-    + (pg * 0.15)
-    + (ds * 0.12)
-    + (hasTgrn ? 0.35 : 0)
-    + (hasSp1 ? 0.65 : 0);
-  return snapAutoDisciplineScore(Math.max(cMin, Math.min(cMax, cMax - Math.min(cSpan, Math.floor(cukupLoad * 1.35)))));
+  const pctT = t / limitT;
+  const pctItb = itb / limitItb;
+  const pctDspa = dspa / limitDspa;
+  const avgPct = (pctT + pctItb + pctDspa) / 3;
+  const penaltyPoints = avgPct * 17;
+  const rawScore = Math.max(1, Math.min(20, 20 - penaltyPoints));
+  const roundedScore = Math.round(rawScore);
+
+  const finalScore = redLineTriggered
+    ? 1
+    : (roundedScore <= 8 ? 1 : (roundedScore <= 16 ? 9 : 20));
+  const groupLabel = finalScore === 1 ? 'Kurang' : (finalScore === 9 ? 'Cukup' : 'Baik');
+
+  return {
+    year: numYear,
+    cutoff,
+    monthsActive,
+    monthsSource: resolvedMonthsSource,
+    joinDate,
+    includeRule,
+    t,
+    itb,
+    ds,
+    pa,
+    dspa,
+    limitT,
+    limitItb,
+    limitDspa,
+    redLineT,
+    redLineItb,
+    redLineDspa,
+    redLineTriggered,
+    redLineReasons,
+    pctT,
+    pctItb,
+    pctDspa,
+    avgPct,
+    penaltyPoints,
+    rawScore,
+    roundedScore,
+    finalScore,
+    groupLabel,
+    sources: attendanceSources || att1Yr?.sources || null
+  };
+}
+
+export function calculateDisciplineScore(att1Yr = {}, options = {}) {
+  return computeDisciplineAudit(att1Yr, options).finalScore;
 }
 
 export function indexMonthlyRecapsByNik(monthlyRecaps = [], year = 2026) {
@@ -530,11 +647,14 @@ export function aggregateOneYearAttendanceForEmployee(arg1 = {}, arg2 = null) {
     staffReviews = [],
     calendarDays = [],
     conditionalHolidays = [],
-    opsSettings = null
+    opsSettings = null,
+    paSettings = null
   } = opts;
   const nik = compactNik(employee?.employee_no || '');
   const nameKey = normKey(employee?.full_name || employee?.employee_name || '');
   const numYear = Number(year) || 2026;
+  const effPaSettings = paSettings || opsSettings?.pa || null;
+  const cutoff = resolvePaCutoffDate(numYear, effPaSettings);
 
   const totals = {
     terlambat: 0,
@@ -548,11 +668,20 @@ export function aggregateOneYearAttendanceForEmployee(arg1 = {}, arg2 = null) {
     cuti_ist: 0,
     present_days: 0,
     off_days: 0,
-    months_covered: []
+    months_covered: [],
+    cutoff,
+    sources: {
+      recapMonths: [],
+      hasDecember: false,
+      decemberEndDate: '',
+      cutoffDate: cutoff.cutoffDate,
+      cutoffLabel: cutoff.label
+    }
   };
 
   let pgTotal = 0;
 
+  const maxRecapMonth = cutoff.enabled ? Math.min(11, cutoff.maxMonth) : 11;
   const monthMap = new Map();
   if (recapsIndex && Number(recapsIndex.year) === numYear && recapsIndex.byNik instanceof Map) {
     const matchedRows = (nik ? recapsIndex.byNik.get(nik) : null)
@@ -561,7 +690,7 @@ export function aggregateOneYearAttendanceForEmployee(arg1 = {}, arg2 = null) {
     for (let i = 0; i < matchedRows.length; i++) {
       const row = matchedRows[i];
       const m = Number(row.month || 0);
-      if (m >= 1 && m <= 11) monthMap.set(m, row);
+      if (m >= 1 && m <= maxRecapMonth) monthMap.set(m, row);
     }
   } else {
     for (const row of (Array.isArray(monthlyRecaps) ? monthlyRecaps : [])) {
@@ -571,16 +700,17 @@ export function aggregateOneYearAttendanceForEmployee(arg1 = {}, arg2 = null) {
       const match = (nik && rowNik && rowNik === nik) || (!rowNik && nameKey && rowName === nameKey);
       if (!match) continue;
       const m = Number(row.month || 0);
-      if (m >= 1 && m <= 11) {
+      if (m >= 1 && m <= maxRecapMonth) {
         monthMap.set(m, row);
       }
     }
   }
 
-  for (let m = 1; m <= 11; m++) {
+  for (let m = 1; m <= maxRecapMonth; m++) {
     const rec = monthMap.get(m);
     if (!rec) continue;
     totals.months_covered.push(m);
+    totals.sources.recapMonths.push(m);
     totals.terlambat += Number(rec.t_days ?? rec.T ?? 0);
     totals.mangkir += Number(rec.a_days ?? rec.A ?? 0);
     totals.sdr += Number(rec.s_days ?? rec.S ?? 0);
@@ -594,39 +724,73 @@ export function aggregateOneYearAttendanceForEmployee(arg1 = {}, arg2 = null) {
     totals.off_days += Number(rec.l_days ?? rec.L ?? 0);
   }
 
-  // Merge December Workspace daily attendance if summaryRow wasn't precomputed (Periode Des YYYY: 6 Des YYYY - 5 Jan YYYY+1)
-  let decRow = decemberSummaryRow;
-  if (!decRow && ((Array.isArray(rawEvents) && rawEvents.length) || (Array.isArray(staffReviews) && staffReviews.length))) {
-    const decWin = getStaffPayrollPeriodWindow(`${numYear}-12`, opsSettings || undefined);
-    const report = processStaffAttendancePeriod({
-      periodKey: `${numYear}-12`,
-      employees: [employee],
-      rawEvents,
-      existingReviews: staffReviews,
-      calendarDays,
-      holidaySchedules: conditionalHolidays,
-      ...(opsSettings ? { settings: opsSettings } : {}),
-      dateRange: { startDate: decWin.startDate, endDate: decWin.endDate }
-    });
-    decRow = report?.summaries?.[0] || null;
-  }
+  const includeDecember = !cutoff.enabled || cutoff.maxMonth >= 12;
+  if (includeDecember) {
+    let decRow = decemberSummaryRow;
+    if (!decRow && ((Array.isArray(rawEvents) && rawEvents.length) || (Array.isArray(staffReviews) && staffReviews.length))) {
+      const decWin = getStaffPayrollPeriodWindow(`${numYear}-12`, opsSettings || undefined);
+      const effEndDate = (cutoff.enabled && cutoff.cutoffDate && cutoff.cutoffDate < decWin.endDate)
+        ? cutoff.cutoffDate
+        : decWin.endDate;
+      if (decWin.startDate <= effEndDate) {
+        const report = processStaffAttendancePeriod({
+          periodKey: `${numYear}-12`,
+          employees: [employee],
+          rawEvents,
+          existingReviews: staffReviews,
+          calendarDays,
+          holidaySchedules: conditionalHolidays,
+          ...(opsSettings ? { settings: opsSettings } : {}),
+          dateRange: { startDate: decWin.startDate, endDate: effEndDate }
+        });
+        decRow = report?.summaries?.[0] || null;
+      }
+    }
 
-  if (decRow && decRow.counts) {
-    const c = decRow.counts;
-    const hasDec = (Array.isArray(decRow.days) && decRow.days.some(d => d && d.code && d.code !== '-' && d.code !== '—'))
-      || Object.values(c).some(v => Number(v || 0) > 0);
-    if (hasDec) totals.months_covered.push(12);
-    totals.terlambat += Number(c.T || 0);
-    totals.mangkir += Number(c.A || 0);
-    totals.sdr += Number(c.S || 0);
-    totals.ds += Number(c.DS || 0);
-    pgTotal += Math.max(0, Number(c.I || 0) || 0);
-    totals.p_cuti += Number(c.PC || 0);
-    totals.pulang_awal += Number(c.PA || 0);
-    totals.cuti += Number(c.CT || 0);
-    totals.cuti_ist += Number(c.CI || 0);
-    totals.present_days += Number(c.H || 0);
-    totals.off_days += Number(c.L || 0);
+    if (decRow) {
+      let c = decRow.counts || null;
+      let hasDec = false;
+      let decLastDate = decRow.decWindowEnd || '';
+
+      if (cutoff.enabled && cutoff.cutoffDate && Array.isArray(decRow.days) && decRow.days.length) {
+        const filteredCounts = { H: 0, S: 0, I: 0, A: 0, T: 0, PA: 0, CT: 0, CI: 0, PC: 0, L: 0, DS: 0 };
+        for (let i = 0; i < decRow.days.length; i++) {
+          const d = decRow.days[i];
+          if (!d) continue;
+          const dIso = String(d.work_date || d.date || '').slice(0, 10);
+          if (dIso && dIso > cutoff.cutoffDate) continue;
+          if (dIso && (!decLastDate || dIso > decLastDate)) decLastDate = dIso;
+          const code = String(d.code || '').trim().toUpperCase();
+          if (code && code !== '-' && code !== '—') hasDec = true;
+          if (Object.prototype.hasOwnProperty.call(filteredCounts, code)) {
+            filteredCounts[code] += 1;
+          }
+        }
+        c = filteredCounts;
+      } else if (c) {
+        hasDec = (Array.isArray(decRow.days) && decRow.days.some(d => d && d.code && d.code !== '-' && d.code !== '—'))
+          || Object.values(c).some(v => Number(v || 0) > 0);
+      }
+
+      if (c) {
+        if (hasDec) {
+          totals.months_covered.push(12);
+          totals.sources.hasDecember = true;
+          totals.sources.decemberEndDate = decLastDate || cutoff.cutoffDate || `${numYear + 1}-01-05`;
+        }
+        totals.terlambat += Number(c.T || 0);
+        totals.mangkir += Number(c.A || 0);
+        totals.sdr += Number(c.S || 0);
+        totals.ds += Number(c.DS || 0);
+        pgTotal += Math.max(0, Number(c.I || 0) || 0);
+        totals.p_cuti += Number(c.PC || 0);
+        totals.pulang_awal += Number(c.PA || 0);
+        totals.cuti += Number(c.CT || 0);
+        totals.cuti_ist += Number(c.CI || 0);
+        totals.present_days += Number(c.H || 0);
+        totals.off_days += Number(c.L || 0);
+      }
+    }
   }
 
   for (const k of ['terlambat', 'mangkir', 'sdr', 'ds', 'p_cuti', 'pulang_awal', 'cuti', 'cuti_ist', 'present_days', 'off_days']) {
@@ -674,10 +838,19 @@ export function buildPaRecordSummary(record = {}, employee = {}, oneYearAttendan
     sp3: Number(record?.warnings?.sp3 || 0)
   };
 
-  const monthsCount = Array.isArray(oneYearAttendance?.months_covered)
-    ? Math.max(1, oneYearAttendance.months_covered.length)
-    : 12;
-  const autoA6 = calculateDisciplineScore(att, { monthsWithData: monthsCount, warnings, paSettings });
+  const appraisalYear = Number(record?.appraisal_year || 2026);
+  const attWithMeta = {
+    ...att,
+    months_covered: oneYearAttendance?.months_covered || record?.attendance_1yr?.months_covered || null,
+    sources: oneYearAttendance?.sources || record?.attendance_1yr?.sources || null
+  };
+  const disciplineAudit = computeDisciplineAudit(attWithMeta, {
+    employee,
+    year: appraisalYear,
+    paSettings,
+    attendanceSources: attWithMeta.sources
+  });
+  const autoA6 = disciplineAudit.finalScore;
   const a6 = clampAspectScore('aspect_6', record?.aspect_6 ?? scores.aspect_6, paSettings) ?? autoA6;
 
   const userSubtotal = (a1 || 0) + (a2 || 0) + (a3 || 0) + (a4 || 0) + (a5 || 0);
@@ -701,7 +874,7 @@ export function buildPaRecordSummary(record = {}, employee = {}, oneYearAttendan
   const rawHrd = String(record?.hrd_reviewer ?? '').trim();
 
   return {
-    appraisal_year: Number(record?.appraisal_year || 2026),
+    appraisal_year: appraisalYear,
     employee_id: record?.employee_id || employee?.id || null,
     employee_no: String(record?.employee_no || employee?.employee_no || '').trim(),
     norm_nik: compactNik(record?.norm_nik || record?.employee_no || employee?.employee_no || ''),
@@ -716,6 +889,7 @@ export function buildPaRecordSummary(record = {}, employee = {}, oneYearAttendan
     aspect_5: a5,
     aspect_6: a6,
     auto_aspect_6: autoA6,
+    discipline_audit: disciplineAudit,
     user_subtotal: userSubtotal,
     user_complete: userComplete,
     total_score: totalScore,

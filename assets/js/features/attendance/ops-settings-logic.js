@@ -444,7 +444,10 @@ export const DEFAULT_PA_RUBRIC_CONFIG = {
     plus2: 84,
     plus1: 75,
     zero: 65
-  }
+  },
+  cutoffEnabled: true,
+  cutoffMonth: 12,
+  cutoffDay: 25
 };
 
 export const DEFAULT_MEAL_TITIK_GROUPS = [
@@ -1037,7 +1040,10 @@ export function normalizePaSettings(rawPa = {}) {
       sp2Sp3TriggersKurang: dr.sp2Sp3TriggersKurang !== false,
       tgrnSp1DisallowsBaik: dr.tgrnSp1DisallowsBaik !== false
     },
-    stepThresholds: { plus3, plus2, plus1, zero }
+    stepThresholds: { plus3, plus2, plus1, zero },
+    cutoffEnabled: src.cutoffEnabled !== false,
+    cutoffMonth: Math.round(sanitizeNum(src.cutoffMonth, def.cutoffMonth, 1, 12)),
+    cutoffDay: Math.round(sanitizeNum(src.cutoffDay, def.cutoffDay, 1, 31))
   };
 }
 

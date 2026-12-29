@@ -1028,6 +1028,13 @@ export async function renderOpsSettingsView(host, ctx) {
           const paCfg = normalizePaSettings(s.pa || DEFAULT_PA_RUBRIC_CONFIG);
           const dr = paCfg.disiplinRules;
           const st = paCfg.stepThresholds;
+          const cutoffMonths = [
+            'Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni',
+            'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'
+          ];
+          const coEnabled = paCfg.cutoffEnabled !== false;
+          const coDay = Number(paCfg.cutoffDay) || 25;
+          const coMonth = Number(paCfg.cutoffMonth) || 12;
           return `
             <div class="ops-subbox" style="margin-top:16px" id="ops-pa-rubric-box">
               <div class="ops-head" style="margin-bottom:8px">
@@ -1039,6 +1046,26 @@ export async function renderOpsSettingsView(host, ctx) {
                   <button type="button" class="btn btn-primary btn-sm" id="ops-pa-rubric-save">Simpan Rumus PA</button>
                 </div>
               </div>
+
+              <div class="ops-form-grid" style="margin-bottom:12px;align-items:end">
+                <label class="ops-check" style="margin:0 0 8px 0">
+                  <input type="checkbox" id="pa-cutoff-enabled" ${coEnabled ? 'checked' : ''}>
+                  <span>Aktifkan Cut-Off Perhitungan PA</span>
+                </label>
+                <label class="ops-field">
+                  <span>Tanggal Cut-Off</span>
+                  <input type="number" min="1" max="31" class="input" id="pa-cutoff-day" value="${coDay}" ${coEnabled ? '' : 'disabled'}>
+                </label>
+                <label class="ops-field">
+                  <span>Bulan Cut-Off</span>
+                  <select class="select" id="pa-cutoff-month" ${coEnabled ? '' : 'disabled'}>
+                    ${cutoffMonths.map((nm, idx) => `
+                      <option value="${idx + 1}" ${(idx + 1) === coMonth ? 'selected' : ''}>${nm}</option>
+                    `).join('')}
+                  </select>
+                </label>
+              </div>
+
               <div class="table-wrap">
                 <table data-no-filter="true">
                   <thead>
@@ -1852,6 +1879,9 @@ export async function renderOpsSettingsView(host, ctx) {
       };
     }
     return normalizePaSettings({
+      cutoffEnabled: Boolean(host.querySelector('#pa-cutoff-enabled')?.checked),
+      cutoffDay: host.querySelector('#pa-cutoff-day')?.value,
+      cutoffMonth: host.querySelector('#pa-cutoff-month')?.value,
       aspects: rawAspects,
       disiplinRules: {
         aMaxBaik: host.querySelector('#pa-dr-a-baik')?.value,
@@ -2064,11 +2094,31 @@ export async function renderOpsSettingsView(host, ctx) {
     setVal('#pa-st-p2', def.stepThresholds.plus2);
     setVal('#pa-st-p1', def.stepThresholds.plus1);
     setVal('#pa-st-zero', def.stepThresholds.zero);
+    const coEn = host.querySelector('#pa-cutoff-enabled');
+    const coDay = host.querySelector('#pa-cutoff-day');
+    const coMonth = host.querySelector('#pa-cutoff-month');
+    if (coEn) coEn.checked = def.cutoffEnabled !== false;
+    if (coDay) {
+      coDay.value = String(def.cutoffDay);
+      coDay.disabled = def.cutoffEnabled === false;
+    }
+    if (coMonth) {
+      coMonth.value = String(def.cutoffMonth);
+      coMonth.disabled = def.cutoffEnabled === false;
+    }
     const sp23 = host.querySelector('#pa-dr-sp23-kurang');
     const sp1 = host.querySelector('#pa-dr-sp1-nobaik');
     if (sp23) sp23.checked = def.disiplinRules.sp2Sp3TriggersKurang !== false;
     if (sp1) sp1.checked = def.disiplinRules.tgrnSp1DisallowsBaik !== false;
     showInlineBanner(host, 'Nilai input rumus PA dikembalikan ke default. Klik Simpan Rumus PA untuk menerapkan.', 'ok');
+  });
+
+  host.querySelector('#pa-cutoff-enabled')?.addEventListener('change', ev => {
+    const enabled = Boolean(ev.currentTarget.checked);
+    const coDay = host.querySelector('#pa-cutoff-day');
+    const coMonth = host.querySelector('#pa-cutoff-month');
+    if (coDay) coDay.disabled = !enabled;
+    if (coMonth) coMonth.disabled = !enabled;
   });
 
     host.querySelector('#ops-pa-rubric-save')?.addEventListener('click', async ev => {

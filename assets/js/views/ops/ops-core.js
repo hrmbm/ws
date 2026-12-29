@@ -93,7 +93,8 @@ import {
   PA_MONTH_NAMES_ID,
   normalizeMonthlyRecapList,
   normalizePaEvaluatorMappings,
-  buildPaRecordSummary
+  buildPaRecordSummary,
+  resolvePaCutoffDate
 } from '../../features/pa/pa-logic.js?v=20261124-hrga-workspace-22';
 import {
   loadOutboxQueue,
@@ -5507,7 +5508,8 @@ export async function loadPerformanceAppraisals(ctx, { year = 2026, evaluatorMap
     : (paRecordsCache.get(cacheKey)?.summarized || rawRows.map(r => buildPaRecordSummary(r, null, null, null, paSettings)));
 }
 
-async function hydrateAndOverlayPaDecemberRows(ctx, rawDecRows = [], decWindow = {}, opsSettings = DEFAULT_OPS_SETTINGS, { force = false, reholzEvents = null } = {}) {
+async function hydrateAndOverlayPaDecemberRows(ctx, rawDecRows = [], decWindow = {}, opsSettings = DEFAULT_OPS_SETTINGS, { force = false, reholzEvents = null, cutoff = null } = {}) {
+  if (cutoff?.enabled && cutoff.maxMonth < 12) return [];
   const rows = Array.isArray(rawDecRows) ? rawDecRows.map(r => ({
     ...r,
     days: Array.isArray(r?.days) ? r.days.map(d => ({ ...d })) : [],
@@ -5515,23 +5517,30 @@ async function hydrateAndOverlayPaDecemberRows(ctx, rawDecRows = [], decWindow =
   })) : [];
   if (!rows.length) return rows;
 
+  const effEndDate = (cutoff?.enabled && cutoff.cutoffDate && decWindow?.endDate && cutoff.cutoffDate < decWindow.endDate)
+    ? cutoff.cutoffDate
+    : decWindow?.endDate;
+  if (cutoff?.enabled && decWindow?.startDate && effEndDate && decWindow.startDate > effEndDate) {
+    return [];
+  }
+  const effWindow = effEndDate ? { ...decWindow, endDate: effEndDate } : { ...decWindow };
+
   const calHolidays = (opsStateCache?.calendarDays || [])
     .filter(c => c?.cal_date && (c.day_type === 'HOLIDAY' || c.day_type === 'CUTI_BERSAMA'))
     .map(c => c.cal_date);
   const payload = {
     window: {
-      ...decWindow,
-      holidayDates: [...new Set([...(Array.isArray(decWindow?.holidayDates) ? decWindow.holidayDates : []), ...calHolidays])]
+      ...effWindow,
+      holidayDates: [...new Set([...(Array.isArray(effWindow?.holidayDates) ? effWindow.holidayDates : []), ...calHolidays])]
     },
     summaries: rows
   };
   hydrateStaffComputedRpcPayload(payload, opsSettings, null);
-
   let rhEvents = Array.isArray(reholzEvents) ? reholzEvents : null;
-  if (!rhEvents && opsSettings?.reholz?.enabled !== false && decWindow?.startDate && decWindow?.endDate) {
+  if (!rhEvents && opsSettings?.reholz?.enabled !== false && effWindow?.startDate && effWindow?.endDate) {
     const rhRes = await fetchReholzLiveAttendanceBundle({
-      startDate: decWindow.startDate,
-      endDate: decWindow.endDate,
+      startDate: effWindow.startDate,
+      endDate: effWindow.endDate,
       employees: getAllKnownEmployees(ctx),
       reholzSettings: opsSettings.reholz || {},
       settings: opsSettings,
@@ -5541,6 +5550,27 @@ async function hydrateAndOverlayPaDecemberRows(ctx, rawDecRows = [], decWindow =
   }
   if (rhEvents?.length) {
     overlayReholzLiveOntoComputed(payload, rhEvents, opsSettings);
+  }
+  // In-memory cutoff trimming (prevents post-cutoff leakage without extra fetches)
+  if (cutoff?.enabled && cutoff.cutoffDate) {
+    for (const row of payload.summaries) {
+      row.decWindowEnd = effWindow.endDate || cutoff.cutoffDate;
+      if (Array.isArray(row.days) && row.days.length) {
+        const trimmedDays = row.days.filter(d => {
+          const dIso = String(d?.work_date || d?.date || '').slice(0, 10);
+          return !dIso || dIso <= cutoff.cutoffDate;
+        });
+        row.days = trimmedDays;
+        const recomputed = { H: 0, S: 0, I: 0, A: 0, T: 0, PA: 0, CT: 0, CI: 0, PC: 0, L: 0, DS: 0 };
+        for (const d of trimmedDays) {
+          const code = String(d?.code || '').trim().toUpperCase();
+          if (Object.prototype.hasOwnProperty.call(recomputed, code)) {
+            recomputed[code] += 1;
+          }
+        }
+        row.counts = recomputed;
+      }
+    }
   }
   return payload.summaries;
 }
@@ -5599,13 +5629,14 @@ export async function loadPaWorkspaceBundle(ctx, { year = 2026, force = false } 
         }
         const paRaw = Array.isArray(raw.paRecords) ? raw.paRecords : [];
         const paRecords = paRaw.map(r => buildPaRecordSummary(r, null, null, evaluatorMappings, paSettings));
+        const paCutoff = resolvePaCutoffDate(numYear, paSettings);
         const decWindow = getStaffPayrollPeriodWindow(`${numYear}-12`, opsSettings);
         const rawDecRows = await hydrateAndOverlayPaDecemberRows(
           ctx,
           Array.isArray(raw.decemberRows) ? raw.decemberRows : [],
           decWindow,
           opsSettings,
-          { force }
+          { force, cutoff: paCutoff }
         );
         const decemberRows = rawDecRows;
         const assistanceRecords = Array.isArray(raw.assistanceRecords) ? raw.assistanceRecords : [];
@@ -5630,6 +5661,7 @@ export async function loadPaWorkspaceBundle(ctx, { year = 2026, force = false } 
               norm_nik: r.norm_nik || '',
               employee_name: r.employee_name || '',
               department: r.department || '',
+              decWindowEnd: r.decWindowEnd || '',
               counts: r.counts || {}
             }))
           };

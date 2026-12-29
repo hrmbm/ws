@@ -6,7 +6,8 @@ import {
   PA_DEFAULT_HRD_REVIEWER,
   resolveConfiguredPaAspects,
   resolvePaWarningsIndex,
-  calculateDisciplineScore,
+  resolvePaCutoffDate,
+  computeDisciplineAudit,
   indexMonthlyRecapsByNik,
   aggregateOneYearAttendanceForEmployee,
   buildPaRecordSummary,
@@ -695,6 +696,7 @@ function buildConclusionRowsHtml(entries = []) {
         <td>
           <div class="pa-concl-actions">
             <button type="button" class="btn btn-sm btn-secondary pa-concl-edit" data-pa-nik="${esc(entry.nikKey)}">Edit</button>
+            <button type="button" class="btn btn-sm btn-ghost pa-concl-audit" data-pa-nik="${esc(entry.nikKey)}">Audit</button>
             <button type="button" class="btn btn-sm btn-ghost pa-concl-xlsx" data-pa-nik="${esc(entry.nikKey)}">Excel</button>
           </div>
         </td>
@@ -759,12 +761,18 @@ async function fetchCompiledPaDataset(ctx, year) {
   const decRows = Array.isArray(bundle?.decemberRows) ? bundle.decemberRows : [];
   const assistanceRecords = Array.isArray(bundle?.assistanceRecords) ? bundle.assistanceRecords : [];
   const paSettings = bundle?.opsSettings?.pa || state?.settings?.pa || null;
+  const paCutoff = resolvePaCutoffDate(year, paSettings);
   if (!decRows.length && !state?.rawEvents?.length && !ctx.isDemoMode) {
     state = await loadOpsState(ctx, false, { domain: 'attendance', includeRawEvents: true }).catch(() => state);
     const effCfg = bundle?.opsSettings || state?.settings || null;
-    if (effCfg?.reholz?.enabled !== false && state) {
+    if (effCfg?.reholz?.enabled !== false && state && (!paCutoff.enabled || paCutoff.maxMonth >= 12)) {
       const decWin = getStaffPayrollPeriodWindow(`${year}-12`, effCfg);
-      await enrichOpsStateWithReholzLive(state, ctx, { startDate: decWin.startDate, endDate: decWin.endDate }).catch(() => null);
+      const effEnd = (paCutoff.enabled && paCutoff.cutoffDate && paCutoff.cutoffDate < decWin.endDate)
+        ? paCutoff.cutoffDate
+        : decWin.endDate;
+      if (effEnd >= decWin.startDate) {
+        await enrichOpsStateWithReholzLive(state, ctx, { startDate: decWin.startDate, endDate: effEnd }).catch(() => null);
+      }
     }
   }
   const warningsByNik = resolvePaWarningsIndex(assistanceRecords, year);
@@ -805,7 +813,8 @@ async function fetchCompiledPaDataset(ctx, year) {
       staffReviews: state?.staffReviews || [],
       calendarDays: state?.calendarDays || [],
       conditionalHolidays: state?.conditionalHolidays || [],
-      opsSettings: effSettings
+      opsSettings: effSettings,
+      paSettings
     });
     const syncedWarnings = warningsByNik.get(nikKey) || { tgrn_tertulis: 0, sp1: 0, sp2: 0, sp3: 0 };
     const hasLiveMonths = Array.isArray(oneYearAtt?.months_covered) && oneYearAtt.months_covered.length > 0;
@@ -871,7 +880,9 @@ export async function renderStaffPerformanceAppraisalView(host, ctx) {
   host.dataset.paDept = host.dataset.paDept || 'ALL';
   host.dataset.paStatus = host.dataset.paStatus || 'ALL';
   host.dataset.paQuery = host.dataset.paQuery || '';
-  const initialCard = host.dataset.paCard === 'manual' ? 'manual' : 'conclusion';
+  const initialCard = (host.dataset.paCard === 'manual' || host.dataset.paCard === 'audit')
+    ? host.dataset.paCard
+    : 'conclusion';
   host.dataset.paCard = initialCard;
 
   let ctrl = host.__paCtrl;
@@ -897,8 +908,10 @@ export async function renderStaffPerformanceAppraisalView(host, ctx) {
       filteredEntries: [],
       conclusionDirty: true,
       manualDirty: true,
+      auditDirty: true,
       manualRenderedOnce: false,
       conclusionRenderedOnce: false,
+      auditRenderedOnce: false,
       previewTimer: null,
       previewRaf: 0,
       manualStepTouched: false
@@ -922,6 +935,7 @@ export async function renderStaffPerformanceAppraisalView(host, ctx) {
     host.dataset.paSelectedNik = activeEntry ? activeEntry.nikKey : '';
     ctrl.conclusionDirty = true;
     ctrl.manualDirty = true;
+    ctrl.auditDirty = true;
   };
 
   const renderConclusionSection = () => {
@@ -1072,28 +1086,120 @@ export async function renderStaffPerformanceAppraisalView(host, ctx) {
     ctrl.manualDirty = false;
   };
 
+  const selectAuditEmployee = (nik, { scrollRoster = false } = {}) => {
+    const matched = ctrl.filteredEntries.find(e => e.nikKey === nik)
+      || ctrl.entryByNik.get(nik)
+      || ctrl.filteredEntries[0]
+      || null;
+    const nextNik = matched ? matched.nikKey : '';
+    host.dataset.paSelectedNik = nextNik;
+
+    const rosterTbody = host.querySelector('#paAuditRosterTbody');
+    if (rosterTbody) {
+      const prevRow = rosterTbody.querySelector('tr.pa-roster-row.is-selected');
+      if (prevRow && prevRow.getAttribute('data-pa-nik') !== nextNik) {
+        prevRow.classList.remove('is-selected');
+      }
+      const nextRow = nextNik ? rosterTbody.querySelector(`tr.pa-roster-row[data-pa-nik="${CSS?.escape ? CSS.escape(nextNik) : nextNik}"]`) : null;
+      if (nextRow) {
+        nextRow.classList.add('is-selected');
+        if (scrollRoster && typeof nextRow.scrollIntoView === 'function') {
+          nextRow.scrollIntoView({ block: 'nearest' });
+        }
+      }
+    }
+
+    const detailPane = host.querySelector('#paAuditDetailPane');
+    if (detailPane) {
+      detailPane.innerHTML = matched
+        ? renderPaAuditDetailHtml(matched, ctrl.year, ctrl.paSettings)
+        : '<div class="card ops-card"><p class="ops-sub">Belum ada karyawan terpilih.</p></div>';
+    }
+  };
+
+  const renderAuditSection = () => {
+    const sec = host.querySelector('#paAuditSection');
+    if (!sec) return;
+    const selectedNik = host.dataset.paSelectedNik || '';
+    const activeEntry = ctrl.filteredEntries.find(e => e.nikKey === selectedNik)
+      || ctrl.filteredEntries[0]
+      || null;
+    const activeNik = activeEntry ? activeEntry.nikKey : '';
+    if (activeNik) host.dataset.paSelectedNik = activeNik;
+
+    if (!ctrl.auditRenderedOnce) {
+      sec.innerHTML = `
+        <div class="pa-admin-split">
+          <div class="card ops-card pa-roster-card">
+            <div class="ops-head" style="margin-bottom:8px;">
+              <div>
+                <h3>Daftar Karyawan (<span id="paAuditRosterCount">${ctrl.filteredEntries.length}</span>)</h3>
+              </div>
+            </div>
+            <div class="table-wrap pa-roster-table-wrap">
+              <table class="data-table pa-roster-table" data-no-filter="true">
+                <thead>
+                  <tr>
+                    <th>Karyawan</th>
+                    <th>Dept</th>
+                    <th class="num">A1–A5</th>
+                    <th class="num">Disiplin</th>
+                    <th class="num">Total</th>
+                    <th>Step</th>
+                    <th>Status</th>
+                  </tr>
+                </thead>
+                <tbody id="paAuditRosterTbody">${buildRosterRowsHtml(ctrl.filteredEntries, activeNik)}</tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="pa-detail-col" id="paAuditDetailPane">
+            ${activeEntry ? renderPaAuditDetailHtml(activeEntry, ctrl.year, ctrl.paSettings) : `
+              <div class="card ops-card">
+                <p class="ops-sub">Belum ada karyawan terpilih.</p>
+              </div>
+            `}
+          </div>
+        </div>
+      `;
+      ctrl.auditRenderedOnce = true;
+    } else if (ctrl.auditDirty) {
+      const cntEl = sec.querySelector('#paAuditRosterCount');
+      const rosterTbody = sec.querySelector('#paAuditRosterTbody');
+      if (cntEl) cntEl.textContent = String(ctrl.filteredEntries.length);
+      if (rosterTbody) rosterTbody.innerHTML = buildRosterRowsHtml(ctrl.filteredEntries, activeNik);
+      selectAuditEmployee(activeNik);
+    }
+    ctrl.auditDirty = false;
+  };
+
   const switchCard = nextCard => {
-    const mode = nextCard === 'manual' ? 'manual' : 'conclusion';
+    const mode = (nextCard === 'manual' || nextCard === 'audit') ? nextCard : 'conclusion';
     host.dataset.paCard = mode;
     host.querySelectorAll('.drv-report-card[data-pa-card]').forEach(btn => {
       btn.classList.toggle('is-active', btn.dataset.paCard === mode);
     });
     const conclSec = host.querySelector('#paConclusionSection');
     const manSec = host.querySelector('#paManualSection');
+    const auditSec = host.querySelector('#paAuditSection');
+    conclSec?.classList.toggle('hidden', mode !== 'conclusion');
+    manSec?.classList.toggle('hidden', mode !== 'manual');
+    auditSec?.classList.toggle('hidden', mode !== 'audit');
     if (mode === 'manual') {
-      conclSec?.classList.add('hidden');
       renderManualSection();
-      manSec?.classList.remove('hidden');
+    } else if (mode === 'audit') {
+      renderAuditSection();
     } else {
-      manSec?.classList.add('hidden');
       renderConclusionSection();
-      conclSec?.classList.remove('hidden');
     }
   };
 
   const renderVisibleSection = () => {
     if (host.dataset.paCard === 'manual') {
       renderManualSection();
+    } else if (host.dataset.paCard === 'audit') {
+      renderAuditSection();
     } else {
       renderConclusionSection();
     }
@@ -1107,7 +1213,9 @@ export async function renderStaffPerformanceAppraisalView(host, ctx) {
     const deptFilter = host.dataset.paDept || 'ALL';
     const statusFilter = host.dataset.paStatus || 'ALL';
     const searchQuery = String(host.dataset.paQuery || '').trim();
-    const activeCard = host.dataset.paCard === 'manual' ? 'manual' : 'conclusion';
+    const activeCard = (host.dataset.paCard === 'manual' || host.dataset.paCard === 'audit')
+      ? host.dataset.paCard
+      : 'conclusion';
 
     host.innerHTML = `
       <div class="ops-stack" id="paWorkspaceRoot">
@@ -1164,30 +1272,44 @@ export async function renderStaffPerformanceAppraisalView(host, ctx) {
             </label>
           </div>
 
-          <div class="drv-report-cards" role="tablist" aria-label="Tampilan Performance Appraisal">
+          <div class="drv-report-cards pa-report-cards" role="tablist" aria-label="Tampilan Performance Appraisal">
             <button type="button" class="drv-report-card ${activeCard === 'conclusion' ? 'is-active' : ''}" data-pa-card="conclusion">
               <div class="drv-report-card-eyebrow">Ringkasan</div>
-              <div class="drv-report-card-title">PA Conclusion</div>
+              <div class="drv-report-card-title">PA</div>
             </button>
             <button type="button" class="drv-report-card ${activeCard === 'manual' ? 'is-active' : ''}" data-pa-card="manual">
               <div class="drv-report-card-eyebrow">Editor</div>
-              <div class="drv-report-card-title">Penyesuaian Manual</div>
+              <div class="drv-report-card-title">Penyesuaian</div>
+            </button>
+            <button type="button" class="drv-report-card ${activeCard === 'audit' ? 'is-active' : ''}" data-pa-card="audit">
+              <div class="drv-report-card-eyebrow">Rincian Rumus</div>
+              <div class="drv-report-card-title">Audit</div>
             </button>
           </div>
         </div>
 
-        <section id="paConclusionSection" class="${activeCard === 'manual' ? 'hidden' : ''}" data-no-dmy-wrap="true"></section>
+        <section id="paConclusionSection" class="${activeCard === 'conclusion' ? '' : 'hidden'}" data-no-dmy-wrap="true"></section>
         <section id="paManualSection" class="${activeCard === 'manual' ? '' : 'hidden'}" data-no-dmy-wrap="true"></section>
+        <section id="paAuditSection" class="${activeCard === 'audit' ? '' : 'hidden'}" data-no-dmy-wrap="true"></section>
       </div>
     `;
 
     const rootEl = host.querySelector('#paWorkspaceRoot');
     rootEl?.querySelectorAll('.drv-report-card[data-pa-card]').forEach(btn => {
       btn.addEventListener('click', () => {
-        const nextCard = btn.dataset.paCard === 'manual' ? 'manual' : 'conclusion';
+        const rawCard = btn.dataset.paCard;
+        const nextCard = (rawCard === 'manual' || rawCard === 'audit') ? rawCard : 'conclusion';
         if (nextCard === host.dataset.paCard) return;
         switchCard(nextCard);
       });
+    });
+
+    rootEl?.querySelector('#paAuditSection')?.addEventListener('click', ev => {
+      const rosterRow = ev.target.closest('.pa-roster-row');
+      if (!rosterRow) return;
+      const nik = rosterRow.getAttribute('data-pa-nik') || '';
+      if (!nik || nik === host.dataset.paSelectedNik) return;
+      selectAuditEmployee(nik);
     });
 
     rootEl?.querySelector('#paYearFilter')?.addEventListener('change', e => {
@@ -1311,6 +1433,15 @@ export async function renderStaffPerformanceAppraisalView(host, ctx) {
         return;
       }
 
+      const auditBtn = ev.target.closest('.pa-concl-audit');
+      if (auditBtn) {
+        const nik = auditBtn.dataset.paNik || '';
+        host.dataset.paSelectedNik = nik;
+        switchCard('audit');
+        selectAuditEmployee(nik, { scrollRoster: true });
+        return;
+      }
+
       const xlsxBtn = ev.target.closest('.pa-concl-xlsx');
       if (xlsxBtn) {
         const matched = ctrl.entryByNik.get(xlsxBtn.dataset.paNik || '');
@@ -1358,7 +1489,7 @@ export async function renderStaffPerformanceAppraisalView(host, ctx) {
       const stepInp = form.querySelector('[name="step_plus"]');
       const a6Inp = form.querySelector('[data-pa-field="aspect_6"]');
       if (recalcAutoA6 && a6Inp) {
-        const att = {};
+        const att = { months_covered: entry.oneYearAtt?.months_covered || [] };
         form.querySelectorAll('[data-pa-att]').forEach(inp => {
           const attKey = inp.getAttribute('data-pa-att');
           if (attKey === 'p_gaji' && String(inp.value ?? '').trim() === '') {
@@ -1367,14 +1498,13 @@ export async function renderStaffPerformanceAppraisalView(host, ctx) {
             att[attKey] = Math.max(0, Number(inp.value || 0));
           }
         });
-        const warnings = {};
-        form.querySelectorAll('[data-pa-warn]').forEach(inp => {
-          warnings[inp.getAttribute('data-pa-warn')] = Math.max(0, Math.round(Number(inp.value || 0)));
+        const audit = computeDisciplineAudit(att, {
+          employee: entry.employee,
+          year: ctrl.year,
+          paSettings: ctrl.paSettings,
+          attendanceSources: entry.oneYearAtt?.sources || null
         });
-        const monthsWithData = Array.isArray(entry.oneYearAtt?.months_covered) && entry.oneYearAtt.months_covered.length
-          ? entry.oneYearAtt.months_covered.length
-          : 12;
-        const nextAutoA6 = calculateDisciplineScore(att, { monthsWithData, warnings, paSettings: ctrl.paSettings });
+        const nextAutoA6 = audit.finalScore;
         a6Inp.value = String(nextAutoA6);
         const autoBtn = form.querySelector('#paResetAutoA6Btn');
         if (autoBtn) autoBtn.textContent = `Auto (${nextAutoA6})`;
@@ -1449,8 +1579,7 @@ export async function renderStaffPerformanceAppraisalView(host, ctx) {
         return;
       }
       if (el.getAttribute('name') === 'total_score') return;
-      const isAttOrWarn = el.hasAttribute('data-pa-att') || el.hasAttribute('data-pa-warn');
-      handleEditorMutate(detailPane, entry, isAttOrWarn);
+      handleEditorMutate(detailPane, entry, el.hasAttribute('data-pa-att'));
     });
 
     manSec?.addEventListener('change', ev => {
@@ -1458,8 +1587,7 @@ export async function renderStaffPerformanceAppraisalView(host, ctx) {
       if (!el?.closest?.('#paHrEditForm')) return;
       const { detailPane, entry } = getActiveDetailEntry();
       if (!detailPane || !entry) return;
-      const isAttOrWarn = el.hasAttribute('data-pa-att') || el.hasAttribute('data-pa-warn');
-      handleEditorMutate(detailPane, entry, isAttOrWarn);
+      handleEditorMutate(detailPane, entry, el.hasAttribute('data-pa-att'));
     });
 
     manSec?.addEventListener('focusout', ev => {
@@ -1493,6 +1621,7 @@ export async function renderStaffPerformanceAppraisalView(host, ctx) {
         entry.summary = { ...savedSummary, status: nextStatus };
         ctrl.dataRev = getOpsDataRevision();
         ctrl.conclusionDirty = true;
+        ctrl.auditDirty = true;
 
         const rosterRow = manSec.querySelector(`#paRosterTbody tr[data-pa-nik="${CSS?.escape ? CSS.escape(entry.nikKey) : entry.nikKey}"]`);
         if (rosterRow) rosterRow.innerHTML = buildRosterRowInnerHtml(entry);
@@ -1678,4 +1807,224 @@ function collectPaDraftFromDetailPane(detailPane, baseEntry, evaluatorMappings =
   next.status = form.querySelector('[name="status"]')?.value || 'draft';
 
   return buildPaRecordSummary(next, baseEntry.employee, baseEntry.oneYearAtt, evaluatorMappings, paSettings);
+}
+
+const fmtAuditNum = (v, digits = 2) => {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return '0';
+  return Number.isInteger(n) ? String(n) : n.toFixed(digits).replace(/\.?0+$/, '');
+};
+
+const fmtAuditPct = v => {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return '0%';
+  return `${(n * 100).toFixed(2).replace(/\.?0+$/, '')}%`;
+};
+
+function renderPaAuditDetailHtml(entry, year, paSettings = null) {
+  const s = entry.summary;
+  const att = s.attendance_1yr || entry.oneYearAtt || {};
+  const audit = computeDisciplineAudit(att, {
+    employee: entry.employee,
+    year,
+    paSettings,
+    attendanceSources: att.sources || entry.oneYearAtt?.sources || null
+  });
+  const src = audit.sources || {};
+  const recapCount = Array.isArray(src.recapMonths) ? src.recapMonths.length : 0;
+  const decEnd = src.decemberEndDate || src.cutoffDate || '';
+  const attOrigin = [
+    recapCount ? `HRMS (${recapCount} bln)` : '',
+    src.hasDecember ? `Absensi Des${decEnd ? ` s.d. ${decEnd}` : ''}` : ''
+  ].filter(Boolean).join(' + ') || 'Input Manual / Belum Ada';
+
+  const joinLabel = audit.joinDate || '—';
+  const monthsSourceLabel = audit.monthsSource === 'join_date'
+    ? (audit.includeRule ? `Tgl Masuk (${audit.includeRule})` : 'Tgl Masuk')
+    : (audit.monthsSource === 'attendance_data' ? 'Bulan Data Absensi' : 'Manual');
+
+  const isManualOverride = s.aspect_6 !== null && s.aspect_6 !== undefined && Number(s.aspect_6) !== audit.finalScore;
+  const a1to5 = ['aspect_1', 'aspect_2', 'aspect_3', 'aspect_4', 'aspect_5']
+    .map((k, i) => ({ label: `A${i + 1}`, val: s[k] }));
+  const sub15 = Number(s.user_subtotal || 0);
+  const a6Final = s.aspect_6 ?? audit.finalScore;
+  const totalFinal = s.total_score ?? (sub15 + Number(a6Final || 0));
+
+  return `
+    <div class="card ops-card" data-pa-audit-nik="${esc(entry.nikKey)}">
+      <div class="ops-head" style="margin-bottom:12px;">
+        <div>
+          <h3>${esc(s.employee_name || '-')} · ${getPaStatusBadgeHtml(entry.displayStatus)}</h3>
+          <p class="ops-sub">
+            NIK: <strong>${esc(s.employee_no || '-')}</strong> · Dept: <strong>${esc(s.department || '-')}</strong>
+          </p>
+        </div>
+        <div class="ops-actions">
+          <span class="pa-status-tag ${audit.finalScore === 20 ? 'pa-st-final' : (audit.finalScore === 9 ? 'pa-st-submitted' : 'pa-st-empty')}">
+            Disiplin: ${audit.finalScore} (${esc(audit.groupLabel)})
+          </span>
+        </div>
+      </div>
+
+      <div class="pa-audit-meta-strip">
+        <div class="pa-audit-kv">
+          <div class="pa-audit-kv-label">Tgl Masuk</div>
+          <div class="pa-audit-kv-val">${esc(joinLabel)}</div>
+          <div class="pa-audit-kv-sub">Direktori Karyawan</div>
+        </div>
+        <div class="pa-audit-kv">
+          <div class="pa-audit-kv-label">Cut-Off PA</div>
+          <div class="pa-audit-kv-val">${esc(audit.cutoff?.label || '-')}</div>
+          <div class="pa-audit-kv-sub">${audit.cutoff?.enabled ? 'Data setelahnya diabaikan' : 'Satu periode penuh'}</div>
+        </div>
+        <div class="pa-audit-kv">
+          <div class="pa-audit-kv-label">Bulan Aktif (N)</div>
+          <div class="pa-audit-kv-val">${audit.monthsActive} bulan</div>
+          <div class="pa-audit-kv-sub">${esc(monthsSourceLabel)}</div>
+        </div>
+        <div class="pa-audit-kv">
+          <div class="pa-audit-kv-label">Asal Absensi</div>
+          <div class="pa-audit-kv-val" style="font-size:12px;">${esc(attOrigin)}</div>
+          <div class="pa-audit-kv-sub">Kode: T, I (ITB), DS, PA</div>
+        </div>
+      </div>
+
+      <div class="pa-audit-section">
+        <h4 class="pa-audit-section-title">1. Data Asli &amp; Batas Buruk</h4>
+        <div class="table-wrap">
+          <table class="data-table pa-audit-table" data-no-filter="true">
+            <thead>
+              <tr>
+                <th>Kriteria</th>
+                <th>Kode</th>
+                <th class="num">Nilai Asli</th>
+                <th>Rumus Batas Buruk</th>
+                <th class="num">Batas</th>
+                <th class="num">Porsi Beban</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Terlambat</td>
+                <td><code>T</code></td>
+                <td class="num"><strong>${fmtAuditNum(audit.t)}</strong></td>
+                <td class="pa-audit-mono">${audit.monthsActive} × 5</td>
+                <td class="num">${fmtAuditNum(audit.limitT)}</td>
+                <td class="num">${fmtAuditPct(audit.pctT)}</td>
+              </tr>
+              <tr>
+                <td>Izin Tidak Bekerja</td>
+                <td><code>I</code></td>
+                <td class="num"><strong>${fmtAuditNum(audit.itb)}</strong></td>
+                <td class="pa-audit-mono">${audit.monthsActive} × 3</td>
+                <td class="num">${fmtAuditNum(audit.limitItb)}</td>
+                <td class="num">${fmtAuditPct(audit.pctItb)}</td>
+              </tr>
+              <tr>
+                <td>Dtg Siang + Plg Cepat</td>
+                <td><code>DS + PA</code></td>
+                <td class="num"><strong>${fmtAuditNum(audit.dspa)}</strong> <span class="ops-sub">(${fmtAuditNum(audit.ds)} + ${fmtAuditNum(audit.pa)})</span></td>
+                <td class="pa-audit-mono">${audit.monthsActive} × 3</td>
+                <td class="num">${fmtAuditNum(audit.limitDspa)}</td>
+                <td class="num">${fmtAuditPct(audit.pctDspa)}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="pa-audit-section">
+        <h4 class="pa-audit-section-title">2. Rumus &amp; Tahap Hitung Disiplin (A6)</h4>
+        <div class="pa-audit-eq-list">
+          <div class="pa-audit-eq ${audit.redLineTriggered ? 'is-danger' : 'is-ok'}">
+            <div class="pa-audit-eq-label">Cek Batas Merah</div>
+            <div class="pa-audit-eq-expr">
+              T ≥ ${audit.limitT} · ITB ≥ ${audit.limitItb} · DS+PA ≥ ${audit.limitDspa}
+              ${audit.redLineTriggered ? ` — <strong>${esc(audit.redLineReasons.join(', '))}</strong>` : ''}
+            </div>
+            <div class="pa-audit-eq-res">${audit.redLineTriggered ? 'KENA → 1' : 'AMAN'}</div>
+          </div>
+
+          <div class="pa-audit-eq">
+            <div class="pa-audit-eq-label">Porsi T</div>
+            <div class="pa-audit-eq-expr">
+              ${fmtAuditNum(audit.t)} <span class="op">÷</span> (${audit.monthsActive} <span class="op">×</span> 5)
+              <span class="op">=</span> ${fmtAuditNum(audit.t)} <span class="op">÷</span> ${audit.limitT}
+            </div>
+            <div class="pa-audit-eq-res">${fmtAuditPct(audit.pctT)}</div>
+          </div>
+
+          <div class="pa-audit-eq">
+            <div class="pa-audit-eq-label">Porsi ITB</div>
+            <div class="pa-audit-eq-expr">
+              ${fmtAuditNum(audit.itb)} <span class="op">÷</span> (${audit.monthsActive} <span class="op">×</span> 3)
+              <span class="op">=</span> ${fmtAuditNum(audit.itb)} <span class="op">÷</span> ${audit.limitItb}
+            </div>
+            <div class="pa-audit-eq-res">${fmtAuditPct(audit.pctItb)}</div>
+          </div>
+
+          <div class="pa-audit-eq">
+            <div class="pa-audit-eq-label">Porsi DS + PA</div>
+            <div class="pa-audit-eq-expr">
+              (${fmtAuditNum(audit.ds)} <span class="op">+</span> ${fmtAuditNum(audit.pa)}) <span class="op">÷</span> (${audit.monthsActive} <span class="op">×</span> 3)
+              <span class="op">=</span> ${fmtAuditNum(audit.dspa)} <span class="op">÷</span> ${audit.limitDspa}
+            </div>
+            <div class="pa-audit-eq-res">${fmtAuditPct(audit.pctDspa)}</div>
+          </div>
+
+          <div class="pa-audit-eq">
+            <div class="pa-audit-eq-label">Rata-Rata Beban</div>
+            <div class="pa-audit-eq-expr">
+              (${fmtAuditPct(audit.pctT)} <span class="op">+</span> ${fmtAuditPct(audit.pctItb)} <span class="op">+</span> ${fmtAuditPct(audit.pctDspa)}) <span class="op">÷</span> 3
+            </div>
+            <div class="pa-audit-eq-res">${fmtAuditPct(audit.avgPct)}</div>
+          </div>
+
+          <div class="pa-audit-eq">
+            <div class="pa-audit-eq-label">Skor Awal (1–20)</div>
+            <div class="pa-audit-eq-expr">
+              20 <span class="op">−</span> (${fmtAuditPct(audit.avgPct)} <span class="op">×</span> 17)
+              <span class="op">=</span> 20 <span class="op">−</span> ${fmtAuditNum(audit.penaltyPoints)}
+              <span class="op">=</span> ${fmtAuditNum(audit.rawScore)} → bulat <strong>${audit.roundedScore}</strong>
+            </div>
+            <div class="pa-audit-eq-res">${audit.roundedScore}</div>
+          </div>
+
+          <div class="pa-audit-eq is-final">
+            <div class="pa-audit-eq-label">Kelompok Akhir</div>
+            <div class="pa-audit-eq-expr">
+              ${audit.redLineTriggered
+                ? 'Terkena batas merah → paksa ke <strong>1 (Kurang)</strong>'
+                : '1–8 → 1 · 9–16 → 9 · 17–20 → 20'}
+            </div>
+            <div class="pa-audit-eq-res">${audit.finalScore} · ${esc(audit.groupLabel)}</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="pa-audit-section">
+        <h4 class="pa-audit-section-title">3. Nilai Akhir PA</h4>
+        <div class="pa-audit-final-grid">
+          ${a1to5.map(item => `
+            <div class="pa-audit-chip">
+              <div class="pa-audit-chip-k">${item.label}</div>
+              <div class="pa-audit-chip-v">${formatPaScoreCell(item.val)}</div>
+            </div>
+          `).join('')}
+          <div class="pa-audit-chip is-highlight">
+            <div class="pa-audit-chip-k">A6${isManualOverride ? ' (Manual)' : ' (Rumus)'}</div>
+            <div class="pa-audit-chip-v">${formatPaScoreCell(a6Final)}</div>
+          </div>
+          <div class="pa-audit-chip is-highlight">
+            <div class="pa-audit-chip-k">Total Poin</div>
+            <div class="pa-audit-chip-v">${formatPaScoreCell(totalFinal)}</div>
+          </div>
+          <div class="pa-audit-chip">
+            <div class="pa-audit-chip-k">Step</div>
+            <div class="pa-audit-chip-v">${esc(s.step_plus || '—')}</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
 }

@@ -846,7 +846,9 @@ export function renderChunkedRows(tbody, items, renderItemHtml, opts = {}) {
     return;
   }
 
-  const firstEnd = Math.min(list.length, Math.max(1, Number(initialCount) || 24));
+  const parentTable = tbody.closest?.('table');
+  const hasActiveColFilter = Boolean(parentTable && tableFilterStateMap.get(parentTable)?.filters?.size > 0);
+  const firstEnd = Math.min(list.length, hasActiveColFilter ? list.length : Math.max(1, Number(initialCount) || 24));
   let initialHtml = '';
   for (let i = 0; i < firstEnd; i++) {
     initialHtml += renderItemHtml(list[i], i);
@@ -1139,6 +1141,50 @@ export function applyActiveTableFilters(table) {
 
   syncTableHeaderFilterBadges(table);
   table.dispatchEvent(new CustomEvent('tablefilterchange', { bubbles: true, detail: { hasFilters: true, visibleCount } }));
+}
+
+export function isDataTableRowVisible(tr) {
+  if (!tr || tr.nodeType !== 1 || tr.tagName !== 'TR') return false;
+  if (
+    tr.classList?.contains('th-filter-hidden-row') ||
+    tr.classList?.contains('th-filter-empty-row') ||
+    tr.classList?.contains('hidden')
+  ) {
+    return false;
+  }
+  if (tr.hidden || tr.style?.display === 'none') return false;
+  if (tr.querySelector?.('.table-empty, .empty-row, td.empty')) return false;
+  return true;
+}
+
+export function getVisibleTableRowCheckboxes(tableOrTbody, checkboxSelector = 'input[type="checkbox"]', { flush = false } = {}) {
+  if (!tableOrTbody) return [];
+  const tbody = tableOrTbody.tagName === 'TBODY'
+    ? tableOrTbody
+    : (tableOrTbody.tBodies?.[0] || tableOrTbody.querySelector?.('tbody') || null);
+  if (!tbody) return [];
+  const table = tbody.closest?.('table') || (tableOrTbody.tagName === 'TABLE' ? tableOrTbody : null);
+  if (flush) {
+    if (typeof tbody._flushChunks === 'function') {
+      tbody._flushChunks();
+    }
+    if (table && tableFilterStateMap.get(table)?.filters?.size) {
+      applyActiveTableFilters(table);
+    }
+  }
+  const result = [];
+  const rows = tbody.rows || [];
+  for (let i = 0; i < rows.length; i += 1) {
+    const tr = rows[i];
+    if (!isDataTableRowVisible(tr)) continue;
+    const boxes = tr.querySelectorAll?.(checkboxSelector);
+    if (!boxes?.length) continue;
+    for (let j = 0; j < boxes.length; j += 1) {
+      const cb = boxes[j];
+      if (cb && !cb.disabled) result.push(cb);
+    }
+  }
+  return result;
 }
 
 export function refreshTableColumnFilters(table) {

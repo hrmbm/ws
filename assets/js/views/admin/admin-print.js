@@ -1,5 +1,5 @@
 import { TEMPLATE_URL, DEFAULT_MASTER_REVISION } from '../../core/config.js?v=20261124-hrga-workspace-22';
-import { $, $$, esc, idDate, formatAppError, savePortalSettingsBatch, renderChunkedRows } from '../../core/common.js?v=20261124-hrga-workspace-22';
+import { $, $$, esc, idDate, formatAppError, savePortalSettingsBatch, renderChunkedRows, getVisibleTableRowCheckboxes, isDataTableRowVisible } from '../../core/common.js?v=20261124-hrga-workspace-22';
 import {
   deriveCandidateProgress,
   collectAvailableMonthKeys,
@@ -457,9 +457,13 @@ export function renderPrintView(ctx) {
     }
     const selAll = $('#print-select-all');
     if (selAll) {
-      const checkedCount = currentVisible.filter(a => selectedPrintIds.has(String(a.id))).length;
-      selAll.checked = currentVisible.length > 0 && checkedCount === currentVisible.length;
-      selAll.indeterminate = checkedCount > 0 && checkedCount < currentVisible.length;
+      const visibleCheckboxes = getVisibleTableRowCheckboxes($('#candidate-rows'), 'input[data-print-check]', { flush: false });
+      const checkedCount = visibleCheckboxes.filter(cb => {
+        const sid = String(cb.dataset.printCheck || '');
+        return sid && selectedPrintIds.has(sid);
+      }).length;
+      selAll.checked = visibleCheckboxes.length > 0 && checkedCount === visibleCheckboxes.length;
+      selAll.indeterminate = checkedCount > 0 && checkedCount < visibleCheckboxes.length;
     }
   };
 
@@ -475,12 +479,30 @@ export function renderPrintView(ctx) {
   $('#print-select-all')?.addEventListener('change', e => {
     const on = Boolean(e.target.checked);
     const tbody = $('#candidate-rows');
-    tbody?._flushChunks?.();
-    currentVisible.forEach(a => {
-      const sid = String(a.id);
-      if (on) selectedPrintIds.add(sid); else selectedPrintIds.delete(sid);
+    const visibleCheckboxes = getVisibleTableRowCheckboxes(tbody, 'input[data-print-check]', { flush: true });
+    visibleCheckboxes.forEach(cb => {
+      const sid = String(cb.dataset.printCheck || '');
+      if (sid) {
+        if (on) selectedPrintIds.add(sid); else selectedPrintIds.delete(sid);
+      }
+      cb.checked = on;
     });
-    $$('[data-print-check]', tbody).forEach(cb => { cb.checked = on; });
+    syncBulkUi();
+  });
+  $('#candidate-rows')?.closest('table')?.addEventListener('tablefilterchange', () => {
+    const tbody = $('#candidate-rows');
+    if (tbody) {
+      for (let i = 0; i < tbody.rows.length; i += 1) {
+        const tr = tbody.rows[i];
+        if (isDataTableRowVisible(tr)) continue;
+        const cb = tr.querySelector('input[data-print-check]');
+        if (cb) {
+          const sid = String(cb.dataset.printCheck || '');
+          if (sid) selectedPrintIds.delete(sid);
+          cb.checked = false;
+        }
+      }
+    }
     syncBulkUi();
   });
   $('#bulk-print-zip')?.addEventListener('click', () => {

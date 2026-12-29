@@ -35,7 +35,8 @@ import {
   getSettingsSig,
   getOrComputeDriverPayrollCached,
   invalidateDriverPayrollCache,
-  broadcastCacheInvalidation
+  broadcastCacheInvalidation,
+  mountOpsModal
 } from './ops-core.js?v=20261124-hrga-workspace-22';
 
 const _driverRecMemo = new Map();
@@ -878,6 +879,7 @@ export async function renderDriverReportsView(host, ctx, options = {}) {
     getAllKnownEmployees,
     showInlineBanner,
     exportSheetXlsx,
+    mountOpsModal,
     OPS_SETTINGS_KEY,
     DRIVER_ADJUSTMENTS_KEY,
     DRIVER_CHECKSHEET_OVERRIDES_KEY,

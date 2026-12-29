@@ -1,4 +1,4 @@
-import { $, $$, esc, formatAppError, savePortalSettingsBatch } from '../../core/common.js?v=20261124-hrga-workspace-22';
+import { $, $$, esc, formatAppError, savePortalSettingsBatch, getVisibleTableRowCheckboxes } from '../../core/common.js?v=20261124-hrga-workspace-22';
 import { FORM_INFO_SOURCES, buildShareUrl } from '../../features/recruitment/vacancy-logic.js?v=20261124-hrga-workspace-22';
 import {
   APPLY_CUSTOM_FIELD_TYPES,
@@ -1446,10 +1446,10 @@ async function renderRecruitTransferredOsTab(host, ctx) {
           <span class="status-pill blue">Siap Disimpan: ${selectableRows.length}</span>
         </div>
         <div class="table-wrap" style="max-height:360px;overflow:auto;">
-          <table class="data-table">
+          <table class="data-table" id="os-preview-table">
             <thead>
               <tr>
-                <th style="width:40px">Pilih</th>
+                <th class="recruit-col-check"><input type="checkbox" id="os-select-all" aria-label="Pilih semua"></th>
                 <th>Nama Kandidat</th>
                 <th>Sumber List</th>
                 <th>Posisi</th>
@@ -1463,7 +1463,7 @@ async function renderRecruitTransferredOsTab(host, ctx) {
                 const checked = !disabled && !transferredOsUncheckedIdxSet.has(idx);
                 return `
                   <tr>
-                    <td><input type="checkbox" class="os-row-check" data-os-idx="${idx}" ${disabled ? 'disabled' : (checked ? 'checked' : '')}></td>
+                    <td class="recruit-col-check"><input type="checkbox" class="os-row-check" data-os-idx="${idx}" ${disabled ? 'disabled' : (checked ? 'checked' : '')}></td>
                     <td><b>${esc(r.candidate_name)}</b>${r.candidate_nik ? `<br><small>NIK ${esc(r.candidate_nik)}</small>` : ''}</td>
                     <td><span class="status-pill ${r.matched ? 'green' : 'gray'}">${esc(r.sourceLabel)}</span></td>
                     <td>${esc(r.applied_position || '—')}</td>
@@ -1513,19 +1513,50 @@ async function renderRecruitTransferredOsTab(host, ctx) {
     void renderRecruitTransferredOsTab(host, ctx);
   });
 
-  host.addEventListener('change', e => {
-    const cb = e.target?.closest?.('.os-row-check');
-    if (!cb) return;
-    const idx = Number(cb.dataset.osIdx);
-    if (!Number.isFinite(idx)) return;
-    if (cb.checked) transferredOsUncheckedIdxSet.delete(idx);
-    else transferredOsUncheckedIdxSet.add(idx);
+  const syncOsSaveButtonAndSelectAll = () => {
     const saveBtn = $('#os-save-btn', host);
     if (saveBtn) {
       const nextCount = previewRows.filter((r, i) => (r.matched || transferredOsIncludeUnmatched) && !transferredOsUncheckedIdxSet.has(i)).length;
       saveBtn.disabled = nextCount === 0;
       saveBtn.textContent = `Simpan Transferred to OS (${nextCount})`;
     }
+    const selAll = $('#os-select-all', host);
+    const osTable = $('#os-preview-table', host);
+    if (selAll && osTable) {
+      const visibleCheckboxes = getVisibleTableRowCheckboxes(osTable, '.os-row-check', { flush: false });
+      const checkedCount = visibleCheckboxes.filter(cb => cb.checked).length;
+      selAll.disabled = visibleCheckboxes.length === 0;
+      selAll.checked = visibleCheckboxes.length > 0 && checkedCount === visibleCheckboxes.length;
+      selAll.indeterminate = checkedCount > 0 && checkedCount < visibleCheckboxes.length;
+    }
+  };
+
+  syncOsSaveButtonAndSelectAll();
+
+  $('#os-select-all', host)?.addEventListener('change', e => {
+    const checked = Boolean(e.target.checked);
+    const osTable = $('#os-preview-table', host);
+    const visibleCheckboxes = getVisibleTableRowCheckboxes(osTable, '.os-row-check', { flush: true });
+    for (const cb of visibleCheckboxes) {
+      const idx = Number(cb.dataset.osIdx);
+      if (!Number.isFinite(idx)) continue;
+      cb.checked = checked;
+      if (checked) transferredOsUncheckedIdxSet.delete(idx);
+      else transferredOsUncheckedIdxSet.add(idx);
+    }
+    syncOsSaveButtonAndSelectAll();
+  });
+
+  const osTable = $('#os-preview-table', host);
+  osTable?.addEventListener('tablefilterchange', syncOsSaveButtonAndSelectAll);
+  osTable?.addEventListener('change', e => {
+    const cb = e.target?.closest?.('.os-row-check');
+    if (!cb) return;
+    const idx = Number(cb.dataset.osIdx);
+    if (!Number.isFinite(idx)) return;
+    if (cb.checked) transferredOsUncheckedIdxSet.delete(idx);
+    else transferredOsUncheckedIdxSet.add(idx);
+    syncOsSaveButtonAndSelectAll();
   });
 
   $('#os-page-prev', host)?.addEventListener('click', () => {

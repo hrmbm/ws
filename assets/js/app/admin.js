@@ -1854,10 +1854,10 @@ function triggerBackgroundRevalidate() {
             });
           }
           else if (activeView === 'invited') await renderInvitedView();
-          else if (activeView === 'stage1') await renderStage1();
+          else if (activeView === 'stage1' && !adminRecruitStagesRef?.hasSelectedStage1Ids?.()) await renderStage1();
           else if (activeView === 'stage2') await renderStage2();
           else if (activeView === 'stage3') await renderStage3();
-          else if (activeView === 'interview') await renderInterviewView();
+          else if (activeView === 'interview' && !adminRecruitStagesRef?.hasSelectedInterviewIds?.()) await renderInterviewView();
           else if (activeView === 'tracking') await renderTrackingView();
           else if (activeView === 'employees') await renderEmployees();
           else if (activeView === 'contracts') await renderContractsView();

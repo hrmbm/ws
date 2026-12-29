@@ -13,6 +13,8 @@ import {
   applyDriverChecksheetOverrides,
   getDriverPlottingOptions,
   getEligibleDrivers,
+  getDriverPeriodWindow,
+  isDriverPeriodBpjsDefaultActive,
   calculateDriverPayrollPeriod
 } from './driver-logic.js?v=20261124-hrga-workspace-22';
 import { compactNik } from '../attendance/attendance-logic.js?v=20261124-hrga-workspace-22';
@@ -1096,8 +1098,12 @@ function buildSingleChecksheetCardHtml(cs, settings, { forPrint = true } = {}) {
   ` : '';
 
   const csNk = compactNik(cs.driver?.employee_no || '');
-  const csYm = cs.periodWindow?.monthKey || '';
-  const csConflict = (!forPrint && csNk && csYm) ? getOutboxConflict(`drv_cs::${csNk}::${csYm}`) : null;
+  const csMonths = Array.isArray(cs.periodWindow?.months) && cs.periodWindow.months.length
+    ? cs.periodWindow.months
+    : (cs.periodWindow?.monthKey ? [cs.periodWindow.monthKey] : []);
+  const csConflict = (!forPrint && csNk && csMonths.length)
+    ? csMonths.map(ym => getOutboxConflict(`drv_cs::${csNk}::${ym}`)).find(Boolean) || null
+    : null;
   const csConflictHtml = csConflict
     ? ` <button type="button" class="ops-cell-conflict" data-cs-conflict-key="${esc(csConflict.opKey)}" title="Konflik perubahan Time Checksheet — klik untuk selesaikan" aria-label="Konflik Time Checksheet">!</button>`
     : '';
@@ -1539,6 +1545,7 @@ export async function renderDriverReportsView(host, ctx, helpers) {
     getAllKnownEmployees,
     showInlineBanner,
     exportSheetXlsx,
+    mountOpsModal,
     DRIVER_ADJUSTMENTS_KEY,
     DRIVER_CHECKSHEET_OVERRIDES_KEY = DEFAULT_CS_OVERRIDES_KEY,
     mode = ''
@@ -1549,13 +1556,12 @@ export async function renderDriverReportsView(host, ctx, helpers) {
   const forceRefresh = host.dataset.drvForceRefresh === '1';
   delete host.dataset.drvForceRefresh;
   const monthKeyEarly = host.dataset.drvRepMonth || getLocalCurrentMonthKey();
-  const [yE, mE] = String(monthKeyEarly).split('-').map(Number);
-  const revStartIso = Number.isFinite(yE) && Number.isFinite(mE)
-    ? `${String(yE).padStart(4, '0')}-${String(mE).padStart(2, '0')}-01`
-    : '';
-  const revEndIso = Number.isFinite(yE) && Number.isFinite(mE)
-    ? `${String(yE).padStart(4, '0')}-${String(mE).padStart(2, '0')}-${String(new Date(Date.UTC(yE, mE, 0)).getUTCDate()).padStart(2, '0')}`
-    : '';
+  const halfEarlyRaw = host.dataset.drvRepHalf || getCurrentDriverHalfPeriod();
+  const customStartEarly = host.dataset.drvCustomStart || '';
+  const customEndEarly = host.dataset.drvCustomEnd || '';
+  const earlyWin = getDriverPeriodWindow(monthKeyEarly, halfEarlyRaw, customStartEarly, customEndEarly);
+  const revStartIso = earlyWin.startDate || '';
+  const revEndIso = earlyWin.endDate || '';
   const liveReviewsPromise = (!ctx.isDemoMode && ctx.supabase && revStartIso && revEndIso)
     ? Promise.resolve(
         ctx.supabase.from('staff_attendance_reviews').select('*').gte('work_date', revStartIso).lte('work_date', revEndIso)
@@ -1567,9 +1573,45 @@ export async function renderDriverReportsView(host, ctx, helpers) {
     liveReviewsPromise
   ]);
   if (typeof ctx?.isNavCurrent === 'function' && !ctx.isNavCurrent()) return;
+  const mergeStaffReviewRows = (existing = [], incoming = []) => {
+    const map = new Map();
+    const put = r => {
+      if (!r || !r.employee_no || !r.work_date) return;
+      const k = `${compactNik(r.employee_no)}|${r.work_date}`;
+      const prev = map.get(k);
+      const prevTs = String(prev?.confirmed_at || prev?.updated_at || '');
+      const nextTs = String(r?.confirmed_at || r?.updated_at || '');
+      if (!prev || Boolean(r.is_confirmed) > Boolean(prev.is_confirmed) || nextTs >= prevTs) {
+        map.set(k, r);
+      }
+    };
+    (existing || []).forEach(put);
+    (incoming || []).forEach(put);
+    return [...map.values()];
+  };
   if (Array.isArray(liveRevRes?.data) && (forceRefresh || !Array.isArray(state.staffReviews) || !state.staffReviews.length || liveRevRes.data.length >= state.staffReviews.length)) {
-    state.staffReviews = liveRevRes.data;
+    state.staffReviews = mergeStaffReviewRows(state.staffReviews, liveRevRes.data);
   }
+  const coveredReviewRanges = [];
+  if (!ctx.isDemoMode && ctx.supabase && revStartIso && revEndIso && liveRevRes && !liveRevRes.error) {
+    coveredReviewRanges.push({ startDate: revStartIso, endDate: revEndIso });
+  }
+  const ensureReviewsLoadedForWindow = async winObj => {
+    if (ctx.isDemoMode || !ctx.supabase || !winObj?.startDate || !winObj?.endDate) return;
+    const covered = coveredReviewRanges.some(r => r.startDate <= winObj.startDate && r.endDate >= winObj.endDate);
+    if (covered) return;
+    try {
+      const res = await ctx.supabase
+        .from('staff_attendance_reviews')
+        .select('*')
+        .gte('work_date', winObj.startDate)
+        .lte('work_date', winObj.endDate);
+      if (Array.isArray(res?.data)) {
+        state.staffReviews = mergeStaffReviewRows(state.staffReviews, res.data);
+        coveredReviewRanges.push({ startDate: winObj.startDate, endDate: winObj.endDate });
+      }
+    } catch {}
+  };
 
   if (!ctx.isDemoMode && ctx.supabase && state.driverChecksheetOverrides == null) {
     const csPrefix = `${DRIVER_CHECKSHEET_OVERRIDES_KEY}::`;
@@ -1624,7 +1666,15 @@ export async function renderDriverReportsView(host, ctx, helpers) {
 
   const allEmployees = getAllKnownEmployees(ctx);
   let monthKey = host.dataset.drvRepMonth || getLocalCurrentMonthKey();
+  let customStartDate = host.dataset.drvCustomStart || '';
+  let customEndDate = host.dataset.drvCustomEnd || '';
   let halfPeriod = host.dataset.drvRepHalf || getCurrentDriverHalfPeriod();
+  if (halfPeriod === 'CUSTOM' && (!customStartDate || !customEndDate || customEndDate < customStartDate)) {
+    halfPeriod = getCurrentDriverHalfPeriod();
+    host.dataset.drvRepHalf = halfPeriod;
+  }
+  let lastStandardHalf = host.dataset.drvLastStdHalf || (halfPeriod === 'CUSTOM' ? getCurrentDriverHalfPeriod() : halfPeriod);
+  if (lastStandardHalf === 'CUSTOM') lastStandardHalf = getCurrentDriverHalfPeriod();
   let activeCard = forcedMode || host.dataset.drvRepCard || 'upah';
   if (forcedMode) host.dataset.drvRepCard = forcedMode;
   let activeUpahTab = host.dataset.drvUpahTab || 'summary';
@@ -1634,13 +1684,15 @@ export async function renderDriverReportsView(host, ctx, helpers) {
     reportKey: card === 'checksheet' ? 'driverChecksheet' : 'driverSalary'
   });
 
-  const computePayrollFor = async (mKey, hPeriod, card, forceCalc = false) => {
+  const computePayrollFor = async (mKey, hPeriod, card, forceCalc = false, cStart = customStartDate, cEnd = customEndDate) => {
     const eligibleDrivers = getEligibleForCard(card);
     const reportKey = card === 'checksheet' ? 'driverChecksheet' : 'driverSalary';
     if (typeof getOrComputeDriverPayrollCached === 'function') {
       return getOrComputeDriverPayrollCached(ctx, state, {
         monthKey: mKey,
         halfPeriod: hPeriod,
+        customStartDate: hPeriod === 'CUSTOM' ? cStart : '',
+        customEndDate: hPeriod === 'CUSTOM' ? cEnd : '',
         reportKey,
         eligibleDrivers,
         calculateDriverPayrollPeriod,
@@ -1650,6 +1702,8 @@ export async function renderDriverReportsView(host, ctx, helpers) {
     return calculateDriverPayrollPeriod({
       monthKey: mKey,
       halfPeriod: hPeriod,
+      customStartDate: hPeriod === 'CUSTOM' ? cStart : '',
+      customEndDate: hPeriod === 'CUSTOM' ? cEnd : '',
       drivers: eligibleDrivers,
       schedules: state.driverSchedules,
       rawEvents: state.rawEvents,
@@ -1663,7 +1717,7 @@ export async function renderDriverReportsView(host, ctx, helpers) {
   };
 
   let eligibleDrivers = getEligibleForCard(activeCard);
-  let payroll = await computePayrollFor(monthKey, halfPeriod, activeCard, forceRefresh);
+  let payroll = await computePayrollFor(monthKey, halfPeriod, activeCard, forceRefresh, customStartDate, customEndDate);
   if (typeof ctx?.isNavCurrent === 'function' && !ctx.isNavCurrent()) return;
 
   const plottingOpts = getDriverPlottingOptions(state.settings);
@@ -1701,7 +1755,7 @@ export async function renderDriverReportsView(host, ctx, helpers) {
       return `<div class="table-wrap">${buildDeptTableHtml(resolvedTab, curPayroll, { includeFillerRows: false })}</div>`;
     }
     if (resolvedTab === 'kurang_gaji') {
-      const isP2 = win.halfPeriod === 'P2' || win.halfPeriod === 'FULL';
+      const isP2 = isDriverPeriodBpjsDefaultActive(win);
       return `
         <div class="table-wrap">
           <table>
@@ -1990,6 +2044,12 @@ export async function renderDriverReportsView(host, ctx, helpers) {
     ? "Driver's Time Checksheets"
     : (forcedMode === 'upah' ? 'Driver Cost Summary' : 'Laporan Driver');
 
+  const formatCustomOptionLabel = () => (
+    halfPeriod === 'CUSTOM' && customStartDate && customEndDate
+      ? `Custom (${formatDmyDash(customStartDate)} s/d ${formatDmyDash(customEndDate)})`
+      : 'Custom Rentang Tanggal…'
+  );
+
   if (typeof ctx?.isNavCurrent === 'function' && !ctx.isNavCurrent()) return;
   host.innerHTML = `
     <div class="ops-stack">
@@ -2005,7 +2065,9 @@ export async function renderDriverReportsView(host, ctx, helpers) {
               <option value="P1" ${halfPeriod === 'P1' ? 'selected' : ''}>1 – 15 (Non BPJS)</option>
               <option value="P2" ${halfPeriod === 'P2' ? 'selected' : ''}>16 – Akhir Bulan (Pot. BPJS)</option>
               <option value="FULL" ${halfPeriod === 'FULL' ? 'selected' : ''}>1 – Akhir Bulan (Pot. BPJS)</option>
+              <option value="CUSTOM" ${halfPeriod === 'CUSTOM' ? 'selected' : ''}>${esc(formatCustomOptionLabel())}</option>
             </select>
+            <button type="button" class="btn ${halfPeriod === 'CUSTOM' ? 'btn-primary' : 'btn-secondary'}" id="drv-rep-custom-btn" title="Pilih rentang tanggal custom">Custom Rentang</button>
             ${forcedMode === 'checksheet' ? '' : '<button type="button" class="btn btn-primary" id="drv-rep-xlsx">Download Excel</button><button type="button" class="btn btn-primary" id="drv-rep-pdf-all">Print PDF</button>'}
             ${isSingleReportMode ? '' : '<button type="button" class="btn btn-primary" id="drv-rep-print-all">Print Semua</button>'}
           </div>
@@ -2053,7 +2115,7 @@ export async function renderDriverReportsView(host, ctx, helpers) {
   const prefetchStamp = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   host.dataset.drvPrefetchStamp = prefetchStamp;
   const scheduleAdjacentDriverPrefetch = (curMonth, curHalf, curCard) => {
-    if (typeof getOrComputeDriverPayrollCached !== 'function') return;
+    if (typeof getOrComputeDriverPayrollCached !== 'function' || curHalf === 'CUSTOM') return;
     const siblingHalf = curHalf === 'P1' ? 'P2' : 'P1';
     const runPrefetch = () => {
       if (!host.isConnected) return;
@@ -2088,7 +2150,10 @@ export async function renderDriverReportsView(host, ctx, helpers) {
     const seq = ++periodSeq;
     const work = async () => {
       eligibleDrivers = getEligibleForCard(activeCard);
-      const nextPayroll = await computePayrollFor(monthKey, halfPeriod, activeCard, false);
+      const nextWin = getDriverPeriodWindow(monthKey, halfPeriod, customStartDate, customEndDate);
+      await ensureReviewsLoadedForWindow(nextWin);
+      if (seq !== periodSeq || !host.isConnected) return;
+      const nextPayroll = await computePayrollFor(monthKey, halfPeriod, activeCard, false, customStartDate, customEndDate);
       if (seq !== periodSeq || !host.isConnected) return;
       payroll = nextPayroll;
       const anomSlot = host.querySelector('#drv-rep-anomaly-slot');
@@ -2105,6 +2170,129 @@ export async function renderDriverReportsView(host, ctx, helpers) {
     } else {
       await work();
     }
+  };
+
+  const syncPeriodToolbarControls = () => {
+    const monthInp = host.querySelector('#drv-rep-month');
+    if (monthInp && monthInp.value !== monthKey) monthInp.value = monthKey;
+    const halfSel = host.querySelector('#drv-rep-half');
+    if (halfSel) {
+      const customOpt = halfSel.querySelector('option[value="CUSTOM"]');
+      if (customOpt) customOpt.textContent = formatCustomOptionLabel();
+      halfSel.value = halfPeriod;
+    }
+    const customBtn = host.querySelector('#drv-rep-custom-btn');
+    if (customBtn) {
+      customBtn.className = `btn ${halfPeriod === 'CUSTOM' ? 'btn-primary' : 'btn-secondary'}`;
+    }
+  };
+
+  const openCustomRangeModal = ({ restoreHalfOnCancel = null } = {}) => {
+    const curWin = payroll?.window || getDriverPeriodWindow(monthKey, halfPeriod, customStartDate, customEndDate);
+    const curStart = (halfPeriod === 'CUSTOM' && customStartDate) ? customStartDate : (curWin.startDate || `${monthKey}-01`);
+    const curEnd = (halfPeriod === 'CUSTOM' && customEndDate) ? customEndDate : (curWin.endDate || curStart);
+    let appliedOrReset = false;
+    const handleCancelRestore = () => {
+      if (!appliedOrReset && restoreHalfOnCancel) {
+        const halfSel = host.querySelector('#drv-rep-half');
+        if (halfSel) halfSel.value = restoreHalfOnCancel;
+      }
+    };
+
+    const modalHtml = `
+      <section class="employee-modal-card" style="max-width:440px" role="dialog" aria-modal="true" aria-labelledby="drv-custom-title">
+        <div class="employee-modal-head">
+          <div><h2 id="drv-custom-title">Custom Rentang Tanggal</h2></div>
+          <button type="button" class="modal-close" id="drv-custom-close" aria-label="Tutup">&times;</button>
+        </div>
+        <form id="drv-custom-form" class="ops-stack" autocomplete="off">
+          <div class="ops-form-grid" style="grid-template-columns:repeat(2,minmax(0,1fr))">
+            <label class="ops-field"><span>Dari Tanggal</span>
+              <input id="drv-custom-from" type="date" class="input" value="${esc(curStart)}" required>
+            </label>
+            <label class="ops-field"><span>Sampai Tanggal</span>
+              <input id="drv-custom-to" type="date" class="input" value="${esc(curEnd)}" required>
+            </label>
+          </div>
+          <div id="drv-custom-err" class="form-error"></div>
+          <div class="employee-modal-actions" style="justify-content:space-between;margin-top:6px">
+            <button type="button" class="btn btn-secondary" id="drv-custom-reset">Reset Periode</button>
+            <div style="display:flex;gap:8px">
+              <button type="button" class="btn btn-secondary" id="drv-custom-cancel">Batal</button>
+              <button type="submit" class="btn btn-primary">Terapkan</button>
+            </div>
+          </div>
+        </form>
+      </section>
+    `;
+
+    let modal;
+    let closeCustom;
+    if (typeof mountOpsModal === 'function') {
+      ({ modal, close: closeCustom } = mountOpsModal({
+        id: 'drv-custom-range-modal',
+        closeSelectors: ['#drv-custom-close', '#drv-custom-cancel'],
+        onClose: handleCancelRestore,
+        html: modalHtml
+      }));
+    } else {
+      document.getElementById('drv-custom-range-modal')?.remove();
+      modal = document.createElement('div');
+      modal.id = 'drv-custom-range-modal';
+      modal.className = 'modal-backdrop';
+      modal.innerHTML = modalHtml;
+      document.body.appendChild(modal);
+      let closed = false;
+      closeCustom = () => {
+        if (closed) return;
+        closed = true;
+        document.removeEventListener('keydown', onEsc);
+        handleCancelRestore();
+        modal.remove();
+      };
+      const onEsc = ev => { if (ev.key === 'Escape') closeCustom(); };
+      document.addEventListener('keydown', onEsc);
+      modal.addEventListener('click', ev => { if (ev.target === modal) closeCustom(); });
+      modal.querySelector('#drv-custom-close')?.addEventListener('click', closeCustom);
+      modal.querySelector('#drv-custom-cancel')?.addEventListener('click', closeCustom);
+    }
+
+    modal.querySelector('#drv-custom-reset')?.addEventListener('click', () => {
+      appliedOrReset = true;
+      halfPeriod = lastStandardHalf || getCurrentDriverHalfPeriod();
+      host.dataset.drvRepHalf = halfPeriod;
+      syncPeriodToolbarControls();
+      closeCustom();
+      void applyPeriodOrCardUpdate();
+    });
+
+    modal.querySelector('#drv-custom-form')?.addEventListener('submit', ev => {
+      ev.preventDefault();
+      const dFrom = modal.querySelector('#drv-custom-from')?.value || '';
+      const dTo = modal.querySelector('#drv-custom-to')?.value || '';
+      const errBox = modal.querySelector('#drv-custom-err');
+      if (!dFrom || !dTo || dTo < dFrom) {
+        if (errBox) errBox.textContent = 'Pastikan tanggal akhir sama dengan atau setelah tanggal awal.';
+        return;
+      }
+      const spanDays = Math.round((new Date(`${dTo}T00:00:00Z`) - new Date(`${dFrom}T00:00:00Z`)) / 86400000) + 1;
+      if (spanDays > 31) {
+        if (errBox) errBox.textContent = 'Maksimal rentang custom adalah 31 hari.';
+        return;
+      }
+      appliedOrReset = true;
+      customStartDate = dFrom;
+      customEndDate = dTo;
+      halfPeriod = 'CUSTOM';
+      monthKey = dFrom.slice(0, 7);
+      host.dataset.drvCustomStart = customStartDate;
+      host.dataset.drvCustomEnd = customEndDate;
+      host.dataset.drvRepHalf = 'CUSTOM';
+      host.dataset.drvRepMonth = monthKey;
+      syncPeriodToolbarControls();
+      closeCustom();
+      void applyPeriodOrCardUpdate();
+    });
   };
 
   host.querySelector('#drv-rep-refresh')?.addEventListener('click', async ev => {
@@ -2130,13 +2318,30 @@ export async function renderDriverReportsView(host, ctx, helpers) {
   host.querySelector('#drv-rep-month')?.addEventListener('change', e => {
     monthKey = e.target.value || getLocalCurrentMonthKey();
     host.dataset.drvRepMonth = monthKey;
+    if (halfPeriod === 'CUSTOM') {
+      halfPeriod = lastStandardHalf || getCurrentDriverHalfPeriod();
+      host.dataset.drvRepHalf = halfPeriod;
+    }
+    syncPeriodToolbarControls();
     void applyPeriodOrCardUpdate();
   });
 
   host.querySelector('#drv-rep-half')?.addEventListener('change', e => {
-    halfPeriod = e.target.value || getCurrentDriverHalfPeriod();
+    const nextVal = e.target.value || getCurrentDriverHalfPeriod();
+    if (nextVal === 'CUSTOM') {
+      openCustomRangeModal({ restoreHalfOnCancel: halfPeriod });
+      return;
+    }
+    halfPeriod = nextVal;
+    lastStandardHalf = halfPeriod;
     host.dataset.drvRepHalf = halfPeriod;
+    host.dataset.drvLastStdHalf = lastStandardHalf;
+    syncPeriodToolbarControls();
     void applyPeriodOrCardUpdate();
+  });
+
+  host.querySelector('#drv-rep-custom-btn')?.addEventListener('click', () => {
+    openCustomRangeModal();
   });
 
   host.querySelectorAll('.drv-report-card').forEach(btn => {
@@ -2174,7 +2379,7 @@ export async function renderDriverReportsView(host, ctx, helpers) {
         }
         state.driverChecksheetOverrides = nextAll;
 
-        const affectedMonths = new Set([monthKey]);
+        const affectedMonths = new Set([monthKey, ...(payroll?.window?.months || [])].filter(Boolean));
         for (const dKey of [...Object.keys(prevEmpOv), ...Object.keys(cleanedEmpOv)]) {
           const ym = String(dKey || '').slice(0, 7);
           if (/^\d{4}-\d{2}$/.test(ym)) affectedMonths.add(ym);
@@ -2265,7 +2470,7 @@ export async function renderDriverReportsView(host, ctx, helpers) {
     if (e.target.closest('#drv-adj-save-all')) {
       const win = payroll.window;
       const nextPeriodMap = { ...(state.driverAdjustments?.[win.periodKey] || {}) };
-      const isP2 = win.halfPeriod === 'P2' || win.halfPeriod === 'FULL';
+      const isP2 = isDriverPeriodBpjsDefaultActive(win);
       const defaultBpjs = isP2 ? state.settings.driver.bpjsDefaultAmount : 0;
 
       host.querySelectorAll('tr[data-adj-nik]').forEach(tr => {

@@ -1390,52 +1390,72 @@ export function invalidateDriverPayrollCache({ evictIdb = true, broadcast = fals
 }
 
 function scopeChecksheetOverridesByMonth(ov = {}, monthKey = '') {
-  if (!monthKey) return ov;
-  const prefix = `${String(monthKey).slice(0, 7)}-`;
+  const monthList = Array.isArray(monthKey)
+    ? monthKey.map(m => String(m || '').slice(0, 7)).filter(Boolean)
+    : (monthKey ? [String(monthKey).slice(0, 7)] : []);
+  if (!monthList.length) return ov;
+  const prefixes = monthList.map(m => `${m}-`);
   const scoped = {};
   for (const [nik, dateMap] of Object.entries(ov || {})) {
     if (!dateMap || typeof dateMap !== 'object') continue;
     const matchedDates = {};
     for (const [dKey, val] of Object.entries(dateMap)) {
-      if (String(dKey).startsWith(prefix)) matchedDates[dKey] = val;
+      const k = String(dKey);
+      if (prefixes.some(p => k.startsWith(p))) matchedDates[dKey] = val;
     }
     if (Object.keys(matchedDates).length) scoped[nik] = matchedDates;
   }
   return scoped;
 }
 
-function scopeDriverAdjustmentsByPeriod(adj = {}, monthKey = '', halfPeriod = '') {
-  if (!monthKey) return adj;
+function scopeDriverAdjustmentsByPeriod(adj = {}, monthKey = '', halfPeriod = '', customStartDate = '', customEndDate = '') {
+  const monthList = Array.isArray(monthKey)
+    ? monthKey.map(m => String(m || '').slice(0, 7)).filter(Boolean)
+    : (monthKey ? [String(monthKey).slice(0, 7)] : []);
+  if (!monthList.length && !customStartDate) return adj;
   const out = {};
-  const ym = String(monthKey).slice(0, 7);
-  const pTag = halfPeriod ? `${ym}-${halfPeriod}` : ym;
   if (adj && typeof adj === 'object') {
-    if (adj[pTag]) out[pTag] = adj[pTag];
-    if (adj[`${ym}|${halfPeriod}`]) out[`${ym}|${halfPeriod}`] = adj[`${ym}|${halfPeriod}`];
-    if (adj[ym]) out[ym] = adj[ym];
+    if (String(halfPeriod || '').toUpperCase() === 'CUSTOM' && customStartDate && customEndDate) {
+      const customKey = `CUSTOM_${customStartDate}_sd_${customEndDate}`;
+      if (adj[customKey]) out[customKey] = adj[customKey];
+    }
+    for (const ym of monthList) {
+      const pTag = halfPeriod ? `${ym}-${halfPeriod}` : ym;
+      if (adj[pTag]) out[pTag] = adj[pTag];
+      if (adj[`${ym}|${halfPeriod}`]) out[`${ym}|${halfPeriod}`] = adj[`${ym}|${halfPeriod}`];
+      if (adj[ym]) out[ym] = adj[ym];
+    }
     if (adj.kurangGajiByDriver) out.kurangGajiByDriver = adj.kurangGajiByDriver;
   }
   return out;
 }
 
-export function computeDriverPayrollDataSig(state = {}, eligibleDrivers = [], { excludeRawLen = false, monthKey = '', halfPeriod = '' } = {}) {
+export function computeDriverPayrollDataSig(state = {}, eligibleDrivers = [], { excludeRawLen = false, monthKey = '', halfPeriod = '', customStartDate = '', customEndDate = '' } = {}) {
   const schAll = Array.isArray(state?.driverSchedules) ? state.driverSchedules : [];
   const recAll = Array.isArray(state?.driverReconciliations) ? state.driverReconciliations : [];
   const raw = Array.isArray(state?.rawEvents) ? state.rawEvents : [];
   const cal = Array.isArray(state?.calendarDays) ? state.calendarDays : [];
   const rawOv = state?.driverChecksheetOverrides && typeof state.driverChecksheetOverrides === 'object' ? state.driverChecksheetOverrides : {};
   const rawAdj = state?.driverAdjustments && typeof state.driverAdjustments === 'object' ? state.driverAdjustments : {};
-  const ym = monthKey ? String(monthKey).slice(0, 7) : '';
-  const sch = ym ? schAll.filter(r => String(r?.work_date || '').startsWith(ym)) : schAll;
-  const rec = ym ? recAll.filter(r => String(r?.work_date || '').startsWith(ym)) : recAll;
-  const ov = ym ? scopeChecksheetOverridesByMonth(rawOv, ym) : rawOv;
-  const adj = ym ? scopeDriverAdjustmentsByPeriod(rawAdj, ym, halfPeriod) : rawAdj;
+  const isCustom = String(halfPeriod || '').toUpperCase() === 'CUSTOM' && customStartDate && customEndDate;
+  const ymList = isCustom
+    ? listYearMonthsInRange(customStartDate, customEndDate)
+    : (monthKey ? [String(monthKey).slice(0, 7)] : []);
+  const matchesMonth = wd => {
+    if (!ymList.length) return true;
+    const s = String(wd || '');
+    return ymList.some(ym => s.startsWith(ym));
+  };
+  const sch = ymList.length ? schAll.filter(r => matchesMonth(r?.work_date)) : schAll;
+  const rec = ymList.length ? recAll.filter(r => matchesMonth(r?.work_date)) : recAll;
+  const ov = ymList.length ? scopeChecksheetOverridesByMonth(rawOv, ymList) : rawOv;
+  const adj = ymList.length ? scopeDriverAdjustmentsByPeriod(rawAdj, ymList, halfPeriod, customStartDate, customEndDate) : rawAdj;
   const latestRecTs = rec.reduce((max, r) => {
     const ts = String(r?.updated_at || '');
     return ts > max ? ts : max;
   }, '');
   const revAll = Array.isArray(state?.staffReviews) ? state.staffReviews : [];
-  const rev = ym ? revAll.filter(r => String(r?.work_date || '').startsWith(ym)) : revAll;
+  const rev = ymList.length ? revAll.filter(r => matchesMonth(r?.work_date)) : revAll;
   const latestRevTs = rev.reduce((max, r) => {
     const ts = String(r?.confirmed_at || r?.updated_at || '');
     return ts > max ? ts : max;
@@ -1461,6 +1481,8 @@ export function computeDriverPayrollDataSig(state = {}, eligibleDrivers = [], { 
 export async function getOrComputeDriverPayrollCached(ctx, state, {
   monthKey,
   halfPeriod,
+  customStartDate = '',
+  customEndDate = '',
   reportKey = 'driverSalary',
   eligibleDrivers = [],
   calculateDriverPayrollPeriod,
@@ -1468,19 +1490,35 @@ export async function getOrComputeDriverPayrollCached(ctx, state, {
   onBackgroundUpdate = null
 } = {}) {
   if (typeof calculateDriverPayrollPeriod !== 'function') return null;
+  const isCustom = String(halfPeriod || '').toUpperCase() === 'CUSTOM' && customStartDate && customEndDate;
+  const targetMonths = isCustom
+    ? listYearMonthsInRange(customStartDate, customEndDate)
+    : (monthKey ? [String(monthKey).slice(0, 7)] : []);
   const runCalc = async () => {
     let scopedRaw = Array.isArray(state?.rawEvents) && state.rawEvents.length ? state.rawEvents : [];
-    if (!scopedRaw.length && !ctx?.isDemoMode && ctx?.supabase && monthKey) {
-      scopedRaw = await loadRawEventsOnDemand(ctx, {
+    const loadedMonthsSet = new Set(Array.isArray(state?._rawEventMonths) ? state._rawEventMonths : []);
+    const missingRawMonths = targetMonths.filter(m => !loadedMonthsSet.has(m));
+    if ((!scopedRaw.length || missingRawMonths.length) && !ctx?.isDemoMode && ctx?.supabase && targetMonths.length) {
+      const fetchedRaw = await loadRawEventsOnDemand(ctx, {
         state,
-        months: [monthKey],
+        months: missingRawMonths.length ? missingRawMonths : targetMonths,
+        startDate: isCustom ? customStartDate : '',
+        endDate: isCustom ? customEndDate : '',
         attachToState: false,
         force
       }).catch(() => []);
+      if (Array.isArray(fetchedRaw) && fetchedRaw.length) {
+        scopedRaw = scopedRaw.length ? mergeAttendanceEventLists(scopedRaw, fetchedRaw) : fetchedRaw;
+      }
+      if (state && typeof state === 'object' && !state._rawEventsIncluded) {
+        state._rawEventMonths = [...new Set([...loadedMonthsSet, ...targetMonths])].sort();
+      }
     }
     return calculateDriverPayrollPeriod({
       monthKey,
       halfPeriod,
+      customStartDate,
+      customEndDate,
       drivers: eligibleDrivers,
       schedules: state?.driverSchedules || [],
       rawEvents: scopedRaw,
@@ -1500,19 +1538,28 @@ export async function getOrComputeDriverPayrollCached(ctx, state, {
       .sort()
       .join(',')
   );
-  const key = `${modeTag}|${monthKey}|${halfPeriod}|${drvSig}`;
-  const targetPk = `${monthKey}|${halfPeriod}`;
+  const customScope = isCustom ? `CUSTOM_${customStartDate}_sd_${customEndDate}` : '';
+  const key = isCustom
+    ? `${modeTag}|${customScope}|${drvSig}`
+    : `${modeTag}|${monthKey}|${halfPeriod}|${drvSig}`;
+  const targetPk = isCustom ? customScope : `${monthKey}|${halfPeriod}`;
   const periodRev = modeTag === 'live'
-    ? (getDomainPeriodRev('driver_payroll', targetPk) || getDomainPeriodRev('driver_payroll', monthKey))
+    ? (isCustom
+        ? targetMonths.map(m => getDomainPeriodRev('driver_payroll', m)).filter(Boolean).join(',')
+        : (getDomainPeriodRev('driver_payroll', targetPk) || getDomainPeriodRev('driver_payroll', monthKey)))
     : '';
   const coldImmutable = modeTag === 'live'
-    ? (isDomainPeriodCold('driver_payroll', targetPk) || isDomainPeriodCold('driver_payroll', monthKey))
+    ? (isCustom
+        ? (targetMonths.length > 0 && targetMonths.every(m => isDomainPeriodCold('driver_payroll', m)))
+        : (isDomainPeriodCold('driver_payroll', targetPk) || isDomainPeriodCold('driver_payroll', monthKey)))
     : false;
   const wmPart = modeTag === 'live' ? getDomainWatermarkSig('driver_payroll') : '';
   const dataSig = computeDriverPayrollDataSig(state, eligibleDrivers, {
     excludeRawLen: modeTag === 'live' && (Boolean(wmPart) || coldImmutable),
     monthKey,
-    halfPeriod
+    halfPeriod,
+    customStartDate,
+    customEndDate
   });
   const watermarkSig = `${wmPart}|${dataSig}`;
   const settingsSig = getDriverCalcSettingsSig(state?.settings);

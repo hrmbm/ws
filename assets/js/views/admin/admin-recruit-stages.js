@@ -1,4 +1,4 @@
-import { $, $$, esc, formatAppError, parseSortableDateMs, renderChunkedRows } from '../../core/common.js?v=20261124-hrga-workspace-22';
+import { $, $$, esc, formatAppError, parseSortableDateMs, renderChunkedRows, getVisibleTableRowCheckboxes, isDataTableRowVisible } from '../../core/common.js?v=20261124-hrga-workspace-22';
 import { DEMO_KEYS, DEMO_STAGE1_SEED_IDS, writeDemoJson } from '../../core/demo-adapter.js?v=20261124-hrga-workspace-22';
 import {
   INTERVIEW_STAGES,
@@ -68,11 +68,19 @@ let adminEditorBinding = null;
 
 const leadScoreMemo = new WeakMap();
 const interviewRowSearchCache = new WeakMap();
-const selectedInvitedRowKeys = new Set();
+const selectedStage1Ids = new Set();
 const selectedInterviewIds = new Set();
 let stage2FieldKeysMemo = null;
 let unifiedInterviewCandidatesMemo = null;
 let interviewByIdMapMemo = null;
+
+export function hasSelectedStage1Ids() {
+  return selectedStage1Ids.size > 0;
+}
+
+export function hasSelectedInterviewIds() {
+  return selectedInterviewIds.size > 0;
+}
 
 export function resetRecruitStageUiState() {
   destroyStage1Map();
@@ -92,11 +100,25 @@ export function resetRecruitStageUiState() {
   stage1MapFilters = { query: '', position: '', city: '', tone: '' };
   editingApplicantId = null;
   adminEditorBinding = null;
-  selectedInvitedRowKeys.clear();
+  selectedStage1Ids.clear();
   selectedInterviewIds.clear();
   stage2FieldKeysMemo = null;
   unifiedInterviewCandidatesMemo = null;
   interviewByIdMapMemo = null;
+}
+
+const ALL_BULK_INTERVIEW_DECISIONS = [
+  ...new Set(
+    INTERVIEW_STAGES.flatMap(st => getInterviewDecisionsForStage(st))
+      .filter(d => d !== 'Accepted')
+  )
+];
+
+function buildBulkTransferDecisionOptionsHtml(selectedStage = '') {
+  const list = selectedStage
+    ? getInterviewDecisionsForStage(selectedStage).filter(d => !(selectedStage === 'Final Interview' && d === 'Accepted'))
+    : ALL_BULK_INTERVIEW_DECISIONS;
+  return `<option value="">Update status…</option>${list.map(d => `<option value="${esc(d)}">${esc(d)}</option>`).join('')}`;
 }
 
 /* ============================================================================
@@ -590,9 +612,15 @@ function renderStage1RecordCard(ctx, host, entries, activeVacancies) {
     if (len > maxQaFound) maxQaFound = len;
   }
   const maxQCount = Math.min(15, maxQaFound);
-  const totalCols = 8 + maxQCount;
+  const totalCols = 9 + maxQCount;
+
+  const entryById = new Map(entries.map(e => [String(e.row.id), e]));
+  for (const id of [...selectedStage1Ids]) {
+    if (!entryById.has(id)) selectedStage1Ids.delete(id);
+  }
 
   const renderLeadRow = ({ row, unified, scoreDisplay, tempatTinggal, qaAnswers }) => {
+    const selected = selectedStage1Ids.has(String(row.id));
     const waHref = buildCandidateWhatsAppHref(row.whatsapp);
     let qCells = '';
     for (let idx = 0; idx < maxQCount; idx++) {
@@ -608,6 +636,7 @@ function renderStage1RecordCard(ctx, host, entries, activeVacancies) {
       ? `<div class="cell-clamp-2" title="${esc(locVal)}">${esc(locVal)}</div>`
       : esc(locVal);
     return `<tr data-stage1-row="${esc(row.id)}" class="emp-row-clickable">
+      <td class="recruit-col-check"><input type="checkbox" data-stage1-check="${esc(row.id)}"${selected ? ' checked' : ''} aria-label="Pilih ${esc(row.full_name)}"></td>
       <td><b>${esc(row.full_name)}</b>${ctx.candidateBrandBadgeHtml(row)}${row.whatsapp ? `<small class="table-subline">${esc(row.whatsapp)}</small>` : ''}</td>
       <td>${esc(row.position || '-')}</td>
       <td>${esc(row.source || '-')}</td>
@@ -633,10 +662,326 @@ function renderStage1RecordCard(ctx, host, entries, activeVacancies) {
   let qHeadersHtml = '';
   for (let i = 0; i < maxQCount; i++) qHeadersHtml += `<th>Q${i + 1}</th>`;
   host.innerHTML = `<section class="panel table-panel">${ctx.tableToolbar('Search name / position / source / tempat tinggal / status…', 'Lead Register')}
+    <div id="stage1-bulk-bar" class="bulk-action-bar hidden">
+      <span class="bulk-action-count" id="stage1-bulk-count">0 dipilih</span>
+      <select id="stage1-bulk-stage" class="select" aria-label="Pilih Interview">
+        <option value="">Interview…</option>
+        ${INTERVIEW_STAGES.map(st => `<option value="${esc(st)}">${esc(INTERVIEW_STAGE_LABELS[st] || st)}</option>`).join('')}
+      </select>
+      <select id="stage1-bulk-decision" class="select" aria-label="Update status">
+        ${buildBulkTransferDecisionOptionsHtml('')}
+      </select>
+      <input id="stage1-bulk-notes" class="input bulk-note-input" type="text" maxlength="300" placeholder="Keterangan (opsional)…">
+      <button type="button" class="btn btn-primary btn-sm" id="stage1-bulk-apply">Apply</button>
+      <button type="button" class="btn btn-secondary btn-sm" id="stage1-bulk-clear">Clear</button>
+    </div>
     <div class="table-wrap recruitment-data-scroll"><table class="data-table recruitment-wide-table">
-      <thead><tr><th>APPLICANT NAME</th><th>POSITION</th><th>SOURCE</th><th>SCORE</th><th>ACTION</th><th>CV</th><th>STATUS</th><th>TEMPAT TINGGAL</th>${qHeadersHtml}</tr></thead>
+      <thead><tr><th class="recruit-col-check"><input type="checkbox" id="stage1-select-all" aria-label="Pilih semua"></th><th>APPLICANT NAME</th><th>POSITION</th><th>SOURCE</th><th>SCORE</th><th>ACTION</th><th>CV</th><th>STATUS</th><th>TEMPAT TINGGAL</th>${qHeadersHtml}</tr></thead>
       <tbody id="stage1-rows"></tbody>
     </table></div><div id="stage1-pager"></div></section>`;
+
+  const syncStage1BulkUi = () => {
+    const bar = $('#stage1-bulk-bar');
+    const countEl = $('#stage1-bulk-count');
+    const selectAll = $('#stage1-select-all');
+    const totalSelected = selectedStage1Ids.size;
+    if (bar) bar.classList.toggle('hidden', totalSelected === 0);
+    if (countEl) countEl.textContent = `${totalSelected} dipilih`;
+    if (selectAll) {
+      const visibleCheckboxes = getVisibleTableRowCheckboxes($('#stage1-rows'), 'input[data-stage1-check]', { flush: false });
+      const checkedCount = visibleCheckboxes.filter(cb => {
+        const sid = String(cb.dataset.stage1Check || '');
+        return sid && selectedStage1Ids.has(sid);
+      }).length;
+      selectAll.checked = visibleCheckboxes.length > 0 && checkedCount === visibleCheckboxes.length;
+      selectAll.indeterminate = checkedCount > 0 && checkedCount < visibleCheckboxes.length;
+    }
+  };
+
+  const bulkStageSel = $('#stage1-bulk-stage');
+  const bulkDecisionSel = $('#stage1-bulk-decision');
+  bulkStageSel?.addEventListener('change', () => {
+    if (!bulkDecisionSel) return;
+    const prev = bulkDecisionSel.value;
+    bulkDecisionSel.innerHTML = buildBulkTransferDecisionOptionsHtml(bulkStageSel.value || '');
+    if (prev && [...bulkDecisionSel.options].some(o => o.value === prev)) {
+      bulkDecisionSel.value = prev;
+    }
+  });
+
+  $('#stage1-select-all')?.addEventListener('change', e => {
+    const checked = Boolean(e.target.checked);
+    const visibleCheckboxes = getVisibleTableRowCheckboxes($('#stage1-rows'), 'input[data-stage1-check]', { flush: true });
+    for (const cb of visibleCheckboxes) {
+      const sid = String(cb.dataset.stage1Check || '');
+      if (sid) {
+        if (checked) selectedStage1Ids.add(sid);
+        else selectedStage1Ids.delete(sid);
+      }
+      cb.checked = checked;
+    }
+    syncStage1BulkUi();
+  });
+
+  $('#stage1-rows')?.closest('table')?.addEventListener('tablefilterchange', () => {
+    const tbody = $('#stage1-rows');
+    if (tbody) {
+      for (let i = 0; i < tbody.rows.length; i += 1) {
+        const tr = tbody.rows[i];
+        if (isDataTableRowVisible(tr)) continue;
+        const cb = tr.querySelector('input[data-stage1-check]');
+        if (cb) {
+          const sid = String(cb.dataset.stage1Check || '');
+          if (sid) selectedStage1Ids.delete(sid);
+          cb.checked = false;
+        }
+      }
+    }
+    syncStage1BulkUi();
+  });
+
+  $('#stage1-bulk-clear')?.addEventListener('click', () => {
+    selectedStage1Ids.clear();
+    $$('#stage1-rows input[data-stage1-check]').forEach(cb => {
+      cb.checked = false;
+    });
+    syncStage1BulkUi();
+  });
+
+  const normMatchText = v => String(v || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  const findExistingInterviewForStage1Entry = (interviewsList, leadRow, linkedApp, stageName) => {
+    const leadName = normMatchText(leadRow?.full_name);
+    const leadPos = normMatchText(leadRow?.position);
+    return interviewsList.find(item => {
+      if (!item || item.interview_stage !== stageName) return false;
+      if (leadRow?.id && item.stage1_id && String(item.stage1_id) === String(leadRow.id)) return true;
+      if (linkedApp?.id && item.applicant_id && String(item.applicant_id) === String(linkedApp.id)) return true;
+      if (!item.stage1_id && !item.applicant_id) {
+        const iName = normMatchText(item.candidate_name);
+        const iPos = normMatchText(item.applied_position);
+        return Boolean(leadName && iName === leadName && (!leadPos || !iPos || iPos === leadPos));
+      }
+      return false;
+    }) || null;
+  };
+
+  $('#stage1-bulk-apply')?.addEventListener('click', async () => {
+    const targets = [...selectedStage1Ids].map(id => entryById.get(id)).filter(Boolean);
+    if (!targets.length) return;
+    const nextStage = String(bulkStageSel?.value || '').trim();
+    const nextDec = normalizeInterviewDecision(bulkDecisionSel?.value || '');
+    const noteInput = String($('#stage1-bulk-notes')?.value || '').trim();
+    if (!nextStage) {
+      ctx.say('Pilih tahap interview terlebih dahulu.', true);
+      bulkStageSel?.focus();
+      return;
+    }
+    if (!nextDec) {
+      ctx.say('Pilih update status terlebih dahulu.', true);
+      bulkDecisionSel?.focus();
+      return;
+    }
+    const flags = ctx.getSchemaFlags();
+    const stageLabel = INTERVIEW_STAGE_LABELS[nextStage] || nextStage;
+    const applyBtn = $('#stage1-bulk-apply');
+    if (applyBtn) { applyBtn.disabled = true; applyBtn.textContent = 'Saving…'; }
+    try {
+      const nowIso = new Date().toISOString();
+      const todayIso = getLocalTodayIso();
+      const idx = ctx.getWorkspaceIndexes();
+      const employees = typeof ctx.getEmployees === 'function' ? ctx.getEmployees() : [];
+      const invitedCandidates = ctx.getInvitedCandidates();
+      const defaultPic = findDefaultInterviewer(nextStage, employees);
+      const fallbackPicName = defaultPic?.name || DEFAULT_INTERVIEW_PICS[nextStage]?.name || '';
+      const curInterviews = [...ctx.getInterviews()];
+      const curApps = [...ctx.getApplicants()];
+      const appStageSyncMap = new Map();
+
+      const resolveNextApplicantStage = (currentStage = '') => {
+        if (currentStage === 'hired') return '';
+        if (nextDec === 'Transferred to OS' || nextDec === 'Sent to OS') return 'os_sent';
+        if (nextDec === 'Withdrawn from Process' || nextDec === 'Rejected') return 'rejected';
+        if (nextDec === 'Holded') return 'stage4_pending';
+        if (['application_submitted', 'disc_completed'].includes(currentStage)) return 'stage4_pending';
+        return '';
+      };
+
+      const resolveLinkedAppForEntry = entry => entry.unified?.linkedApplicant || findMatchingApplicantForLead(entry.row, {
+        applicants: curApps,
+        interviews: curInterviews,
+        invitedCandidates,
+        indexes: idx
+      });
+
+      const buildInterviewPayloadForLead = (leadRow, linkedApp) => ({
+        source_type: linkedApp?.id ? 'applicant' : 'stage1',
+        applicant_id: linkedApp?.id || null,
+        stage1_id: leadRow.id,
+        candidate_name: String(leadRow.full_name || linkedApp?.full_name || '—').trim(),
+        candidate_nik: String(linkedApp?.nik || '').trim(),
+        candidate_whatsapp: String(leadRow.whatsapp || linkedApp?.application_data?.telepon || '').trim(),
+        applied_position: String(leadRow.position || linkedApp?.position || '').trim(),
+        interview_stage: nextStage,
+        interview_date: todayIso,
+        pic_employee_id: defaultPic?.employeeId || null,
+        pic_nik: defaultPic?.nik || '',
+        pic_name: fallbackPicName,
+        notes: noteInput || '',
+        decision: nextDec,
+        rejection_reason_category: '',
+        rejection_reason_detail: '',
+        work_start_date: null,
+        salary: null,
+        salary_tier: 'umk_or_above',
+        contract_duration_months: null,
+        contract_start_date: null,
+        contract_end_date: null,
+        official_position: '',
+        official_department: '',
+        assigned_nik: '',
+        contract_number: '',
+        updated_at: nowIso
+      });
+
+      if (ctx.isDemoMode || !ctx.supabase) {
+        targets.forEach((entry, nIdx) => {
+          const leadRow = entry.row;
+          const linkedApp = resolveLinkedAppForEntry(entry);
+          const existing = findExistingInterviewForStage1Entry(curInterviews, leadRow, linkedApp, nextStage);
+          if (existing) {
+            const iIdx = curInterviews.findIndex(item => String(item.id) === String(existing.id));
+            if (iIdx >= 0) {
+              curInterviews[iIdx] = {
+                ...curInterviews[iIdx],
+                stage1_id: existing.stage1_id || leadRow.id,
+                applicant_id: existing.applicant_id || linkedApp?.id || null,
+                decision: nextDec,
+                notes: noteInput || existing.notes || '',
+                updated_at: nowIso
+              };
+            }
+          } else {
+            const payload = buildInterviewPayloadForLead(leadRow, linkedApp);
+            curInterviews.unshift({
+              id: `intv-demo-s1-${Date.now()}-${nIdx}`,
+              ...payload,
+              created_at: nowIso
+            });
+          }
+          if (linkedApp?.id) {
+            const aIdx = curApps.findIndex(a => a.id === linkedApp.id);
+            if (aIdx >= 0) {
+              const nextAppStage = resolveNextApplicantStage(curApps[aIdx].stage);
+              if (nextAppStage) curApps[aIdx] = { ...curApps[aIdx], stage: nextAppStage, updated_at: nowIso };
+            }
+          }
+        });
+        ctx.setInterviews(curInterviews);
+        ctx.setApplicants(curApps);
+        selectedStage1Ids.clear();
+        ctx.invalidateWorkspaceIndexes();
+        ctx.bumpDataRevision();
+        ctx.say(`${targets.length} kandidat ditransfer ke ${stageLabel} → ${nextDec}.`);
+        renderStage1View(ctx);
+        return;
+      }
+
+      if (flags.interviewsTableMissing) {
+        throw new Error('Table candidate_interviews is not available in Supabase yet.');
+      }
+
+      const updates = [];
+      const inserts = [];
+      for (const entry of targets) {
+        const leadRow = entry.row;
+        const linkedApp = resolveLinkedAppForEntry(entry);
+        const existing = findExistingInterviewForStage1Entry(curInterviews, leadRow, linkedApp, nextStage);
+        if (existing?.id) {
+          updates.push({
+            id: existing.id,
+            patch: {
+              stage1_id: existing.stage1_id || leadRow.id,
+              applicant_id: existing.applicant_id || linkedApp?.id || null,
+              decision: nextDec,
+              notes: noteInput || existing.notes || '',
+              updated_at: nowIso
+            }
+          });
+        } else {
+          inserts.push({
+            ...buildInterviewPayloadForLead(leadRow, linkedApp),
+            created_by: ctx.currentUserId
+          });
+        }
+        if (linkedApp?.id) {
+          const appRef = curApps.find(a => a.id === linkedApp.id);
+          const nextAppStage = appRef ? resolveNextApplicantStage(appRef.stage) : '';
+          if (nextAppStage) {
+            const bucket = appStageSyncMap.get(nextAppStage) || [];
+            bucket.push(linkedApp.id);
+            appStageSyncMap.set(nextAppStage, bucket);
+          }
+        }
+      }
+
+      if (updates.length) {
+        await Promise.all(updates.map(async u => {
+          const { data: updRow, error } = await ctx.supabase
+            .from('candidate_interviews')
+            .update(u.patch)
+            .eq('id', u.id)
+            .select('*')
+            .maybeSingle();
+          if (error) throw error;
+          const iIdx = curInterviews.findIndex(item => String(item.id) === String(u.id));
+          if (iIdx >= 0) curInterviews[iIdx] = { ...curInterviews[iIdx], ...(updRow || u.patch) };
+        }));
+      }
+
+      if (inserts.length) {
+        const { data: insRows, error } = await ctx.supabase
+          .from('candidate_interviews')
+          .insert(inserts)
+          .select('*');
+        if (error) throw error;
+        if (Array.isArray(insRows) && insRows.length) {
+          curInterviews.unshift(...insRows);
+        }
+      }
+
+      let didSyncApplicants = false;
+      for (const [nextAppStage, ids] of appStageSyncMap.entries()) {
+        const uniqueIds = [...new Set(ids)];
+        if (!uniqueIds.length) continue;
+        const { error: appErr } = await ctx.supabase
+          .from('applicants')
+          .update({ stage: nextAppStage, updated_at: nowIso })
+          .in('id', uniqueIds);
+        if (!appErr) {
+          didSyncApplicants = true;
+          for (const appId of uniqueIds) {
+            const aIdx = curApps.findIndex(a => a.id === appId);
+            if (aIdx >= 0 && curApps[aIdx].stage !== 'hired') {
+              curApps[aIdx] = { ...curApps[aIdx], stage: nextAppStage, updated_at: nowIso };
+            }
+          }
+        }
+      }
+
+      ctx.setInterviews(curInterviews);
+      if (didSyncApplicants) ctx.setApplicants(curApps);
+      selectedStage1Ids.clear();
+      ctx.invalidateWorkspaceIndexes();
+      ctx.bumpDataRevision();
+      void ctx.syncWorkspaceSliceCache(didSyncApplicants ? ['interviews', 'applicants', 'meta'] : ['interviews', 'meta']);
+      ctx.say(`${targets.length} kandidat ditransfer ke ${stageLabel} → ${nextDec}.`);
+      renderStage1View(ctx);
+    } catch (err) {
+      ctx.say(formatAppError(err, 'Gagal mentransfer kandidat ke tahap interview.'), true);
+    } finally {
+      if (applyBtn) { applyBtn.disabled = false; applyBtn.textContent = 'Apply'; }
+    }
+  });
 
   const paint = () => {
     const filtered = currentQuery ? entries.filter(e => getStage1EntrySearchText(e, ctx).includes(currentQuery)) : entries;
@@ -645,8 +990,10 @@ function renderStage1RecordCard(ctx, host, entries, activeVacancies) {
     renderChunkedRows($('#stage1-rows'), paged.items, renderLeadRow, {
       initialCount: 22,
       chunkSize: 28,
-      emptyHtml: ctx.emptyRow(totalCols, 'No lead records yet')
+      emptyHtml: ctx.emptyRow(totalCols, 'No lead records yet'),
+      onComplete: syncStage1BulkUi
     });
+    syncStage1BulkUi();
     ctx.renderPaginationFooter($('#stage1-pager'), paged, (nextPage, nextSize) => {
       currentPage = nextPage;
       currentPageSize = nextSize;
@@ -655,8 +1002,29 @@ function renderStage1RecordCard(ctx, host, entries, activeVacancies) {
     bindStage1Actions(ctx);
   };
 
+  $('#stage1-rows')?.addEventListener('change', event => {
+    const cb = event.target.closest('input[data-stage1-check]');
+    if (!cb) return;
+    const id = String(cb.dataset.stage1Check || '');
+    if (!id) return;
+    if (cb.checked) selectedStage1Ids.add(id);
+    else selectedStage1Ids.delete(id);
+    syncStage1BulkUi();
+  });
+
   $('#stage1-rows')?.addEventListener('click', async event => {
-    if (event.target.closest('button, a, input, select, .row-actions')) return;
+    if (!event.target.closest('input[data-stage1-check], button, a, select, .row-actions')) {
+      const checkCell = event.target.closest('td.recruit-col-check');
+      if (checkCell) {
+        const cb = checkCell.querySelector('input[data-stage1-check]');
+        if (cb) {
+          cb.checked = !cb.checked;
+          cb.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        return;
+      }
+    }
+    if (event.target.closest('button, a, input, select, .row-actions, .recruit-col-check')) return;
     const tr = event.target.closest('tr[data-stage1-row]');
     if (!tr) return;
     await openStage1LeadDetailById(ctx, tr.dataset.stage1Row, entries, activeVacancies);
@@ -1236,9 +1604,13 @@ export function renderStage1View(ctx) {
 
   $('#stage1-month-filter')?.addEventListener('change', e => {
     stage1PeriodMonth = e.target.value || 'all';
+    selectedStage1Ids.clear();
     renderStage1View(ctx);
   });
-  $('#refresh-stage1')?.addEventListener('click', () => ctx.loadView('stage1', true));
+  $('#refresh-stage1')?.addEventListener('click', () => {
+    selectedStage1Ids.clear();
+    ctx.loadView('stage1', true);
+  });
 
   const renderActiveCard = () => {
     const host = $('#stage1-card-host');
@@ -1765,10 +2137,9 @@ export function renderStage3View(ctx) {
 /* ============================================================================
  * INVITED VIEW — 2-Card Switcher (Invited Candidates / CV Screening)
  * ============================================================================ */
-function invitedCandidateRowHtml(row, selected = false) {
+function invitedCandidateRowHtml(row) {
   const statusTone = resolveInviteStatusTone(row.status);
   return `<tr data-inv-row="${esc(row.rowKey)}">
-    <td class="recruit-col-check"><input type="checkbox" data-inv-check="${esc(row.rowKey)}"${selected ? ' checked' : ''} aria-label="Pilih ${esc(row.candidateName)}"></td>
     <td style="white-space:nowrap" data-sort-value="${esc(row.inviteDate || '')}"><span class="interview-date-meta">${esc(formatDmyDash(row.inviteDate || ''))}</span></td>
     <td><b>${esc(row.candidateName)}</b>${row.notes ? `<small class="table-subline">${esc(row.notes)}</small>` : ''}</td>
     <td>${esc(row.appliedPosition)}${row.isDuplicated ? '<small class="table-subline">Duplicated position</small>' : ''}</td>
@@ -2300,36 +2671,11 @@ export function renderInvitedViewModule(ctx) {
       return;
     }
 
-    const allStageDecisions = [
-      ...new Set(
-        INTERVIEW_STAGES.flatMap(st => getInterviewDecisionsForStage(st))
-          .filter(d => d !== 'Accepted')
-      )
-    ];
-    const buildBulkDecisionOptionsHtml = (selectedStage = '') => {
-      const list = selectedStage
-        ? getInterviewDecisionsForStage(selectedStage).filter(d => !(selectedStage === 'Final Interview' && d === 'Accepted'))
-        : allStageDecisions;
-      return `<option value="">Update status…</option>${list.map(d => `<option value="${esc(d)}">${esc(d)}</option>`).join('')}`;
-    };
     host.innerHTML = `<section class="panel table-panel">
       ${ctx.tableToolbar('Search date / name / position / source / status…', 'Invited Candidates')}
-      <div id="invited-bulk-bar" class="bulk-action-bar hidden">
-        <span class="bulk-action-count" id="invited-bulk-count">0 dipilih</span>
-        <select id="invited-bulk-stage" class="select" aria-label="Pilih Interview">
-          <option value="">Interview…</option>
-          ${INTERVIEW_STAGES.map(st => `<option value="${esc(st)}">${esc(INTERVIEW_STAGE_LABELS[st] || st)}</option>`).join('')}
-        </select>
-        <select id="invited-bulk-decision" class="select" aria-label="Update status">
-          ${buildBulkDecisionOptionsHtml('')}
-        </select>
-        <input id="invited-bulk-notes" class="input bulk-note-input" type="text" maxlength="300" placeholder="Keterangan (opsional)…">
-        <button type="button" class="btn btn-primary btn-sm" id="invited-bulk-apply">Apply</button>
-        <button type="button" class="btn btn-secondary btn-sm" id="invited-bulk-clear">Clear</button>
-      </div>
       <div class="table-wrap">
         <table class="data-table">
-          <thead><tr><th class="recruit-col-check"><input type="checkbox" id="invited-select-all" aria-label="Pilih semua"></th><th>DATE</th><th>NAME</th><th>APPLIED POSITION</th><th>SOURCE</th><th>STATUS</th><th>ACTIONS</th></tr></thead>
+          <thead><tr><th>DATE</th><th>NAME</th><th>APPLIED POSITION</th><th>SOURCE</th><th>STATUS</th><th>ACTIONS</th></tr></thead>
           <tbody id="invited-rows"></tbody>
         </table>
       </div>
@@ -2337,320 +2683,17 @@ export function renderInvitedViewModule(ctx) {
     </section>`;
     if ($('#table-search') && invQuery) $('#table-search').value = invQuery;
 
-    for (const k of [...selectedInvitedRowKeys]) {
-      if (!inviteRowByKey.has(k)) selectedInvitedRowKeys.delete(k);
-    }
-
-    let currentVisibleInviteRows = [];
-    const syncInvitedBulkUi = () => {
-      const bar = $('#invited-bulk-bar');
-      const countEl = $('#invited-bulk-count');
-      const selectAll = $('#invited-select-all');
-      const totalSelected = selectedInvitedRowKeys.size;
-      if (bar) bar.classList.toggle('hidden', totalSelected === 0);
-      if (countEl) countEl.textContent = `${totalSelected} dipilih`;
-      if (selectAll) {
-        const visibleKeys = currentVisibleInviteRows.map(r => r.rowKey);
-        const checkedOnPage = visibleKeys.filter(k => selectedInvitedRowKeys.has(k)).length;
-        selectAll.checked = visibleKeys.length > 0 && checkedOnPage === visibleKeys.length;
-        selectAll.indeterminate = checkedOnPage > 0 && checkedOnPage < visibleKeys.length;
-      }
-    };
-
-    const bulkStageSel = $('#invited-bulk-stage');
-    const bulkDecisionSel = $('#invited-bulk-decision');
-    bulkStageSel?.addEventListener('change', () => {
-      if (!bulkDecisionSel) return;
-      const prev = bulkDecisionSel.value;
-      bulkDecisionSel.innerHTML = buildBulkDecisionOptionsHtml(bulkStageSel.value || '');
-      if (prev && [...bulkDecisionSel.options].some(o => o.value === prev)) {
-        bulkDecisionSel.value = prev;
-      }
-    });
-
-    $('#invited-select-all')?.addEventListener('change', e => {
-      const checked = Boolean(e.target.checked);
-      for (const row of currentVisibleInviteRows) {
-        if (checked) selectedInvitedRowKeys.add(row.rowKey);
-        else selectedInvitedRowKeys.delete(row.rowKey);
-      }
-      $$('#invited-rows input[data-inv-check]').forEach(cb => {
-        cb.checked = checked;
-      });
-      syncInvitedBulkUi();
-    });
-
-    $('#invited-bulk-clear')?.addEventListener('click', () => {
-      selectedInvitedRowKeys.clear();
-      $$('#invited-rows input[data-inv-check]').forEach(cb => {
-        cb.checked = false;
-      });
-      syncInvitedBulkUi();
-    });
-
-    const normMatchName = v => String(v || '').trim().toLowerCase().replace(/\s+/g, ' ');
-    const normMatchPos = v => String(v || '').trim().toLowerCase().replace(/\s+/g, ' ');
-    const findExistingInterviewForInviteRow = (interviewsList, target, stageName) => {
-      const tName = normMatchName(target.candidateName);
-      const tPos = normMatchPos(target.appliedPosition && target.appliedPosition !== '—' ? target.appliedPosition : '');
-      return interviewsList.find(item => {
-        if (!item || item.interview_stage !== stageName) return false;
-        if (target.linkedApplicantId && item.applicant_id && String(item.applicant_id) === String(target.linkedApplicantId)) {
-          return true;
-        }
-        if (target.linkedStage1Id && item.stage1_id && String(item.stage1_id) === String(target.linkedStage1Id)) {
-          return true;
-        }
-        if (!target.linkedApplicantId && !target.linkedStage1Id && !item.applicant_id && !item.stage1_id) {
-          const iName = normMatchName(item.candidate_name);
-          const iPos = normMatchPos(item.applied_position);
-          return Boolean(tName && iName === tName && (!tPos || !iPos || iPos === tPos));
-        }
-        return false;
-      }) || null;
-    };
-
-    $('#invited-bulk-apply')?.addEventListener('click', async () => {
-      const targets = [...selectedInvitedRowKeys].map(k => inviteRowByKey.get(k)).filter(Boolean);
-      if (!targets.length) return;
-      const nextStage = String(bulkStageSel?.value || '').trim();
-      const nextDec = normalizeInterviewDecision(bulkDecisionSel?.value || '');
-      const noteInput = String($('#invited-bulk-notes')?.value || '').trim();
-      if (!nextStage) {
-        ctx.say('Pilih tahap interview terlebih dahulu.', true);
-        bulkStageSel?.focus();
-        return;
-      }
-      if (!nextDec) {
-        ctx.say('Pilih update status terlebih dahulu.', true);
-        bulkDecisionSel?.focus();
-        return;
-      }
-      const stageLabel = INTERVIEW_STAGE_LABELS[nextStage] || nextStage;
-      const applyBtn = $('#invited-bulk-apply');
-      if (applyBtn) { applyBtn.disabled = true; applyBtn.textContent = 'Saving…'; }
-      try {
-        const nowIso = new Date().toISOString();
-        const todayIso = getLocalTodayIso();
-        const employees = typeof ctx.getEmployees === 'function' ? ctx.getEmployees() : [];
-        const defaultPic = findDefaultInterviewer(nextStage, employees);
-        const fallbackPicName = defaultPic?.name || DEFAULT_INTERVIEW_PICS[nextStage]?.name || '';
-        const curInterviews = [...ctx.getInterviews()];
-        const curApps = [...ctx.getApplicants()];
-        const appStageSyncMap = new Map();
-
-        const resolveNextApplicantStage = (currentStage = '') => {
-          if (currentStage === 'hired') return '';
-          if (nextDec === 'Transferred to OS' || nextDec === 'Sent to OS') return 'os_sent';
-          if (nextDec === 'Withdrawn from Process' || nextDec === 'Rejected') return 'rejected';
-          if (nextDec === 'Holded') return 'stage4_pending';
-          if (['application_submitted', 'disc_completed'].includes(currentStage)) return 'stage4_pending';
-          return '';
-        };
-
-        const buildInterviewPayloadForTarget = (target, existing) => {
-          const appRef = target.applicantRef || (target.linkedApplicantId ? curApps.find(a => a.id === target.linkedApplicantId) : null);
-          const stage1Ref = target.stage1Ref || null;
-          const cleanPos = target.appliedPosition && target.appliedPosition !== '—'
-            ? target.appliedPosition
-            : (appRef?.position || stage1Ref?.position || '');
-          return {
-            source_type: target.linkedApplicantId ? 'applicant' : 'stage1',
-            applicant_id: target.linkedApplicantId || existing?.applicant_id || null,
-            stage1_id: target.linkedStage1Id || existing?.stage1_id || null,
-            candidate_name: String(target.candidateName && target.candidateName !== '—' ? target.candidateName : (appRef?.full_name || stage1Ref?.full_name || existing?.candidate_name || '—')).trim(),
-            candidate_nik: String(appRef?.nik || existing?.candidate_nik || '').trim(),
-            candidate_whatsapp: String(appRef?.application_data?.telepon || stage1Ref?.whatsapp || existing?.candidate_whatsapp || '').trim(),
-            applied_position: String(cleanPos || existing?.applied_position || '').trim(),
-            interview_stage: nextStage,
-            interview_date: existing?.interview_date || todayIso,
-            pic_employee_id: existing?.pic_employee_id || defaultPic?.employeeId || null,
-            pic_nik: existing?.pic_nik || defaultPic?.nik || '',
-            pic_name: existing?.pic_name || fallbackPicName,
-            notes: noteInput || existing?.notes || '',
-            decision: nextDec,
-            rejection_reason_category: existing?.rejection_reason_category || '',
-            rejection_reason_detail: existing?.rejection_reason_detail || '',
-            work_start_date: existing?.work_start_date || null,
-            salary: existing?.salary ?? null,
-            salary_tier: existing?.salary_tier || 'umk_or_above',
-            contract_duration_months: existing?.contract_duration_months ?? null,
-            contract_start_date: existing?.contract_start_date || null,
-            contract_end_date: existing?.contract_end_date || null,
-            official_position: existing?.official_position || '',
-            official_department: existing?.official_department || '',
-            assigned_nik: existing?.assigned_nik || '',
-            contract_number: existing?.contract_number || '',
-            updated_at: nowIso
-          };
-        };
-
-        if (ctx.isDemoMode || !ctx.supabase) {
-          targets.forEach((t, idx) => {
-            const existing = findExistingInterviewForInviteRow(curInterviews, t, nextStage);
-            if (existing) {
-              const iIdx = curInterviews.findIndex(item => String(item.id) === String(existing.id));
-              if (iIdx >= 0) {
-                curInterviews[iIdx] = {
-                  ...curInterviews[iIdx],
-                  decision: nextDec,
-                  notes: noteInput || existing.notes || '',
-                  updated_at: nowIso
-                };
-              }
-            } else {
-              const payload = buildInterviewPayloadForTarget(t, null);
-              curInterviews.unshift({
-                id: `intv-demo-inv-${Date.now()}-${idx}`,
-                ...payload,
-                created_at: nowIso
-              });
-            }
-            if (t.linkedApplicantId) {
-              const aIdx = curApps.findIndex(a => a.id === t.linkedApplicantId);
-              if (aIdx >= 0) {
-                const nextAppStage = resolveNextApplicantStage(curApps[aIdx].stage);
-                if (nextAppStage) curApps[aIdx] = { ...curApps[aIdx], stage: nextAppStage, updated_at: nowIso };
-              }
-            }
-          });
-          ctx.setInterviews(curInterviews);
-          ctx.setApplicants(curApps);
-          selectedInvitedRowKeys.clear();
-          ctx.bumpDataRevision();
-          ctx.say(`${targets.length} kandidat ditransfer ke ${stageLabel} → ${nextDec}.`);
-          renderInvitedViewModule(ctx);
-          return;
-        }
-
-        if (flags.interviewsTableMissing) {
-          throw new Error('Table candidate_interviews is not available in Supabase yet.');
-        }
-
-        const updates = [];
-        const inserts = [];
-        for (const t of targets) {
-          const existing = findExistingInterviewForInviteRow(curInterviews, t, nextStage);
-          if (existing?.id) {
-            updates.push({
-              id: existing.id,
-              patch: {
-                decision: nextDec,
-                notes: noteInput || existing.notes || '',
-                updated_at: nowIso
-              }
-            });
-          } else {
-            inserts.push({
-              ...buildInterviewPayloadForTarget(t, null),
-              created_by: ctx.currentUserId
-            });
-          }
-          if (t.linkedApplicantId) {
-            const appRef = curApps.find(a => a.id === t.linkedApplicantId);
-            const nextAppStage = appRef ? resolveNextApplicantStage(appRef.stage) : '';
-            if (nextAppStage) {
-              const bucket = appStageSyncMap.get(nextAppStage) || [];
-              bucket.push(t.linkedApplicantId);
-              appStageSyncMap.set(nextAppStage, bucket);
-            }
-          }
-        }
-
-        if (updates.length) {
-          await Promise.all(updates.map(async u => {
-            const { data: updRow, error } = await ctx.supabase
-              .from('candidate_interviews')
-              .update(u.patch)
-              .eq('id', u.id)
-              .select('*')
-              .maybeSingle();
-            if (error) throw error;
-            const iIdx = curInterviews.findIndex(item => String(item.id) === String(u.id));
-            if (iIdx >= 0) curInterviews[iIdx] = { ...curInterviews[iIdx], ...(updRow || u.patch) };
-          }));
-        }
-
-        if (inserts.length) {
-          const { data: insRows, error } = await ctx.supabase
-            .from('candidate_interviews')
-            .insert(inserts)
-            .select('*');
-          if (error) throw error;
-          if (Array.isArray(insRows) && insRows.length) {
-            curInterviews.unshift(...insRows);
-          }
-        }
-
-        let didSyncApplicants = false;
-        for (const [nextAppStage, ids] of appStageSyncMap.entries()) {
-          const uniqueIds = [...new Set(ids)];
-          if (!uniqueIds.length) continue;
-          const { error: appErr } = await ctx.supabase
-            .from('applicants')
-            .update({ stage: nextAppStage, updated_at: nowIso })
-            .in('id', uniqueIds);
-          if (!appErr) {
-            didSyncApplicants = true;
-            for (const appId of uniqueIds) {
-              const aIdx = curApps.findIndex(a => a.id === appId);
-              if (aIdx >= 0 && curApps[aIdx].stage !== 'hired') {
-                curApps[aIdx] = { ...curApps[aIdx], stage: nextAppStage, updated_at: nowIso };
-              }
-            }
-          }
-        }
-
-        ctx.setInterviews(curInterviews);
-        if (didSyncApplicants) ctx.setApplicants(curApps);
-        selectedInvitedRowKeys.clear();
-        ctx.bumpDataRevision();
-        void ctx.syncWorkspaceSliceCache(didSyncApplicants ? ['interviews', 'applicants', 'meta'] : ['interviews', 'meta']);
-        ctx.say(`${targets.length} kandidat ditransfer ke ${stageLabel} → ${nextDec}.`);
-        renderInvitedViewModule(ctx);
-      } catch (err) {
-        ctx.say(formatAppError(err, 'Gagal mentransfer kandidat ke tahap interview.'), true);
-      } finally {
-        if (applyBtn) { applyBtn.disabled = false; applyBtn.textContent = 'Apply'; }
-      }
-    });
-
     const paintInvited = () => {
       const filtered = invQuery
         ? indexedInviteRows.filter(item => getInviteSearch(item).includes(invQuery)).map(item => item.row)
         : allRows;
       const paged = paginateRows(filtered, invPage, invPageSize);
       invPage = paged.page;
-      currentVisibleInviteRows = paged.items;
-      renderChunkedRows($('#invited-rows'), paged.items, row => invitedCandidateRowHtml(row, selectedInvitedRowKeys.has(row.rowKey)), {
+      renderChunkedRows($('#invited-rows'), paged.items, row => invitedCandidateRowHtml(row), {
         initialCount: 40,
         chunkSize: 55,
-        emptyHtml: ctx.emptyRow(7, effectiveInviteMonth === 'all' ? 'No invited candidates recorded yet' : 'No invited candidates in this period'),
-        onComplete: syncInvitedBulkUi
+        emptyHtml: ctx.emptyRow(6, effectiveInviteMonth === 'all' ? 'No invited candidates recorded yet' : 'No invited candidates in this period')
       });
-      const invTbody = $('#invited-rows');
-      if (invTbody && invTbody.dataset.invCheckBound !== '1') {
-        invTbody.dataset.invCheckBound = '1';
-        invTbody.addEventListener('click', event => {
-          if (event.target.closest('input[data-inv-check], button, a')) return;
-          const cell = event.target.closest('td.recruit-col-check');
-          if (!cell) return;
-          const cb = cell.querySelector('input[data-inv-check]');
-          if (!cb) return;
-          cb.checked = !cb.checked;
-          cb.dispatchEvent(new Event('change', { bubbles: true }));
-        });
-        invTbody.addEventListener('change', event => {
-          const cb = event.target.closest('input[data-inv-check]');
-          if (!cb) return;
-          const key = String(cb.dataset.invCheck || '');
-          if (!key) return;
-          if (cb.checked) selectedInvitedRowKeys.add(key);
-          else selectedInvitedRowKeys.delete(key);
-          syncInvitedBulkUi();
-        });
-      }
-      syncInvitedBulkUi();
       ctx.renderPaginationFooter($('#invited-pager'), paged, (nextPage, nextSize) => {
         invPage = nextPage;
         invPageSize = nextSize;
@@ -2845,9 +2888,13 @@ export function renderInterviewViewModule(ctx) {
     `<section class="stage1-card-switch interview-card-switch" role="tablist" aria-label="Interview Stages">${stageCardsHtml}</section>` +
     `<div id="interview-card-host"></div>`;
 
-  $('#refresh-interview')?.addEventListener('click', () => ctx.loadView('interview', true));
+  $('#refresh-interview')?.addEventListener('click', () => {
+    selectedInterviewIds.clear();
+    ctx.loadView('interview', true);
+  });
   $('#interview-month-filter')?.addEventListener('change', e => {
     interviewPeriodMonth = e.target.value || 'all';
+    selectedInterviewIds.clear();
     renderInterviewViewModule(ctx);
   });
 
@@ -3139,6 +3186,7 @@ export function renderInterviewViewModule(ctx) {
         </select>
         <input id="interview-bulk-notes" class="input bulk-note-input" type="text" maxlength="300" placeholder="Keterangan (opsional)…">
         <button type="button" class="btn btn-primary btn-sm" id="interview-bulk-apply">Apply</button>
+        <button type="button" class="btn btn-danger btn-sm" id="interview-bulk-delete">Hapus</button>
         <button type="button" class="btn btn-secondary btn-sm" id="interview-bulk-clear">Clear</button>
       </div>
       <div class="table-wrap recruitment-data-scroll">
@@ -3151,7 +3199,6 @@ export function renderInterviewViewModule(ctx) {
     </section>`;
     if ($('#table-search') && interviewSearchQuery) $('#table-search').value = interviewSearchQuery;
 
-    let currentVisibleIntRows = [];
     const syncInterviewBulkUi = () => {
       const bar = $('#interview-bulk-bar');
       const countEl = $('#interview-bulk-count');
@@ -3160,10 +3207,13 @@ export function renderInterviewViewModule(ctx) {
       if (bar) bar.classList.toggle('hidden', totalSelected === 0);
       if (countEl) countEl.textContent = `${totalSelected} dipilih`;
       if (selectAll) {
-        const visibleIds = currentVisibleIntRows.map(r => String(r.id));
-        const checkedOnPage = visibleIds.filter(id => selectedInterviewIds.has(id)).length;
-        selectAll.checked = visibleIds.length > 0 && checkedOnPage === visibleIds.length;
-        selectAll.indeterminate = checkedOnPage > 0 && checkedOnPage < visibleIds.length;
+        const visibleCheckboxes = getVisibleTableRowCheckboxes($('#interview-rows'), 'input[data-int-check]', { flush: false });
+        const checkedCount = visibleCheckboxes.filter(cb => {
+          const id = String(cb.dataset.intCheck || '');
+          return id && selectedInterviewIds.has(id);
+        }).length;
+        selectAll.checked = visibleCheckboxes.length > 0 && checkedCount === visibleCheckboxes.length;
+        selectAll.indeterminate = checkedCount > 0 && checkedCount < visibleCheckboxes.length;
       }
     };
 
@@ -3174,14 +3224,32 @@ export function renderInterviewViewModule(ctx) {
 
     $('#interview-select-all')?.addEventListener('change', e => {
       const checked = Boolean(e.target.checked);
-      for (const row of currentVisibleIntRows) {
-        const id = String(row.id);
-        if (checked) selectedInterviewIds.add(id);
-        else selectedInterviewIds.delete(id);
-      }
-      $$('#interview-rows input[data-int-check]').forEach(cb => {
+      const visibleCheckboxes = getVisibleTableRowCheckboxes($('#interview-rows'), 'input[data-int-check]', { flush: true });
+      for (const cb of visibleCheckboxes) {
+        const id = String(cb.dataset.intCheck || '');
+        if (id) {
+          if (checked) selectedInterviewIds.add(id);
+          else selectedInterviewIds.delete(id);
+        }
         cb.checked = checked;
-      });
+      }
+      syncInterviewBulkUi();
+    });
+
+    $('#interview-rows')?.closest('table')?.addEventListener('tablefilterchange', () => {
+      const tbody = $('#interview-rows');
+      if (tbody) {
+        for (let i = 0; i < tbody.rows.length; i += 1) {
+          const tr = tbody.rows[i];
+          if (isDataTableRowVisible(tr)) continue;
+          const cb = tr.querySelector('input[data-int-check]');
+          if (cb) {
+            const id = String(cb.dataset.intCheck || '');
+            if (id) selectedInterviewIds.delete(id);
+            cb.checked = false;
+          }
+        }
+      }
       syncInterviewBulkUi();
     });
 
@@ -3191,6 +3259,46 @@ export function renderInterviewViewModule(ctx) {
         cb.checked = false;
       });
       syncInterviewBulkUi();
+    });
+
+    $('#interview-bulk-delete')?.addEventListener('click', async () => {
+      const targets = [...selectedInterviewIds].map(id => byId.get(id)).filter(Boolean);
+      if (!targets.length) return;
+      const stageLabel = INTERVIEW_STAGE_LABELS[stage] || stage;
+      const { openDangerPasswordModal } = await ctx.loadAdminModalsModule();
+      openDangerPasswordModal({
+        kicker: 'VERIFIKASI PASSWORD',
+        title: `Hapus Data ${stageLabel}`,
+        message: `${targets.length} data kandidat terpilih di ${stageLabel} akan dihapus permanen.`,
+        confirmLabel: 'Hapus',
+        cancelLabel: 'Batal',
+        onConfirm: async () => {
+          const targetIds = targets.map(t => t.id).filter(Boolean);
+          const targetIdSet = new Set(targetIds.map(id => String(id)));
+          if (!ctx.isDemoMode && ctx.supabase) {
+            if (flags.interviewsTableMissing) {
+              throw new Error('Table candidate_interviews is not available in Supabase yet.');
+            }
+            for (let i = 0; i < targetIds.length; i += 50) {
+              const chunk = targetIds.slice(i, i + 50);
+              const { error } = await ctx.supabase
+                .from('candidate_interviews')
+                .delete()
+                .in('id', chunk);
+              if (error) throw error;
+            }
+          }
+          ctx.setInterviews(ctx.getInterviews().filter(item => !targetIdSet.has(String(item.id))));
+          for (const sid of targetIdSet) selectedInterviewIds.delete(sid);
+          ctx.invalidateWorkspaceIndexes();
+          ctx.bumpDataRevision();
+          if (!ctx.isDemoMode && ctx.supabase) {
+            void ctx.syncWorkspaceSliceCache(['interviews', 'meta']);
+          }
+          ctx.say(`${targets.length} data interview dihapus dari ${stageLabel}.`);
+          renderInterviewViewModule(ctx);
+        }
+      });
     });
 
     $('#interview-bulk-apply')?.addEventListener('click', async () => {
@@ -3372,7 +3480,6 @@ export function renderInterviewViewModule(ctx) {
         : stageRows;
       const paged = paginateRows(filtered, interviewPage, interviewPageSize);
       interviewPage = paged.page;
-      currentVisibleIntRows = paged.items;
       renderChunkedRows($('#interview-rows'), paged.items, row => interviewStageRowHtml(row, isFinal, selectedInterviewIds.has(String(row.id))), {
         initialCount: 40,
         chunkSize: 55,

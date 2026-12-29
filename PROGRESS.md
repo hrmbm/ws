@@ -57,3 +57,17 @@ Repositori telah dibersihkan dari seluruh file uji sementara, artefak audit, cat
 - [x] **CP-12**: Tambahkan kartu ke-3 **Riwayat Kontrak** di modul Contracts (`contract-logic.js` → `buildContractHistoryMatrix`, `admin-contracts.js`, `workspace.css`) dengan kolom `KONTRAK 1`, `KONTRAK 2`, ... melebar ke kanan otomatis setiap post/perpanjangan dari Draft PKWT, serta naikkan batas query `contract_history` ke 2000.
 - [x] **CP-13**: Verifikasi menyeluruh (unit check Node untuk lifecycle, blocking absensi, export PC, auto-relay off, matrix riwayat kontrak, sintaks GS), `compile_applet`, `lint_applet`, `restart_dev_server`, dan smoke check `curl`.
 
+## Phase 77: Filter-Aware Select-All Semua Tabel, Pindah Transfer Interview ke Lead Register, & Hapus Bulk Interview Berpassword
+- [x] **CP-1**: Audit menyeluruh seluruh tabel ber-checkbox (`admin-print.js`, `admin-recruit-stages.js`, `admin-recruitment-settings.js`), alur Excel column header filter (`common.js`), dan modal password (`admin-modals.js`).
+- [x] **CP-2**: Tambahkan helper filter-aware di `common.js` (`isDataTableRowVisible`, `getVisibleTableRowCheckboxes`) agar `Select All` hanya memproses baris yang lolos filter aktif & merender semua chunk sebelum seleksi.
+- [x] **CP-3**: Perbarui `admin-print.js` (`#print-select-all`) dan `admin-recruitment-settings.js` (`#os-select-all` di tabel preview Transferred to OS) agar seleksi pojok kiri atas hanya mencentang baris terfilter dan merespons `tablefilterchange`.
+- [x] **CP-4**: Hapus kolom checkbox, `#invited-select-all`, dan `#invited-bulk-bar` (transfer ke Interview) dari tab **Invited** di `admin-recruit-stages.js`.
+- [x] **CP-5**: Tambahkan kolom checkbox filter-aware (`#stage1-select-all`, `data-stage1-check`) dan `#stage1-bulk-bar` (Stage Interview + Decision + Notes → `candidate_interviews` + sinkronisasi `applicants.stage`) di **Lead Register** (`admin-recruit-stages.js`) dengan UI bersih tanpa panduan tidak perlu.
+- [x] **CP-6**: Perbarui **Interview Pipeline** (`admin-recruit-stages.js`) agar `#interview-select-all` filter-aware dan tambahkan tombol `Hapus` (`#interview-bulk-delete`) pada `#interview-bulk-bar` dengan otorisasi `openDangerPasswordModal` (password `8karakterH!`), hapus chunked ke Supabase & mode Demo.
+- [x] **CP-7**: Audit kebersihan UI (tanpa panduan tidak perlu) pada view terkait, jalankan pengujian Node + `compile_applet` + `lint_applet` + smoke check server, lalu tandai seluruh checkpoint selesai.
+
+## Phase 78: Custom Rentang Tanggal pada Time Checksheet & Driver Cost Summary
+- [x] **CP-1**: Perluas `getDriverPeriodWindow`, `reconcileDriverSchedulesAndAttendance`, `calculateDriverPayrollPeriod`, serta helper `isDriverPeriodBpjsDefaultActive` & `listDriverMonthsInRange` di `driver-logic.js` untuk mendukung mode `CUSTOM` (termasuk lintas bulan).
+- [x] **CP-2**: Perbarui `ops-core.js` (`computeDriverPayrollDataSig`, `getOrComputeDriverPayrollCached`, scoping override & adjustment) dan `ops-driver-views.js` agar cache terisolasi per rentang custom serta menarik `rawEvents` lintas bulan bila dibutuhkan.
+- [x] **CP-3**: Tambahkan tombol **Custom Rentang**, opsi dropdown **Custom Rentang Tanggal**, dan modal pemilih tanggal (Dari/Sampai Tanggal + validasi maks 31 hari + Reset Periode, mengikuti pola Meal Allowance) pada **Driver's Time Checksheets** dan **Driver Cost Summary** di `driver-reports.js`.
+- [x] **CP-4**: Verifikasi unit test Node (perhitungan custom sama bulan & lintas bulan, checksheet grid, BPJS/penyesuaian), `compile_applet`, `lint_applet`, dan smoke check server.

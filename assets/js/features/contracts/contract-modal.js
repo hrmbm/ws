@@ -16,6 +16,7 @@ import {
   determineRequiredContractDocuments,
   formatContractCode,
   normalizeContractTemplateOverrides,
+  stripLegacyOptionalContractBlocks,
   normalizeDocTrackingStatus,
   normalizePkwtType,
   normalizeSalaryTier,
@@ -143,7 +144,7 @@ async function loadCompanyMasters() {
 async function loadContractTemplate(docMeta, settingsOrOverrides = null) {
   const fromArg = settingsOrOverrides?.templateOverrides?.[docMeta.key] || settingsOrOverrides?.[docMeta.key];
   if (typeof fromArg === 'string' && fromArg.trim()) {
-    return fromArg;
+    return stripLegacyOptionalContractBlocks(fromArg);
   }
   const savedOverrides = readSavedContractTemplateOverrides();
   if (savedOverrides[docMeta.key]) {
@@ -353,40 +354,6 @@ export async function openPkwtConfigModal({
                 <textarea class="textarea" name="employeeAddress" rows="2" maxlength="300" required placeholder="Full residential address for agreement"></textarea>
               </label>
             </div>
-
-            <div class="pkwt-optional-block">
-              <div class="pkwt-optional-title">Optional Fields</div>
-              <div class="pkwt-optional-list">
-                <div class="pkwt-optional-item">
-                  <label class="pkwt-check-label">
-                    <input type="checkbox" name="includeKtp">
-                    <span>Include ID Card / KTP Number (No. KTP)</span>
-                  </label>
-                  <input class="input pkwt-optional-input hidden" type="text" name="employeeKtp" maxlength="25" placeholder="16-digit KTP number">
-                </div>
-                <div class="pkwt-optional-item">
-                  <label class="pkwt-check-label">
-                    <input type="checkbox" name="includeNik">
-                    <span>Include Employee NIK</span>
-                  </label>
-                  <input class="input pkwt-optional-input hidden" type="text" name="employeeNik" maxlength="40" placeholder="e.g., ST 260706">
-                </div>
-                <div class="pkwt-optional-item">
-                  <label class="pkwt-check-label">
-                    <input type="checkbox" name="includeDepartment">
-                    <span>Include Department</span>
-                  </label>
-                  <input class="input pkwt-optional-input hidden" type="text" name="employeeDepartment" maxlength="80" placeholder="e.g., Production / Packing">
-                </div>
-                <div class="pkwt-optional-item">
-                  <label class="pkwt-check-label">
-                    <input type="checkbox" name="includeCustomNote">
-                    <span>Include Additional Special Provisions / Notes</span>
-                  </label>
-                  <textarea class="textarea pkwt-optional-input hidden" name="customNote" rows="2" maxlength="600" placeholder="Optional special clauses printed in the document…"></textarea>
-                </div>
-              </div>
-            </div>
           </fieldset>
         </form>
 
@@ -480,32 +447,6 @@ export async function openPkwtConfigModal({
   };
   syncSalaryTierFields();
 
-  // Optional fields start unchecked for new contracts; hydrate when editing a saved draft
-  form.elements.includeKtp.checked = Boolean(draftCfg?.includeKtp);
-  form.elements.employeeKtp.value = draftCfg?.employeeKtp ?? record.ktpNik ?? '';
-  form.elements.includeNik.checked = Boolean(draftCfg?.includeNik);
-  form.elements.employeeNik.value = draftCfg?.employeeNik ?? record.employeeNik ?? '';
-  form.elements.includeDepartment.checked = Boolean(draftCfg?.includeDepartment);
-  form.elements.employeeDepartment.value = draftCfg?.employeeDepartment ?? record.department ?? '';
-  form.elements.includeCustomNote.checked = Boolean(draftCfg?.includeCustomNote);
-  form.elements.customNote.value = draftCfg?.customNote ?? '';
-
-  const syncOptionalInputs = () => {
-    const pairs = [
-      ['includeKtp', 'employeeKtp'],
-      ['includeNik', 'employeeNik'],
-      ['includeDepartment', 'employeeDepartment'],
-      ['includeCustomNote', 'customNote']
-    ];
-    pairs.forEach(([checkName, inputName]) => {
-      const checked = form.elements[checkName].checked;
-      const inputEl = form.elements[inputName];
-      inputEl.classList.toggle('hidden', !checked);
-      inputEl.disabled = !checked;
-    });
-  };
-  syncOptionalInputs();
-
   let selectedDocKey = resolvePrimaryPkwtDocument(initialPkwtType).key;
   let renderSeq = 0;
   let previewDebounceTimer = null;
@@ -541,14 +482,14 @@ export async function openPkwtConfigModal({
       employeeName: form.elements.employeeName.value.trim(),
       employeePosition: form.elements.employeePosition.value.trim(),
       employeeAddress: form.elements.employeeAddress.value.trim(),
-      includeKtp: form.elements.includeKtp.checked,
-      employeeKtp: form.elements.employeeKtp.value.trim(),
-      includeNik: form.elements.includeNik.checked,
-      employeeNik: form.elements.employeeNik.value.trim(),
-      includeDepartment: form.elements.includeDepartment.checked,
-      employeeDepartment: form.elements.employeeDepartment.value.trim(),
-      includeCustomNote: form.elements.includeCustomNote.checked,
-      customNote: form.elements.customNote.value.trim(),
+      includeKtp: false,
+      employeeKtp: '',
+      includeNik: false,
+      employeeNik: '',
+      includeDepartment: false,
+      employeeDepartment: '',
+      includeCustomNote: false,
+      customNote: '',
       pkwtType,
       salaryTier,
       manualWageAmount: manualWage,
@@ -641,14 +582,6 @@ export async function openPkwtConfigModal({
     try { inputEl.setSelectionRange(caretPos, caretPos); } catch {}
     schedulePreviewRender(180);
   };
-
-  ['includeKtp', 'includeNik', 'includeDepartment', 'includeCustomNote'].forEach(name => {
-    form.elements[name].onchange = () => {
-      syncOptionalInputs();
-      clearTimeout(previewDebounceTimer);
-      renderPreview();
-    };
-  });
 
   form.oninput = event => {
     if (['cashWageAmount', 'signingDate', 'durationMonths', 'salaryTier', 'pkwtType'].includes(event.target?.name)) {

@@ -306,6 +306,19 @@ export async function renderContractSettingsView(content, ctx, force = false) {
     }
   };
 
+  const encodeTplDirectivesForVisual = html => String(html || '')
+    .replace(/\{\{#if\s+([a-zA-Z0-9_]+)\s*\}\}/g, '<!--TPL_IF:$1-->')
+    .replace(/\{\{\/if\}\}/g, '<!--/TPL_IF-->')
+    .replace(/src="(\{\{logo_reholz_url\}\})"/gi, 'data-tpl-src="$1" src="./assets/img/logo-reholz-green.png"');
+
+  const decodeTplDirectivesFromVisual = html => String(html || '')
+    .replace(/<!--TPL_IF:([a-zA-Z0-9_]+)-->/g, '{{#if $1}}')
+    .replace(/<!--\/TPL_IF-->/g, '{{/if}}')
+    .replace(/<img\b([^>]*?)\sdata-tpl-src="([^"]*)"([^>]*)>/gi, (_, pre, tplSrc, post) => {
+      const cleanedAttrs = `${pre}${post}`.replace(/\s+src="[^"]*"/gi, '');
+      return `<img${cleanedAttrs} src="${tplSrc}">`;
+    });
+
   const loadDocIntoEditor = async docKey => {
     activeDocKey = docKey;
     syncEditorTabsAndStatus();
@@ -317,7 +330,7 @@ export async function renderContractSettingsView(content, ctx, force = false) {
       scopedStyleEl.textContent = `${scopeMasterEditorCss(styleCss, '#cme-wysiwyg-stage')}
 #cme-wysiwyg-stage .contract-sheet { height: auto !important; min-height: 12.40in !important; overflow: visible !important; margin: 0 auto 18px auto !important; }
 #cme-wysiwyg-stage .contract-editor-spacer { margin: 0 0 4px 0 !important; min-height: 14px !important; line-height: 1.35 !important; border-bottom: 1px dashed rgba(13,92,107,0.16); }`;
-      stageEl.innerHTML = bodyHtml.replace(/src="(\{\{logo_reholz_url\}\})"/gi, 'data-tpl-src="$1" src="./assets/img/logo-reholz-green.png"');
+      stageEl.innerHTML = encodeTplDirectivesForVisual(bodyHtml);
       sourceEl.value = bodyHtml;
     } catch (err) {
       ctx.say(formatAppError(err, `Gagal memuat template ${docMeta.title}.`));
@@ -326,14 +339,11 @@ export async function renderContractSettingsView(content, ctx, force = false) {
 
   const getCurrentBodyHtml = () => (editorViewMode === 'source'
     ? sourceEl.value
-    : stageEl.innerHTML.replace(/<img\b([^>]*?)\sdata-tpl-src="([^"]*)"([^>]*)>/gi, (_, pre, tplSrc, post) => {
-        const cleanedAttrs = `${pre}${post}`.replace(/\s+src="[^"]*"/gi, '');
-        return `<img${cleanedAttrs} src="${tplSrc}">`;
-      }));
+    : decodeTplDirectivesFromVisual(stageEl.innerHTML));
 
   const setCurrentBodyHtml = nextBodyHtml => {
-    stageEl.innerHTML = String(nextBodyHtml || '').replace(/src="(\{\{logo_reholz_url\}\})"/gi, 'data-tpl-src="$1" src="./assets/img/logo-reholz-green.png"');
-    sourceEl.value = nextBodyHtml;
+    stageEl.innerHTML = encodeTplDirectivesForVisual(nextBodyHtml);
+    sourceEl.value = String(nextBodyHtml || '');
   };
 
   await loadDocIntoEditor(activeDocKey);
@@ -386,7 +396,7 @@ export async function renderContractSettingsView(content, ctx, force = false) {
 
   const adjustSigBoxHeight = deltaPx => {
     if (editorViewMode === 'source') {
-      stageEl.innerHTML = sourceEl.value;
+      stageEl.innerHTML = encodeTplDirectivesForVisual(sourceEl.value);
     }
     const boxes = stageEl.querySelectorAll('.pkwt-sig-space, .pb-sig-space');
     if (!boxes.length) {
@@ -400,7 +410,7 @@ export async function renderContractSettingsView(content, ctx, force = false) {
       nextPx = Math.min(280, Math.max(36, curH + deltaPx));
       box.style.height = `${nextPx}px`;
     });
-    sourceEl.value = stageEl.innerHTML;
+    sourceEl.value = decodeTplDirectivesFromVisual(stageEl.innerHTML);
     ctx.say(`Tinggi ruang tanda tangan disesuaikan menjadi ${nextPx}px.`);
   };
 
@@ -424,13 +434,13 @@ export async function renderContractSettingsView(content, ctx, force = false) {
 
   modeBtn?.addEventListener('click', () => {
     if (editorViewMode === 'visual') {
-      sourceEl.value = stageEl.innerHTML;
+      sourceEl.value = decodeTplDirectivesFromVisual(stageEl.innerHTML);
       editorViewMode = 'source';
       stageEl.classList.add('hidden');
       sourceEl.classList.remove('hidden');
       modeBtn.textContent = 'Visual Editor';
     } else {
-      stageEl.innerHTML = sourceEl.value;
+      stageEl.innerHTML = encodeTplDirectivesForVisual(sourceEl.value);
       editorViewMode = 'visual';
       sourceEl.classList.add('hidden');
       stageEl.classList.remove('hidden');

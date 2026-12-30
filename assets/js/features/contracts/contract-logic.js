@@ -1283,10 +1283,7 @@ export function buildDirectContractSyncPayloads({
 export const CONTRACT_TEMPLATE_PLACEHOLDERS = [
   { token: '{{nama_karyawan}}', label: 'Nama Karyawan (Proper)' },
   { token: '{{nama_karyawan_ttd}}', label: 'Nama Karyawan TTD (UPPER)' },
-  { token: '{{nik_karyawan}}', label: 'NIK Karyawan' },
-  { token: '{{no_ktp}}', label: 'No. KTP' },
   { token: '{{jabatan}}', label: 'Jabatan' },
-  { token: '{{departemen}}', label: 'Departemen' },
   { token: '{{alamat_karyawan}}', label: 'Alamat Karyawan' },
   { token: '{{no_pkwt}}', label: 'Nomor PKWT' },
   { token: '{{no_pb}}', label: 'Nomor PB' },
@@ -1299,18 +1296,67 @@ export const CONTRACT_TEMPLATE_PLACEHOLDERS = [
   { token: '{{nama_perusahaan}}', label: 'Nama Perusahaan' },
   { token: '{{nama_hrd}}', label: 'Nama HRD (Proper)' },
   { token: '{{nama_hrd_ttd}}', label: 'Nama HRD TTD (UPPER)' },
-  { token: '{{jabatan_ttd_hrd}}', label: 'Jabatan TTD HRD' },
-  { token: '{{catatan_tambahan}}', label: 'Catatan Tambahan' }
+  { token: '{{jabatan_ttd_hrd}}', label: 'Jabatan TTD HRD' }
 ];
 
 const VALID_TEMPLATE_KEYS = new Set(MASTER_CONTRACT_DOCUMENTS.map(d => d.key));
+
+export function stripLegacyOptionalContractBlocks(rawHtml = '') {
+  let out = String(rawHtml || '');
+  // 1. Remove foster-parented / orphaned optional table rows (strictly bounded to a single <tr>)
+  out = out.replace(
+    /<tr\b[^>]*>(?:(?!<\/tr>)[\s\S])*?\{\{\s*(?:nik_karyawan|no_ktp|departemen)\s*\}\}(?:(?!<\/tr>)[\s\S])*?<\/tr>/gi,
+    ''
+  );
+  // 2. Remove legacy note boxes carrying {{catatan_tambahan}}
+  out = out.replace(
+    /<div\b[^>]*class=["'][^"']*(?:pkwt|pb)-note-box[^"']*["'][^>]*>[\s\S]*?\{\{\s*catatan_tambahan\s*\}\}[\s\S]*?<\/div>/gi,
+    ''
+  );
+  // 3. Remove intact legacy conditional blocks ONLY when they do NOT span a table or core fields
+  out = out.replace(
+    /\{\{#if\s+(?:nik_karyawan|no_ktp|departemen|catatan_tambahan)\s*\}\}([\s\S]*?)\{\{\/if\}\}/gi,
+    (fullMatch, inner) => {
+      if (/<\/?table\b/i.test(inner) || /\{\{\s*(?:nama_karyawan|alamat_karyawan|jabatan|pekerjaan)\s*\}\}/i.test(inner)) {
+        return fullMatch;
+      }
+      return '';
+    }
+  );
+  // 4. Remove any leftover foster-parented / wrapping orphan {{#if legacy}} ... {{/if}} tokens
+  //    without disturbing legitimate is_reholz / is_standard_kop / kop_email conditionals
+  const parts = out.split(/(\{\{#if\s+[a-zA-Z0-9_]+\s*\}\}|\{\{\/if\}\})/g);
+  const stack = [];
+  const keep = [];
+  for (const part of parts) {
+    const openMatch = part.match(/^\{\{#if\s+([a-zA-Z0-9_]+)\s*\}\}$/);
+    if (openMatch) {
+      const key = openMatch[1];
+      const isLegacy = key === 'nik_karyawan' || key === 'no_ktp' || key === 'departemen' || key === 'catatan_tambahan';
+      stack.push(isLegacy);
+      if (!isLegacy) keep.push(part);
+      continue;
+    }
+    if (/^\{\{\/if\}\}$/.test(part)) {
+      if (!stack.length) {
+        // Unmatched stray closing tag left by foster parenting
+        continue;
+      }
+      const wasLegacy = stack.pop();
+      if (!wasLegacy) keep.push(part);
+      continue;
+    }
+    keep.push(part);
+  }
+  return keep.join('');
+}
 
 export function normalizeContractTemplateOverrides(raw = {}) {
   if (!raw || typeof raw !== 'object') return {};
   const clean = {};
   for (const [key, value] of Object.entries(raw)) {
     if (!VALID_TEMPLATE_KEYS.has(key)) continue;
-    const html = String(value ?? '').trim();
+    const html = stripLegacyOptionalContractBlocks(String(value ?? '')).trim();
     if (html && /<(div|p|table|header|footer|body)/i.test(html)) {
       clean[key] = html;
     }
@@ -1344,16 +1390,17 @@ export function scopeMasterEditorCss(rawCss = '', rootSelector = '#cme-wysiwyg-s
 }
 
 export function sanitizeEditedTemplateBodyHtml(bodyHtml = '') {
-  return String(bodyHtml || '')
-    .replace(/\u200B/g, '')
-    .replace(/\s+contenteditable="[^"]*"/gi, '')
-    .replace(/\s+spellcheck="[^"]*"/gi, '')
-    .replace(/<img\b([^>]*?)\sdata-tpl-src="([^"]*)"([^>]*)>/gi, (_, pre, tplSrc, post) => {
-      const cleanedAttrs = `${pre}${post}`.replace(/\s+src="[^"]*"/gi, '');
-      return `<img${cleanedAttrs} src="${tplSrc}">`;
-    })
-    .replace(/\{\{([^}]*)\}\}/g, (_, inner) => `{{${inner.replace(/&nbsp;/gi, ' ').trim()}}}`)
-    .trim();
+  return stripLegacyOptionalContractBlocks(
+    String(bodyHtml || '')
+      .replace(/\u200B/g, '')
+      .replace(/\s+contenteditable="[^"]*"/gi, '')
+      .replace(/\s+spellcheck="[^"]*"/gi, '')
+      .replace(/<img\b([^>]*?)\sdata-tpl-src="([^"]*)"([^>]*)>/gi, (_, pre, tplSrc, post) => {
+        const cleanedAttrs = `${pre}${post}`.replace(/\s+src="[^"]*"/gi, '');
+        return `<img${cleanedAttrs} src="${tplSrc}">`;
+      })
+      .replace(/\{\{([^}]*)\}\}/g, (_, inner) => `{{${inner.replace(/&nbsp;/gi, ' ').trim()}}}`)
+  ).trim();
 }
 
 export function rebuildContractTemplateHtml(baseFullHtml = '', updatedBodyHtml = '') {

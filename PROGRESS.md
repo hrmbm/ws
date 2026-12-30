@@ -85,3 +85,14 @@ Repositori telah dibersihkan dari seluruh file uji sementara, artefak audit, cat
 - [x] **CP-1**: Ganti rumus rata-rata & pengali `17` pada `computeDisciplineAudit` (`pa-logic.js`) menjadi evaluasi per kriteria sesuai teks form terhadap `N` bulan aktif (`T`: `≤ N×1 → 20`, `≥ N×5 → 1`, lainnya `→ 9`; `ITB/I`: `= 0 → 20`, `≥ N×3 → 1`, lainnya `→ 9`; `DS+PA`: `≤ N×1 → 20`, `≥ N×3 → 1`, lainnya `→ 9`) dengan hasil akhir `MIN(Nilai_T, Nilai_ITB, Nilai_DSPA)`.
 - [x] **CP-2**: Perbarui kartu **Audit** (`ops-pa-views.js`) agar menampilkan operator batas persis sesuai form (`≤`, `= 0`, `> … – < …`, `≥`) dan penentuan `MIN(Nilai_T, Nilai_ITB, Nilai_DSPA)`.
 - [x] **CP-3**: Verifikasi unit test Node, `compile_applet`, `lint_applet`, dan `restart_dev_server`.
+
+## Phase 81: Penyesuaian Warna PDF PA (Header Abu-Abu Tetap, Sel Oranye Jadi Putih)
+- [x] **CP-1**: Ubah seluruh sel oranye/peach (`#fbe5d6`) di `buildPaStandalonePrintStyle` (`ops-pa-views.js`) menjadi latar putih (`#ffffff`) dengan font hitam (`#000000`), sambil mempertahankan ke-6 header abu-abu (`#c0c0c0`).
+- [x] **CP-2**: Hapus override latar global pada `.pa-master-grid th, .pa-master-grid td` agar spesifisitas CSS header abu-abu tetap berlaku.
+- [x] **CP-3**: Verifikasi server (`/healthz`, `/`, `/pa/` → HTTP 200), `compile_applet`, dan `lint_applet`.
+
+## Phase 82: Pembersihan Field Opsional Kontrak (KTP/NIK/Departemen/Catatan) & Perbaikan Foster Parenting Editor Master
+- [x] **CP-1**: Hapus seluruh blok opsional `nik_karyawan`, `no_ktp`, `departemen`, dan `catatan_tambahan` dari keenam template master kontrak (`01-pkwt.html`, `01-pkwt-harian-lepas.html`, `02`–`05-pb-*.html`) agar tetap murni sesuai format konsultan perusahaan.
+- [x] **CP-2**: Hapus checkbox *Optional Fields* di modal pembuatan kontrak (`contract-modal.js`) dan hapus keempat token tersebut dari `CONTRACT_TEMPLATE_PLACEHOLDERS` (`contract-logic.js`).
+- [x] **CP-3**: Tambahkan `stripLegacyOptionalContractBlocks` di `contract-logic.js` (diterapkan di `normalizeContractTemplateOverrides`, `sanitizeEditedTemplateBodyHtml`, dan `loadContractTemplate`) untuk otomatis menyembuhkan override tersimpan yang sempat rusak akibat *foster parenting* tanpa menyentuh blok `is_reholz` / `is_standard_kop` / `kop_email`.
+- [x] **CP-4**: Lindungi direktif `{{#if ...}}` / `{{/if}}` sebagai komentar HTML (`<!--TPL_IF:...-->`) saat dimuat ke `#cme-wysiwyg-stage` di `admin-contract-settings.js` agar editor Visual tidak pernah lagi melempar tag keluar dari `<table>`.

@@ -371,10 +371,8 @@
           <td>
             <table class="pb-kv-table">
               <tr><td class="pb-kv-label">Nama</td><td class="pb-kv-sep">:</td><td>{{nama_karyawan}}</td></tr>
-              {{#if nik_karyawan}}<tr><td class="pb-kv-label">NIK</td><td class="pb-kv-sep">:</td><td>{{nik_karyawan}}</td></tr>{{/if}}
               <tr><td class="pb-kv-label">Pekerjaan</td><td class="pb-kv-sep">:</td><td>Karyawan {{nama_perusahaan_judul}}.</td></tr>
               <tr><td class="pb-kv-label">Jabatan</td><td class="pb-kv-sep">:</td><td>{{jabatan}}</td></tr>
-              {{#if departemen}}<tr><td class="pb-kv-label">Departemen</td><td class="pb-kv-sep">:</td><td>{{departemen}}</td></tr>{{/if}}
               <tr><td class="pb-kv-label">Alamat</td><td class="pb-kv-sep">:</td><td>{{alamat_karyawan}}</td></tr>
             </table>
           </td>
@@ -441,12 +439,6 @@
 
       <div class="pb-pasal-heading">PASAL 5</div>
       <p>Bahwa dengan selesainya permasalahan tersebut diatas, Para Pihak juga sepakat untuk tidak melakukan tuntutan – tuntutan hukum dikemudian hari, baik secara pidana, perdata maupun tuntutan mengenai hak – hak hubungan kerja lainnya sebagaimana diatur dalam ketentuan Peraturan Perundangan Ketenagakerjaan yang berlaku serta tuntutan lainnya dalam bentuk apapun.</p>
-
-      {{#if catatan_tambahan}}
-      <div class="pb-note-box">
-        <strong>Catatan Tambahan:</strong> {{catatan_tambahan}}
-      </div>
-      {{/if}}
 
       <div class="pb-signature-section">
         <div class="pb-signature-date">{{kota_ttd}}, {{tgl_mulai}}</div>

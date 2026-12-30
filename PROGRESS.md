@@ -80,3 +80,8 @@ Repositori telah dibersihkan dari seluruh file uji sementara, artefak audit, cat
 - [x] **CP-5**: Tata tampilan PA menjadi 3 kartu sejajar (`PA`, `Penyesuaian`, `Audit`) dengan lazy rendering dan tombol cepat `Audit` per baris pada `ops-pa-views.js` & `workspace.css` (`.pa-report-cards`).
 - [x] **CP-6**: Bangun lembar visual matematis `Audit` (`renderPaAuditDetailHtml`) yang menampilkan data asli, asal data, `join_date`, cut-off, bulan aktif `N`, persamaan step-by-step (`×`, `÷`, `+`, `−`, `=`), status batas merah, serta nilai akhir `A1–A5 + A6 = Total & Step`.
 - [x] **CP-7**: Selaraskan portal `/pa/` (`join_date`, cut-off, `appraisal_year`), verifikasi unit test Node, `compile_applet`, `lint_applet`, `restart_dev_server`, dan smoke check `curl`.
+
+## Phase 80: Rumus Disiplin PA Per-Kriteria Ketat (`MIN` / Nilai Terburuk Menang)
+- [x] **CP-1**: Ganti rumus rata-rata & pengali `17` pada `computeDisciplineAudit` (`pa-logic.js`) menjadi evaluasi ketat per kriteria terhadap `N` bulan aktif (`T`: `≤ N×1 → 20`, `≤ N×3 → 9`, `> N×3 → 1`; `ITB/I`: `= 0 → 20`, `≤ N×2 → 9`, `> N×2 → 1`; `DS+PA`: `≤ N×1 → 20`, `≤ N×2 → 9`, `> N×2 → 1`) dengan hasil akhir `MIN(Nilai_T, Nilai_ITB, Nilai_DSPA)`.
+- [x] **CP-2**: Perbarui kartu **Audit** (`ops-pa-views.js`) agar menampilkan tabel batas `Baik (20) / Cukup (9) / Kurang (1)` per kriteria dan penentuan `MIN(Nilai_T, Nilai_ITB, Nilai_DSPA)`.
+- [x] **CP-3**: Verifikasi unit test Node, `compile_applet`, `lint_applet`, dan `restart_dev_server`.

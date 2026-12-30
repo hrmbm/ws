@@ -541,31 +541,30 @@ export function computeDisciplineAudit(
     includeRule = info.includeRule;
   }
 
-  const limitT = monthsActive * 5;
-  const limitItb = monthsActive * 3;
-  const limitDspa = monthsActive * 3;
+  const baikLimitT = monthsActive * 1;
+  const cukupLimitT = monthsActive * 3;
+  const baikLimitItb = 0;
+  const cukupLimitItb = monthsActive * 2;
+  const baikLimitDspa = monthsActive * 1;
+  const cukupLimitDspa = monthsActive * 2;
 
-  const redLineT = t >= limitT;
-  const redLineItb = itb >= limitItb;
-  const redLineDspa = dspa >= limitDspa;
-  const redLineTriggered = redLineT || redLineItb || redLineDspa;
-  const redLineReasons = [];
-  if (redLineT) redLineReasons.push(`T (${t}) ≥ ${limitT}`);
-  if (redLineItb) redLineReasons.push(`ITB (${itb}) ≥ ${limitItb}`);
-  if (redLineDspa) redLineReasons.push(`DS+PA (${dspa}) ≥ ${limitDspa}`);
+  const scoreLabel = sc => (sc === 20 ? 'Baik' : (sc === 9 ? 'Cukup' : 'Kurang'));
 
-  const pctT = t / limitT;
-  const pctItb = itb / limitItb;
-  const pctDspa = dspa / limitDspa;
-  const avgPct = (pctT + pctItb + pctDspa) / 3;
-  const penaltyPoints = avgPct * 17;
-  const rawScore = Math.max(1, Math.min(20, 20 - penaltyPoints));
-  const roundedScore = Math.round(rawScore);
+  const scoreT = t <= baikLimitT ? 20 : (t <= cukupLimitT ? 9 : 1);
+  const scoreItb = itb === 0 ? 20 : (itb <= cukupLimitItb ? 9 : 1);
+  const scoreDspa = dspa <= baikLimitDspa ? 20 : (dspa <= cukupLimitDspa ? 9 : 1);
 
-  const finalScore = redLineTriggered
-    ? 1
-    : (roundedScore <= 8 ? 1 : (roundedScore <= 16 ? 9 : 20));
-  const groupLabel = finalScore === 1 ? 'Kurang' : (finalScore === 9 ? 'Cukup' : 'Baik');
+  const labelT = scoreLabel(scoreT);
+  const labelItb = scoreLabel(scoreItb);
+  const labelDspa = scoreLabel(scoreDspa);
+
+  const finalScore = Math.min(scoreT, scoreItb, scoreDspa);
+  const groupLabel = scoreLabel(finalScore);
+
+  const worstReasons = [];
+  if (scoreT === finalScore) worstReasons.push(`T (${t} → ${scoreT})`);
+  if (scoreItb === finalScore) worstReasons.push(`ITB (${itb} → ${scoreItb})`);
+  if (scoreDspa === finalScore) worstReasons.push(`DS+PA (${dspa} → ${scoreDspa})`);
 
   return {
     year: numYear,
@@ -579,21 +578,19 @@ export function computeDisciplineAudit(
     ds,
     pa,
     dspa,
-    limitT,
-    limitItb,
-    limitDspa,
-    redLineT,
-    redLineItb,
-    redLineDspa,
-    redLineTriggered,
-    redLineReasons,
-    pctT,
-    pctItb,
-    pctDspa,
-    avgPct,
-    penaltyPoints,
-    rawScore,
-    roundedScore,
+    baikLimitT,
+    cukupLimitT,
+    baikLimitItb,
+    cukupLimitItb,
+    baikLimitDspa,
+    cukupLimitDspa,
+    scoreT,
+    scoreItb,
+    scoreDspa,
+    labelT,
+    labelItb,
+    labelDspa,
+    worstReasons,
     finalScore,
     groupLabel,
     sources: attendanceSources || att1Yr?.sources || null

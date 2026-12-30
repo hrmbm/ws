@@ -1815,12 +1815,6 @@ const fmtAuditNum = (v, digits = 2) => {
   return Number.isInteger(n) ? String(n) : n.toFixed(digits).replace(/\.?0+$/, '');
 };
 
-const fmtAuditPct = v => {
-  const n = Number(v);
-  if (!Number.isFinite(n)) return '0%';
-  return `${(n * 100).toFixed(2).replace(/\.?0+$/, '')}%`;
-};
-
 function renderPaAuditDetailHtml(entry, year, paSettings = null) {
   const s = entry.summary;
   const att = s.attendance_1yr || entry.oneYearAtt || {};
@@ -1890,7 +1884,7 @@ function renderPaAuditDetailHtml(entry, year, paSettings = null) {
       </div>
 
       <div class="pa-audit-section">
-        <h4 class="pa-audit-section-title">1. Data Asli &amp; Batas Buruk</h4>
+        <h4 class="pa-audit-section-title">1. Data Asli &amp; Batas Kriteria</h4>
         <div class="table-wrap">
           <table class="data-table pa-audit-table" data-no-filter="true">
             <thead>
@@ -1898,9 +1892,10 @@ function renderPaAuditDetailHtml(entry, year, paSettings = null) {
                 <th>Kriteria</th>
                 <th>Kode</th>
                 <th class="num">Nilai Asli</th>
-                <th>Rumus Batas Buruk</th>
-                <th class="num">Batas</th>
-                <th class="num">Porsi Beban</th>
+                <th class="num">Baik (20)</th>
+                <th class="num">Cukup (9)</th>
+                <th class="num">Kurang (1)</th>
+                <th class="num">Skor</th>
               </tr>
             </thead>
             <tbody>
@@ -1908,25 +1903,28 @@ function renderPaAuditDetailHtml(entry, year, paSettings = null) {
                 <td>Terlambat</td>
                 <td><code>T</code></td>
                 <td class="num"><strong>${fmtAuditNum(audit.t)}</strong></td>
-                <td class="pa-audit-mono">${audit.monthsActive} × 5</td>
-                <td class="num">${fmtAuditNum(audit.limitT)}</td>
-                <td class="num">${fmtAuditPct(audit.pctT)}</td>
+                <td class="num">≤ ${audit.baikLimitT}</td>
+                <td class="num">${audit.baikLimitT + 1} – ${audit.cukupLimitT}</td>
+                <td class="num">&gt; ${audit.cukupLimitT}</td>
+                <td class="num"><strong>${audit.scoreT} (${esc(audit.labelT)})</strong></td>
               </tr>
               <tr>
                 <td>Izin Tidak Bekerja</td>
                 <td><code>I</code></td>
                 <td class="num"><strong>${fmtAuditNum(audit.itb)}</strong></td>
-                <td class="pa-audit-mono">${audit.monthsActive} × 3</td>
-                <td class="num">${fmtAuditNum(audit.limitItb)}</td>
-                <td class="num">${fmtAuditPct(audit.pctItb)}</td>
+                <td class="num">= 0</td>
+                <td class="num">&gt; 0 – ${audit.cukupLimitItb}</td>
+                <td class="num">&gt; ${audit.cukupLimitItb}</td>
+                <td class="num"><strong>${audit.scoreItb} (${esc(audit.labelItb)})</strong></td>
               </tr>
               <tr>
                 <td>Dtg Siang + Plg Cepat</td>
                 <td><code>DS + PA</code></td>
                 <td class="num"><strong>${fmtAuditNum(audit.dspa)}</strong> <span class="ops-sub">(${fmtAuditNum(audit.ds)} + ${fmtAuditNum(audit.pa)})</span></td>
-                <td class="pa-audit-mono">${audit.monthsActive} × 3</td>
-                <td class="num">${fmtAuditNum(audit.limitDspa)}</td>
-                <td class="num">${fmtAuditPct(audit.pctDspa)}</td>
+                <td class="num">≤ ${audit.baikLimitDspa}</td>
+                <td class="num">${audit.baikLimitDspa + 1} – ${audit.cukupLimitDspa}</td>
+                <td class="num">&gt; ${audit.cukupLimitDspa}</td>
+                <td class="num"><strong>${audit.scoreDspa} (${esc(audit.labelDspa)})</strong></td>
               </tr>
             </tbody>
           </table>
@@ -1934,68 +1932,38 @@ function renderPaAuditDetailHtml(entry, year, paSettings = null) {
       </div>
 
       <div class="pa-audit-section">
-        <h4 class="pa-audit-section-title">2. Rumus &amp; Tahap Hitung Disiplin (A6)</h4>
+        <h4 class="pa-audit-section-title">2. Penentuan Nilai Disiplin (A6)</h4>
         <div class="pa-audit-eq-list">
-          <div class="pa-audit-eq ${audit.redLineTriggered ? 'is-danger' : 'is-ok'}">
-            <div class="pa-audit-eq-label">Cek Batas Merah</div>
+          <div class="pa-audit-eq ${audit.scoreT === 1 ? 'is-danger' : (audit.scoreT === 20 ? 'is-ok' : '')}">
+            <div class="pa-audit-eq-label">Terlambat (T)</div>
             <div class="pa-audit-eq-expr">
-              T ≥ ${audit.limitT} · ITB ≥ ${audit.limitItb} · DS+PA ≥ ${audit.limitDspa}
-              ${audit.redLineTriggered ? ` — <strong>${esc(audit.redLineReasons.join(', '))}</strong>` : ''}
+              ${fmtAuditNum(audit.t)} vs batas (${audit.monthsActive} <span class="op">×</span> 1 <span class="op">=</span> ${audit.baikLimitT} · ${audit.monthsActive} <span class="op">×</span> 3 <span class="op">=</span> ${audit.cukupLimitT})
             </div>
-            <div class="pa-audit-eq-res">${audit.redLineTriggered ? 'KENA → 1' : 'AMAN'}</div>
+            <div class="pa-audit-eq-res">${audit.scoreT} · ${esc(audit.labelT)}</div>
           </div>
 
-          <div class="pa-audit-eq">
-            <div class="pa-audit-eq-label">Porsi T</div>
+          <div class="pa-audit-eq ${audit.scoreItb === 1 ? 'is-danger' : (audit.scoreItb === 20 ? 'is-ok' : '')}">
+            <div class="pa-audit-eq-label">Izin Tidak Bekerja</div>
             <div class="pa-audit-eq-expr">
-              ${fmtAuditNum(audit.t)} <span class="op">÷</span> (${audit.monthsActive} <span class="op">×</span> 5)
-              <span class="op">=</span> ${fmtAuditNum(audit.t)} <span class="op">÷</span> ${audit.limitT}
+              ${fmtAuditNum(audit.itb)} vs batas (= 0 · ${audit.monthsActive} <span class="op">×</span> 2 <span class="op">=</span> ${audit.cukupLimitItb})
             </div>
-            <div class="pa-audit-eq-res">${fmtAuditPct(audit.pctT)}</div>
+            <div class="pa-audit-eq-res">${audit.scoreItb} · ${esc(audit.labelItb)}</div>
           </div>
 
-          <div class="pa-audit-eq">
-            <div class="pa-audit-eq-label">Porsi ITB</div>
+          <div class="pa-audit-eq ${audit.scoreDspa === 1 ? 'is-danger' : (audit.scoreDspa === 20 ? 'is-ok' : '')}">
+            <div class="pa-audit-eq-label">DS + PA</div>
             <div class="pa-audit-eq-expr">
-              ${fmtAuditNum(audit.itb)} <span class="op">÷</span> (${audit.monthsActive} <span class="op">×</span> 3)
-              <span class="op">=</span> ${fmtAuditNum(audit.itb)} <span class="op">÷</span> ${audit.limitItb}
+              (${fmtAuditNum(audit.ds)} <span class="op">+</span> ${fmtAuditNum(audit.pa)}) <span class="op">=</span> ${fmtAuditNum(audit.dspa)} vs batas (${audit.monthsActive} <span class="op">×</span> 1 <span class="op">=</span> ${audit.baikLimitDspa} · ${audit.monthsActive} <span class="op">×</span> 2 <span class="op">=</span> ${audit.cukupLimitDspa})
             </div>
-            <div class="pa-audit-eq-res">${fmtAuditPct(audit.pctItb)}</div>
-          </div>
-
-          <div class="pa-audit-eq">
-            <div class="pa-audit-eq-label">Porsi DS + PA</div>
-            <div class="pa-audit-eq-expr">
-              (${fmtAuditNum(audit.ds)} <span class="op">+</span> ${fmtAuditNum(audit.pa)}) <span class="op">÷</span> (${audit.monthsActive} <span class="op">×</span> 3)
-              <span class="op">=</span> ${fmtAuditNum(audit.dspa)} <span class="op">÷</span> ${audit.limitDspa}
-            </div>
-            <div class="pa-audit-eq-res">${fmtAuditPct(audit.pctDspa)}</div>
-          </div>
-
-          <div class="pa-audit-eq">
-            <div class="pa-audit-eq-label">Rata-Rata Beban</div>
-            <div class="pa-audit-eq-expr">
-              (${fmtAuditPct(audit.pctT)} <span class="op">+</span> ${fmtAuditPct(audit.pctItb)} <span class="op">+</span> ${fmtAuditPct(audit.pctDspa)}) <span class="op">÷</span> 3
-            </div>
-            <div class="pa-audit-eq-res">${fmtAuditPct(audit.avgPct)}</div>
-          </div>
-
-          <div class="pa-audit-eq">
-            <div class="pa-audit-eq-label">Skor Awal (1–20)</div>
-            <div class="pa-audit-eq-expr">
-              20 <span class="op">−</span> (${fmtAuditPct(audit.avgPct)} <span class="op">×</span> 17)
-              <span class="op">=</span> 20 <span class="op">−</span> ${fmtAuditNum(audit.penaltyPoints)}
-              <span class="op">=</span> ${fmtAuditNum(audit.rawScore)} → bulat <strong>${audit.roundedScore}</strong>
-            </div>
-            <div class="pa-audit-eq-res">${audit.roundedScore}</div>
+            <div class="pa-audit-eq-res">${audit.scoreDspa} · ${esc(audit.labelDspa)}</div>
           </div>
 
           <div class="pa-audit-eq is-final">
-            <div class="pa-audit-eq-label">Kelompok Akhir</div>
+            <div class="pa-audit-eq-label">Nilai Terburuk (MIN)</div>
             <div class="pa-audit-eq-expr">
-              ${audit.redLineTriggered
-                ? 'Terkena batas merah → paksa ke <strong>1 (Kurang)</strong>'
-                : '1–8 → 1 · 9–16 → 9 · 17–20 → 20'}
+              MIN(${audit.scoreT}, ${audit.scoreItb}, ${audit.scoreDspa})
+              <span class="op">=</span> <strong>${audit.finalScore}</strong>
+              <span class="ops-sub">(${esc(audit.worstReasons.join(' · '))})</span>
             </div>
             <div class="pa-audit-eq-res">${audit.finalScore} · ${esc(audit.groupLabel)}</div>
           </div>

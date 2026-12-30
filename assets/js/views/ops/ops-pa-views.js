@@ -1904,8 +1904,8 @@ function renderPaAuditDetailHtml(entry, year, paSettings = null) {
                 <td><code>T</code></td>
                 <td class="num"><strong>${fmtAuditNum(audit.t)}</strong></td>
                 <td class="num">≤ ${audit.baikLimitT}</td>
-                <td class="num">${audit.baikLimitT + 1} – ${audit.cukupLimitT}</td>
-                <td class="num">&gt; ${audit.cukupLimitT}</td>
+                <td class="num">&gt; ${audit.baikLimitT} – &lt; ${audit.kurangLimitT}</td>
+                <td class="num">≥ ${audit.kurangLimitT}</td>
                 <td class="num"><strong>${audit.scoreT} (${esc(audit.labelT)})</strong></td>
               </tr>
               <tr>
@@ -1913,8 +1913,8 @@ function renderPaAuditDetailHtml(entry, year, paSettings = null) {
                 <td><code>I</code></td>
                 <td class="num"><strong>${fmtAuditNum(audit.itb)}</strong></td>
                 <td class="num">= 0</td>
-                <td class="num">&gt; 0 – ${audit.cukupLimitItb}</td>
-                <td class="num">&gt; ${audit.cukupLimitItb}</td>
+                <td class="num">&gt; 0 – &lt; ${audit.kurangLimitItb}</td>
+                <td class="num">≥ ${audit.kurangLimitItb}</td>
                 <td class="num"><strong>${audit.scoreItb} (${esc(audit.labelItb)})</strong></td>
               </tr>
               <tr>
@@ -1922,8 +1922,8 @@ function renderPaAuditDetailHtml(entry, year, paSettings = null) {
                 <td><code>DS + PA</code></td>
                 <td class="num"><strong>${fmtAuditNum(audit.dspa)}</strong> <span class="ops-sub">(${fmtAuditNum(audit.ds)} + ${fmtAuditNum(audit.pa)})</span></td>
                 <td class="num">≤ ${audit.baikLimitDspa}</td>
-                <td class="num">${audit.baikLimitDspa + 1} – ${audit.cukupLimitDspa}</td>
-                <td class="num">&gt; ${audit.cukupLimitDspa}</td>
+                <td class="num">&gt; ${audit.baikLimitDspa} – &lt; ${audit.kurangLimitDspa}</td>
+                <td class="num">≥ ${audit.kurangLimitDspa}</td>
                 <td class="num"><strong>${audit.scoreDspa} (${esc(audit.labelDspa)})</strong></td>
               </tr>
             </tbody>
@@ -1937,7 +1937,7 @@ function renderPaAuditDetailHtml(entry, year, paSettings = null) {
           <div class="pa-audit-eq ${audit.scoreT === 1 ? 'is-danger' : (audit.scoreT === 20 ? 'is-ok' : '')}">
             <div class="pa-audit-eq-label">Terlambat (T)</div>
             <div class="pa-audit-eq-expr">
-              ${fmtAuditNum(audit.t)} vs batas (${audit.monthsActive} <span class="op">×</span> 1 <span class="op">=</span> ${audit.baikLimitT} · ${audit.monthsActive} <span class="op">×</span> 3 <span class="op">=</span> ${audit.cukupLimitT})
+              ${fmtAuditNum(audit.t)} vs batas (≤ ${audit.monthsActive} <span class="op">×</span> 1 <span class="op">=</span> ${audit.baikLimitT} · ≥ ${audit.monthsActive} <span class="op">×</span> 5 <span class="op">=</span> ${audit.kurangLimitT})
             </div>
             <div class="pa-audit-eq-res">${audit.scoreT} · ${esc(audit.labelT)}</div>
           </div>
@@ -1945,7 +1945,7 @@ function renderPaAuditDetailHtml(entry, year, paSettings = null) {
           <div class="pa-audit-eq ${audit.scoreItb === 1 ? 'is-danger' : (audit.scoreItb === 20 ? 'is-ok' : '')}">
             <div class="pa-audit-eq-label">Izin Tidak Bekerja</div>
             <div class="pa-audit-eq-expr">
-              ${fmtAuditNum(audit.itb)} vs batas (= 0 · ${audit.monthsActive} <span class="op">×</span> 2 <span class="op">=</span> ${audit.cukupLimitItb})
+              ${fmtAuditNum(audit.itb)} vs batas (= 0 · ≥ ${audit.monthsActive} <span class="op">×</span> 3 <span class="op">=</span> ${audit.kurangLimitItb})
             </div>
             <div class="pa-audit-eq-res">${audit.scoreItb} · ${esc(audit.labelItb)}</div>
           </div>
@@ -1953,7 +1953,7 @@ function renderPaAuditDetailHtml(entry, year, paSettings = null) {
           <div class="pa-audit-eq ${audit.scoreDspa === 1 ? 'is-danger' : (audit.scoreDspa === 20 ? 'is-ok' : '')}">
             <div class="pa-audit-eq-label">DS + PA</div>
             <div class="pa-audit-eq-expr">
-              (${fmtAuditNum(audit.ds)} <span class="op">+</span> ${fmtAuditNum(audit.pa)}) <span class="op">=</span> ${fmtAuditNum(audit.dspa)} vs batas (${audit.monthsActive} <span class="op">×</span> 1 <span class="op">=</span> ${audit.baikLimitDspa} · ${audit.monthsActive} <span class="op">×</span> 2 <span class="op">=</span> ${audit.cukupLimitDspa})
+              (${fmtAuditNum(audit.ds)} <span class="op">+</span> ${fmtAuditNum(audit.pa)}) <span class="op">=</span> ${fmtAuditNum(audit.dspa)} vs batas (≤ ${audit.monthsActive} <span class="op">×</span> 1 <span class="op">=</span> ${audit.baikLimitDspa} · ≥ ${audit.monthsActive} <span class="op">×</span> 3 <span class="op">=</span> ${audit.kurangLimitDspa})
             </div>
             <div class="pa-audit-eq-res">${audit.scoreDspa} · ${esc(audit.labelDspa)}</div>
           </div>

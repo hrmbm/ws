@@ -542,17 +542,17 @@ export function computeDisciplineAudit(
   }
 
   const baikLimitT = monthsActive * 1;
-  const cukupLimitT = monthsActive * 3;
+  const kurangLimitT = monthsActive * 5;
   const baikLimitItb = 0;
-  const cukupLimitItb = monthsActive * 2;
+  const kurangLimitItb = monthsActive * 3;
   const baikLimitDspa = monthsActive * 1;
-  const cukupLimitDspa = monthsActive * 2;
+  const kurangLimitDspa = monthsActive * 3;
 
   const scoreLabel = sc => (sc === 20 ? 'Baik' : (sc === 9 ? 'Cukup' : 'Kurang'));
 
-  const scoreT = t <= baikLimitT ? 20 : (t <= cukupLimitT ? 9 : 1);
-  const scoreItb = itb === 0 ? 20 : (itb <= cukupLimitItb ? 9 : 1);
-  const scoreDspa = dspa <= baikLimitDspa ? 20 : (dspa <= cukupLimitDspa ? 9 : 1);
+  const scoreT = t <= baikLimitT ? 20 : (t >= kurangLimitT ? 1 : 9);
+  const scoreItb = itb === 0 ? 20 : (itb >= kurangLimitItb ? 1 : 9);
+  const scoreDspa = dspa <= baikLimitDspa ? 20 : (dspa >= kurangLimitDspa ? 1 : 9);
 
   const labelT = scoreLabel(scoreT);
   const labelItb = scoreLabel(scoreItb);
@@ -579,11 +579,14 @@ export function computeDisciplineAudit(
     pa,
     dspa,
     baikLimitT,
-    cukupLimitT,
+    cukupLimitT: monthsActive * 3,
+    kurangLimitT,
     baikLimitItb,
-    cukupLimitItb,
+    cukupLimitItb: monthsActive * 2,
+    kurangLimitItb,
     baikLimitDspa,
-    cukupLimitDspa,
+    cukupLimitDspa: monthsActive * 2,
+    kurangLimitDspa,
     scoreT,
     scoreItb,
     scoreDspa,

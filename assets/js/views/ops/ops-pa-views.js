@@ -317,7 +317,7 @@ function buildPaStandalonePrintStyle() {
       .pa-master-grid th,
       .pa-master-grid td {
         padding: 2px 4px;
-        color: #000000;
+        color: #000000 !important;
         vertical-align: middle;
         word-wrap: break-word;
       }
@@ -355,9 +355,10 @@ function buildPaStandalonePrintStyle() {
       .pa-m-meta-row td { padding: 2px 4px; font-size: 9px; border: 0; }
       .pa-m-meta-lbl { font-weight: 400; background: #ffffff !important; }
       .pa-m-meta-colon { text-align: center; font-weight: 400; background: #ffffff !important; padding: 2px 0 !important; }
-      .pa-m-meta-val { background: #fbe5d6 !important; font-weight: 700; color: #000000; }
+      .pa-m-meta-val { background: #ffffff !important; font-weight: 700; color: #000000 !important; }
       .pa-m-th-gray {
         background: #c0c0c0 !important;
+        color: #000000 !important;
         font-weight: 700;
         text-align: center;
         font-size: 10.5px;
@@ -366,6 +367,7 @@ function buildPaStandalonePrintStyle() {
       }
       .pa-m-th-sub {
         background: #c0c0c0 !important;
+        color: #000000 !important;
         font-weight: 700;
         text-align: center;
         font-size: 10.5px;
@@ -382,6 +384,7 @@ function buildPaStandalonePrintStyle() {
         font-size: 9px !important;
         font-weight: 700;
         background: #c0c0c0 !important;
+        color: #000000 !important;
         vertical-align: middle !important;
       }
       .pa-m-range-cell {
@@ -431,7 +434,8 @@ function buildPaStandalonePrintStyle() {
         vertical-align: middle !important;
       }
       .pa-m-score.is-blue {
-        background: #fbe5d6 !important;
+        background: #ffffff !important;
+        color: #000000 !important;
       }
       .pa-m-blank { border: 0 !important; background: transparent !important; padding: 1px !important; }
       .pa-m-ftr-row52 td, .pa-m-ftr-row52 th { padding-top: 4px; }
@@ -471,13 +475,15 @@ function buildPaStandalonePrintStyle() {
       .pa-m-warn-sub {
         border: 1px solid #000000;
         background: #c0c0c0 !important;
+        color: #000000 !important;
         font-weight: 700;
         text-align: center;
         font-size: 8.8px;
       }
       .pa-m-warn-val {
         border: 1px solid #000000;
-        background: #fbe5d6 !important;
+        background: #ffffff !important;
+        color: #000000 !important;
         text-align: center;
         font-weight: 600;
         font-size: 8.8px;
@@ -511,6 +517,7 @@ function buildPaStandalonePrintStyle() {
       .pa-m-prev-hdr {
         border: 1px solid #000000;
         background: #c0c0c0 !important;
+        color: #000000 !important;
         font-weight: 700;
         text-align: center;
         font-size: 8.2px;
@@ -518,6 +525,7 @@ function buildPaStandalonePrintStyle() {
       .pa-m-att-hdr {
         border: 1px solid #000000;
         background: #c0c0c0 !important;
+        color: #000000 !important;
         font-weight: 700;
         text-align: center;
         font-size: 7.5px;
@@ -545,7 +553,8 @@ function buildPaStandalonePrintStyle() {
       }
       .pa-m-att-val {
         border: 1px solid #000000;
-        background: #fbe5d6 !important;
+        background: #ffffff !important;
+        color: #000000 !important;
         text-align: center;
         font-weight: 600;
         font-size: 8.6px;

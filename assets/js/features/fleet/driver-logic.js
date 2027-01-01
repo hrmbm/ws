@@ -620,6 +620,91 @@ function resolveSectionForMinute(minuteOffset, segments = [], fallbackSection = 
   return fallbackSection;
 }
 
+export function allocateOvertimeHoursAcrossSections(totalOtHours, weightEntries = [], settings = DEFAULT_OPS_SETTINGS) {
+  const result = {};
+  const total = Math.max(0, Number(totalOtHours || 0));
+  const cfg = normalizeOpsSettings(settings).driver;
+  const rawStep = Number(cfg.overtimeDeptRoundStepHours);
+  const step = Number.isFinite(rawStep) && rawStep > 0 ? rawStep : 0.5;
+  const mode = cfg.overtimeDeptRoundingMode === 'prioritize_largest' ? 'prioritize_largest' : 'largest_remainder';
+  const conserveTotal = cfg.overtimeDeptConserveTotal !== false;
+
+  const active = (Array.isArray(weightEntries) ? weightEntries : [])
+    .map((entry, idx) => ({
+      section: entry?.section,
+      weight: Math.max(0, Number(entry?.weight || 0)),
+      origIdx: idx
+    }))
+    .filter(entry => entry.section && entry.weight > 0);
+
+  if (!active.length || total <= 0) return result;
+  if (active.length === 1) {
+    result[active[0].section] = Math.round(total * 100) / 100;
+    return result;
+  }
+
+  const sumW = active.reduce((acc, e) => acc + e.weight, 0);
+  if (sumW <= 0) return result;
+
+  if (!conserveTotal) {
+    active.forEach(entry => {
+      const exact = total * (entry.weight / sumW);
+      const rounded = Math.round((exact / step) + 1e-9) * step;
+      result[entry.section] = Math.round(rounded * 100) / 100;
+    });
+    return result;
+  }
+
+  const totalUnits = Math.floor((total / step) + 1e-9);
+  const leftover = Math.round((total - totalUnits * step) * 1000) / 1000;
+
+  const rows = active.map((entry, idx) => {
+    const exactUnits = totalUnits * (entry.weight / sumW);
+    const baseUnits = Math.floor(exactUnits + 1e-9);
+    const frac = Math.max(0, exactUnits - baseUnits);
+    return { ...entry, idx, baseUnits, frac, units: baseUnits };
+  });
+
+  const usedUnits = rows.reduce((acc, r) => acc + r.baseUnits, 0);
+  let remUnits = Math.max(0, totalUnits - usedUnits);
+
+  const ranked = [...rows].sort((a, b) => {
+    if (mode === 'prioritize_largest') {
+      if (Math.abs(b.weight - a.weight) > 1e-9) return b.weight - a.weight;
+      if (Math.abs(b.frac - a.frac) > 1e-9) return b.frac - a.frac;
+      return a.origIdx - b.origIdx;
+    }
+    if (Math.abs(b.frac - a.frac) > 1e-9) return b.frac - a.frac;
+    if (Math.abs(b.weight - a.weight) > 1e-9) return b.weight - a.weight;
+    return a.origIdx - b.origIdx;
+  });
+
+  for (let i = 0; i < remUnits; i++) {
+    ranked[i % ranked.length].units += 1;
+  }
+
+  rows.forEach(r => {
+    result[r.section] = Math.round(r.units * step * 1000) / 1000;
+  });
+
+  if (Math.abs(leftover) > 1e-6) {
+    const target = [...rows].sort((a, b) => {
+      if (Math.abs(b.weight - a.weight) > 1e-9) return b.weight - a.weight;
+      if (b.units !== a.units) return b.units - a.units;
+      return a.origIdx - b.origIdx;
+    })[0];
+    if (target) {
+      result[target.section] = Math.round((result[target.section] + leftover) * 1000) / 1000;
+    }
+  }
+
+  Object.keys(result).forEach(sec => {
+    result[sec] = Math.round(result[sec] * 100) / 100;
+  });
+
+  return result;
+}
+
 function allocateDayAcrossDepartments({
   workDate,
   effIn,
@@ -677,7 +762,6 @@ function allocateDayAcrossDepartments({
   // Allocate presentDays & normalPay proportionally so sums match metrics exactly
   let remDays = metrics.presentDays;
   let remNormalPay = metrics.normalPay;
-  let remOtHours = metrics.overtimeHours;
   let remOtPay = metrics.overtimePay;
 
   const activeNormalSecs = Object.values(bySection).filter(s => s.normalMinutes > 0).sort((a, b) => b.normalMinutes - a.normalMinutes);
@@ -695,24 +779,37 @@ function allocateDayAcrossDepartments({
     secObj.normalHours = Math.round(secObj.presentDays * (metrics.dayRule.normalQuotaHours || 8) * 100) / 100;
   });
 
-  const activeOtSecs = Object.values(bySection).filter(s => s.overtimeMinutes > 0).sort((a, b) => b.overtimeMinutes - a.overtimeMinutes);
+  const activeOtSecs = Object.values(bySection)
+    .filter(s => s.overtimeMinutes > 0)
+    .sort((a, b) => b.overtimeMinutes - a.overtimeMinutes);
   let remEkstraMealPay = Math.round(metrics.ekstraMealPay || 0);
   if (activeOtSecs.length === 1) {
     activeOtSecs[0].overtimeHours = metrics.overtimeHours;
     activeOtSecs[0].overtimePay = metrics.overtimePay;
     activeOtSecs[0].ekstraMealPay = remEkstraMealPay;
   } else if (activeOtSecs.length > 1) {
-    activeOtSecs.forEach((secObj, idx) => {
-      if (idx === activeOtSecs.length - 1) {
-        secObj.overtimeHours = Math.round(remOtHours * 100) / 100;
+    const otAlloc = allocateOvertimeHoursAcrossSections(
+      metrics.overtimeHours,
+      activeOtSecs.map(s => ({ section: s.section, weight: s.overtimeMinutes })),
+      settings
+    );
+    activeOtSecs.forEach(secObj => {
+      secObj.overtimeHours = Number(otAlloc[secObj.section] || 0);
+    });
+    const totalAllocatedOt = activeOtSecs.reduce((acc, s) => acc + s.overtimeHours, 0);
+    const paySecs = totalAllocatedOt > 0
+      ? activeOtSecs.filter(s => s.overtimeHours > 0)
+      : activeOtSecs;
+    const payDenom = totalAllocatedOt > 0 ? totalAllocatedOt : totalOtMin;
+    paySecs.forEach((secObj, idx) => {
+      if (idx === paySecs.length - 1) {
         secObj.overtimePay = Math.round(remOtPay);
         secObj.ekstraMealPay = Math.round(remEkstraMealPay);
       } else {
-        const ratio = totalOtMin > 0 ? secObj.overtimeMinutes / totalOtMin : 0;
-        secObj.overtimeHours = Math.round(metrics.overtimeHours * ratio * 2) / 2;
+        const w = totalAllocatedOt > 0 ? secObj.overtimeHours : secObj.overtimeMinutes;
+        const ratio = payDenom > 0 ? w / payDenom : 0;
         secObj.overtimePay = Math.round(metrics.overtimePay * ratio);
         secObj.ekstraMealPay = Math.round((metrics.ekstraMealPay || 0) * ratio);
-        remOtHours -= secObj.overtimeHours;
         remOtPay -= secObj.overtimePay;
         remEkstraMealPay -= secObj.ekstraMealPay;
       }
@@ -1034,11 +1131,29 @@ export function buildDriverTimeChecksheetData({
     return { section: sec, label: sec.toUpperCase(), dailyValues, total };
   });
 
+  const baseDayMetrics = periodWindow.dates.map(dateStr => {
+    const rec = rowByDate.get(dateStr);
+    if (!rec?.metrics) return null;
+    return {
+      totalMinutes: Number(rec.metrics.totalMinutes || 0),
+      presentDays: Number(rec.metrics.presentDays || 0),
+      normalHours: Number(rec.metrics.normalHours || 0),
+      overtimeHours: Number(rec.metrics.overtimeHours || 0),
+      normalPay: Number(rec.metrics.normalPay || 0),
+      overtimePay: Number(rec.metrics.overtimePay || 0),
+      ekstraMealPay: Number(rec.metrics.ekstraMealPay || 0),
+      driverMealDays: Number(rec.metrics.driverMealDays || 0),
+      driverMealPay: Number(rec.metrics.driverMealPay || 0),
+      dayRule: rec.metrics.dayRule || getDriverDayRule(dateStr, calendarMap, settings)
+    };
+  });
+
   return {
     driver,
     periodWindow,
     dayMeta,
     dayWindows,
+    baseDayMetrics,
     editableMask,
     timeRows,
     normalRows,
@@ -1101,46 +1216,105 @@ export function applyDriverChecksheetOverrides(cs, overridesByEmp = {}, settings
       if (!touchedDay) continue;
       hasManualOverrides = true;
 
+      const baseDay = Array.isArray(cs.baseDayMetrics) ? cs.baseDayMetrics[dayIdx] : null;
       const isSunday = meta.dayKind === 'SUNDAY' || meta.dayKind === 'SUNDAY_HOLIDAY';
       const isSaturday = new Date(`${dateStr}T00:00:00Z`).getUTCDay() === 6;
-      const normalQuota = isSunday
-        ? 0
-        : (isSaturday ? Number(cfg.saturdayNormalHours || 5) : Number(cfg.weekdayNormalHours || 8));
+      const normalQuota = baseDay?.dayRule?.normalQuotaHours !== undefined
+        ? Number(baseDay.dayRule.normalQuotaHours)
+        : (isSunday ? 0 : (isSaturday ? Number(cfg.saturdayNormalHours || 5) : Number(cfg.weekdayNormalHours || 8)));
 
+      const sections = cfg.sections || ['Support', 'Indoor', 'Outdoor', 'Radin'];
       const normalHoursBySec = {};
       const otHoursBySec = {};
-      (cfg.sections || []).forEach(sec => {
+      sections.forEach(sec => {
         normalHoursBySec[sec] = 0;
         otHoursBySec[sec] = 0;
       });
 
       let usedNormal = 0;
+      let totalNormH = 0;
+      let totalOtH = 0;
       for (let rIdx = 0; rIdx < timeRows.length; rIdx++) {
         const code = normalizeDriverChecksheetCode(timeRows[rIdx]?.cells?.[dayIdx], settings);
         if (!code) continue;
         const sec = codeToSection[code] || fallbackSec;
+        if (!Object.prototype.hasOwnProperty.call(normalHoursBySec, sec)) {
+          normalHoursBySec[sec] = 0;
+          otHoursBySec[sec] = 0;
+        }
         if (usedNormal < normalQuota) {
           const normSlice = Math.min(1, normalQuota - usedNormal);
           normalHoursBySec[sec] = (normalHoursBySec[sec] || 0) + normSlice;
           usedNormal += normSlice;
+          totalNormH += normSlice;
           if (normSlice < 1) {
-            otHoursBySec[sec] = (otHoursBySec[sec] || 0) + (1 - normSlice);
+            const otSlice = 1 - normSlice;
+            otHoursBySec[sec] = (otHoursBySec[sec] || 0) + otSlice;
+            totalOtH += otSlice;
           }
         } else {
           otHoursBySec[sec] = (otHoursBySec[sec] || 0) + 1;
+          totalOtH += 1;
         }
       }
 
+      const totalSlots = totalNormH + totalOtH;
+      const useAttendanceBase = Boolean(baseDay && baseDay.totalMinutes > 0 && totalSlots > 0);
+      const dayPresentTotal = useAttendanceBase
+        ? Number(baseDay.presentDays || 0)
+        : (normalQuota > 0 && totalNormH > 0 ? Math.round((totalNormH / normalQuota) * 10000) / 10000 : 0);
+      const dayOtTotal = useAttendanceBase
+        ? Number(baseDay.overtimeHours || 0)
+        : Math.round(totalOtH * 100) / 100;
+
+      const distPresent = {};
+      const distOt = {};
+      sections.forEach(sec => {
+        distPresent[sec] = 0;
+        distOt[sec] = 0;
+      });
+
+      const activeNormSecs = sections
+        .filter(sec => (normalHoursBySec[sec] || 0) > 0)
+        .sort((a, b) => (normalHoursBySec[b] || 0) - (normalHoursBySec[a] || 0));
+      if (activeNormSecs.length > 0 && totalNormH > 0 && dayPresentTotal > 0) {
+        let remDays = dayPresentTotal;
+        activeNormSecs.forEach((sec, idx) => {
+          if (idx === activeNormSecs.length - 1) {
+            distPresent[sec] = Math.round(remDays * 10000) / 10000;
+          } else {
+            const ratio = normalHoursBySec[sec] / totalNormH;
+            const pDays = Math.round(dayPresentTotal * ratio * 10000) / 10000;
+            distPresent[sec] = pDays;
+            remDays -= pDays;
+          }
+        });
+      }
+
+      const activeOtSecs = sections
+        .filter(sec => (otHoursBySec[sec] || 0) > 0)
+        .sort((a, b) => (otHoursBySec[b] || 0) - (otHoursBySec[a] || 0));
+      if (activeOtSecs.length > 0 && totalOtH > 0 && dayOtTotal > 0) {
+        const otAlloc = allocateOvertimeHoursAcrossSections(
+          dayOtTotal,
+          activeOtSecs.map(sec => ({ section: sec, weight: otHoursBySec[sec] || 0 })),
+          settings
+        );
+        activeOtSecs.forEach(sec => {
+          distOt[sec] = Number(otAlloc[sec] || 0);
+        });
+      } else if (dayOtTotal > 0) {
+        const targetSec = activeNormSecs[0] || fallbackSec;
+        distOt[targetSec] = dayOtTotal;
+      }
+
       normalRows.forEach(nr => {
-        const hrs = normalHoursBySec[nr.section] || 0;
-        const presentDays = normalQuota > 0 && hrs > 0
-          ? Math.round((hrs / normalQuota) * 100) / 100
-          : 0;
-        nr.dailyValues[dayIdx] = presentDays;
+        const val = distPresent[nr.section] || 0;
+        nr.dailyValues[dayIdx] = val > 0 ? Math.round(val * 100) / 100 : 0;
       });
       overtimeRows.forEach(or => {
-        const ot = otHoursBySec[or.section] || 0;
-        or.dailyValues[dayIdx] = ot > 0 ? Math.round(ot * 10) / 10 : 0;
+        const val = distOt[or.section] || 0;
+        or.dailyValues[dayIdx] = val > 0 ? Math.round(val * 100) / 100 : 0;
       });
     }
   }
@@ -1203,11 +1377,6 @@ function applyChecksheetAllocationToDay({
     : (new Date(`${workDate}T00:00:00Z`).getUTCDay() === 6
       ? Number(cfg.saturdayNormalHours || 5)
       : Number(cfg.weekdayNormalHours || 8));
-
-  let baseOccupiedSlots = 0;
-  for (let rIdx = 0; rIdx < (rawCs.timeRows || []).length; rIdx++) {
-    if (normalizeDriverChecksheetCode(rawCs.timeRows[rIdx]?.cells?.[dayIdx], settings)) baseOccupiedSlots++;
-  }
 
   const normalHoursBySec = {};
   const otHoursBySec = {};
@@ -1273,7 +1442,7 @@ function applyChecksheetAllocationToDay({
     return { metrics: nextMetrics, bySection, totalSlots: 0 };
   }
 
-  const preserveExistingTotals = Boolean(existingDay && existingDay.metrics.totalMinutes > 0 && baseOccupiedSlots === totalSlots);
+  const preserveExistingTotals = Boolean(existingDay && existingDay.metrics.totalMinutes > 0 && totalSlots > 0);
   if (preserveExistingTotals) {
     nextMetrics = {
       ...existingDay.metrics,
@@ -1343,22 +1512,31 @@ function applyChecksheetAllocationToDay({
     .sort((a, b) => (otHoursBySec[b] || 0) - (otHoursBySec[a] || 0));
   let remEkstraMealPay = Math.round(nextMetrics.ekstraMealPay || 0);
   if (activeOtSecs.length > 0 && totalOtH > 0) {
-    let remOtHours = nextMetrics.overtimeHours;
+    const otAlloc = allocateOvertimeHoursAcrossSections(
+      nextMetrics.overtimeHours,
+      activeOtSecs.map(sec => ({ section: sec, weight: otHoursBySec[sec] || 0 })),
+      settings
+    );
+    activeOtSecs.forEach(sec => {
+      bySection[sec].overtimeHours = Number(otAlloc[sec] || 0);
+    });
+    const totalAllocatedOt = activeOtSecs.reduce((acc, sec) => acc + bySection[sec].overtimeHours, 0);
+    const paySecs = totalAllocatedOt > 0
+      ? activeOtSecs.filter(sec => bySection[sec].overtimeHours > 0)
+      : activeOtSecs;
+    const payDenom = totalAllocatedOt > 0 ? totalAllocatedOt : totalOtH;
     let remOtPay = nextMetrics.overtimePay;
-    activeOtSecs.forEach((sec, idx) => {
-      if (idx === activeOtSecs.length - 1) {
-        bySection[sec].overtimeHours = Math.round(remOtHours * 100) / 100;
+    paySecs.forEach((sec, idx) => {
+      if (idx === paySecs.length - 1) {
         bySection[sec].overtimePay = Math.round(remOtPay);
         bySection[sec].ekstraMealPay = Math.round(remEkstraMealPay);
       } else {
-        const ratio = otHoursBySec[sec] / totalOtH;
-        const oHrs = Math.round(nextMetrics.overtimeHours * ratio * 100) / 100;
+        const w = totalAllocatedOt > 0 ? bySection[sec].overtimeHours : otHoursBySec[sec];
+        const ratio = payDenom > 0 ? w / payDenom : 0;
         const oPay = Math.round(nextMetrics.overtimePay * ratio);
         const ePay = Math.round((nextMetrics.ekstraMealPay || 0) * ratio);
-        bySection[sec].overtimeHours = oHrs;
         bySection[sec].overtimePay = oPay;
         bySection[sec].ekstraMealPay = ePay;
-        remOtHours -= oHrs;
         remOtPay -= oPay;
         remEkstraMealPay -= ePay;
       }
@@ -1491,7 +1669,7 @@ export function calculateDriverPayrollPeriod({
         });
         mergedCs.overtimeRows.forEach(or => {
           const val = applied.bySection[or.section]?.overtimeHours || 0;
-          or.dailyValues[dayIdx] = val > 0 ? Math.round(val * 10) / 10 : 0;
+          or.dailyValues[dayIdx] = val > 0 ? Math.round(val * 100) / 100 : 0;
         });
       }
 
@@ -1499,7 +1677,7 @@ export function calculateDriverPayrollPeriod({
         nr.total = Math.round((nr.dailyValues || []).reduce((a, b) => a + Number(b || 0), 0) * 100) / 100;
       });
       mergedCs.overtimeRows.forEach(or => {
-        or.total = Math.round((or.dailyValues || []).reduce((a, b) => a + Number(b || 0), 0) * 10) / 10;
+        or.total = Math.round((or.dailyValues || []).reduce((a, b) => a + Number(b || 0), 0) * 100) / 100;
       });
       drvDays.sort((a, b) => a.work_date.localeCompare(b.work_date));
     }

@@ -520,12 +520,33 @@ export async function renderOpsSettingsView(host, ctx) {
             </label>
             <label class="ops-field"><span>Potong Istirahat jika OT &gt; (jam)</span><input id="set-drv-brk-thr" type="number" step="0.5" class="input" value="${s.driver.overtimeBreakThresholdHours}"></label>
             <label class="ops-field"><span>Durasi Potongan Istirahat (jam)</span><input id="set-drv-brk-ded" type="number" step="0.5" class="input" value="${s.driver.overtimeBreakDeductionHours}"></label>
+            <label class="ops-field"><span>Pembulatan Total Lembur Harian</span>
+              <select id="set-drv-ot-step" class="input">
+                <option value="0.25" ${Number(s.driver.overtimeRoundStepHours) === 0.25 ? 'selected' : ''}>Kelipatan 0,25 jam</option>
+                <option value="0.5" ${Number(s.driver.overtimeRoundStepHours) === 0.5 ? 'selected' : ''}>Kelipatan 0,5 jam</option>
+                <option value="1" ${Number(s.driver.overtimeRoundStepHours) === 1 ? 'selected' : ''}>Kelipatan 1 jam</option>
+              </select>
+            </label>
+            <label class="ops-field"><span>Kelipatan Pembagian Lembur / Dept</span>
+              <select id="set-drv-ot-dept-step" class="input">
+                <option value="0.25" ${Number(s.driver.overtimeDeptRoundStepHours) === 0.25 ? 'selected' : ''}>Kelipatan 0,25 jam</option>
+                <option value="0.5" ${Number(s.driver.overtimeDeptRoundStepHours) === 0.5 ? 'selected' : ''}>Kelipatan 0,5 jam</option>
+                <option value="1" ${Number(s.driver.overtimeDeptRoundStepHours) === 1 ? 'selected' : ''}>Kelipatan 1 jam</option>
+              </select>
+            </label>
+            <label class="ops-field"><span>Metode Sisa Pembagian Lembur</span>
+              <select id="set-drv-ot-dept-mode" class="input">
+                <option value="largest_remainder" ${s.driver.overtimeDeptRoundingMode !== 'prioritize_largest' ? 'selected' : ''}>Sisa Terbesar (Proporsional)</option>
+                <option value="prioritize_largest" ${s.driver.overtimeDeptRoundingMode === 'prioritize_largest' ? 'selected' : ''}>Prioritaskan Dept Terbesar</option>
+              </select>
+            </label>
             <label class="ops-field"><span>Lokasi Cetak Laporan</span><input id="set-drv-loc" type="text" class="input" value="${esc(s.driver.reportLocationLabel)}"></label>
             <label class="ops-field"><span>Warna Stabilo Label Section (Summary/Indoor/dll)</span><input id="set-drv-sec-hl" type="color" class="input" value="${esc(s.driver.sectionHighlightColor || '#ffff00')}" style="padding:3px 6px;height:38px"></label>
             <label class="ops-field"><span>Ekstra / 0.5j OT Hari Biasa (&gt;15j)</span><input id="set-drv-wk-ext" type="number" class="input" value="${s.driver.extraWeekdayHalfHourIncrement}"></label>
             <label class="ops-field"><span>Ekstra / 0.5j OT Hari Besar (&gt;12j)</span><input id="set-drv-hol-ext" type="number" class="input" value="${s.driver.extraHolidayHalfHourIncrement}"></label>
             <label class="ops-field"><span>Tarif Uang Makan Driver / Hari Masuk (Rp)</span><input id="set-drv-meal-amt" type="number" class="input" value="${s.driver.driverMealAmount ?? 7500}"></label>
             <label class="ops-check"><input id="set-drv-confirmed" type="checkbox" ${s.driver.payrollRulesConfirmed ? 'checked' : ''}> <span>Aturan Payroll Driver Aktif</span></label>
+            <label class="ops-check"><input id="set-drv-ot-dept-conserve" type="checkbox" ${s.driver.overtimeDeptConserveTotal !== false ? 'checked' : ''}> <span>Kunci Total Alokasi Lembur = Total Lembur Absensi</span></label>
             <label class="ops-check"><input id="set-drv-meal-enabled" type="checkbox" ${s.driver.driverMealEnabled !== false ? 'checked' : ''}> <span>Aktifkan Uang Makan Driver</span></label>
             <label class="ops-check"><input id="set-drv-meal-ex-hol" type="checkbox" ${s.driver.driverMealExcludeHolidays !== false && s.driver.driverMealExcludeSaturday !== false ? 'checked' : ''}> <span>Uang Makan Driver Kecuali Hari Sabtu &amp; Hari Libur</span></label>
             <label class="ops-check"><input id="set-drv-meal-single" type="checkbox" ${s.driver.driverMealAllowSinglePunch !== false ? 'checked' : ''}> <span>Absen 1x (Hanya Clock In / Out) Tetap Dapat Uang Makan</span></label>
@@ -3189,6 +3210,10 @@ export async function renderOpsSettingsView(host, ctx) {
             bpjsPeriodRule: host.querySelector('#set-drv-bpjs-rule').value,
             overtimeBreakThresholdHours: host.querySelector('#set-drv-brk-thr').value,
             overtimeBreakDeductionHours: host.querySelector('#set-drv-brk-ded').value,
+            overtimeRoundStepHours: Number(host.querySelector('#set-drv-ot-step')?.value ?? s.driver.overtimeRoundStepHours ?? 0.5),
+            overtimeDeptRoundStepHours: Number(host.querySelector('#set-drv-ot-dept-step')?.value ?? s.driver.overtimeDeptRoundStepHours ?? 0.5),
+            overtimeDeptRoundingMode: host.querySelector('#set-drv-ot-dept-mode')?.value || s.driver.overtimeDeptRoundingMode || 'largest_remainder',
+            overtimeDeptConserveTotal: Boolean(host.querySelector('#set-drv-ot-dept-conserve')?.checked ?? (s.driver.overtimeDeptConserveTotal !== false)),
             reportLocationLabel: host.querySelector('#set-drv-loc').value,
             sectionHighlightColor: host.querySelector('#set-drv-sec-hl')?.value || '#ffff00',
             extraWeekdayHalfHourIncrement: host.querySelector('#set-drv-wk-ext').value,

@@ -719,6 +719,9 @@ export const DEFAULT_OPS_SETTINGS = {
     saturdayNormalHours: 5,
     normalFloorUnitHours: 1,
     overtimeRoundStepHours: 0.5,
+    overtimeDeptRoundStepHours: 0.5,
+    overtimeDeptRoundingMode: 'largest_remainder', // 'largest_remainder' | 'prioritize_largest'
+    overtimeDeptConserveTotal: true,
     overtimeBreakThresholdHours: 8,
     overtimeBreakDeductionHours: 1,
     bpjsDefaultAmount: 207507,
@@ -1204,6 +1207,11 @@ export function normalizeOpsSettings(raw = {}) {
       saturdayNormalHours: sanitizeNum(drv.saturdayNormalHours, defDrv.saturdayNormalHours, 1, 12),
       normalFloorUnitHours: sanitizeNum(drv.normalFloorUnitHours, defDrv.normalFloorUnitHours, 0.5, 4),
       overtimeRoundStepHours: sanitizeNum(drv.overtimeRoundStepHours, defDrv.overtimeRoundStepHours, 0.25, 1),
+      overtimeDeptRoundStepHours: sanitizeNum(drv.overtimeDeptRoundStepHours, defDrv.overtimeDeptRoundStepHours, 0.25, 1),
+      overtimeDeptRoundingMode: ['largest_remainder', 'prioritize_largest'].includes(drv.overtimeDeptRoundingMode)
+        ? drv.overtimeDeptRoundingMode
+        : defDrv.overtimeDeptRoundingMode,
+      overtimeDeptConserveTotal: drv.overtimeDeptConserveTotal !== false,
       overtimeBreakThresholdHours: sanitizeNum(drv.overtimeBreakThresholdHours, defDrv.overtimeBreakThresholdHours, 1, 24),
       overtimeBreakDeductionHours: sanitizeNum(drv.overtimeBreakDeductionHours, defDrv.overtimeBreakDeductionHours, 0, 4),
       bpjsDefaultAmount: Math.round(sanitizeNum(drv.bpjsDefaultAmount, defDrv.bpjsDefaultAmount, 0)),

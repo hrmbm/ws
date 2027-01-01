@@ -56,7 +56,9 @@ function fmtRpCell(val, bold = false) {
 function fmtNum(val, decimals = 1) {
   const n = Number(val || 0);
   if (!Number.isFinite(n) || Math.abs(n) < 0.0001) return '';
-  return Number.isInteger(n) ? String(n) : n.toFixed(decimals).replace(/\.0+$/, '');
+  return Number.isInteger(n)
+    ? String(n)
+    : n.toFixed(decimals).replace(/(\.\d*?[1-9])0+$/, '$1').replace(/\.0+$/, '');
 }
 
 function fmtFixed1(val) {
@@ -1067,8 +1069,8 @@ function buildSingleChecksheetCardHtml(cs, settings, { forPrint = true } = {}) {
     <tr>
       ${idx === 0 ? `<td rowspan="${cs.overtimeRows.length}" class="cs-vlabel"><span>TOTAL<br>LEMBUR</span></td>` : ''}
       <td class="cs-sec-label">${esc(or.label)}</td>
-      ${or.dailyValues.map((v, i) => `<td class="cs-cell ${colClass(cs.dayMeta[i]?.colorMark)}">${v > 0 ? esc(fmtNum(v, 1)) : ''}</td>`).join('')}
-      <td class="cs-cell cs-tot-col">${esc(fmtNum(or.total, 1) || '0')}</td>
+      ${or.dailyValues.map((v, i) => `<td class="cs-cell ${colClass(cs.dayMeta[i]?.colorMark)}">${v > 0 ? esc(fmtNum(v, 2)) : ''}</td>`).join('')}
+      <td class="cs-cell cs-tot-col">${esc(fmtNum(or.total, 2) || '0')}</td>
     </tr>
   `).join('');
 
@@ -1229,8 +1231,8 @@ function openDriverChecksheetEditModal({
       <tr>
         ${idx === 0 ? `<td rowspan="${previewCs.overtimeRows.length}" class="cs-vlabel"><span>TOTAL<br>LEMBUR</span></td>` : ''}
         <td class="cs-sec-label">${esc(or.label)}</td>
-        ${or.dailyValues.map((v, i) => `<td class="cs-cell ${colClass(previewCs.dayMeta[i]?.colorMark)}" data-cs-ot-sec="${esc(or.section)}" data-cs-day="${i}">${v > 0 ? esc(fmtNum(v, 1)) : ''}</td>`).join('')}
-        <td class="cs-cell cs-tot-col" data-cs-ot-tot="${esc(or.section)}">${esc(fmtNum(or.total, 1) || '0')}</td>
+        ${or.dailyValues.map((v, i) => `<td class="cs-cell ${colClass(previewCs.dayMeta[i]?.colorMark)}" data-cs-ot-sec="${esc(or.section)}" data-cs-day="${i}">${v > 0 ? esc(fmtNum(v, 2)) : ''}</td>`).join('')}
+        <td class="cs-cell cs-tot-col" data-cs-ot-tot="${esc(or.section)}">${esc(fmtNum(or.total, 2) || '0')}</td>
       </tr>
     `).join('');
 
@@ -1309,10 +1311,10 @@ function openDriverChecksheetEditModal({
     previewCs.overtimeRows.forEach(or => {
       or.dailyValues.forEach((v, i) => {
         const cell = bodyEl.querySelector(`[data-cs-ot-sec="${CSS.escape(or.section)}"][data-cs-day="${i}"]`);
-        if (cell) cell.textContent = v > 0 ? fmtNum(v, 1) : '';
+        if (cell) cell.textContent = v > 0 ? fmtNum(v, 2) : '';
       });
       const totCell = bodyEl.querySelector(`[data-cs-ot-tot="${CSS.escape(or.section)}"]`);
-      if (totCell) totCell.textContent = fmtNum(or.total, 1) || '0';
+      if (totCell) totCell.textContent = fmtNum(or.total, 2) || '0';
     });
   };
 

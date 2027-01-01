@@ -61,10 +61,21 @@ import {
 } from '../../features/attendance/hrms-sync-logic.js?v=20261124-hrga-workspace-22';
 import {
   ACTIVITY_MODULE_LABELS,
+  ACTIVITY_STATUS_LABELS,
+  ACTIVITY_SOURCE_LABELS,
+  buildActivityLogsCsv,
   fetchWorkspaceActivityLogs,
   formatActivityTimestamp,
   recordWorkspaceActivity
 } from '../../core/activity-log.js?v=20261124-hrga-workspace-22';
+import {
+  AGENT_MODULE_CATALOG,
+  loadAgentControlBundle,
+  saveAgentControlState,
+  saveAgentModulePolicy,
+  createAgentToken,
+  revokeAgentToken
+} from '../../core/agent-control.js?v=20261124-hrga-workspace-22';
 import {
   OPS_SETTINGS_KEY,
   STATIONERY_DEPTS_KEY,
@@ -1192,20 +1203,98 @@ export async function renderOpsSettingsView(host, ctx) {
           `;
         })()}
     `,
+    agent: () => `
+        <div class="card ops-card">
+          <div class="ops-head">
+            <h3>Kontrol Global Agent</h3>
+            <div class="ops-actions">
+              <button type="button" class="btn btn-secondary btn-sm" id="agent-ctrl-refresh">Muat Ulang</button>
+              <button type="button" class="btn btn-primary btn-sm" id="agent-ctrl-save">Simpan Kontrol</button>
+            </div>
+          </div>
+          <div class="ops-form-grid" style="margin-top:12px">
+            <label class="ops-check"><input id="agent-ctrl-enabled" type="checkbox" checked> <span>Agent Aktif</span></label>
+            <label class="ops-check"><input id="agent-ctrl-kill" type="checkbox"> <span class="text-danger">Kill Switch (Hentikan Seketika)</span></label>
+            <label class="ops-field"><span>Batas Request / Menit</span><input id="agent-ctrl-rate" type="number" min="1" max="300" class="input" value="30"></label>
+            <label class="ops-field"><span>Maks Baris Tulis / Aksi</span><input id="agent-ctrl-batch" type="number" min="1" max="500" class="input" value="50"></label>
+            <label class="ops-field"><span>TTL Preview Dry-Run (menit)</span><input id="agent-ctrl-ttl" type="number" min="1" max="120" class="input" value="15"></label>
+          </div>
+          <div id="agent-ctrl-meta" class="muted" style="margin-top:8px;font-size:12px"></div>
+        </div>
+
+        <div class="card ops-card">
+          <div class="ops-head">
+            <h3>Token Akses Agent</h3>
+            <div class="ops-actions">
+              <input id="agent-tok-label" type="text" class="input" placeholder="Label token (mis. hermes-vps)" style="width:210px">
+              <select id="agent-tok-exp" class="input" style="width:120px">
+                <option value="30">30 hari</option>
+                <option value="90" selected>90 hari</option>
+                <option value="365">1 tahun</option>
+                <option value="0">Tanpa batas</option>
+              </select>
+              <button type="button" class="btn btn-primary btn-sm" id="agent-tok-create">+ Buat Token</button>
+            </div>
+          </div>
+          <div id="agent-tok-once" class="hidden" style="margin-top:10px;padding:10px;border:1px solid #cbd5e1;border-radius:6px">
+            <div style="display:flex;gap:8px;align-items:center;justify-content:space-between">
+              <input id="agent-tok-once-val" type="text" readonly class="input" style="font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:12px;flex:1;min-width:0" autocomplete="off" spellcheck="false" aria-label="Token akses agent">
+              <button type="button" class="btn btn-sm btn-secondary" id="agent-tok-copy" style="flex-shrink:0">Salin</button>
+            </div>
+          </div>
+          <div class="table-wrap" style="margin-top:12px">
+            <table data-no-filter="true">
+              <thead>
+                <tr><th>Label</th><th>Prefix</th><th>Status</th><th>Terakhir Dipakai</th><th>Kadaluarsa</th><th>Aksi</th></tr>
+              </thead>
+              <tbody id="agent-tok-tbody">
+                <tr><td colspan="6" class="empty">Memuat token…</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card ops-card">
+          <div class="ops-head">
+            <h3>Matriks Izin Modul</h3>
+          </div>
+          <div class="table-wrap" style="margin-top:10px">
+            <table data-no-filter="true">
+              <thead>
+                <tr><th>Modul</th><th class="c">Baca</th><th class="c">Tulis</th><th class="c">Ekspor</th><th>Tier 3 Terkunci</th></tr>
+              </thead>
+              <tbody id="agent-pol-tbody">
+                <tr><td colspan="5" class="empty">Memuat matriks…</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+    `,
     logs: () => `
         <div class="card ops-card">
           <div class="ops-head">
-            <div><h3>Log Aktivitas Workspace</h3></div>
+            <div><h3>Audit Log Terpadu</h3></div>
             <div class="ops-actions">
+              <button type="button" class="btn btn-secondary btn-sm" id="ops-logs-export-csv">Ekspor CSV</button>
               <button type="button" class="btn btn-secondary btn-sm" id="ops-logs-refresh">Muat Ulang</button>
             </div>
           </div>
           <div class="ops-form-grid" style="margin-top:12px">
             <label class="ops-field">
+              <span>Sumber</span>
+              <select id="ops-logs-actor" class="input">
+                <option value="all">Semua Sumber</option>
+                <option value="human">Manusia (Web)</option>
+                <option value="agent">Hermes Agent</option>
+              </select>
+            </label>
+            <label class="ops-field">
               <span>Status</span>
               <select id="ops-logs-status" class="input">
                 <option value="all">Semua Status</option>
                 <option value="success">Berhasil</option>
+                <option value="dry_run">Dry-Run</option>
+                <option value="blocked">Ditolak</option>
                 <option value="failed">Gagal</option>
               </select>
             </label>
@@ -1217,8 +1306,16 @@ export async function renderOpsSettingsView(host, ctx) {
               </select>
             </label>
             <label class="ops-field">
-              <span>Cari Pengguna / Ringkasan / Error</span>
-              <input id="ops-logs-search" type="search" class="input" placeholder="Ketik NIK, nama, aksi, atau pesan error…">
+              <span>Dari Tanggal</span>
+              <input id="ops-logs-from" type="date" class="input">
+            </label>
+            <label class="ops-field">
+              <span>Sampai Tanggal</span>
+              <input id="ops-logs-to" type="date" class="input">
+            </label>
+            <label class="ops-field">
+              <span>Cari Aktor / Aksi / Target / Error</span>
+              <input id="ops-logs-search" type="search" class="input" placeholder="NIK, nama, aksi, request ID…">
             </label>
             <label class="ops-field">
               <span>Baris per Halaman</span>
@@ -1233,11 +1330,11 @@ export async function renderOpsSettingsView(host, ctx) {
             <table data-no-filter="true">
               <thead>
                 <tr>
-                  <th>Waktu</th><th>Pengguna</th><th>Modul</th><th>Aktivitas</th><th>Status</th><th>Ringkasan &amp; Detail</th>
+                  <th>Waktu</th><th>Aktor</th><th>Sumber</th><th>Modul</th><th>Aktivitas</th><th>Status</th><th>Ringkasan</th>
                 </tr>
               </thead>
               <tbody id="ops-logs-tbody">
-                <tr><td colspan="6" class="empty">Memuat log aktivitas…</td></tr>
+                <tr><td colspan="7" class="empty">Memuat log aktivitas…</td></tr>
               </tbody>
             </table>
           </div>
@@ -1247,6 +1344,13 @@ export async function renderOpsSettingsView(host, ctx) {
               <button type="button" class="btn btn-sm btn-secondary" id="ops-logs-prev" disabled>&lt; Prev</button>
               <button type="button" class="btn btn-sm btn-secondary" id="ops-logs-next" disabled>Next &gt;</button>
             </div>
+          </div>
+          <div id="ops-logs-detail-box" class="hidden" style="margin-top:12px;padding:12px;border:1px solid #cbd5e1;border-radius:6px;background:#f8fafc">
+            <div class="ops-head" style="margin-bottom:8px">
+              <strong id="ops-logs-detail-title">Detail Audit</strong>
+              <button type="button" class="btn btn-sm btn-secondary" id="ops-logs-detail-close">Tutup</button>
+            </div>
+            <pre id="ops-logs-detail-json" style="margin:0;max-height:280px;overflow:auto;font-size:12px;white-space:pre-wrap;word-break:break-word"></pre>
           </div>
         </div>
 
@@ -1299,6 +1403,7 @@ export async function renderOpsSettingsView(host, ctx) {
             <div class="ops-settings-cat-title">Integrasi &amp; Sistem</div>
             <button type="button" class="ops-settings-nav-btn tab-btn ${activeTab === 'integrations' ? 'active' : ''}" data-tab="integrations">HRMS &amp; Reholz</button>
             <button type="button" class="ops-settings-nav-btn tab-btn ${activeTab === 'pa' ? 'active' : ''}" data-tab="pa">Portal /PA &amp; Penilai</button>
+            <button type="button" class="ops-settings-nav-btn tab-btn ${activeTab === 'agent' ? 'active' : ''}" data-tab="agent">Agent Control</button>
             <button type="button" class="ops-settings-nav-btn tab-btn ${activeTab === 'logs' ? 'active' : ''}" data-tab="logs">Log &amp; Sistem</button>
           </div>
         </aside>
@@ -1313,6 +1418,7 @@ export async function renderOpsSettingsView(host, ctx) {
           <div class="ops-stack ${activeTab === 'stationery' ? '' : 'hidden'}" data-panel="stationery" ${activeTab === 'stationery' ? '' : 'data-lazy-panel="stationery"'}>${activeTab === 'stationery' ? SETTINGS_PANEL_BUILDERS.stationery() : ''}</div>
           <div class="ops-stack ${activeTab === 'integrations' ? '' : 'hidden'}" data-panel="integrations" ${activeTab === 'integrations' ? '' : 'data-lazy-panel="integrations"'}>${activeTab === 'integrations' ? SETTINGS_PANEL_BUILDERS.integrations() : ''}</div>
           <div class="card ops-card ${activeTab === 'pa' ? '' : 'hidden'}" data-panel="pa" ${activeTab === 'pa' ? '' : 'data-lazy-panel="pa"'}>${activeTab === 'pa' ? SETTINGS_PANEL_BUILDERS.pa() : ''}</div>
+          <div class="ops-stack ${activeTab === 'agent' ? '' : 'hidden'}" data-panel="agent" ${activeTab === 'agent' ? '' : 'data-lazy-panel="agent"'}>${activeTab === 'agent' ? SETTINGS_PANEL_BUILDERS.agent() : ''}</div>
           <div class="ops-stack ${activeTab === 'logs' ? '' : 'hidden'}" data-panel="logs" ${activeTab === 'logs' ? '' : 'data-lazy-panel="logs"'}>${activeTab === 'logs' ? SETTINGS_PANEL_BUILDERS.logs() : ''}</div>
         </div>
       </div>
@@ -2173,82 +2279,386 @@ export async function renderOpsSettingsView(host, ctx) {
 
   let logsOffset = 0;
   let logsTotal = 0;
+  let lastLogRows = [];
   const loadAndRenderActivityLogs = async () => {
     const tbody = host.querySelector('#ops-logs-tbody');
     const summaryEl = host.querySelector('#ops-logs-summary');
     const prevBtn = host.querySelector('#ops-logs-prev');
     const nextBtn = host.querySelector('#ops-logs-next');
     if (!tbody) return;
+    const actorVal = host.querySelector('#ops-logs-actor')?.value || 'all';
     const statusVal = host.querySelector('#ops-logs-status')?.value || 'all';
     const moduleVal = host.querySelector('#ops-logs-module')?.value || 'all';
+    const fromVal = host.querySelector('#ops-logs-from')?.value || '';
+    const toVal = host.querySelector('#ops-logs-to')?.value || '';
     const queryVal = host.querySelector('#ops-logs-search')?.value || '';
     const limitVal = Number(host.querySelector('#ops-logs-limit')?.value || 50) || 50;
 
-    tbody.innerHTML = '<tr><td colspan="6" class="empty">Memuat log aktivitas…</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="7" class="empty">Memuat log aktivitas…</td></tr>';
     try {
       const res = await fetchWorkspaceActivityLogs(ctx, {
         limit: limitVal,
         offset: logsOffset,
         module: moduleVal,
         status: statusVal,
+        actorType: actorVal,
+        dateFrom: fromVal,
+        dateTo: toVal,
         query: queryVal
       });
       const rows = Array.isArray(res?.rows) ? res.rows : [];
+      lastLogRows = rows;
       logsTotal = Number(res?.total || 0);
       if (!rows.length) {
-        tbody.innerHTML = '<tr><td colspan="6" class="empty">Belum ada log aktivitas sesuai filter.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="7" class="empty">Belum ada aktivitas sesuai filter.</td></tr>';
       } else {
-        tbody.innerHTML = rows.map(r => {
+        tbody.innerHTML = rows.map((r, idx) => {
           const modLbl = ACTIVITY_MODULE_LABELS[r.module] || r.module || 'system';
           const actorName = r.actor_name || r.actor_username || r.actor_nik || 'System';
           const actorNik = r.actor_nik || r.actor_username || '';
-          const statusPill = r.status === 'failed'
-            ? '<span class="pill danger">Gagal</span>'
-            : '<span class="pill green">Berhasil</span>';
+          const effActorType = String(r.actor_type || r.details?.actor_type || 'human').toLowerCase();
+          const effSource = r.source || r.details?.source || (effActorType === 'agent' ? 'hermes_vps' : 'web');
+          const effStatus = String(r.status || r.details?.original_status || 'success').toLowerCase();
+          const statusLbl = ACTIVITY_STATUS_LABELS[effStatus] || effStatus;
+          const statusCls = effStatus === 'failed' || effStatus === 'blocked'
+            ? 'text-danger'
+            : (effStatus === 'dry_run' ? '' : '');
+          const tier = String(r.risk_tier || r.details?.risk_tier || '').toUpperCase();
+          const srcLbl = ACTIVITY_SOURCE_LABELS[effSource] || (effActorType === 'agent' ? 'Hermes VPS' : 'Web');
           const errHtml = r.error_message ? `<div class="text-danger"><small>${esc(r.error_message)}</small></div>` : '';
-          const targetHtml = r.target_id ? ` <small class="muted">(${esc(r.target_id)})</small>` : '';
-          const d = r.details && typeof r.details === 'object' ? r.details : null;
-          const detailParts = [];
-          if (d?.brand) detailParts.push(String(d.brand).toUpperCase());
-          if (d?.portal) detailParts.push(`/${d.portal}`);
-          if (d?.fileName) {
-            const sizeKb = Number(d.fileSize) > 0 ? `${(Number(d.fileSize) / (1024 * 1024) >= 1 ? `${(Number(d.fileSize) / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(Number(d.fileSize) / 1024))} KB`)}` : '';
-            detailParts.push(`${d.fileName}${sizeKb ? ` (${sizeKb})` : ''}${d.fileType ? ` [${d.fileType}]` : ''}`);
-          }
-          if (d?.status) detailParts.push(`HTTP ${d.status}`);
-          if (Number(d?.attempts) > 1) detailParts.push(`${d.attempts}x percobaan`);
-          const detailHtml = detailParts.length ? `<div class="muted"><small>${esc(detailParts.join(' · '))}</small></div>` : '';
+          const polHtml = r.policy_reason ? `<div class="text-danger"><small>${esc(r.policy_reason)}</small></div>` : '';
+          const targetHtml = r.target_id ? ` <small class="muted">· ${esc(r.target_id)}</small>` : '';
           return `
-            <tr>
-              <td class="nowrap"><small>${esc(formatActivityTimestamp(r.created_at))}</small></td>
-              <td><b>${esc(actorName)}</b>${actorNik ? `<br><small class="muted"><code>${esc(actorNik)}</code></small>` : ''}</td>
-              <td><span class="pill">${esc(modLbl)}</span></td>
+            <tr data-log-idx="${idx}" style="cursor:pointer">
+              <td class="nowrap" style="font-variant-numeric:tabular-nums"><small>${esc(formatActivityTimestamp(r.created_at))}</small></td>
+              <td><b>${esc(actorName)}</b>${actorNik ? `<br><small class="muted">${esc(actorNik)}</small>` : ''}</td>
+              <td class="nowrap"><small>${esc(srcLbl)}${tier ? ` · ${esc(tier)}` : ''}</small></td>
+              <td class="nowrap"><small>${esc(modLbl)}</small></td>
               <td><code>${esc(r.action || '-')}</code></td>
-              <td>${statusPill}</td>
-              <td>${esc(r.summary || '-')}${targetHtml}${detailHtml}${errHtml}</td>
+              <td class="nowrap ${statusCls}"><b><small>${esc(statusLbl)}</small></b></td>
+              <td>${esc(r.summary || '-')}${targetHtml}${polHtml}${errHtml}</td>
             </tr>
           `;
         }).join('');
       }
       const startRow = logsTotal ? logsOffset + 1 : 0;
       const endRow = Math.min(logsTotal, logsOffset + rows.length);
-      if (summaryEl) summaryEl.textContent = `Menampilkan ${startRow}–${endRow} dari ${logsTotal} aktivitas`;
+      if (summaryEl) summaryEl.textContent = `${startRow}–${endRow} / ${logsTotal}`;
       if (prevBtn) prevBtn.disabled = logsOffset <= 0;
       if (nextBtn) nextBtn.disabled = logsOffset + limitVal >= logsTotal;
     } catch (err) {
-      tbody.innerHTML = `<tr><td colspan="6" class="empty text-danger">${esc(formatAppError(err, 'Gagal memuat log aktivitas.'))}</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="7" class="empty text-danger">${esc(formatAppError(err, 'Gagal memuat log aktivitas.'))}</td></tr>`;
     }
+  };
+
+  let agentStorageMode = 'supabase';
+  const loadAndRenderAgentControl = async () => {
+    const polTbody = host.querySelector('#agent-pol-tbody');
+    const tokTbody = host.querySelector('#agent-tok-tbody');
+    const metaEl = host.querySelector('#agent-ctrl-meta');
+    if (!polTbody || !tokTbody) return;
+    try {
+      const bundle = await loadAgentControlBundle(ctx);
+      agentStorageMode = bundle.storageMode || 'supabase';
+      const ctrl = bundle.control || {};
+      const enEl = host.querySelector('#agent-ctrl-enabled');
+      const killEl = host.querySelector('#agent-ctrl-kill');
+      const rateEl = host.querySelector('#agent-ctrl-rate');
+      const batchEl = host.querySelector('#agent-ctrl-batch');
+      const ttlEl = host.querySelector('#agent-ctrl-ttl');
+      if (enEl) enEl.checked = ctrl.enabled !== false;
+      if (killEl) killEl.checked = Boolean(ctrl.kill_switch_active);
+      if (rateEl) rateEl.value = String(ctrl.rate_limit_per_min ?? 30);
+      if (batchEl) batchEl.value = String(ctrl.max_write_batch_rows ?? 50);
+      if (ttlEl) ttlEl.value = String(ctrl.preview_ttl_minutes ?? 15);
+      if (metaEl) {
+        const modeTxt = bundle.migrationNeeded ? 'Mode lokal (migrasi DB belum dijalankan)' : (bundle.storageMode === 'supabase' ? 'Supabase' : 'Demo lokal');
+        const updTxt = ctrl.updated_at ? ` · Diperbarui ${formatActivityTimestamp(ctrl.updated_at)}` : '';
+        metaEl.textContent = `${modeTxt}${updTxt}`;
+      }
+
+      const polMap = new Map((bundle.policies || []).map(p => [p.module_key, p]));
+      polTbody.innerHTML = AGENT_MODULE_CATALOG.map(m => {
+        const p = polMap.get(m.key) || { can_read: m.defaultRead, can_write: m.defaultWrite, can_export: m.defaultExport };
+        const lockWrite = ['auth', 'hrms', 'settings', 'agent'].includes(m.key);
+        return `
+          <tr data-agent-mod="${esc(m.key)}">
+            <td><b>${esc(m.label)}</b> <small class="muted">· ${esc(m.key)}</small></td>
+            <td class="c"><input type="checkbox" class="agent-pol-read" ${p.can_read ? 'checked' : ''}></td>
+            <td class="c"><input type="checkbox" class="agent-pol-write" ${p.can_write && !lockWrite ? 'checked' : ''} ${lockWrite ? 'disabled' : ''}></td>
+            <td class="c"><input type="checkbox" class="agent-pol-export" ${p.can_export ? 'checked' : ''}></td>
+            <td><small class="muted">${esc(m.tier3)}</small></td>
+          </tr>
+        `;
+      }).join('');
+
+      const tokens = bundle.tokens || [];
+      if (!tokens.length) {
+        tokTbody.innerHTML = '<tr><td colspan="6" class="empty">Belum ada token agent.</td></tr>';
+      } else {
+        tokTbody.innerHTML = tokens.map(t => `
+          <tr>
+            <td><b>${esc(t.label)}</b></td>
+            <td><code>${esc(t.token_prefix)}…</code></td>
+            <td><small class="${t.is_active ? '' : 'text-danger'}">${t.is_active ? 'Aktif' : 'Dicabut'}</small></td>
+            <td><small>${esc(t.last_used_at ? formatActivityTimestamp(t.last_used_at) : '—')}</small></td>
+            <td><small>${esc(t.expires_at ? formatActivityTimestamp(t.expires_at) : '—')}</small></td>
+            <td>${t.is_active ? `<button type="button" class="btn btn-sm btn-secondary agent-tok-revoke" data-tok-id="${esc(t.id)}">Cabut</button>` : '<small class="muted">—</small>'}</td>
+          </tr>
+        `).join('');
+      }
+    } catch (err) {
+      polTbody.innerHTML = `<tr><td colspan="5" class="empty text-danger">${esc(formatAppError(err, 'Gagal memuat Agent Control.'))}</td></tr>`;
+    }
+  };
+
+  const bindAgentTab = () => {
+    host.querySelector('#agent-ctrl-refresh')?.addEventListener('click', () => void loadAndRenderAgentControl());
+    host.querySelector('#agent-ctrl-save')?.addEventListener('click', async () => {
+      try {
+        const saved = await saveAgentControlState(ctx, {
+          enabled: Boolean(host.querySelector('#agent-ctrl-enabled')?.checked),
+          kill_switch_active: Boolean(host.querySelector('#agent-ctrl-kill')?.checked),
+          rate_limit_per_min: Number(host.querySelector('#agent-ctrl-rate')?.value || 30),
+          max_write_batch_rows: Number(host.querySelector('#agent-ctrl-batch')?.value || 50),
+          preview_ttl_minutes: Number(host.querySelector('#agent-ctrl-ttl')?.value || 15)
+        }, agentStorageMode);
+        void recordWorkspaceActivity(ctx, {
+          module: 'agent',
+          action: 'update_control_state',
+          status: 'success',
+          risk_tier: 'T3',
+          summary: saved.kill_switch_active ? 'Kill Switch Agent diaktifkan' : 'Kontrol global Agent diperbarui',
+          details: saved
+        });
+        showInlineBanner(host, 'Kontrol Agent tersimpan.', 'ok');
+        await loadAndRenderAgentControl();
+      } catch (err) {
+        showInlineBanner(host, formatAppError(err, 'Gagal menyimpan kontrol Agent.'), 'err');
+      }
+    });
+
+    host.querySelector('#agent-pol-tbody')?.addEventListener('change', async e => {
+      const tr = e.target?.closest?.('tr[data-agent-mod]');
+      if (!tr) return;
+      const moduleKey = tr.dataset.agentMod;
+      const policy = {
+        module_key: moduleKey,
+        can_read: Boolean(tr.querySelector('.agent-pol-read')?.checked),
+        can_write: Boolean(tr.querySelector('.agent-pol-write')?.checked),
+        can_export: Boolean(tr.querySelector('.agent-pol-export')?.checked)
+      };
+      try {
+        await saveAgentModulePolicy(ctx, policy, agentStorageMode);
+        void recordWorkspaceActivity(ctx, {
+          module: 'agent',
+          action: 'update_module_policy',
+          status: 'success',
+          risk_tier: 'T3',
+          target_type: 'agent_module_policies',
+          target_id: moduleKey,
+          summary: `Update izin agent modul ${moduleKey}`,
+          details: policy
+        });
+      } catch (err) {
+        showInlineBanner(host, formatAppError(err, 'Gagal memperbarui izin modul.'), 'err');
+      }
+    });
+
+    const selectTokenInput = (el) => {
+      if (!el || typeof el.select !== 'function') return;
+      el.focus();
+      el.select();
+      try {
+        el.setSelectionRange(0, String(el.value || '').length);
+      } catch {}
+    };
+
+    const copyViaExecCommand = (el, text) => {
+      if (el && typeof el.select === 'function') {
+        selectTokenInput(el);
+        try {
+          if (document.execCommand('copy')) return true;
+        } catch {}
+      }
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.top = '-9999px';
+      ta.style.left = '-9999px';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      try {
+        ta.setSelectionRange(0, text.length);
+      } catch {}
+      let ok = false;
+      try {
+        ok = document.execCommand('copy');
+      } catch {}
+      ta.remove();
+      return ok;
+    };
+
+    let copyBtnResetTimer = null;
+
+    host.querySelector('#agent-tok-once-val')?.addEventListener('click', e => {
+      selectTokenInput(e.currentTarget);
+    });
+    host.querySelector('#agent-tok-once-val')?.addEventListener('focus', e => {
+      selectTokenInput(e.currentTarget);
+    });
+
+    host.querySelector('#agent-tok-create')?.addEventListener('click', async () => {
+      const label = host.querySelector('#agent-tok-label')?.value || '';
+      const expDays = Number(host.querySelector('#agent-tok-exp')?.value ?? 90);
+      try {
+        const { tokenRow, plaintextToken } = await createAgentToken(ctx, { label, expiresDays: expDays }, agentStorageMode);
+        const box = host.querySelector('#agent-tok-once');
+        const valEl = host.querySelector('#agent-tok-once-val');
+        const copyBtn = host.querySelector('#agent-tok-copy');
+        if (valEl) valEl.value = plaintextToken;
+        if (copyBtn) {
+          clearTimeout(copyBtnResetTimer);
+          copyBtn.textContent = 'Salin';
+        }
+        if (box) box.classList.remove('hidden');
+        if (host.querySelector('#agent-tok-label')) host.querySelector('#agent-tok-label').value = '';
+        void recordWorkspaceActivity(ctx, {
+          module: 'agent',
+          action: 'create_token',
+          status: 'success',
+          risk_tier: 'T3',
+          target_type: 'agent_tokens',
+          target_id: tokenRow.id,
+          summary: `Membuat token agent "${tokenRow.label}" (${tokenRow.token_prefix}…)`
+        });
+        await loadAndRenderAgentControl();
+        if (valEl) selectTokenInput(valEl);
+      } catch (err) {
+        showInlineBanner(host, formatAppError(err, 'Gagal membuat token agent.'), 'err');
+      }
+    });
+
+    host.querySelector('#agent-tok-copy')?.addEventListener('click', async () => {
+      const valEl = host.querySelector('#agent-tok-once-val');
+      const copyBtn = host.querySelector('#agent-tok-copy');
+      const txt = valEl?.value || valEl?.textContent || '';
+      if (!txt) return;
+
+      let copied = false;
+      const inIframe = (() => {
+        try {
+          return window.self !== window.top;
+        } catch {
+          return true;
+        }
+      })();
+
+      if (inIframe) {
+        copied = copyViaExecCommand(valEl, txt);
+      }
+      if (!copied && window.isSecureContext && navigator.clipboard?.writeText) {
+        try {
+          await navigator.clipboard.writeText(txt);
+          copied = true;
+        } catch {}
+      }
+      if (!copied && !inIframe) {
+        copied = copyViaExecCommand(valEl, txt);
+      }
+
+      if (copied) {
+        if (copyBtn) {
+          copyBtn.textContent = 'Tersalin';
+          clearTimeout(copyBtnResetTimer);
+          copyBtnResetTimer = setTimeout(() => {
+            copyBtn.textContent = 'Salin';
+          }, 1800);
+        }
+        showInlineBanner(host, 'Token disalin.', 'ok');
+      } else {
+        selectTokenInput(valEl);
+        showInlineBanner(host, 'Clipboard diblokir browser — token sudah diblok, tekan Ctrl+C / Cmd+C.', 'error');
+      }
+    });
+
+    host.querySelector('#agent-tok-tbody')?.addEventListener('click', async e => {
+      const btn = e.target?.closest?.('.agent-tok-revoke');
+      if (!btn) return;
+      const tokId = btn.dataset.tokId;
+      if (!tokId) return;
+      try {
+        await revokeAgentToken(ctx, tokId, agentStorageMode);
+        void recordWorkspaceActivity(ctx, {
+          module: 'agent',
+          action: 'revoke_token',
+          status: 'success',
+          risk_tier: 'T3',
+          target_type: 'agent_tokens',
+          target_id: tokId,
+          summary: `Mencabut token agent (${tokId})`
+        });
+        await loadAndRenderAgentControl();
+      } catch (err) {
+        showInlineBanner(host, formatAppError(err, 'Gagal mencabut token.'), 'err');
+      }
+    });
+
+    void loadAndRenderAgentControl();
   };
 
   const bindLogsTab = () => {
     host.querySelector('#ops-logs-refresh')?.addEventListener('click', () => void loadAndRenderActivityLogs());
+    host.querySelector('#ops-logs-actor')?.addEventListener('change', () => { logsOffset = 0; void loadAndRenderActivityLogs(); });
     host.querySelector('#ops-logs-status')?.addEventListener('change', () => { logsOffset = 0; void loadAndRenderActivityLogs(); });
     host.querySelector('#ops-logs-module')?.addEventListener('change', () => { logsOffset = 0; void loadAndRenderActivityLogs(); });
+    host.querySelector('#ops-logs-from')?.addEventListener('change', () => { logsOffset = 0; void loadAndRenderActivityLogs(); });
+    host.querySelector('#ops-logs-to')?.addEventListener('change', () => { logsOffset = 0; void loadAndRenderActivityLogs(); });
     host.querySelector('#ops-logs-limit')?.addEventListener('change', () => { logsOffset = 0; void loadAndRenderActivityLogs(); });
     bindDebouncedInput(host.querySelector('#ops-logs-search'), () => {
       logsOffset = 0;
       void loadAndRenderActivityLogs();
     }, 220);
+    host.querySelector('#ops-logs-export-csv')?.addEventListener('click', () => {
+      const csv = buildActivityLogsCsv(lastLogRows);
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `audit_log_${new Date().toISOString().slice(0, 10)}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    });
+    host.querySelector('#ops-logs-tbody')?.addEventListener('click', e => {
+      const tr = e.target?.closest?.('tr[data-log-idx]');
+      if (!tr) return;
+      const row = lastLogRows[Number(tr.dataset.logIdx)];
+      if (!row) return;
+      const box = host.querySelector('#ops-logs-detail-box');
+      const titleEl = host.querySelector('#ops-logs-detail-title');
+      const jsonEl = host.querySelector('#ops-logs-detail-json');
+      if (titleEl) titleEl.textContent = `${row.module} · ${row.action} · ${formatActivityTimestamp(row.created_at)}`;
+      if (jsonEl) jsonEl.textContent = JSON.stringify({
+        request_id: row.request_id || undefined,
+        actor_type: row.actor_type || 'human',
+        source: row.source || 'web',
+        risk_tier: row.risk_tier || 'T2',
+        duration_ms: row.duration_ms ?? undefined,
+        policy_reason: row.policy_reason || undefined,
+        error_message: row.error_message || undefined,
+        before_after_diff: row.before_after_diff || row.details?.diff || undefined,
+        details: row.details || {}
+      }, null, 2);
+      if (box) box.classList.remove('hidden');
+    });
+    host.querySelector('#ops-logs-detail-close')?.addEventListener('click', () => {
+      host.querySelector('#ops-logs-detail-box')?.classList.add('hidden');
+    });
     host.querySelector('#ops-logs-prev')?.addEventListener('click', () => {
       const limitVal = Number(host.querySelector('#ops-logs-limit')?.value || 50) || 50;
       logsOffset = Math.max(0, logsOffset - limitVal);
@@ -2795,6 +3205,7 @@ export async function renderOpsSettingsView(host, ctx) {
     stationery: bindStationeryTab,
     integrations: bindIntegrationsTab,
     pa: bindPaTab,
+    agent: bindAgentTab,
     logs: bindLogsTab
   };
 
@@ -2811,6 +3222,8 @@ export async function renderOpsSettingsView(host, ctx) {
       if (binder) await binder(panel);
     } else if (tabKey === 'logs') {
       void loadAndRenderActivityLogs();
+    } else if (tabKey === 'agent') {
+      void loadAndRenderAgentControl();
     } else if (tabKey === 'pa') {
       if (paInitPromise) void paInitPromise.then(() => paintPaEditorForSelected());
       else paintPaEditorForSelected();

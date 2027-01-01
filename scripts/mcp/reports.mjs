@@ -24,7 +24,8 @@ import {
   buildPaStandalonePrintStyle
 } from '../../assets/js/views/ops/ops-pa-views.js';
 import {
-  buildPurchaseRequisitionPrintPagesHtml
+  buildPurchaseRequisitionPrintPagesHtml,
+  formatIndoLongDate
 } from '../../assets/js/views/ops/ops-stationery-views.js';
 import {
   buildPurchaseRequisitionXlsxSheets
@@ -33,7 +34,9 @@ import {
   buildTrackingReportHtml
 } from '../../assets/js/core/print.js';
 import {
-  buildPkwtPrintPackageHtml
+  buildPkwtPrintPackageHtml,
+  renderAgreementHtml,
+  stripLegacyOptionalContractBlocks
 } from '../../assets/js/features/contracts/contract-logic.js';
 import { escapeHtml, resolveConfinedReportPath } from './policy.mjs';
 
@@ -466,6 +469,7 @@ export async function exportContractPdfFromTemplate({
   templateFile,
   templateOverrides = {},
   replacements = {},
+  companyMaster = null,
   contractNo = 'draft',
   period = ''
 }) {
@@ -482,15 +486,12 @@ export async function exportContractPdfFromTemplate({
   }
   const overrideKey = templateFile.replace(/\.html$/, '');
   const overrideHtml = templateOverrides?.[templateFile] || templateOverrides?.[overrideKey] || '';
-  let rawHtml = overrideHtml && typeof overrideHtml === 'string' && overrideHtml.trim()
-    ? overrideHtml
+  const baseHtml = overrideHtml && typeof overrideHtml === 'string' && overrideHtml.trim()
+    ? stripLegacyOptionalContractBlocks(overrideHtml)
     : await fs.readFile(path.resolve(process.cwd(), 'assets', 'contracts', templateFile), 'utf8');
 
-  for (const [key, val] of Object.entries(replacements || {})) {
-    rawHtml = rawHtml.replaceAll(`{{${key}}}`, escapeHtml(val));
-  }
-
-  const pkgHtml = buildPkwtPrintPackageHtml([rawHtml], {
+  const renderedHtml = renderAgreementHtml(baseHtml, replacements || {}, companyMaster || null);
+  const pkgHtml = buildPkwtPrintPackageHtml([renderedHtml], {
     title: `Dokumen Kontrak ${contractNo}`,
     autoPrint: false
   });
@@ -514,17 +515,19 @@ export async function exportStationeryPrOfficialReport({
   format = 'pdf'
 }) {
   const period = monthStamp(draft?.docDate || '');
-  const safeCode = String(draft?.code || 'DRAFT').replace(/[^a-zA-Z0-9_-]/g, '_');
+  const resolvedCode = String(draft?.draftCode || draft?.code || 'DRAFT').trim() || 'DRAFT';
+  const safeCode = resolvedCode.replace(/[^a-zA-Z0-9_-]/g, '_');
 
   if (String(format || 'pdf').toLowerCase() === 'xlsx') {
     const { filename, sheets } = buildPurchaseRequisitionXlsxSheets({
       draft: {
         ...draft,
-        periodLabel: periodWindow.periodLabel,
-        dateRangeLabel: periodWindow.dateRangeLabel
+        draftCode: resolvedCode
       },
       reqRows,
-      stationerySettings
+      periodWindow,
+      stationerySettings,
+      formatDate: formatIndoLongDate
     });
     const buf = await buildWorkbookBufferFromSheets(sheets || []);
     return saveBufferToReports({
@@ -536,7 +539,10 @@ export async function exportStationeryPrOfficialReport({
   }
 
   const { title, pagesHtml } = await buildPurchaseRequisitionPrintPagesHtml({
-    draft,
+    draft: {
+      ...draft,
+      draftCode: resolvedCode
+    },
     reqRows,
     periodWindow,
     stationerySettings

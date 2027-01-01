@@ -1,7 +1,9 @@
 // 1:1 Production Data Loaders for HR&GA Workspace VPS MCP Gateway
-// Mirrors ops-core.js, driver-reports.js, ops-pa-views.js, ops-stationery-views.js, and admin-contracts.js
-// so MCP calculations and reports match the web app identically.
+// Directly delegates filtering, aggregation, normalization, and summary logic
+// to the web app's own exported functions so MCP reports stay dynamically synced.
 
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import {
   DEFAULT_OPS_SETTINGS,
   normalizeOpsSettings
@@ -13,6 +15,7 @@ import {
   calculateDriverPayrollPeriod
 } from '../../assets/js/features/fleet/driver-logic.js';
 import {
+  compactNik,
   processStaffAttendancePeriod,
   processStaffMealAllowanceReport,
   groupMealReportByDepartment,
@@ -20,23 +23,50 @@ import {
   getWeeklyMealPeriodWindow
 } from '../../assets/js/features/attendance/attendance-logic.js';
 import {
+  getStaffEmployeesList
+} from '../../assets/js/views/ops/ops-core.js';
+import {
   PA_EVALUATOR_MAPPINGS_KEY,
   normalizePaEvaluatorMappings,
   indexMonthlyRecapsByNik,
+  resolvePaCutoffDate,
+  resolvePaWarningsIndex,
   aggregateOneYearAttendanceForEmployee,
   buildPaRecordSummary
 } from '../../assets/js/features/pa/pa-logic.js';
 import {
+  normText,
+  parseStationeryPriceNumber,
   normalizeStationeryItems,
   resolveCanonicalSloc,
   buildStationeryReports,
   computeNextPurchasePlanWindow,
   buildPurchasePlanSuggestions,
-  buildPurchaseRequisitionWorkspaceRows
+  enrichStockPeriodikWithPlan,
+  sortStockPeriodikByFrequency,
+  buildPurchaseRequisitionWorkspaceRows,
+  buildNextPrDraftCode,
+  normalizeStationeryPrRecords
 } from '../../assets/js/features/stationery/stationery-logic.js';
+import {
+  enrichPrRowsWithLivePrices
+} from '../../assets/js/views/ops/ops-stationery-views.js';
 import {
   DEFAULT_CONTRACT_SETTINGS
 } from '../../assets/js/features/contracts/contract-logic.js';
+import {
+  DEFAULT_VACANCIES
+} from '../../assets/js/features/recruitment/vacancy-logic.js';
+import {
+  isEmployeeActive,
+  buildWorkspaceIndexes,
+  mergeCvScreeningsWithAuto,
+  buildUnifiedTrackingRows,
+  filterTrackingRowsByDateRange,
+  formatDateRangeLabel,
+  buildRecruitmentConclusionSummary,
+  buildConclusionSummaryFromTrackingRows
+} from '../../assets/js/app/workspace-logic.js';
 
 export const OPS_SETTINGS_KEY = 'hrga_ops_settings_v1';
 export const DRIVER_ADJUSTMENTS_KEY = 'hrga_driver_adjustments_v1';
@@ -48,12 +78,22 @@ export const STATIONERY_DEPTS_KEY = 'hrga_atk_departments_v1';
 export const STATIONERY_MATERIAL_META_KEY = 'hrga_atk_material_meta_v1';
 export const CONTRACT_SETTINGS_KEY = 'contract_settings';
 export const CONTRACT_TEMPLATE_OVERRIDES_KEY = 'contract_template_overrides';
+export const JOB_VACANCIES_CONFIG_KEY = 'job_vacancies_config';
+export const RECRUITMENT_SCORING_CONFIG_KEY = 'recruitment_scoring_config';
+export const APPLICATION_POSITIONS_KEY = 'application_positions';
 
 function parseMaybeJson(raw) {
   if (typeof raw === 'string') {
     try { return JSON.parse(raw); } catch { return raw; }
   }
   return raw;
+}
+
+function shiftIsoDate(isoDate, deltaDays) {
+  const m = String(isoDate || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return isoDate;
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + deltaDays));
+  return d.toISOString().slice(0, 10);
 }
 
 export async function fetchAllRows(sb, table, configure = null, { pageSize = 1000, maxRows = 10000 } = {}) {
@@ -136,6 +176,9 @@ export async function loadAllEmployees(sb) {
   return data || [];
 }
 
+// ============================================================================
+// 1. DRIVER PAYROLL & CHECKSHEET
+// ============================================================================
 export async function loadDriverPayrollBundle(sb, {
   monthKey,
   halfPeriod = 'P1',
@@ -200,13 +243,9 @@ export async function loadDriverPayrollBundle(sb, {
   return { payroll, settings, drivers, window: payroll.window };
 }
 
-function shiftIsoDate(isoDate, deltaDays) {
-  const m = String(isoDate || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  if (!m) return isoDate;
-  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + deltaDays));
-  return d.toISOString().slice(0, 10);
-}
-
+// ============================================================================
+// 2. STAFF ATTENDANCE & MEAL ALLOWANCE (reuses ops-core getStaffEmployeesList)
+// ============================================================================
 export async function loadStaffMonthlyRecaps(sb, { year, month = null } = {}) {
   const numYear = Number(year);
   const numMonth = month !== null && month !== undefined ? Number(month) : null;
@@ -224,7 +263,6 @@ export async function loadStaffMonthlyRecaps(sb, { year, month = null } = {}) {
 
   if (tableRows.length) return { rows: tableRows, source: 'table' };
 
-  // Fallback to portal_settings mirror (matches ops-core.js)
   const map = await loadPortalSettingsBundle(sb, [STAFF_MONTHLY_RECAPS_KEY]);
   const arr = map.get(STAFF_MONTHLY_RECAPS_KEY);
   if (Array.isArray(arr) && arr.length) {
@@ -236,13 +274,13 @@ export async function loadStaffMonthlyRecaps(sb, { year, month = null } = {}) {
   return { rows: [], source: 'empty' };
 }
 
-export async function loadStaffAttendancePeriodBundle(sb, { periodKey }) {
+export async function loadStaffAttendancePeriodBundle(sb, { periodKey, entityFilter = 'ALL' }) {
   const settings = await loadOpsSettings(sb);
   const win = getStaffPayrollPeriodWindow(periodKey, settings);
   const padStart = shiftIsoDate(win.startDate, -2);
   const padEnd = shiftIsoDate(win.endDate, 2);
 
-  const [employees, evRes, calRes, holRes, leaveRes, revRes, mealRes] = await Promise.all([
+  const [allEmployees, evRes, calRes, holRes, leaveRes, revRes, mealRes] = await Promise.all([
     loadAllEmployees(sb),
     fetchAllRows(sb, 'attendance_raw_events', q => q.gte('work_date', padStart).lte('work_date', padEnd)),
     fetchAllRows(sb, 'attendance_calendar_days'),
@@ -251,6 +289,14 @@ export async function loadStaffAttendancePeriodBundle(sb, { periodKey }) {
     fetchAllRows(sb, 'staff_attendance_reviews', q => q.gte('work_date', padStart).lte('work_date', padEnd)),
     fetchAllRows(sb, 'staff_meal_overrides', q => q.gte('work_date', padStart).lte('work_date', padEnd))
   ]);
+
+  const employees = getStaffEmployeesList(
+    { getEmployees: () => allEmployees },
+    settings,
+    entityFilter || 'ALL',
+    true,
+    { forMeal: false, reportKey: 'attendance' }
+  );
 
   const computed = processStaffAttendancePeriod({
     periodKey,
@@ -263,16 +309,16 @@ export async function loadStaffAttendancePeriodBundle(sb, { periodKey }) {
     mealOverrides: mealRes.data || [],
     settings
   });
-  return { computed, settings, window: win };
+  return { computed, settings, window: win, employees };
 }
 
-export async function loadStaffMealReportBundle(sb, { anchorDateIso, endDateIso = '' }) {
+export async function loadStaffMealReportBundle(sb, { anchorDateIso, endDateIso = '', entityFilter = 'ALL' }) {
   const settings = await loadOpsSettings(sb);
   const win = getWeeklyMealPeriodWindow(anchorDateIso, settings, endDateIso);
   const padStart = shiftIsoDate(win.startDate, -2);
   const padEnd = shiftIsoDate(win.endDate, 2);
 
-  const [employees, evRes, calRes, holRes, leaveRes, revRes, mealRes] = await Promise.all([
+  const [allEmployees, evRes, calRes, holRes, leaveRes, revRes, mealRes] = await Promise.all([
     loadAllEmployees(sb),
     fetchAllRows(sb, 'attendance_raw_events', q => q.gte('work_date', padStart).lte('work_date', padEnd)),
     fetchAllRows(sb, 'attendance_calendar_days'),
@@ -281,6 +327,14 @@ export async function loadStaffMealReportBundle(sb, { anchorDateIso, endDateIso 
     fetchAllRows(sb, 'staff_attendance_reviews', q => q.gte('work_date', padStart).lte('work_date', padEnd)),
     fetchAllRows(sb, 'staff_meal_overrides', q => q.gte('work_date', padStart).lte('work_date', padEnd))
   ]);
+
+  const employees = getStaffEmployeesList(
+    { getEmployees: () => allEmployees },
+    settings,
+    entityFilter || 'ALL',
+    true,
+    { forMeal: true, reportKey: 'mealAllowance' }
+  );
 
   const mealRep = processStaffMealAllowanceReport({
     anchorDateIso,
@@ -295,10 +349,13 @@ export async function loadStaffMealReportBundle(sb, { anchorDateIso, endDateIso 
     settings
   });
   const groupedMeal = groupMealReportByDepartment(mealRep);
-  return { mealRep, groupedMeal, settings, window: win };
+  return { mealRep, groupedMeal, settings, window: win, employees };
 }
 
-export async function loadPaEnrichedBundle(sb, { year, employeeNo = '' } = {}) {
+// ============================================================================
+// 3. PERFORMANCE APPRAISAL (mirrors fetchCompiledPaDataset in ops-pa-views.js)
+// ============================================================================
+export async function loadPaEnrichedBundle(sb, { year, employeeNo = '', includeEmpty = true } = {}) {
   const numYear = Number(year) || new Date().getFullYear();
   const settingsMap = await loadPortalSettingsBundle(sb, [
     OPS_SETTINGS_KEY,
@@ -309,9 +366,11 @@ export async function loadPaEnrichedBundle(sb, { year, employeeNo = '' } = {}) {
   const settings = rawOps && typeof rawOps === 'object'
     ? normalizeOpsSettings(rawOps)
     : normalizeOpsSettings(DEFAULT_OPS_SETTINGS);
+  const paSettings = settings.pa || null;
   const evaluatorMappings = normalizePaEvaluatorMappings(settingsMap.get(PA_EVALUATOR_MAPPINGS_KEY) || {});
+  const paCutoff = resolvePaCutoffDate(numYear, paSettings);
 
-  const [paRes, employees, recapsRes, assistRes, calRes, holRes] = await Promise.all([
+  const [paRes, rawEmployees, recapsRes, assistRes, calRes, holRes] = await Promise.all([
     fetchAllRows(sb, 'performance_appraisals', q => q.eq('appraisal_year', numYear)),
     loadAllEmployees(sb),
     loadStaffMonthlyRecaps(sb, { year: numYear }),
@@ -320,46 +379,123 @@ export async function loadPaEnrichedBundle(sb, { year, employeeNo = '' } = {}) {
     fetchAllRows(sb, 'staff_conditional_holidays')
   ]);
 
-  let paRows = paRes.data || [];
-  if (!paRows.length) {
+  let paRecords = paRes.data || [];
+  if (!paRecords.length) {
     const mirror = settingsMap.get(PA_RECORDS_SETTINGS_KEY);
     if (Array.isArray(mirror)) {
-      paRows = mirror.filter(r => Number(r?.appraisal_year || r?.year) === numYear);
+      paRecords = mirror.filter(r => Number(r?.appraisal_year || r?.year) === numYear);
     }
   }
 
-  const empByNik = new Map();
-  for (const e of employees) {
-    const k = String(e.employee_no || '').replace(/\D+/g, '') || String(e.employee_no || '').trim().toUpperCase();
-    if (k) empByNik.set(k, e);
+  const assistanceRecords = assistRes.data || [];
+  const calendarDays = calRes.data || [];
+  const conditionalHolidays = holRes.data || [];
+  const monthlyRecaps = recapsRes.rows || [];
+
+  const recapsIndex = indexMonthlyRecapsByNik(monthlyRecaps, numYear);
+  const warningsByNik = resolvePaWarningsIndex(assistanceRecords, numYear);
+
+  // Load December live attendance data when December is within PA cutoff
+  // and missing from saved monthly recaps (matches ops-pa-views.js fetchCompiledPaDataset).
+  const hasDecRecap = monthlyRecaps.some(r => Number(r?.month) === 12);
+  let rawEvents = [];
+  let staffReviews = [];
+  const decRowByNik = new Map();
+  if (!paCutoff.enabled || paCutoff.maxMonth >= 12) {
+    const decWin = getStaffPayrollPeriodWindow(`${numYear}-12`, settings);
+    const padStart = shiftIsoDate(decWin.startDate, -2);
+    const padEnd = shiftIsoDate(decWin.endDate, 2);
+    const [evRes, revRes, leaveRes] = await Promise.all([
+      fetchAllRows(sb, 'attendance_raw_events', q => q.gte('work_date', padStart).lte('work_date', padEnd)),
+      fetchAllRows(sb, 'staff_attendance_reviews', q => q.gte('work_date', padStart).lte('work_date', padEnd)),
+      hasDecRecap ? Promise.resolve({ data: [] }) : fetchAllRows(sb, 'employee_leave_balances')
+    ]);
+    rawEvents = evRes.data || [];
+    staffReviews = revRes.data || [];
+    if (!hasDecRecap && rawEmployees.length) {
+      const decComputed = processStaffAttendancePeriod({
+        periodKey: `${numYear}-12`,
+        employees: rawEmployees,
+        rawEvents,
+        calendarDays,
+        holidaySchedules: conditionalHolidays,
+        leaveBalances: leaveRes.data || [],
+        existingReviews: staffReviews,
+        settings
+      });
+      for (const r of (decComputed?.summaryRows || [])) {
+        const nk = compactNik(r?.employee_no || r?.norm_nik || '');
+        if (nk) decRowByNik.set(nk, r);
+      }
+    }
   }
-  const recapsIndex = indexMonthlyRecapsByNik(recapsRes.rows || [], numYear);
-  const cleanFilterNik = String(employeeNo || '').trim().toUpperCase();
 
-  const filtered = cleanFilterNik
-    ? paRows.filter(r => String(r.employee_no || '').trim().toUpperCase() === cleanFilterNik)
-    : paRows;
+  const paByNik = new Map();
+  for (const rec of paRecords) {
+    const nk = compactNik(rec.norm_nik || rec.employee_no || '');
+    if (nk) paByNik.set(nk, rec);
+  }
 
-  const records = filtered.map(rec => {
-    const k = String(rec.employee_no || '').replace(/\D+/g, '') || String(rec.employee_no || '').trim().toUpperCase();
-    const emp = empByNik.get(k) || {};
+  const activeEmployees = rawEmployees
+    .filter(e => e && isEmployeeActive(e) && !/ADMIN/i.test(String(e.employee_no || '')))
+    .sort((a, b) => String(a.full_name || '').localeCompare(String(b.full_name || ''), 'id'));
+
+  const cleanFilterNik = compactNik(employeeNo || '');
+  const targetEmployees = cleanFilterNik
+    ? activeEmployees.filter(e => compactNik(e.employee_no || '') === cleanFilterNik)
+    : activeEmployees;
+
+  const records = [];
+  for (const emp of targetEmployees) {
+    const nikKey = compactNik(emp.employee_no || '');
+    const saved = paByNik.get(nikKey) || null;
+    if (!includeEmpty && !saved) continue;
+
+    const decSummaryRow = decRowByNik.get(nikKey) || null;
     const oneYearAtt = aggregateOneYearAttendanceForEmployee({
-      employee: emp.employee_no ? emp : rec,
+      employee: emp,
       year: numYear,
       recapsIndex,
-      monthlyRecaps: recapsRes.rows || [],
-      calendarDays: calRes.data || [],
-      conditionalHolidays: holRes.data || [],
+      decemberSummaryRow: decSummaryRow,
+      rawEvents,
+      staffReviews,
+      calendarDays,
+      conditionalHolidays,
       opsSettings: settings,
-      paSettings: settings.pa
+      paSettings
     });
-    return buildPaRecordSummary(rec, emp, oneYearAtt, evaluatorMappings, settings.pa);
-  });
+    const syncedWarnings = warningsByNik.get(nikKey) || { tgrn_tertulis: 0, sp1: 0, sp2: 0, sp3: 0 };
+    const hasLiveMonths = Array.isArray(oneYearAtt?.months_covered) && oneYearAtt.months_covered.length > 0;
+    const isFinal = saved?.status === 'finalized';
 
-  return { records, settings, evaluatorMappings, assistanceRecords: assistRes.data || [] };
+    const summary = buildPaRecordSummary(
+      saved
+        ? {
+            ...saved,
+            appraisal_year: numYear,
+            ...(hasLiveMonths && !isFinal ? { attendance_1yr: oneYearAtt, aspect_6: null } : {}),
+            ...(!isFinal && assistanceRecords.length ? { warnings: syncedWarnings, aspect_6: null } : {})
+          }
+        : {
+            appraisal_year: numYear,
+            status: 'empty',
+            warnings: syncedWarnings
+          },
+      emp,
+      oneYearAtt,
+      evaluatorMappings,
+      paSettings
+    );
+    records.push(summary);
+  }
+
+  return { records, settings, evaluatorMappings, assistanceRecords };
 }
 
-export async function loadStationeryBundle(sb, { monthKey = '', purchasePeriod = '1w', draftCode = '' } = {}) {
+// ============================================================================
+// 4. STATIONERY / ATK (mirrors resolvePrRecordPrintContext in ops-stationery-views.js)
+// ============================================================================
+export async function loadStationeryBundle(sb, { monthKey = '', purchasePeriod = '', draftCode = '' } = {}) {
   const settingsMap = await loadPortalSettingsBundle(sb, [
     OPS_SETTINGS_KEY,
     STATIONERY_DEPTS_KEY,
@@ -371,10 +507,13 @@ export async function loadStationeryBundle(sb, { monthKey = '', purchasePeriod =
   const settings = rawOps && typeof rawOps === 'object'
     ? normalizeOpsSettings(rawOps)
     : normalizeOpsSettings(DEFAULT_OPS_SETTINGS);
+  const stkCfg = settings.stationery || DEFAULT_OPS_SETTINGS.stationery;
+  const prCfg = stkCfg.prConfig || DEFAULT_OPS_SETTINGS.stationery.prConfig;
 
-  const [itemsRes, movRes] = await Promise.all([
+  const [itemsRes, movRes, allEmployees] = await Promise.all([
     fetchAllRows(sb, 'stationery_items', q => q.order('item_name', { ascending: true })),
-    fetchAllRows(sb, 'stationery_movements', q => q.order('tx_date', { ascending: false }).order('created_at', { ascending: false }))
+    fetchAllRows(sb, 'stationery_movements', q => q.order('tx_date', { ascending: false }).order('created_at', { ascending: false })),
+    loadAllEmployees(sb)
   ]);
 
   const items = normalizeStationeryItems(itemsRes.data || []);
@@ -387,35 +526,114 @@ export async function loadStationeryBundle(sb, { monthKey = '', purchasePeriod =
 
   const manualOverrides = settingsMap.get(STATIONERY_PLAN_MANUAL_KEY) || {};
   const materialMeta = settingsMap.get(STATIONERY_MATERIAL_META_KEY) || {};
-  const prDrafts = Array.isArray(settingsMap.get(STATIONERY_PR_DRAFTS_KEY)) ? settingsMap.get(STATIONERY_PR_DRAFTS_KEY) : [];
-  const draft = draftCode
-    ? (prDrafts.find(d => String(d.code || '').toUpperCase() === String(draftCode).trim().toUpperCase()) || prDrafts[0] || { code: draftCode })
-    : (prDrafts[0] || { code: 'DRAFT', docDate: new Date().toISOString().slice(0, 10) });
-  const effectivePeriod = purchasePeriod || settings.stationery?.purchasePeriod || '1w';
+  const rawPrDrafts = settingsMap.get(STATIONERY_PR_DRAFTS_KEY);
+  const prRecords = normalizeStationeryPrRecords(Array.isArray(rawPrDrafts) ? rawPrDrafts : []);
+
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const cleanDraftCode = String(draftCode || '').trim().toUpperCase();
+  const matchedDraft = cleanDraftCode
+    ? (prRecords.find(d =>
+        String(d.draftCode || '').trim().toUpperCase() === cleanDraftCode ||
+        String(d.id || '').trim().toUpperCase() === cleanDraftCode ||
+        String(d.code || '').trim().toUpperCase() === cleanDraftCode
+      ) || prRecords[0] || null)
+    : (prRecords[0] || null);
+
+  const effectivePeriod = String(purchasePeriod || matchedDraft?.purchasePeriod || stkCfg.purchaseHorizon || stkCfg.purchasePeriod || '1w').trim();
+  const target = matchedDraft || {
+    id: '',
+    status: 'draft',
+    draftCode: cleanDraftCode || buildNextPrDraftCode(prRecords, prCfg.draftPrefix || 'PR', todayIso),
+    title: prCfg.defaultDraftTitle || 'Purchase Requisition ATK',
+    docDate: todayIso,
+    locationLabel: prCfg.locationLabel || 'Pasuruan',
+    purchasePeriod: effectivePeriod,
+    manualItemIds: [],
+    rowOverrides: manualOverrides,
+    snapshotRows: []
+  };
+
   const planSuggestions = buildPurchasePlanSuggestions({
     items,
     ledger,
-    purchasePeriod: effectivePeriod,
+    purchasePeriod: target.purchasePeriod || effectivePeriod,
     referenceDate: new Date(),
-    manualOverrides,
+    manualOverrides: target.rowOverrides && typeof target.rowOverrides === 'object' ? target.rowOverrides : {},
     settings
   });
-  const periodWindow = planSuggestions?.planWindow || computeNextPurchasePlanWindow(effectivePeriod, new Date());
-  const draftRowOverrides = draft?.rowOverrides && typeof draft.rowOverrides === 'object' ? draft.rowOverrides : {};
-  const draftManualIds = Array.isArray(draft?.manualItemIds) ? draft.manualItemIds : [];
-  const wsResult = buildPurchaseRequisitionWorkspaceRows({
-    planRows: Array.isArray(planSuggestions?.rows) ? planSuggestions.rows : [],
-    manualItemIds: draftManualIds,
-    rowOverrides: draftRowOverrides,
-    stationerySettings: settings.stationery,
-    defaultDecisionToSuggestion: Object.keys(draftRowOverrides).length === 0
-  });
-  const reqRows = Array.isArray(wsResult?.rows) ? wsResult.rows : [];
+  const planRows = Array.isArray(planSuggestions?.rows) ? planSuggestions.rows : [];
+  const baseWindow = planSuggestions?.window || planSuggestions?.planWindow || computeNextPurchasePlanWindow(target.purchasePeriod || effectivePeriod, new Date());
 
-  return { items, ledger, report, reqRows, draft, periodWindow, settings, prDrafts, materialMeta };
+  // Build stockPeriodikById using web app's exact enrichStockPeriodikWithPlan + sortStockPeriodikByFrequency
+  const currentMonthKey = todayIso.slice(0, 7);
+  const stockReportForPr = cleanMonth === currentMonthKey
+    ? report
+    : buildStationeryReports({ items, ledger, monthKey: currentMonthKey, settings });
+  const enrichedPeriodik = sortStockPeriodikByFrequency(
+    enrichStockPeriodikWithPlan({
+      stockPeriodik: stockReportForPr.stockPeriodik,
+      planRows
+    }),
+    stkCfg
+  );
+  const stockPeriodikById = new Map(enrichedPeriodik.map(s => [String(s.id), s]));
+
+  const useSnapshot = target.status === 'posted' && Array.isArray(target.snapshotRows) && target.snapshotRows.length > 0;
+  const wsResult = useSnapshot
+    ? { rows: target.snapshotRows }
+    : buildPurchaseRequisitionWorkspaceRows({
+        planRows,
+        manualItemIds: Array.isArray(target.manualItemIds) ? target.manualItemIds : [],
+        rowOverrides: target.rowOverrides && typeof target.rowOverrides === 'object' ? target.rowOverrides : {},
+        stationerySettings: stkCfg,
+        defaultDecisionToSuggestion: true,
+        stockPeriodikById
+      });
+
+  const periodWindow = useSnapshot
+    ? {
+        ...baseWindow,
+        periodLabel: target.periodLabel || baseWindow.periodLabel,
+        dateRangeLabel: target.dateRangeLabel || baseWindow.dateRangeLabel,
+        requirementColumnLabel: target.requirementColumnLabel || baseWindow.requirementColumnLabel
+      }
+    : baseWindow;
+
+  const reqRows = enrichPrRowsWithLivePrices(
+    Array.isArray(wsResult?.rows) ? wsResult.rows : [],
+    items,
+    { parseStationeryPriceNumber, normText }
+  );
+
+  // Sync draft defaults with prConfig (mirrors syncDraftWithPrConfig in ops-stationery-views.js)
+  const resolveEmpDefault = (nikCandidate, nameCandidate, fallbackTitle) => {
+    const found = allEmployees.find(e =>
+      (nikCandidate && compactNik(e.employee_no) === compactNik(nikCandidate)) ||
+      (nameCandidate && String(e.full_name || '').trim().toUpperCase().includes(String(nameCandidate).trim().toUpperCase()))
+    );
+    return {
+      nik: found?.employee_no || nikCandidate || '',
+      name: found?.full_name || nameCandidate || '',
+      title: found?.position || fallbackTitle || ''
+    };
+  };
+  const draft = {
+    ...target,
+    draftCode: String(target.draftCode || '').trim() || buildNextPrDraftCode(prRecords, prCfg.draftPrefix || 'PR', target.docDate || todayIso),
+    title: String(target.title || '').trim() || `${prCfg.defaultDraftTitle || 'Purchase Requisition ATK'} (${periodWindow.periodLabel})`,
+    docDate: target.docDate || todayIso,
+    locationLabel: prCfg.locationLabel || target.locationLabel || 'Pasuruan',
+    preparedBy: resolveEmpDefault(prCfg.defaultPreparedNik, prCfg.defaultPreparedName, prCfg.defaultPreparedTitle),
+    approvedBy: resolveEmpDefault(prCfg.defaultApprovedNik, prCfg.defaultApprovedName, prCfg.defaultApprovedTitle)
+  };
+
+  return { items, ledger, report, enrichedPeriodik, reqRows, draft, periodWindow, settings, prDrafts: prRecords, materialMeta };
 }
 
-export async function loadContractBundle(sb, { employeeNo = '' } = {}) {
+// ============================================================================
+// 5. CONTRACTS (loads company-masters.json alongside overrides)
+// ============================================================================
+export async function loadContractBundle(sb, { employeeNo = '', companyId = '' } = {}) {
   const settingsMap = await loadPortalSettingsBundle(sb, [
     CONTRACT_SETTINGS_KEY,
     CONTRACT_TEMPLATE_OVERRIDES_KEY
@@ -432,95 +650,122 @@ export async function loadContractBundle(sb, { employeeNo = '' } = {}) {
       .maybeSingle();
     employee = data || null;
   }
-  return { contractSettings, templateOverrides, employee };
+
+  let companyMasters = [];
+  try {
+    const rawMasters = await fs.readFile(path.resolve(process.cwd(), 'assets', 'contracts', 'company-masters.json'), 'utf8');
+    const parsed = JSON.parse(rawMasters);
+    if (Array.isArray(parsed)) companyMasters = parsed;
+  } catch {}
+
+  const desiredId = String(companyId || '').trim()
+    || (/REHOLZ|RADIN/i.test(String(employee?.company_entity || '')) ? 'comp-rml' : 'comp-mbm');
+  const companyMaster = companyMasters.find(m => m?.id === desiredId) || companyMasters[0] || null;
+
+  return { contractSettings, templateOverrides, employee, companyMaster, companyMasters };
 }
 
-export async function loadTrackingBundle(sb, { filterQuery = '', dateRangeLabel = '' } = {}) {
-  const [appsRes, wfRes] = await Promise.all([
+// ============================================================================
+// 6. RECRUITMENT TRACKING (reuses buildUnifiedTrackingRows & conclusion builders)
+// ============================================================================
+export async function loadTrackingBundle(sb, {
+  filterQuery = '',
+  startDate = '',
+  endDate = '',
+  dateRangeLabel = ''
+} = {}) {
+  const [appsRes, empRes, stage1Res, intRes, invRes, scrRes, settingsMap] = await Promise.all([
     fetchAllRows(sb, 'applicants', q => q.order('created_at', { ascending: false })),
-    fetchAllRows(sb, 'contract_workflow_records').catch(() => ({ data: [] }))
+    loadAllEmployees(sb),
+    fetchAllRows(sb, 'candidate_stage1_applications', q => q.order('created_at', { ascending: false })),
+    fetchAllRows(sb, 'candidate_interviews'),
+    fetchAllRows(sb, 'invited_candidates'),
+    fetchAllRows(sb, 'cv_screenings'),
+    loadPortalSettingsBundle(sb, [
+      JOB_VACANCIES_CONFIG_KEY,
+      RECRUITMENT_SCORING_CONFIG_KEY,
+      APPLICATION_POSITIONS_KEY
+    ])
   ]);
+
   const applicants = appsRes.data || [];
-  const wfByAppId = new Map();
-  for (const w of (wfRes?.data || [])) {
-    if (w?.applicant_id) wfByAppId.set(w.applicant_id, w);
-  }
+  const employees = empRes || [];
+  const stage1Leads = stage1Res.data || [];
+  const interviews = intRes.data || [];
+  const invitedCandidates = invRes.data || [];
+  const cvScreenings = scrRes.data || [];
 
+  const rawVacancies = settingsMap.get(JOB_VACANCIES_CONFIG_KEY);
+  const vacancies = Array.isArray(rawVacancies) && rawVacancies.length ? rawVacancies : DEFAULT_VACANCIES;
+  const scoringConfig = settingsMap.get(RECRUITMENT_SCORING_CONFIG_KEY) || null;
+  const rawPositions = settingsMap.get(APPLICATION_POSITIONS_KEY);
+  const positions = Array.isArray(rawPositions) ? rawPositions : [];
+
+  const indexes = buildWorkspaceIndexes({
+    applicants,
+    employees,
+    interviews,
+    invitedCandidates,
+    stage1Leads
+  });
+
+  const allRows = buildUnifiedTrackingRows({
+    applicants,
+    stage1Leads,
+    interviews,
+    employees,
+    invitedCandidates,
+    indexes,
+    vacancies,
+    scoringConfig
+  });
+
+  const dateFiltered = filterTrackingRowsByDateRange(allRows, { startDate, endDate });
   const term = String(filterQuery || '').trim().toLowerCase();
-  const filtered = term
-    ? applicants.filter(a => `${a.full_name || ''} ${a.position || ''} ${a.stage || ''} ${a.nik || ''}`.toLowerCase().includes(term))
-    : applicants;
+  const outputRows = term
+    ? dateFiltered.filter(r =>
+        `${r.name} ${r.position} ${r.inviteSource} ${r.inviteStatus} ${r.hrTestLabel || ''} ${r.hrPretestLabel || ''} ${r.decision} ${r.rejectionReason}`
+          .toLowerCase()
+          .includes(term)
+      )
+    : dateFiltered;
 
-  const byPos = new Map();
-  const totals = {
-    cvScreeningCount: 0,
-    invitedCount: 0,
-    hrTestCount: 0,
-    hrInterviewCount: 0,
-    userInterviewCount: 0,
-    finalInterviewCount: 0,
-    transferredToOsCount: 0,
-    acceptedCount: 0
-  };
-  const stageRows = [];
-  for (const a of filtered) {
-    const pos = String(a.position || 'Lainnya').trim() || 'Lainnya';
-    const stage = String(a.stage || '').toLowerCase();
-    if (!byPos.has(pos)) {
-      byPos.set(pos, {
-        position: pos,
-        cvScreeningCount: 0,
-        invitedCount: 0,
-        hrTestCount: 0,
-        hrInterviewCount: 0,
-        userInterviewCount: 0,
-        finalInterviewCount: 0,
-        transferredToOsCount: 0,
-        acceptedCount: 0
+  const mergedScreenings = mergeCvScreeningsWithAuto({
+    manualScreenings: cvScreenings,
+    stage1Leads,
+    applicants,
+    invitedCandidates,
+    indexes
+  });
+
+  const summary = term
+    ? buildConclusionSummaryFromTrackingRows({
+        rows: outputRows,
+        cvScreenings: mergedScreenings,
+        startDate,
+        endDate
+      })
+    : buildRecruitmentConclusionSummary({
+        positions,
+        cvScreenings,
+        invitedCandidates,
+        stage1Leads,
+        applicants,
+        interviews,
+        employees,
+        indexes,
+        vacancies,
+        scoringConfig,
+        startDate,
+        endDate
       });
-    }
-    const bucket = byPos.get(pos);
-    bucket.cvScreeningCount += 1;
-    totals.cvScreeningCount += 1;
-    if (['invited', 'hr_test', 'stage2_submitted', 'hr_interview', 'user_interview', 'stage4_pending', 'final_interview', 'os_sent', 'hired'].includes(stage)) {
-      bucket.invitedCount += 1; totals.invitedCount += 1;
-    }
-    if (['hr_test', 'stage2_submitted', 'hr_interview', 'user_interview', 'stage4_pending', 'final_interview', 'os_sent', 'hired'].includes(stage)) {
-      bucket.hrTestCount += 1; totals.hrTestCount += 1;
-    }
-    if (['hr_interview', 'user_interview', 'stage4_pending', 'final_interview', 'os_sent', 'hired'].includes(stage)) {
-      bucket.hrInterviewCount += 1; totals.hrInterviewCount += 1;
-    }
-    if (['user_interview', 'stage4_pending', 'final_interview', 'os_sent', 'hired'].includes(stage)) {
-      bucket.userInterviewCount += 1; totals.userInterviewCount += 1;
-    }
-    if (['stage4_pending', 'final_interview', 'os_sent', 'hired'].includes(stage)) {
-      bucket.finalInterviewCount += 1; totals.finalInterviewCount += 1;
-    }
-    if (stage === 'os_sent') {
-      bucket.transferredToOsCount += 1; totals.transferredToOsCount += 1;
-    }
-    if (stage === 'hired' || wfByAppId.has(a.id)) {
-      bucket.acceptedCount += 1; totals.acceptedCount += 1;
-    }
-    stageRows.push({
-      id: a.id,
-      fullName: a.full_name || '-',
-      position: pos,
-      stage: a.stage || '-',
-      createdAt: a.created_at || '',
-      nik: a.nik || ''
-    });
-  }
 
-  const summaryRows = [...byPos.values()]
-    .sort((a, b) => a.position.localeCompare(b.position))
-    .map((r, idx) => ({ no: idx + 1, ...r }));
+  const resolvedDateRangeLabel = dateRangeLabel || formatDateRangeLabel({ startDate, endDate });
 
   return {
-    summary: { rows: summaryRows, totals },
-    rows: stageRows,
+    summary,
+    rows: outputRows,
     filterQuery,
-    dateRangeLabel
+    dateRangeLabel: resolvedDateRangeLabel
   };
 }

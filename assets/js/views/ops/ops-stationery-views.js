@@ -1891,7 +1891,7 @@ export async function renderStationeryStockView(host, ctx) {
   });
 }
 
-function formatIndoLongDate(iso = '') {
+export function formatIndoLongDate(iso = '') {
   return formatDmyDash(iso || getLocalTodayIso());
 }
 
@@ -1913,7 +1913,7 @@ function getShortReqColumnLabel(purchasePeriod = '', periodWindow = {}) {
   return raw || 'Keb. Bulanan';
 }
 
-function enrichPrRowsWithLivePrices(rows = [], stationeryItems = [], stkMod = null) {
+export function enrichPrRowsWithLivePrices(rows = [], stationeryItems = [], stkMod = null) {
   const parsePrice = stkMod?.parseStationeryPriceNumber || (v => Math.max(0, Math.round(Number(v) || 0)));
   const normName = stkMod?.normText || (v => String(v || '').trim().replace(/\s+/g, ' ').toUpperCase());
   const byId = new Map();

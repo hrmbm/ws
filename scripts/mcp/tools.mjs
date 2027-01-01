@@ -359,6 +359,8 @@ export function buildToolRegistry() {
           templateFormat: { type: 'string', enum: ['lengkap', 'ringkas'] },
           format: { type: 'string', enum: ['xlsx', 'pdf'] },
           filterQuery: { type: 'string' },
+          startDate: { type: 'string' },
+          endDate: { type: 'string' },
           dateRangeLabel: { type: 'string' },
           payload: { type: 'object' }
         }
@@ -367,7 +369,12 @@ export function buildToolRegistry() {
         const sb = requireSupabase(ctx);
         const payload = args.payload && typeof args.payload === 'object' && args.payload.summary
           ? args.payload
-          : await loadTrackingBundle(sb, { filterQuery: args.filterQuery || '', dateRangeLabel: args.dateRangeLabel || '' });
+          : await loadTrackingBundle(sb, {
+              filterQuery: args.filterQuery || '',
+              startDate: args.startDate || '',
+              endDate: args.endDate || '',
+              dateRangeLabel: args.dateRangeLabel || ''
+            });
         const saved = String(args.format || 'xlsx').toLowerCase() === 'pdf'
           ? await exportTrackingPdfReport({ payload })
           : await exportTrackingXlsxReport({ payload, templateFormat: args.templateFormat || 'lengkap' });
@@ -461,6 +468,7 @@ export function buildToolRegistry() {
         properties: {
           templateFile: { type: 'string' },
           employeeNo: { type: 'string' },
+          companyId: { type: 'string' },
           contractNo: { type: 'string' },
           period: { type: 'string' },
           replacements: { type: 'object' }
@@ -468,23 +476,28 @@ export function buildToolRegistry() {
       },
       async handler(args, ctx) {
         const sb = ctx.supabase;
-        const { contractSettings, templateOverrides, employee } = sb
-          ? await loadContractBundle(sb, { employeeNo: args.employeeNo || '' })
-          : { contractSettings: {}, templateOverrides: {}, employee: null };
+        const { contractSettings, templateOverrides, employee, companyMaster } = sb
+          ? await loadContractBundle(sb, { employeeNo: args.employeeNo || '', companyId: args.companyId || '' })
+          : { contractSettings: {}, templateOverrides: {}, employee: null, companyMaster: null };
         const basePayload = buildAgreementPayload({
           ...contractSettings,
+          includeNik: true,
+          includeKtp: true,
+          includeDepartment: true,
           ...(employee ? {
             employeeName: employee.full_name || '',
             employeeNik: employee.employee_no || '',
+            employeeKtp: employee.ktp_nik || '',
             employeeDepartment: employee.department || '',
             employeePosition: employee.position || '',
             employeeAddress: employee.address || employee.ktp_address || ''
           } : {})
-        });
+        }, companyMaster);
         const mergedReplacements = { ...basePayload, ...(args.replacements || {}) };
         const saved = await exportContractPdfFromTemplate({
           templateFile: args.templateFile,
           templateOverrides,
+          companyMaster,
           contractNo: args.contractNo || employee?.employee_no || 'draft',
           period: args.period || '',
           replacements: mergedReplacements
@@ -683,6 +696,7 @@ export function buildToolRegistry() {
         properties: {
           anchorDateIso: { type: 'string' },
           endDateIso: { type: 'string' },
+          entityFilter: { type: 'string' },
           format: { type: 'string', enum: ['pdf', 'xlsx'] }
         }
       },
@@ -690,7 +704,8 @@ export function buildToolRegistry() {
         const sb = requireSupabase(ctx);
         const { mealRep, groupedMeal, settings } = await loadStaffMealReportBundle(sb, {
           anchorDateIso: String(args.anchorDateIso),
-          endDateIso: String(args.endDateIso || '')
+          endDateIso: String(args.endDateIso || ''),
+          entityFilter: String(args.entityFilter || 'ALL')
         });
         const saved = await exportStaffMealOfficialReport({
           mealRep,
@@ -717,11 +732,17 @@ export function buildToolRegistry() {
       inputSchema: {
         type: 'object',
         required: ['periodKey'],
-        properties: { periodKey: { type: 'string' } }
+        properties: {
+          periodKey: { type: 'string' },
+          entityFilter: { type: 'string' }
+        }
       },
       async handler(args, ctx) {
         const sb = requireSupabase(ctx);
-        const { computed, window } = await loadStaffAttendancePeriodBundle(sb, { periodKey: String(args.periodKey) });
+        const { computed, window } = await loadStaffAttendancePeriodBundle(sb, {
+          periodKey: String(args.periodKey),
+          entityFilter: String(args.entityFilter || 'ALL')
+        });
         return {
           auditStatus: 'success',
           summary: `Ringkasan absensi staf ${args.periodKey} (${(computed?.summaryRows || []).length} karyawan)`,
@@ -932,7 +953,11 @@ export function buildToolRegistry() {
       async handler(args, ctx) {
         const sb = requireSupabase(ctx);
         const yr = Number(args.year) || new Date().getFullYear();
-        const { records } = await loadPaEnrichedBundle(sb, { year: yr, employeeNo: args.employeeNo || '' });
+        const { records } = await loadPaEnrichedBundle(sb, {
+          year: yr,
+          employeeNo: args.employeeNo || '',
+          includeEmpty: args.includeEmpty !== false
+        });
         const saved = await exportPaXlsxReport({ records, year: yr });
         return { auditStatus: 'success', targetType: 'report', targetId: saved.fileName, summary: `Export XLSX PA 1:1 ${yr} (${records.length} record)`, data: saved };
       }
@@ -949,6 +974,7 @@ export function buildToolRegistry() {
         properties: {
           year: { type: 'number' },
           employeeNo: { type: 'string' },
+          includeEmpty: { type: 'boolean' },
           html: { type: 'string' },
           fileTag: { type: 'string' }
         }
@@ -959,7 +985,11 @@ export function buildToolRegistry() {
         let paSettings = null;
         if (!args.html) {
           const sb = requireSupabase(ctx);
-          const bundle = await loadPaEnrichedBundle(sb, { year: yr, employeeNo: args.employeeNo || '' });
+          const bundle = await loadPaEnrichedBundle(sb, {
+            year: yr,
+            employeeNo: args.employeeNo || '',
+            includeEmpty: args.includeEmpty !== false
+          });
           records = bundle.records;
           paSettings = bundle.settings?.pa || null;
         }
@@ -1044,7 +1074,7 @@ export function buildToolRegistry() {
             stationerySettings: bundle.settings.stationery,
             format: args.format || 'pdf'
           });
-          return { auditStatus: 'success', targetType: 'report', targetId: saved.fileName, summary: `Export ${args.format || 'pdf'} PR ATK resmi (${bundle.draft?.code || 'DRAFT'})`, data: saved };
+          return { auditStatus: 'success', targetType: 'report', targetId: saved.fileName, summary: `Export ${args.format || 'pdf'} PR ATK resmi (${bundle.draft?.draftCode || bundle.draft?.code || 'DRAFT'})`, data: saved };
         }
         const isMov = rType === 'movements';
         const rows = isMov ? bundle.ledger.slice(0, 1000) : bundle.items;

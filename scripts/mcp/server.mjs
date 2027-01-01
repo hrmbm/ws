@@ -84,7 +84,7 @@ async function handleToolCall(id, params = {}) {
       id,
       result: {
         isError: true,
-        content: [{ type: 'text', text: JSON.stringify({ ok: false, blocked: true, reason: evalRes.reason }) }]
+        content: [{ type: 'text', text: JSON.stringify({ ok: false, blocked: true, error: evalRes.reason, reason: evalRes.reason }) }]
       }
     });
   }

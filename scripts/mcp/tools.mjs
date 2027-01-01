@@ -12,6 +12,9 @@ import {
   buildAssistanceExportAoa
 } from '../../assets/js/features/assistance/assistance-logic.js';
 import {
+  isEmployeeActive
+} from '../../assets/js/app/workspace-logic.js';
+import {
   computeDiff,
   stableStateHash,
   createPendingPreview,
@@ -189,18 +192,25 @@ export function buildToolRegistry() {
       },
       async handler(args, ctx) {
         const sb = requireSupabase(ctx);
+        const statusArg = String(args.status || '').trim();
+        const upperStatus = statusArg.toUpperCase();
+        const isSemanticActive = upperStatus === 'ACTIVE' || upperStatus === 'AKTIF';
+        const isSemanticInactive = upperStatus === 'INACTIVE' || upperStatus === 'NONAKTIF' || upperStatus === 'RESIGNED';
         let q = sb.from('employees')
           .select('id,employee_no,full_name,position,department,employment_status,contract_end_date,join_date,home_base,company_entity,phone')
           .order('full_name')
           .limit(Math.min(500, Math.max(1, Number(args.limit) || 100)));
         if (args.department) q = q.ilike('department', `%${String(args.department).trim()}%`);
-        if (args.status) q = q.eq('employment_status', String(args.status).trim());
+        if (statusArg && !isSemanticActive && !isSemanticInactive) q = q.eq('employment_status', statusArg);
         const { data, error } = await q;
         if (error) throw error;
         const term = String(args.query || '').trim().toLowerCase();
-        const rows = term
-          ? (data || []).filter(r => `${r.employee_no} ${r.full_name} ${r.position} ${r.department}`.toLowerCase().includes(term))
-          : (data || []);
+        let rows = data || [];
+        if (isSemanticActive) rows = rows.filter(r => isEmployeeActive(r));
+        else if (isSemanticInactive) rows = rows.filter(r => !isEmployeeActive(r));
+        if (term) {
+          rows = rows.filter(r => `${r.employee_no} ${r.full_name} ${r.position} ${r.department}`.toLowerCase().includes(term));
+        }
         return { auditStatus: 'success', summary: `Membaca ${rows.length} karyawan`, data: { count: rows.length, rows } };
       }
     },
@@ -583,20 +593,35 @@ export function buildToolRegistry() {
       action: 'get_calendar',
       riskTier: 'T1',
       accessKind: 'read',
-      description: 'Baca kalender kerja, libur nasional, dan libur bersyarat.',
-      inputSchema: { type: 'object', properties: { year: { type: 'number' } } },
+      description: 'Baca kalender kerja, libur nasional, dan libur bersyarat (filter tahun atau startDate..endDate).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          year: { type: 'number' },
+          startDate: { type: 'string' },
+          endDate: { type: 'string' }
+        }
+      },
       async handler(args, ctx) {
         const sb = requireSupabase(ctx);
-        const yr = Number(args.year) || new Date().getFullYear();
+        const startIso = /^\d{4}-\d{2}-\d{2}$/.test(String(args.startDate || '').trim())
+          ? String(args.startDate).trim()
+          : '';
+        const endIso = /^\d{4}-\d{2}-\d{2}$/.test(String(args.endDate || '').trim())
+          ? String(args.endDate).trim()
+          : '';
+        const yr = Number(args.year) || (startIso ? Number(startIso.slice(0, 4)) : new Date().getFullYear());
+        const rangeFrom = startIso || `${yr}-01-01`;
+        const rangeTo = endIso || `${yr}-12-31`;
         const [cal, cond] = await Promise.all([
-          sb.from('attendance_calendar_days').select('*').gte('cal_date', `${yr}-01-01`).lte('cal_date', `${yr}-12-31`),
+          sb.from('attendance_calendar_days').select('*').gte('cal_date', rangeFrom).lte('cal_date', rangeTo).order('cal_date', { ascending: true }),
           sb.from('staff_conditional_holidays').select('*')
         ]);
         if (cal.error) throw cal.error;
         return {
           auditStatus: 'success',
-          summary: `Membaca kalender kerja ${yr}`,
-          data: { calendarDays: cal.data || [], conditionalHolidays: cond.data || [] }
+          summary: `Membaca kalender kerja ${rangeFrom}..${rangeTo}`,
+          data: { year: yr, startDate: rangeFrom, endDate: rangeTo, calendarDays: cal.data || [], conditionalHolidays: cond.data || [] }
         };
       }
     },
@@ -702,15 +727,17 @@ export function buildToolRegistry() {
       },
       async handler(args, ctx) {
         const sb = requireSupabase(ctx);
+        const entityFilter = String(args.entityFilter || 'ALL').trim().toUpperCase() || 'ALL';
         const { mealRep, groupedMeal, settings } = await loadStaffMealReportBundle(sb, {
           anchorDateIso: String(args.anchorDateIso),
           endDateIso: String(args.endDateIso || ''),
-          entityFilter: String(args.entityFilter || 'ALL')
+          entityFilter
         });
         const saved = await exportStaffMealOfficialReport({
           mealRep,
           groupedMeal,
           settings,
+          entityFilter,
           format: args.format || 'pdf'
         });
         return {
@@ -743,10 +770,13 @@ export function buildToolRegistry() {
           periodKey: String(args.periodKey),
           entityFilter: String(args.entityFilter || 'ALL')
         });
+        const summaryRows = Array.isArray(computed?.summaries)
+          ? computed.summaries
+          : (Array.isArray(computed?.summaryRows) ? computed.summaryRows : []);
         return {
           auditStatus: 'success',
-          summary: `Ringkasan absensi staf ${args.periodKey} (${(computed?.summaryRows || []).length} karyawan)`,
-          data: { window, employeeCount: (computed?.summaryRows || []).length, summaryRows: computed?.summaryRows || [] }
+          summary: `Ringkasan absensi staf ${args.periodKey} (${summaryRows.length} karyawan)`,
+          data: { window, employeeCount: summaryRows.length, summaryRows }
         };
       }
     },
@@ -1047,11 +1077,11 @@ export function buildToolRegistry() {
       action: 'export_report',
       riskTier: 'T1',
       accessKind: 'export',
-      description: 'Export resmi ATK: stock, movements, atau pr (Purchase Requisition PDF/XLSX 1:1 web app).',
+      description: 'Export resmi ATK: stock, movements, purchase_plan, snapshot, atau pr (Purchase Requisition PDF/XLSX 1:1 web app).',
       inputSchema: {
         type: 'object',
         properties: {
-          reportType: { type: 'string', enum: ['stock', 'movements', 'pr'] },
+          reportType: { type: 'string', enum: ['stock', 'movements', 'purchase_plan', 'snapshot', 'pr'] },
           format: { type: 'string', enum: ['xlsx', 'pdf'] },
           period: { type: 'string' },
           purchasePeriod: { type: 'string' },
@@ -1076,13 +1106,58 @@ export function buildToolRegistry() {
           });
           return { auditStatus: 'success', targetType: 'report', targetId: saved.fileName, summary: `Export ${args.format || 'pdf'} PR ATK resmi (${bundle.draft?.draftCode || bundle.draft?.code || 'DRAFT'})`, data: saved };
         }
+        if (rType === 'purchase_plan') {
+          const saved = await exportTabularReport({
+            moduleKey: 'stationery',
+            reportKey: 'atk_purchase_plan',
+            format: args.format || 'xlsx',
+            title: 'RENCANA PEMBELIAN ATK',
+            period: args.period || '',
+            landscape: true,
+            columns: [
+              { key: 'item_code', label: 'Kode', width: 16 },
+              { key: 'item_name', label: 'Nama Barang', width: 34 },
+              { key: 'currentStock', label: 'Stok', align: 'right', format: 'num', width: 12 },
+              { key: 'periodRequirement', label: 'Kebutuhan', align: 'right', format: 'num', width: 14 },
+              { key: 'minStock', label: 'Min Stok', align: 'right', format: 'num', width: 12 },
+              { key: 'suggestedPurchaseQty', label: 'Saran Beli', align: 'right', format: 'num', width: 14 },
+              { key: 'purchaseUnit', label: 'Satuan Beli', width: 14 },
+              { key: 'frequency', label: 'Frekuensi', width: 18 }
+            ],
+            rows: bundle.reqRows || []
+          });
+          return { auditStatus: 'success', targetType: 'report', targetId: saved.fileName, summary: `Export ${args.format || 'xlsx'} rencana pembelian ATK`, data: saved };
+        }
+        if (rType === 'snapshot') {
+          const saved = await exportTabularReport({
+            moduleKey: 'stationery',
+            reportKey: 'atk_stock_periodik',
+            format: args.format || 'xlsx',
+            title: 'STOCK PERIODIK ATK',
+            period: args.period || '',
+            landscape: true,
+            columns: [
+              { key: 'no', label: 'No', align: 'center', format: 'num', width: 8 },
+              { key: 'item_code', label: 'Kode', width: 16 },
+              { key: 'item_name', label: 'Nama Barang', width: 34 },
+              { key: 'openingStock', label: 'Saldo Awal', align: 'right', format: 'num', width: 14 },
+              { key: 'inQty', label: 'Masuk', align: 'right', format: 'num', width: 12 },
+              { key: 'outQty', label: 'Keluar', align: 'right', format: 'num', width: 12 },
+              { key: 'closingStock', label: 'Saldo Akhir', align: 'right', format: 'num', width: 14 },
+              { key: 'unit', label: 'Satuan', width: 12 },
+              { key: 'frequency', label: 'Frekuensi', width: 18 }
+            ],
+            rows: bundle.enrichedPeriodik || []
+          });
+          return { auditStatus: 'success', targetType: 'report', targetId: saved.fileName, summary: `Export ${args.format || 'xlsx'} stock periodik ATK`, data: saved };
+        }
         const isMov = rType === 'movements';
         const rows = isMov ? bundle.ledger.slice(0, 1000) : bundle.items;
         const saved = await exportTabularReport({
           moduleKey: 'stationery',
           reportKey: isMov ? 'atk_mutasi' : 'atk_stok',
           format: args.format || 'xlsx',
-          title: isMov ? 'LEDGER MUTASI STATIONERY / ATK' : 'DAFTAR STOK STATIONERY / ATK',
+          title: isMov ? 'LEDGER MUTASI STATIONERY ATK' : 'DAFTAR STOK STATIONERY ATK',
           period: args.period || '',
           landscape: true,
           columns: isMov

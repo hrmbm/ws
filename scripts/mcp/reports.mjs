@@ -135,12 +135,34 @@ function buildOfficialSheetPdfHtml({
   return stripScripts(buildStandalonePrintHtml({ title, pagesHtml: sheetHtml, landscape }));
 }
 
+function sanitizeWorksheetName(rawName = '', usedNames = new Set()) {
+  const cleaned = String(rawName || 'Sheet1')
+    .replace(/[*?:\\/\[\]]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 31) || 'Sheet1';
+  if (!usedNames.has(cleaned)) {
+    usedNames.add(cleaned);
+    return cleaned;
+  }
+  for (let i = 2; i < 99; i++) {
+    const suffix = ` (${i})`;
+    const candidate = `${cleaned.slice(0, Math.max(1, 31 - suffix.length))}${suffix}`;
+    if (!usedNames.has(candidate)) {
+      usedNames.add(candidate);
+      return candidate;
+    }
+  }
+  return cleaned;
+}
+
 async function buildWorkbookBufferFromSheets(sheets = []) {
   const wb = new ExcelJS.Workbook();
   wb.creator = 'HR&GA Workspace';
   wb.created = new Date();
+  const usedSheetNames = new Set();
   for (const sheet of sheets) {
-    const ws = wb.addWorksheet(String(sheet.name || 'Sheet1').slice(0, 31));
+    const ws = wb.addWorksheet(sanitizeWorksheetName(sheet.name || 'Sheet1', usedSheetNames));
     const cols = sheet.columns || [];
     if (cols.length) {
       ws.columns = cols.map(c => ({
@@ -324,10 +346,13 @@ export async function exportStaffMealOfficialReport({
   mealRep,
   groupedMeal,
   settings,
+  entityFilter = 'ALL',
   format = 'pdf',
   companyLabel = 'PT. MITRA BINAMANDIRI MAKMUR'
 }) {
   const period = mealRep?.window?.endDate || monthStamp();
+  const cleanEntity = String(entityFilter || 'ALL').trim().toUpperCase();
+  const entitySuffix = cleanEntity && cleanEntity !== 'ALL' ? `_${cleanEntity.replace(/[^A-Z0-9_-]/g, '')}` : '';
   if (String(format || 'pdf').toLowerCase() === 'xlsx') {
     const rows = (mealRep?.rows || []).map(r => ({
       employee_no: r.employee_no,
@@ -340,9 +365,9 @@ export async function exportStaffMealOfficialReport({
     }));
     return exportTabularReport({
       moduleKey: 'staff',
-      reportKey: 'uang_makan_staf',
+      reportKey: `uang_makan_staf${entitySuffix}`,
       format: 'xlsx',
-      title: `Uang Makan Staff — ${mealRep?.window?.label || period}`,
+      title: `Uang Makan Staff${entitySuffix ? ` (${cleanEntity})` : ''} — ${mealRep?.window?.label || period}`,
       period,
       columns: [
         { key: 'employee_no', label: 'NIK', width: 14 },
@@ -359,7 +384,7 @@ export async function exportStaffMealOfficialReport({
 
   const sheetHtml = buildStaffMealGlobalPrintSheetHtml({ mealRep, groupedMeal, settings, companyLabel });
   const html = buildStandalonePrintHtml({
-    title: `Report Uang Makan Staff — ${mealRep?.window?.label || period}`,
+    title: `Report Uang Makan Staff${entitySuffix ? ` (${cleanEntity})` : ''} — ${mealRep?.window?.label || period}`,
     pagesHtml: sheetHtml,
     landscape: true
   });
@@ -367,7 +392,7 @@ export async function exportStaffMealOfficialReport({
   return saveBufferToReports({
     moduleKey: 'staff',
     period,
-    fileName: `Uang_Makan_Staff_${String(period).replace(/[^a-zA-Z0-9_-]/g, '')}.pdf`,
+    fileName: `Uang_Makan_Staff${entitySuffix}_${String(period).replace(/[^a-zA-Z0-9_-]/g, '')}.pdf`,
     buffer: Buffer.from(pdfBuf)
   });
 }

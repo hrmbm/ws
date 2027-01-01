@@ -423,7 +423,7 @@ export async function loadPaEnrichedBundle(sb, { year, employeeNo = '', includeE
         existingReviews: staffReviews,
         settings
       });
-      for (const r of (decComputed?.summaryRows || [])) {
+      for (const r of (decComputed?.summaries || decComputed?.summaryRows || [])) {
         const nk = compactNik(r?.employee_no || r?.norm_nik || '');
         if (nk) decRowByNik.set(nk, r);
       }

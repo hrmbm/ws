@@ -1,11 +1,40 @@
-// Unified Server-Side Report Engine for VPS MCP Gateway
-// Renders official PDF & XLSX reports strictly into HRGA_REPORTS_DIR.
+// 1:1 Official Server-Side Report Engine for VPS MCP Gateway
+// Reuses the web app's exact HTML/CSS print builders and OOXML XLSX exporters,
+// strictly confining all output files inside HRGA_REPORTS_DIR.
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import ExcelJS from 'exceljs';
-import { renderApplicationHtmlToPdf, renderGenericHtmlToPdf, renderPaHtmlToPdf } from '../applicant-pdf-renderer.mjs';
+import {
+  renderApplicationHtmlToPdf,
+  renderGenericHtmlToPdf,
+  renderPaHtmlToPdf
+} from '../applicant-pdf-renderer.mjs';
 import { buildPaWorkbookBuffer } from '../pa-xlsx-exporter.mjs';
 import { buildTrackingWorkbookBuffer } from '../tracking-xlsx-exporter.mjs';
+import {
+  buildStandalonePrintHtml,
+  buildSummaryPdfSheetHtml,
+  buildDeptPdfSheetHtml,
+  buildChecksheetsPrintHtml,
+  buildStaffMealGlobalPrintSheetHtml,
+  renderTwoSignatoriesHtml
+} from '../../assets/js/features/fleet/driver-reports.js';
+import {
+  buildMasterPaSheetHtml,
+  buildPaStandalonePrintStyle
+} from '../../assets/js/views/ops/ops-pa-views.js';
+import {
+  buildPurchaseRequisitionPrintPagesHtml
+} from '../../assets/js/views/ops/ops-stationery-views.js';
+import {
+  buildPurchaseRequisitionXlsxSheets
+} from '../../assets/js/features/stationery/stationery-logic.js';
+import {
+  buildTrackingReportHtml
+} from '../../assets/js/core/print.js';
+import {
+  buildPkwtPrintPackageHtml
+} from '../../assets/js/features/contracts/contract-logic.js';
 import { escapeHtml, resolveConfinedReportPath } from './policy.mjs';
 
 function getReportsBaseDir() {
@@ -17,6 +46,10 @@ function monthStamp(dateStr = '') {
   if (/^\d{4}-\d{2}/.test(s)) return s.slice(0, 7);
   const now = new Date();
   return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+}
+
+function stripScripts(html = '') {
+  return String(html || '').replace(/<script[\s\S]*?<\/script>/gi, '');
 }
 
 async function saveBufferToReports({ moduleKey, period = '', fileName, buffer }) {
@@ -34,8 +67,20 @@ async function saveBufferToReports({ moduleKey, period = '', fileName, buffer })
   };
 }
 
-function buildGenericTablePdfHtml({ title, subtitle = '', columns = [], rows = [], footerLines = [], landscape = true }) {
-  const thHtml = columns.map(c => `<th class="${c.align === 'right' ? 'r' : c.align === 'center' ? 'c' : ''}">${escapeHtml(c.label)}</th>`).join('');
+function buildOfficialSheetPdfHtml({
+  title,
+  companyLabel = 'PT. MITRA BINAMANDIRI MAKMUR',
+  subtitle = '',
+  periodLabel = '',
+  columns = [],
+  rows = [],
+  footerTotals = null,
+  signatories = null,
+  locationLabel = 'PASURUAN',
+  printDateLabel = '',
+  landscape = true
+}) {
+  const thHtml = columns.map(c => `<th class="${c.align === 'right' ? 'num' : c.align === 'center' ? 'c' : ''}"${c.width ? ` style="width:${c.width}px"` : ''}>${escapeHtml(c.label)}</th>`).join('');
   const trHtml = rows.map(r => `
     <tr>
       ${columns.map(c => {
@@ -45,41 +90,46 @@ function buildGenericTablePdfHtml({ title, subtitle = '', columns = [], rows = [
           : typeof val === 'number' && c.format === 'num'
             ? val.toLocaleString('id-ID', { maximumFractionDigits: 2 })
             : String(val);
-        return `<td class="${c.align === 'right' ? 'r' : c.align === 'center' ? 'c' : ''}">${escapeHtml(text)}</td>`;
+        return `<td class="${c.align === 'right' ? 'num nowrap' : c.align === 'center' ? 'c' : ''}">${escapeHtml(text)}</td>`;
       }).join('')}
     </tr>
   `).join('');
-  const footerHtml = footerLines.length
-    ? `<div class="foot">${footerLines.map(l => `<div>${escapeHtml(l)}</div>`).join('')}</div>`
+
+  const tfootHtml = footerTotals
+    ? `<tfoot><tr>${columns.map((c, idx) => {
+        if (idx === 0 && footerTotals[c.key] === undefined) return `<th class="c">TOTAL</th>`;
+        const val = footerTotals[c.key];
+        if (val === undefined) return `<th></th>`;
+        const text = typeof val === 'number' && c.format === 'rp'
+          ? `Rp ${Math.round(val).toLocaleString('id-ID')}`
+          : typeof val === 'number' && c.format === 'num'
+            ? val.toLocaleString('id-ID', { maximumFractionDigits: 2 })
+            : String(val);
+        return `<th class="${c.align === 'right' ? 'num nowrap' : c.align === 'center' ? 'c' : ''}">${escapeHtml(text)}</th>`;
+      }).join('')}</tr></tfoot>`
     : '';
-  return `<!doctype html>
-<html lang="id">
-<head>
-<meta charset="utf-8">
-<style>
-  @page { size: A4 ${landscape ? 'landscape' : 'portrait'}; margin: 12mm; }
-  * { box-sizing: border-box; }
-  body { font-family: Arial, Helvetica, sans-serif; color: #0f172a; font-size: 9pt; margin: 0; }
-  h1 { font-size: 13pt; margin: 0 0 2px; }
-  .sub { font-size: 8.5pt; color: #475569; margin-bottom: 10px; }
-  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
-  th, td { border: 1px solid #cbd5e1; padding: 4px 6px; vertical-align: top; }
-  th { background: #f1f5f9; font-weight: 700; text-align: left; }
-  .r { text-align: right; white-space: nowrap; }
-  .c { text-align: center; }
-  .foot { margin-top: 10px; font-size: 8pt; color: #334155; display: flex; justify-content: space-between; }
-</style>
-</head>
-<body>
-  <h1>${escapeHtml(title)}</h1>
-  ${subtitle ? `<div class="sub">${escapeHtml(subtitle)}</div>` : ''}
-  <table>
-    <thead><tr>${thHtml}</tr></thead>
-    <tbody>${trHtml || `<tr><td colspan="${Math.max(1, columns.length)}" class="c">Tidak ada data</td></tr>`}</tbody>
-  </table>
-  ${footerHtml}
-</body>
-</html>`;
+
+  const sigHtml = signatories
+    ? renderTwoSignatoriesHtml(signatories, locationLabel, printDateLabel || new Date().toISOString().slice(0, 10))
+    : '';
+
+  const sheetHtml = `
+    <div class="drv-pdf-sheet pkwt-print-sheet">
+      <div class="drv-pdf-header">
+        <div>${escapeHtml(companyLabel)}</div>
+        <div>${escapeHtml(title)}</div>
+        ${subtitle ? `<div style="font-weight:500;font-size:10px;margin-top:2px">${escapeHtml(subtitle)}</div>` : ''}
+        ${periodLabel ? `<div class="drv-pdf-header-line"><span class="drv-pdf-header-lbl">PERIODE</span>: ${escapeHtml(periodLabel)}</div>` : ''}
+      </div>
+      <table class="drv-pdf-table">
+        <thead><tr>${thHtml}</tr></thead>
+        <tbody>${trHtml || `<tr><td colspan="${Math.max(1, columns.length)}" class="c">Tidak ada data</td></tr>`}</tbody>
+        ${tfootHtml}
+      </table>
+      ${sigHtml}
+    </div>
+  `;
+  return stripScripts(buildStandalonePrintHtml({ title, pagesHtml: sheetHtml, landscape }));
 }
 
 async function buildWorkbookBufferFromSheets(sheets = []) {
@@ -97,12 +147,24 @@ async function buildWorkbookBufferFromSheets(sheets = []) {
       }));
       ws.getRow(1).font = { bold: true };
       ws.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
-      for (const r of (sheet.rows || [])) {
-        ws.addRow(r);
-      }
+      for (const r of (sheet.rows || [])) ws.addRow(r);
     } else if (Array.isArray(sheet.aoa)) {
       for (const rowArr of sheet.aoa) ws.addRow(rowArr);
       if (sheet.aoa.length) ws.getRow(1).font = { bold: true };
+      if (Array.isArray(sheet.cols)) {
+        sheet.cols.forEach((col, i) => {
+          if (col?.wch) ws.getColumn(i + 1).width = col.wch;
+        });
+      }
+      if (Array.isArray(sheet.merges)) {
+        for (const m of sheet.merges) {
+          if (m?.s && m?.e) {
+            try {
+              ws.mergeCells(m.s.r + 1, m.s.c + 1, m.e.r + 1, m.e.c + 1);
+            } catch {}
+          }
+        }
+      }
     }
   }
   const arr = await wb.xlsx.writeBuffer();
@@ -119,7 +181,9 @@ export async function exportTabularReport({
   columns = [],
   rows = [],
   sheets = null,
-  footerLines = [],
+  footerTotals = null,
+  signatories = null,
+  locationLabel = 'PASURUAN',
   landscape = true
 }) {
   const fmt = String(format || 'xlsx').toLowerCase() === 'pdf' ? 'pdf' : 'xlsx';
@@ -127,7 +191,17 @@ export async function exportTabularReport({
   const fileName = `${reportKey}_${safePeriod}.${fmt}`;
 
   if (fmt === 'pdf') {
-    const html = buildGenericTablePdfHtml({ title, subtitle, columns, rows, footerLines, landscape });
+    const html = buildOfficialSheetPdfHtml({
+      title,
+      subtitle,
+      periodLabel: period,
+      columns,
+      rows,
+      footerTotals,
+      signatories,
+      locationLabel,
+      landscape
+    });
     const pdfBuf = await renderGenericHtmlToPdf(html, { timeoutMs: 60_000 });
     return saveBufferToReports({ moduleKey, period, fileName, buffer: Buffer.from(pdfBuf) });
   }
@@ -137,6 +211,167 @@ export async function exportTabularReport({
   return saveBufferToReports({ moduleKey, period, fileName, buffer: buf });
 }
 
+// ============================================================================
+// 1. DRIVER PAYROLL & TIME CHECKSHEET (1:1 driver-reports.js templates!)
+// ============================================================================
+export async function exportDriverPayrollOfficialReport({
+  payroll,
+  settings,
+  reportType = 'summary',
+  sectionName = '',
+  format = 'pdf',
+  employeeNo = ''
+}) {
+  const periodKey = payroll?.window?.periodKey || monthStamp();
+  const fmt = String(format || 'pdf').toLowerCase() === 'xlsx' ? 'xlsx' : 'pdf';
+  const rType = String(reportType || 'summary').toLowerCase();
+
+  if (fmt === 'xlsx') {
+    const aoa = [
+      ['NO', 'NAMA', 'NIK', 'UPAH PER BULAN', 'HADIR', 'LEMBUR', 'HADIR (RP)', 'LEMBUR (RP)', 'KEKURANGAN GAJI PERIODE LALU', 'UPAH BRUTO', 'POT. BPJS', 'UPAH NETTO'],
+      ...(payroll.summaryRows || []).map((r, i) => [
+        i + 1,
+        r.driver_name,
+        r.employee_no,
+        r.monthlyWage,
+        Number(Number(r.presentDays || 0).toFixed(1)),
+        Number(Number(r.overtimeHours || 0).toFixed(2)),
+        r.normalPay,
+        r.overtimePay,
+        r.priorShortfall,
+        r.grossPay,
+        r.bpjsDeduction,
+        r.netPay
+      ])
+    ];
+    const buf = await buildWorkbookBufferFromSheets([{ name: 'Driver Cost Summary', aoa }]);
+    return saveBufferToReports({
+      moduleKey: 'driver',
+      period: periodKey,
+      fileName: `Driver_Cost_Summary_${periodKey}.xlsx`,
+      buffer: buf
+    });
+  }
+
+  const sections = settings?.driver?.sections || ['Support', 'Indoor', 'Outdoor', 'Radin'];
+  let html = '';
+  let fileName = `Driver_Cost_Summary_${periodKey}.pdf`;
+
+  if (rType === 'dept') {
+    const sec = sectionName && sections.includes(sectionName) ? sectionName : sections[0];
+    html = buildStandalonePrintHtml({
+      title: `Driver Cost Summary ${sec} — ${payroll.window.headerLabel}`,
+      pagesHtml: buildDeptPdfSheetHtml(sec, payroll, settings),
+      landscape: false
+    });
+    fileName = `Driver_Cost_${sec}_${periodKey}.pdf`;
+  } else if (rType === 'checksheet') {
+    const shown = employeeNo
+      ? (payroll.checksheets || []).filter(c => String(c.driver?.employee_no || '').toUpperCase() === String(employeeNo).trim().toUpperCase())
+      : (payroll.checksheets || []);
+    if (!shown.length) throw new Error('Data Time Checksheet driver tidak ditemukan.');
+    html = buildStandalonePrintHtml({
+      title: `Time Check Sheet Sopir — ${payroll.window.checksheetLabel}`,
+      pagesHtml: buildChecksheetsPrintHtml(shown, settings),
+      landscape: true
+    });
+    fileName = employeeNo
+      ? `Time_Checksheet_${String(employeeNo).replace(/[^a-zA-Z0-9_-]/g, '')}_${periodKey}.pdf`
+      : `Time_Checksheet_All_${periodKey}.pdf`;
+  } else if (rType === 'package') {
+    const upahAll = [
+      buildSummaryPdfSheetHtml(payroll, settings),
+      ...sections.map(sec => buildDeptPdfSheetHtml(sec, payroll, settings))
+    ].join('');
+    const csAll = buildChecksheetsPrintHtml(payroll.checksheets || [], settings);
+    html = buildStandalonePrintHtml({
+      title: `Paket Lengkap Laporan Driver (${payroll.window.headerLabel})`,
+      pagesHtml: `${upahAll}${csAll}`,
+      landscape: true,
+      mixed: true
+    });
+    fileName = `Paket_Lengkap_Driver_${periodKey}.pdf`;
+  } else {
+    // Default official summary + dept sheets (matches #drv-rep-pdf-all)
+    const pagesHtml = [
+      buildSummaryPdfSheetHtml(payroll, settings),
+      ...sections.map(sec => buildDeptPdfSheetHtml(sec, payroll, settings))
+    ].join('');
+    html = buildStandalonePrintHtml({
+      title: `Driver Cost Summary — ${payroll.window.headerLabel}`,
+      pagesHtml,
+      landscape: false
+    });
+    fileName = `Driver_Cost_Summary_${periodKey}.pdf`;
+  }
+
+  const pdfBuf = await renderGenericHtmlToPdf(stripScripts(html), { timeoutMs: 60_000 });
+  return saveBufferToReports({
+    moduleKey: 'driver',
+    period: periodKey,
+    fileName,
+    buffer: Buffer.from(pdfBuf)
+  });
+}
+
+// ============================================================================
+// 2. STAFF MEAL ALLOWANCE (1:1 buildStaffMealGlobalPrintSheetHtml!)
+// ============================================================================
+export async function exportStaffMealOfficialReport({
+  mealRep,
+  groupedMeal,
+  settings,
+  format = 'pdf',
+  companyLabel = 'PT. MITRA BINAMANDIRI MAKMUR'
+}) {
+  const period = mealRep?.window?.endDate || monthStamp();
+  if (String(format || 'pdf').toLowerCase() === 'xlsx') {
+    const rows = (mealRep?.rows || []).map(r => ({
+      employee_no: r.employee_no,
+      employee_name: r.employee_name,
+      department: r.department,
+      eligibleDays: r.eligibleDays || 0,
+      mealAmount: r.totalAmount || 0,
+      ekstraMealAmount: r.totalEkstraMealAmount || 0,
+      combinedAmount: (r.totalAmount || 0) + (r.totalEkstraMealAmount || 0)
+    }));
+    return exportTabularReport({
+      moduleKey: 'staff',
+      reportKey: 'uang_makan_staf',
+      format: 'xlsx',
+      title: `Uang Makan Staff — ${mealRep?.window?.label || period}`,
+      period,
+      columns: [
+        { key: 'employee_no', label: 'NIK', width: 14 },
+        { key: 'employee_name', label: 'Nama', width: 28 },
+        { key: 'department', label: 'Departemen', width: 22 },
+        { key: 'eligibleDays', label: 'Hari Layak', width: 12 },
+        { key: 'mealAmount', label: 'Uang Makan', width: 16 },
+        { key: 'ekstraMealAmount', label: 'Ekstra Meal', width: 16 },
+        { key: 'combinedAmount', label: 'Total', width: 16 }
+      ],
+      rows
+    });
+  }
+
+  const sheetHtml = buildStaffMealGlobalPrintSheetHtml({ mealRep, groupedMeal, settings, companyLabel });
+  const html = buildStandalonePrintHtml({
+    title: `Report Uang Makan Staff — ${mealRep?.window?.label || period}`,
+    pagesHtml: sheetHtml,
+    landscape: true
+  });
+  const pdfBuf = await renderGenericHtmlToPdf(stripScripts(html), { timeoutMs: 60_000 });
+  return saveBufferToReports({
+    moduleKey: 'staff',
+    period,
+    fileName: `Uang_Makan_Staff_${String(period).replace(/[^a-zA-Z0-9_-]/g, '')}.pdf`,
+    buffer: Buffer.from(pdfBuf)
+  });
+}
+
+// ============================================================================
+// 3. PERFORMANCE APPRAISAL (1:1 buildMasterPaSheetHtml + Legal Landscape!)
+// ============================================================================
 export async function exportPaXlsxReport({ records = [], year = 2026 }) {
   const buf = buildPaWorkbookBuffer(records, { rootDir: process.cwd() });
   return saveBufferToReports({
@@ -147,8 +382,26 @@ export async function exportPaXlsxReport({ records = [], year = 2026 }) {
   });
 }
 
-export async function exportPaPdfReport({ html = '', fileTag = 'pa_sheet', year = 2026 }) {
-  const buf = await renderPaHtmlToPdf(html, { timeoutMs: 60_000 });
+export async function exportPaPdfReport({ records = [], html = '', paSettings = null, fileTag = 'pa_sheet', year = 2026 }) {
+  let finalHtml = String(html || '').trim();
+  if (!finalHtml) {
+    if (!Array.isArray(records) || !records.length) {
+      throw new Error('Tidak ada data Performance Appraisal untuk dicetak ke PDF.');
+    }
+    const sheets = records
+      .map(rec => `<div class="pa-print-sheet">${buildMasterPaSheetHtml(rec, paSettings)}</div>`)
+      .join('\n');
+    finalHtml = `<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <title>Performance Appraisal ${escapeHtml(String(year))}</title>
+  ${buildPaStandalonePrintStyle()}
+</head>
+<body>${sheets}</body>
+</html>`;
+  }
+  const buf = await renderPaHtmlToPdf(stripScripts(finalHtml), { timeoutMs: 60_000 });
   return saveBufferToReports({
     moduleKey: 'pa',
     period: `${year}-01`,
@@ -157,14 +410,42 @@ export async function exportPaPdfReport({ html = '', fileTag = 'pa_sheet', year 
   });
 }
 
+// ============================================================================
+// 4. RECRUITMENT TRACKING (1:1 Ringkas.xlsx / Lengkap.xlsx & Tracking PDF!)
+// ============================================================================
 export async function exportTrackingXlsxReport({ payload = {}, templateFormat = 'lengkap' }) {
-  const fmt = templateFormat === 'ringkas' ? 'ringkas' : 'lengkap';
-  const buf = await buildTrackingWorkbookBuffer(payload, { format: fmt, rootDir: process.cwd() });
+  const fmt = String(templateFormat || 'lengkap').toLowerCase() === 'ringkas' ? 'ringkas' : 'lengkap';
+  const buf = await buildTrackingWorkbookBuffer(
+    {
+      summary: payload.summary || { rows: [], totals: {} },
+      rows: payload.rows || [],
+      filterQuery: payload.filterQuery || '',
+      dateRangeLabel: payload.dateRangeLabel || '',
+      templateFormat: fmt
+    },
+    { rootDir: process.cwd() }
+  );
   return saveBufferToReports({
     moduleKey: 'recruitment',
     period: monthStamp(),
     fileName: `tracking_rekrutmen_${fmt}_${monthStamp()}.xlsx`,
     buffer: Buffer.from(buf)
+  });
+}
+
+export async function exportTrackingPdfReport({ payload = {} }) {
+  const html = buildTrackingReportHtml({
+    summary: payload.summary || { rows: [], totals: {} },
+    rows: payload.rows || [],
+    filterQuery: payload.filterQuery || '',
+    dateRangeLabel: payload.dateRangeLabel || ''
+  });
+  const pdfBuf = await renderGenericHtmlToPdf(stripScripts(html), { timeoutMs: 60_000 });
+  return saveBufferToReports({
+    moduleKey: 'recruitment',
+    period: monthStamp(),
+    fileName: `tracking_rekrutmen_${monthStamp()}.pdf`,
+    buffer: Buffer.from(pdfBuf)
   });
 }
 
@@ -178,7 +459,16 @@ export async function exportApplicantPdfReport({ html = '', applicantId = 'kandi
   });
 }
 
-export async function exportContractPdfFromTemplate({ templateFile, replacements = {}, contractNo = 'draft', period = '' }) {
+// ============================================================================
+// 5. CONTRACTS (PKWT & PB via buildPkwtPrintPackageHtml + template overrides)
+// ============================================================================
+export async function exportContractPdfFromTemplate({
+  templateFile,
+  templateOverrides = {},
+  replacements = {},
+  contractNo = 'draft',
+  period = ''
+}) {
   const allowedTemplates = new Set([
     '01-pkwt.html',
     '01-pkwt-harian-lepas.html',
@@ -190,65 +480,80 @@ export async function exportContractPdfFromTemplate({ templateFile, replacements
   if (!allowedTemplates.has(templateFile)) {
     throw new Error(`Template kontrak tidak dikenal: ${templateFile}`);
   }
-  const tplPath = path.resolve(process.cwd(), 'assets', 'contracts', templateFile);
-  let html = await fs.readFile(tplPath, 'utf8');
+  const overrideKey = templateFile.replace(/\.html$/, '');
+  const overrideHtml = templateOverrides?.[templateFile] || templateOverrides?.[overrideKey] || '';
+  let rawHtml = overrideHtml && typeof overrideHtml === 'string' && overrideHtml.trim()
+    ? overrideHtml
+    : await fs.readFile(path.resolve(process.cwd(), 'assets', 'contracts', templateFile), 'utf8');
+
   for (const [key, val] of Object.entries(replacements || {})) {
-    const safeVal = escapeHtml(val);
-    html = html.replaceAll(`{{${key}}}`, safeVal);
+    rawHtml = rawHtml.replaceAll(`{{${key}}}`, escapeHtml(val));
   }
-  const buf = await renderGenericHtmlToPdf(html, { timeoutMs: 60_000 });
+
+  const pkgHtml = buildPkwtPrintPackageHtml([rawHtml], {
+    title: `Dokumen Kontrak ${contractNo}`,
+    autoPrint: false
+  });
+  const buf = await renderGenericHtmlToPdf(stripScripts(pkgHtml), { timeoutMs: 60_000 });
   return saveBufferToReports({
     moduleKey: 'pkwt',
     period: period || monthStamp(),
-    fileName: `kontrak_${templateFile.replace('.html', '')}_${String(contractNo).replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`,
+    fileName: `kontrak_${overrideKey}_${String(contractNo).replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`,
     buffer: Buffer.from(buf)
   });
 }
 
-export async function exportDriverChecksheetPdf({ cs, periodKey, settings }) {
-  const cols = [
-    { key: 'label', label: 'BARIS / DEPT', width: 18 },
-    ...(cs.dayMeta || []).map((d, i) => ({
-      key: `d${i}`,
-      label: String(d.dayNum || d.dateStr?.slice(-2) || i + 1),
-      align: 'center'
-    })),
-    { key: 'total', label: 'TOTAL', align: 'right' }
-  ];
-  const rows = [];
-  for (const tr of (cs.timeRows || [])) {
-    const row = { label: tr.label };
-    (tr.cells || []).forEach((v, i) => { row[`d${i}`] = v || ''; });
-    row.total = '';
-    rows.push(row);
+// ============================================================================
+// 6. STATIONERY / ATK OFFICIAL PURCHASE REQUISITION (1:1 PR PDF & XLSX!)
+// ============================================================================
+export async function exportStationeryPrOfficialReport({
+  draft,
+  reqRows,
+  periodWindow,
+  stationerySettings,
+  format = 'pdf'
+}) {
+  const period = monthStamp(draft?.docDate || '');
+  const safeCode = String(draft?.code || 'DRAFT').replace(/[^a-zA-Z0-9_-]/g, '_');
+
+  if (String(format || 'pdf').toLowerCase() === 'xlsx') {
+    const { filename, sheets } = buildPurchaseRequisitionXlsxSheets({
+      draft: {
+        ...draft,
+        periodLabel: periodWindow.periodLabel,
+        dateRangeLabel: periodWindow.dateRangeLabel
+      },
+      reqRows,
+      stationerySettings
+    });
+    const buf = await buildWorkbookBufferFromSheets(sheets || []);
+    return saveBufferToReports({
+      moduleKey: 'stationery',
+      period,
+      fileName: filename || `PR_ATK_${safeCode}.xlsx`,
+      buffer: buf
+    });
   }
-  for (const nr of (cs.normalRows || [])) {
-    const row = { label: `NORMAL - ${nr.label}` };
-    (nr.dailyValues || []).forEach((v, i) => { row[`d${i}`] = v > 0 ? v : ''; });
-    row.total = nr.total || 0;
-    rows.push(row);
-  }
-  for (const or of (cs.overtimeRows || [])) {
-    const row = { label: `LEMBUR - ${or.label}` };
-    (or.dailyValues || []).forEach((v, i) => { row[`d${i}`] = v > 0 ? v : ''; });
-    row.total = or.total || 0;
-    rows.push(row);
-  }
-  const step = settings?.driver?.overtimeDeptRoundStepHours ?? 0.5;
-  return exportTabularReport({
-    moduleKey: 'driver',
-    reportKey: `time_checksheet_${String(cs.driver?.employee_no || 'driver').replace(/[^a-zA-Z0-9_-]/g, '')}`,
-    format: 'pdf',
-    title: `TIME CHECKSHEET SOPIR — ${cs.driver?.full_name || ''}`,
-    subtitle: `NIK: ${cs.driver?.employee_no || '-'} · Periode: ${periodKey} · Kelipatan Lembur: ${step} jam`,
-    period: periodKey,
-    columns: cols,
-    rows,
-    landscape: true,
-    footerLines: [`Lokasi: ${settings?.driver?.reportLocationLabel || 'PASURUAN'}`]
+
+  const { title, pagesHtml } = await buildPurchaseRequisitionPrintPagesHtml({
+    draft,
+    reqRows,
+    periodWindow,
+    stationerySettings
+  });
+  const fullHtml = buildStandalonePrintHtml({ title, pagesHtml, landscape: true, mixed: true });
+  const pdfBuf = await renderGenericHtmlToPdf(stripScripts(fullHtml), { timeoutMs: 60_000 });
+  return saveBufferToReports({
+    moduleKey: 'stationery',
+    period,
+    fileName: `PR_ATK_${safeCode}.pdf`,
+    buffer: Buffer.from(pdfBuf)
   });
 }
 
+// ============================================================================
+// 7. AUDIT LOG CSV
+// ============================================================================
 export async function exportAuditLogsCsvFile({ rows = [], period = '' }) {
   const escCsv = val => {
     const s = String(val ?? '');

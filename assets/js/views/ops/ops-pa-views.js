@@ -281,7 +281,7 @@ export function buildMasterPaSheetHtml(record = {}, paSettings = null) {
   `;
 }
 
-function buildPaStandalonePrintStyle() {
+export function buildPaStandalonePrintStyle() {
   return `
     <style>
       @page paLegal { size: legal landscape; margin: 5mm 7mm; }

@@ -1,22 +1,13 @@
-// Complete 15-Module Tool Registry for HR&GA Workspace VPS MCP Gateway
-// Reuses pure domain logic modules directly so calculations stay 100% identical to the web app.
+// Complete 15-Module Tool Registry for HR&GA Workspace VPS MCP Gateway (1:1 Web App Parity)
+// Reuses exact production data loaders, domain calculators, and official HTML/PDF/XLSX report renderers.
 import {
-  DEFAULT_OPS_SETTINGS,
-  normalizeOpsSettings
-} from '../../assets/js/features/attendance/ops-settings-logic.js';
-import {
-  calculateDriverPayrollPeriod,
-  applyDriverChecksheetOverrides,
   allocateOvertimeHoursAcrossSections
 } from '../../assets/js/features/fleet/driver-logic.js';
 import {
   classifyExpiringContract,
-  buildContractHistoryMatrix
+  buildContractHistoryMatrix,
+  buildAgreementPayload
 } from '../../assets/js/features/contracts/contract-logic.js';
-import {
-  buildStationeryReports,
-  resolveCanonicalSloc
-} from '../../assets/js/features/stationery/stationery-logic.js';
 import {
   buildAssistanceExportAoa
 } from '../../assets/js/features/assistance/assistance-logic.js';
@@ -27,32 +18,29 @@ import {
   consumePendingPreview
 } from './policy.mjs';
 import {
+  loadOpsSettings,
+  loadDriverPayrollBundle,
+  loadStaffMonthlyRecaps,
+  loadStaffAttendancePeriodBundle,
+  loadStaffMealReportBundle,
+  loadPaEnrichedBundle,
+  loadStationeryBundle,
+  loadContractBundle,
+  loadTrackingBundle
+} from './loaders.mjs';
+import {
   exportTabularReport,
+  exportDriverPayrollOfficialReport,
+  exportStaffMealOfficialReport,
   exportPaXlsxReport,
   exportPaPdfReport,
   exportTrackingXlsxReport,
+  exportTrackingPdfReport,
   exportApplicantPdfReport,
   exportContractPdfFromTemplate,
-  exportDriverChecksheetPdf,
+  exportStationeryPrOfficialReport,
   exportAuditLogsCsvFile
 } from './reports.mjs';
-
-async function loadWorkspaceSettings(supabase) {
-  if (!supabase) return normalizeOpsSettings(DEFAULT_OPS_SETTINGS);
-  try {
-    const { data, error } = await supabase
-      .from('portal_settings')
-      .select('value')
-      .eq('key', 'hrga_ops_settings_v1')
-      .maybeSingle();
-    if (!error) {
-      const raw = data?.value;
-      if (raw && typeof raw === 'object') return normalizeOpsSettings(raw);
-      if (typeof raw === 'string') return normalizeOpsSettings(JSON.parse(raw));
-    }
-  } catch {}
-  return normalizeOpsSettings(DEFAULT_OPS_SETTINGS);
-}
 
 async function runTwoStepWrite({
   supabase,
@@ -168,7 +156,7 @@ export function buildToolRegistry() {
       description: 'Baca seluruh pengaturan aktif workspace (driver, pembulatan lembur, absensi, cuti, PA, ATK). Wajib dipanggil sebelum menghitung.',
       inputSchema: { type: 'object', properties: { section: { type: 'string' } } },
       async handler(args, ctx) {
-        const s = await loadWorkspaceSettings(ctx.supabase);
+        const s = await loadOpsSettings(ctx.supabase);
         const section = String(args.section || '').trim();
         let result;
         if (!section) {
@@ -271,14 +259,14 @@ export function buildToolRegistry() {
       }
     },
 
-    // 4. RECRUITMENT
+    // 4. RECRUITMENT (1:1 Tracking XLSX/PDF & Applicant PDF)
     {
       name: 'recruitment_list_applicants',
       module: 'recruitment',
       action: 'list_applicants',
       riskTier: 'T1',
       accessKind: 'read',
-      description: 'Daftar kandidat rekrutmen berdasarkan posisi atau status tahap.',
+      description: 'Daftar kandidat rekrutmen berdasarkan posisi atau status tahap (stage).',
       inputSchema: {
         type: 'object',
         properties: {
@@ -364,27 +352,30 @@ export function buildToolRegistry() {
       action: 'export_tracking',
       riskTier: 'T1',
       accessKind: 'export',
-      description: 'Render Excel tracking rekrutmen (lengkap/ringkas) ke folder laporan VPS.',
+      description: 'Render laporan tracking rekrutmen resmi (XLSX Ringkas/Lengkap atau PDF) ke folder laporan VPS.',
       inputSchema: {
         type: 'object',
         properties: {
           templateFormat: { type: 'string', enum: ['lengkap', 'ringkas'] },
+          format: { type: 'string', enum: ['xlsx', 'pdf'] },
+          filterQuery: { type: 'string' },
+          dateRangeLabel: { type: 'string' },
           payload: { type: 'object' }
         }
       },
       async handler(args, ctx) {
         const sb = requireSupabase(ctx);
-        let payload = args.payload && typeof args.payload === 'object' ? args.payload : null;
-        if (!payload) {
-          const { data } = await sb.from('applicants').select('*').order('created_at', { ascending: false }).limit(500);
-          payload = { applicants: data || [] };
-        }
-        const saved = await exportTrackingXlsxReport({ payload, templateFormat: args.templateFormat || 'lengkap' });
+        const payload = args.payload && typeof args.payload === 'object' && args.payload.summary
+          ? args.payload
+          : await loadTrackingBundle(sb, { filterQuery: args.filterQuery || '', dateRangeLabel: args.dateRangeLabel || '' });
+        const saved = String(args.format || 'xlsx').toLowerCase() === 'pdf'
+          ? await exportTrackingPdfReport({ payload })
+          : await exportTrackingXlsxReport({ payload, templateFormat: args.templateFormat || 'lengkap' });
         return {
           auditStatus: 'success',
           targetType: 'report',
           targetId: saved.fileName,
-          summary: `Export XLSX tracking rekrutmen (${saved.fileName})`,
+          summary: `Export ${args.format || 'xlsx'} tracking rekrutmen (${saved.fileName})`,
           data: saved
         };
       }
@@ -395,17 +386,35 @@ export function buildToolRegistry() {
       action: 'export_applicant_pdf',
       riskTier: 'T1',
       accessKind: 'export',
-      description: 'Render PDF form lamaran kandidat ke folder laporan VPS.',
+      description: 'Render PDF form lamaran kandidat ke folder laporan VPS (opsional pakai template aktif + HTML).',
       inputSchema: {
         type: 'object',
-        required: ['applicantId', 'html'],
+        required: ['applicantId'],
         properties: {
           applicantId: { type: 'string' },
           html: { type: 'string' }
         }
       },
-      async handler(args) {
-        const saved = await exportApplicantPdfReport({ html: String(args.html || ''), applicantId: args.applicantId });
+      async handler(args, ctx) {
+        let html = String(args.html || '').trim();
+        if (!html) {
+          const sb = requireSupabase(ctx);
+          const { data: app } = await sb.from('applicants').select('*').eq('id', String(args.applicantId)).maybeSingle();
+          if (!app) throw new Error(`Kandidat ${args.applicantId} tidak ditemukan.`);
+          const { data: tpl } = await sb.from('print_templates').select('html_content').eq('is_active', true).maybeSingle();
+          if (!tpl?.html_content) {
+            throw new Error('Template lamaran aktif tidak ditemukan di print_templates; kirim parameter html atau aktifkan template di web app.');
+          }
+          const appData = app.application_data && typeof app.application_data === 'object' ? app.application_data : {};
+          html = String(tpl.html_content);
+          const flat = { full_name: app.full_name || '', nik: app.nik || '', position: app.position || '', ...appData };
+          for (const [k, v] of Object.entries(flat)) {
+            if (typeof v === 'string' || typeof v === 'number') {
+              html = html.replaceAll(`{{${k}}}`, String(v));
+            }
+          }
+        }
+        const saved = await exportApplicantPdfReport({ html, applicantId: args.applicantId });
         return {
           auditStatus: 'success',
           targetType: 'report',
@@ -416,7 +425,7 @@ export function buildToolRegistry() {
       }
     },
 
-    // 5. PKWT & KONTRAK
+    // 5. PKWT & KONTRAK (1:1 buildPkwtPrintPackageHtml + overrides)
     {
       name: 'pkwt_list_expiring',
       module: 'pkwt',
@@ -445,29 +454,46 @@ export function buildToolRegistry() {
       action: 'export_contract_pdf',
       riskTier: 'T1',
       accessKind: 'export',
-      description: 'Render PDF kontrak (01-pkwt, 01-pkwt-harian-lepas, 02..05 PB) ke folder laporan VPS.',
+      description: 'Render PDF kontrak resmi (01-pkwt, 01-pkwt-harian-lepas, 02..05 PB) memakai override template & data karyawan aktif.',
       inputSchema: {
         type: 'object',
         required: ['templateFile'],
         properties: {
           templateFile: { type: 'string' },
+          employeeNo: { type: 'string' },
           contractNo: { type: 'string' },
           period: { type: 'string' },
           replacements: { type: 'object' }
         }
       },
-      async handler(args) {
+      async handler(args, ctx) {
+        const sb = ctx.supabase;
+        const { contractSettings, templateOverrides, employee } = sb
+          ? await loadContractBundle(sb, { employeeNo: args.employeeNo || '' })
+          : { contractSettings: {}, templateOverrides: {}, employee: null };
+        const basePayload = buildAgreementPayload({
+          ...contractSettings,
+          ...(employee ? {
+            employeeName: employee.full_name || '',
+            employeeNik: employee.employee_no || '',
+            employeeDepartment: employee.department || '',
+            employeePosition: employee.position || '',
+            employeeAddress: employee.address || employee.ktp_address || ''
+          } : {})
+        });
+        const mergedReplacements = { ...basePayload, ...(args.replacements || {}) };
         const saved = await exportContractPdfFromTemplate({
           templateFile: args.templateFile,
-          contractNo: args.contractNo || 'draft',
+          templateOverrides,
+          contractNo: args.contractNo || employee?.employee_no || 'draft',
           period: args.period || '',
-          replacements: args.replacements || {}
+          replacements: mergedReplacements
         });
         return {
           auditStatus: 'success',
           targetType: 'report',
           targetId: saved.fileName,
-          summary: `Export PDF kontrak ${args.templateFile} (${args.contractNo || 'draft'})`,
+          summary: `Export PDF kontrak ${args.templateFile} (${args.contractNo || employee?.employee_no || 'draft'})`,
           data: saved
         };
       }
@@ -582,14 +608,14 @@ export function buildToolRegistry() {
       }
     },
 
-    // 8. STAFF & REPORTS
+    // 8. STAFF & REPORTS (1:1 Monthly Recap + Official Staff Meal PDF!)
     {
       name: 'staff_export_monthly_recap',
       module: 'staff',
       action: 'export_monthly_recap',
       riskTier: 'T1',
       accessKind: 'export',
-      description: 'Export rekap absensi bulanan staf (PDF atau XLSX) ke folder laporan VPS.',
+      description: 'Export rekap absensi bulanan staf (PDF/XLSX format resmi web app, dengan fallback portal_settings).',
       inputSchema: {
         type: 'object',
         required: ['periodKey'],
@@ -601,61 +627,117 @@ export function buildToolRegistry() {
       async handler(args, ctx) {
         const sb = requireSupabase(ctx);
         const match = String(args.periodKey || '').trim().match(/^(\d{4})-(\d{1,2})$/);
-        if (!match) {
-          throw new Error('Format periodKey harus YYYY-MM (contoh: 2026-12).');
-        }
+        if (!match) throw new Error('Format periodKey harus YYYY-MM (contoh: 2026-12).');
         const numYear = Number(match[1]);
         const numMonth = Number(match[2]);
-        if (numMonth < 1 || numMonth > 12) {
-          throw new Error('Bulan pada periodKey harus antara 01 sampai 12.');
-        }
+        if (numMonth < 1 || numMonth > 12) throw new Error('Bulan pada periodKey harus antara 01 sampai 12.');
         const normPeriod = `${numYear}-${String(numMonth).padStart(2, '0')}`;
-        const { data, error } = await sb
-          .from('staff_attendance_monthly_recaps')
-          .select('*')
-          .eq('year', numYear)
-          .eq('month', numMonth)
-          .order('norm_nik', { ascending: true });
-        if (error) throw error;
-        const rows = data || [];
+        const [{ rows, source }, settings] = await Promise.all([
+          loadStaffMonthlyRecaps(sb, { year: numYear, month: numMonth }),
+          loadOpsSettings(sb)
+        ]);
+        const stfSig = settings?.driver?.signatories?.staffReport || settings?.driver?.signatories?.summary || null;
         const saved = await exportTabularReport({
           moduleKey: 'staff',
           reportKey: 'rekap_absensi_staf',
-          format: args.format || 'xlsx',
-          title: `Rekap Absensi Staf — ${normPeriod}`,
+          format: args.format || 'pdf',
+          title: `REKAP ABSENSI BULANAN STAFF`,
+          subtitle: `Sumber data: ${source}`,
           period: normPeriod,
+          signatories: stfSig,
+          locationLabel: settings?.driver?.reportLocationLabel || 'PASURUAN',
+          landscape: true,
           columns: [
-            { key: 'employee_no', label: 'NIK', width: 13 },
-            { key: 'employee_name', label: 'Nama', width: 24 },
-            { key: 'department', label: 'Departemen', width: 18 },
-            { key: 'h_days', label: 'H', align: 'right', format: 'num', width: 6 },
-            { key: 's_days', label: 'S', align: 'right', format: 'num', width: 6 },
-            { key: 'i_days', label: 'I', align: 'right', format: 'num', width: 6 },
-            { key: 'a_days', label: 'A', align: 'right', format: 'num', width: 6 },
-            { key: 't_days', label: 'T', align: 'right', format: 'num', width: 6 },
-            { key: 'ct_days', label: 'CT', align: 'right', format: 'num', width: 6 },
-            { key: 'pa_days', label: 'PA', align: 'right', format: 'num', width: 6 },
-            { key: 'pc_days', label: 'PC', align: 'right', format: 'num', width: 6 },
-            { key: 'l_days', label: 'L', align: 'right', format: 'num', width: 6 },
-            { key: 'ds_days', label: 'DS', align: 'right', format: 'num', width: 6 },
-            { key: 'pg_days', label: 'PG', align: 'right', format: 'num', width: 6 },
-            { key: 'ci_days', label: 'CI', align: 'right', format: 'num', width: 6 },
-            { key: 'keterangan', label: 'Keterangan', width: 20 }
+            { key: 'employee_no', label: 'NIK', width: 58 },
+            { key: 'employee_name', label: 'NAMA', width: 130 },
+            { key: 'department', label: 'DEPT', width: 82 },
+            { key: 'h_days', label: 'H', align: 'center', format: 'num', width: 28 },
+            { key: 's_days', label: 'S', align: 'center', format: 'num', width: 28 },
+            { key: 'i_days', label: 'I', align: 'center', format: 'num', width: 28 },
+            { key: 'a_days', label: 'A', align: 'center', format: 'num', width: 28 },
+            { key: 't_days', label: 'T', align: 'center', format: 'num', width: 28 },
+            { key: 'ct_days', label: 'CT', align: 'center', format: 'num', width: 28 },
+            { key: 'pa_days', label: 'PA', align: 'center', format: 'num', width: 28 },
+            { key: 'pc_days', label: 'PC', align: 'center', format: 'num', width: 28 },
+            { key: 'l_days', label: 'L', align: 'center', format: 'num', width: 28 },
+            { key: 'ds_days', label: 'DS', align: 'center', format: 'num', width: 28 },
+            { key: 'pg_days', label: 'PG', align: 'center', format: 'num', width: 28 },
+            { key: 'ci_days', label: 'CI', align: 'center', format: 'num', width: 28 },
+            { key: 'keterangan', label: 'KET', width: 90 }
           ],
           rows
         });
-        return { auditStatus: 'success', targetType: 'report', targetId: saved.fileName, summary: `Export ${args.format || 'xlsx'} rekap staf ${normPeriod} (${rows.length} baris)`, data: saved };
+        return { auditStatus: 'success', targetType: 'report', targetId: saved.fileName, summary: `Export ${args.format || 'pdf'} rekap staf ${normPeriod} (${rows.length} baris, ${source})`, data: saved };
+      }
+    },
+    {
+      name: 'staff_export_meal_report',
+      module: 'staff',
+      action: 'export_meal_report',
+      riskTier: 'T1',
+      accessKind: 'export',
+      description: 'Export Report Uang Makan & Ekstra Meal Staff resmi 1:1 (PDF buildStaffMealGlobalPrintSheetHtml atau XLSX).',
+      inputSchema: {
+        type: 'object',
+        required: ['anchorDateIso'],
+        properties: {
+          anchorDateIso: { type: 'string' },
+          endDateIso: { type: 'string' },
+          format: { type: 'string', enum: ['pdf', 'xlsx'] }
+        }
+      },
+      async handler(args, ctx) {
+        const sb = requireSupabase(ctx);
+        const { mealRep, groupedMeal, settings } = await loadStaffMealReportBundle(sb, {
+          anchorDateIso: String(args.anchorDateIso),
+          endDateIso: String(args.endDateIso || '')
+        });
+        const saved = await exportStaffMealOfficialReport({
+          mealRep,
+          groupedMeal,
+          settings,
+          format: args.format || 'pdf'
+        });
+        return {
+          auditStatus: 'success',
+          targetType: 'report',
+          targetId: saved.fileName,
+          summary: `Export ${args.format || 'pdf'} uang makan staf (${mealRep?.window?.label || args.anchorDateIso})`,
+          data: saved
+        };
+      }
+    },
+    {
+      name: 'staff_get_period_summary',
+      module: 'staff',
+      action: 'get_period_summary',
+      riskTier: 'T1',
+      accessKind: 'read',
+      description: 'Hitung ringkasan absensi & kompensasi staf periode berjalan dengan rumus 1:1 web app.',
+      inputSchema: {
+        type: 'object',
+        required: ['periodKey'],
+        properties: { periodKey: { type: 'string' } }
+      },
+      async handler(args, ctx) {
+        const sb = requireSupabase(ctx);
+        const { computed, window } = await loadStaffAttendancePeriodBundle(sb, { periodKey: String(args.periodKey) });
+        return {
+          auditStatus: 'success',
+          summary: `Ringkasan absensi staf ${args.periodKey} (${(computed?.summaryRows || []).length} karyawan)`,
+          data: { window, employeeCount: (computed?.summaryRows || []).length, summaryRows: computed?.summaryRows || [] }
+        };
       }
     },
 
-    // 9. DRIVER & PAYROLL (uses exact app logic + 0.5h exact conservation!)
+    // 9. DRIVER & PAYROLL (1:1 Data Loaders + Official driver-reports.js Templates!)
     {
       name: 'driver_calculate_payroll',
       module: 'driver',
       action: 'calculate_payroll',
       riskTier: 'T1',
       accessKind: 'read',
-      description: 'Hitung simulasi payroll driver (P1/P2/custom) dengan aturan Settings aktif & pembulatan lembur kelipatan eksak.',
+      description: 'Hitung payroll driver 1:1 web app (memuat staffReviews, adjustments, checksheetOverrides bulanan, dan getEligibleDrivers).',
       inputSchema: {
         type: 'object',
         required: ['monthKey', 'halfPeriod'],
@@ -668,53 +750,26 @@ export function buildToolRegistry() {
       },
       async handler(args, ctx) {
         const sb = requireSupabase(ctx);
-        const settings = await loadWorkspaceSettings(sb);
-        const [empRes, schRes, evRes, recRes, calRes] = await Promise.all([
-          sb.from('employees').select('*'),
-          sb.from('driver_daily_schedules').select('*'),
-          sb.from('attendance_raw_events').select('*'),
-          sb.from('driver_attendance_reconciliations').select('*'),
-          sb.from('attendance_calendar_days').select('*')
-        ]);
-        const keyword = String(settings.driver.requiredPositionKeyword || 'SOPIR').toUpperCase();
-        const excluded = new Set((settings.driver.excludedDriverNames || []).map(s => String(s).toUpperCase()));
-        const drivers = (empRes.data || []).filter(e =>
-          String(e.position || e.position_name || '').toUpperCase().includes(keyword) &&
-          !excluded.has(String(e.full_name || '').toUpperCase())
-        );
-        const result = calculateDriverPayrollPeriod({
+        const { payroll, settings } = await loadDriverPayrollBundle(sb, {
           monthKey: args.monthKey,
           halfPeriod: args.halfPeriod,
           customStartDate: args.customStartDate || '',
           customEndDate: args.customEndDate || '',
-          drivers,
-          schedules: schRes.data || [],
-          rawEvents: evRes.data || [],
-          reconciliations: recRes.data || [],
-          calendarDays: calRes.data || [],
-          settings
+          reportKey: 'driverSalary'
         });
         return {
           auditStatus: 'success',
-          summary: `Hitung payroll driver ${args.monthKey} ${args.halfPeriod} (${result.summaryRows.length} driver)`,
+          summary: `Hitung payroll driver 1:1 ${args.monthKey} ${args.halfPeriod} (${payroll.summaryRows.length} driver)`,
           data: {
-            periodWindow: result.window,
+            periodWindow: payroll.window,
             overtimeAllocationRule: {
               stepHours: settings.driver.overtimeDeptRoundStepHours,
               mode: settings.driver.overtimeDeptRoundingMode,
               conserveTotal: settings.driver.overtimeDeptConserveTotal
             },
-            summaryRows: result.summaryRows,
-            deptTotals: Object.fromEntries(
-              Object.entries(result.deptTables || {}).map(([sec, rows]) => [
-                sec,
-                rows.reduce((acc, r) => ({
-                  overtimeHours: Math.round((acc.overtimeHours + Number(r.overtimeHours || 0)) * 100) / 100,
-                  normalPay: Math.round(acc.normalPay + Number(r.normalPay || 0)),
-                  overtimePay: Math.round(acc.overtimePay + Number(r.overtimePay || 0))
-                }), { overtimeHours: 0, normalPay: 0, overtimePay: 0 })
-              ])
-            )
+            summaryRows: payroll.summaryRows,
+            summaryTotals: payroll.summaryTotals,
+            deptTotals: payroll.deptTotals
           }
         };
       }
@@ -742,7 +797,7 @@ export function buildToolRegistry() {
         }
       },
       async handler(args, ctx) {
-        const settings = await loadWorkspaceSettings(ctx.supabase);
+        const settings = await loadOpsSettings(ctx.supabase);
         const allocation = allocateOvertimeHoursAcrossSections(args.totalOtHours, args.weights, settings);
         const totalAllocated = Math.round(Object.values(allocation).reduce((a, b) => a + Number(b || 0), 0) * 100) / 100;
         return {
@@ -764,81 +819,46 @@ export function buildToolRegistry() {
       action: 'export_payroll_report',
       riskTier: 'T1',
       accessKind: 'export',
-      description: 'Render PDF/XLSX Driver Cost Summary atau Time Checksheet Sopir ke folder laporan VPS.',
+      description: 'Render PDF/XLSX resmi 1:1 Driver Cost Summary, per departemen (Support/Indoor/Outdoor/Radin), Time Checksheet, atau Paket Lengkap.',
       inputSchema: {
         type: 'object',
         required: ['monthKey', 'halfPeriod', 'reportType'],
         properties: {
           monthKey: { type: 'string' },
           halfPeriod: { type: 'string', enum: ['P1', 'P2', 'CUSTOM'] },
-          reportType: { type: 'string', enum: ['summary', 'checksheet', 'meal'] },
+          customStartDate: { type: 'string' },
+          customEndDate: { type: 'string' },
+          reportType: { type: 'string', enum: ['summary', 'dept', 'checksheet', 'package'] },
+          sectionName: { type: 'string' },
           format: { type: 'string', enum: ['pdf', 'xlsx'] },
           employeeNo: { type: 'string' }
         }
       },
       async handler(args, ctx) {
         const sb = requireSupabase(ctx);
-        const settings = await loadWorkspaceSettings(sb);
-        const [empRes, schRes, evRes, recRes, calRes] = await Promise.all([
-          sb.from('employees').select('*'),
-          sb.from('driver_daily_schedules').select('*'),
-          sb.from('attendance_raw_events').select('*'),
-          sb.from('driver_attendance_reconciliations').select('*'),
-          sb.from('attendance_calendar_days').select('*')
-        ]);
-        const keyword = String(settings.driver.requiredPositionKeyword || 'SOPIR').toUpperCase();
-        const excluded = new Set((settings.driver.excludedDriverNames || []).map(s => String(s).toUpperCase()));
-        const drivers = (empRes.data || []).filter(e =>
-          String(e.position || e.position_name || '').toUpperCase().includes(keyword) &&
-          !excluded.has(String(e.full_name || '').toUpperCase())
-        );
-        const payroll = calculateDriverPayrollPeriod({
+        const reportKey = args.reportType === 'checksheet' ? 'driverChecksheet' : 'driverSalary';
+        const { payroll, settings } = await loadDriverPayrollBundle(sb, {
           monthKey: args.monthKey,
           halfPeriod: args.halfPeriod,
-          drivers,
-          schedules: schRes.data || [],
-          rawEvents: evRes.data || [],
-          reconciliations: recRes.data || [],
-          calendarDays: calRes.data || [],
-          settings
+          customStartDate: args.customStartDate || '',
+          customEndDate: args.customEndDate || '',
+          reportKey
         });
-        const periodKey = `${args.monthKey}_${args.halfPeriod}`;
-        if (args.reportType === 'checksheet') {
-          const targetCs = args.employeeNo
-            ? payroll.checksheets.find(c => String(c.driver?.employee_no || '').toUpperCase() === String(args.employeeNo).trim().toUpperCase())
-            : payroll.checksheets[0];
-          if (!targetCs) throw new Error('Data Time Checksheet driver tidak ditemukan.');
-          const saved = await exportDriverChecksheetPdf({ cs: targetCs, periodKey, settings });
-          return { auditStatus: 'success', targetType: 'report', targetId: saved.fileName, summary: `Export PDF Time Checksheet ${targetCs.driver?.full_name}`, data: saved };
-        }
-        const saved = await exportTabularReport({
-          moduleKey: 'driver',
-          reportKey: args.reportType === 'meal' ? 'driver_meal' : 'driver_cost_summary',
+        const saved = await exportDriverPayrollOfficialReport({
+          payroll,
+          settings,
+          reportType: args.reportType,
+          sectionName: args.sectionName || '',
           format: args.format || 'pdf',
-          title: args.reportType === 'meal' ? `Driver Meal Allowance — ${periodKey}` : `Driver Cost Summary — ${periodKey}`,
-          subtitle: `Periode ${payroll.window?.startDate || ''} s/d ${payroll.window?.endDate || ''}`,
-          period: periodKey,
-          columns: args.reportType === 'meal'
-            ? [
-                { key: 'employee_no', label: 'NIK', width: 14 },
-                { key: 'driver_name', label: 'Nama Driver', width: 26 },
-                { key: 'driverMealDays', label: 'Hari Makan', align: 'right', format: 'num', width: 12 },
-                { key: 'driverMealPay', label: 'Uang Makan', align: 'right', format: 'rp', width: 18 },
-                { key: 'ekstraMealPay', label: 'Ekstra Meal', align: 'right', format: 'rp', width: 18 }
-              ]
-            : [
-                { key: 'employee_no', label: 'NIK', width: 14 },
-                { key: 'driver_name', label: 'Nama Driver', width: 26 },
-                { key: 'presentDays', label: 'Hadir', align: 'right', format: 'num', width: 10 },
-                { key: 'overtimeHours', label: 'OT (Jam)', align: 'right', format: 'num', width: 10 },
-                { key: 'normalPay', label: 'Gaji Normal', align: 'right', format: 'rp', width: 18 },
-                { key: 'overtimePay', label: 'Upah Lembur', align: 'right', format: 'rp', width: 18 },
-                { key: 'bpjsAmount', label: 'BPJS', align: 'right', format: 'rp', width: 16 },
-                { key: 'netPay', label: 'Total Bersih', align: 'right', format: 'rp', width: 18 }
-              ],
-          rows: payroll.summaryRows || []
+          employeeNo: args.employeeNo || ''
         });
-        return { auditStatus: 'success', targetType: 'report', targetId: saved.fileName, summary: `Export ${args.format || 'pdf'} ${args.reportType} driver ${periodKey}`, data: saved };
+        return {
+          auditStatus: 'success',
+          targetType: 'report',
+          targetId: saved.fileName,
+          summary: `Export ${args.format || 'pdf'} driver 1:1 (${args.reportType}) ${payroll.window.periodKey}`,
+          data: saved
+        };
       }
     },
 
@@ -849,41 +869,72 @@ export function buildToolRegistry() {
       action: 'export_xlsx',
       riskTier: 'T1',
       accessKind: 'export',
-      description: 'Export XLSX rekap Employee Assistance & pembinaan ke folder laporan VPS.',
-      inputSchema: { type: 'object', properties: { period: { type: 'string' } } },
+      description: 'Export XLSX/PDF rekap Employee Assistance & pembinaan (filter periode opsional).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          period: { type: 'string' },
+          format: { type: 'string', enum: ['xlsx', 'pdf'] }
+        }
+      },
       async handler(args, ctx) {
         const sb = requireSupabase(ctx);
         const { data, error } = await sb.from('employee_assistance_records').select('*').order('created_at', { ascending: false }).limit(500);
         if (error) throw error;
-        const aoa = buildAssistanceExportAoa(data || []);
-        const saved = await exportTabularReport({
-          moduleKey: 'assistance',
-          reportKey: 'employee_assistance',
-          format: 'xlsx',
-          title: 'Rekap Pembinaan & Employee Assistance',
-          period: args.period || '',
-          sheets: [{ name: 'Assistance', aoa }]
-        });
-        return { auditStatus: 'success', targetType: 'report', targetId: saved.fileName, summary: `Export XLSX Employee Assistance (${(data || []).length} baris)`, data: saved };
+        const rows = args.period
+          ? (data || []).filter(r => String(r.incident_date || r.created_at || '').startsWith(String(args.period)))
+          : (data || []);
+        const fmt = String(args.format || 'xlsx').toLowerCase() === 'pdf' ? 'pdf' : 'xlsx';
+        const saved = fmt === 'pdf'
+          ? await exportTabularReport({
+              moduleKey: 'assistance',
+              reportKey: 'employee_assistance',
+              format: 'pdf',
+              title: 'REKAP PEMBINAAN & EMPLOYEE ASSISTANCE',
+              period: args.period || '',
+              landscape: true,
+              columns: [
+                { key: 'employee_no', label: 'NIK', width: 65 },
+                { key: 'employee_name', label: 'NAMA', width: 130 },
+                { key: 'department', label: 'DEPT', width: 90 },
+                { key: 'follow_up_type', label: 'JENIS', width: 95 },
+                { key: 'incident_date', label: 'TANGGAL', width: 70 },
+                { key: 'status', label: 'STATUS', width: 70 },
+                { key: 'notes', label: 'CATATAN', width: 160 }
+              ],
+              rows
+            })
+          : await exportTabularReport({
+              moduleKey: 'assistance',
+              reportKey: 'employee_assistance',
+              format: 'xlsx',
+              title: 'Rekap Pembinaan & Employee Assistance',
+              period: args.period || '',
+              sheets: [{ name: 'Assistance', aoa: buildAssistanceExportAoa(rows) }]
+            });
+        return { auditStatus: 'success', targetType: 'report', targetId: saved.fileName, summary: `Export ${fmt.toUpperCase()} Employee Assistance (${rows.length} baris)`, data: saved };
       }
     },
 
-    // 11. PERFORMANCE APPRAISAL (PA)
+    // 11. PERFORMANCE APPRAISAL (1:1 buildMasterPaSheetHtml Legal Landscape & Enriched XLSX!)
     {
       name: 'pa_export_xlsx',
       module: 'pa',
       action: 'export_xlsx',
       riskTier: 'T1',
       accessKind: 'export',
-      description: 'Render Excel Performance Appraisal tahunan ke folder laporan VPS.',
-      inputSchema: { type: 'object', required: ['year'], properties: { year: { type: 'number' } } },
+      description: 'Render Excel Performance Appraisal tahunan 1:1 (lengkap dengan absensi 1 tahun & mapping penilai).',
+      inputSchema: {
+        type: 'object',
+        required: ['year'],
+        properties: { year: { type: 'number' }, employeeNo: { type: 'string' } }
+      },
       async handler(args, ctx) {
         const sb = requireSupabase(ctx);
-        const yr = Number(args.year) || 2026;
-        const { data, error } = await sb.from('performance_appraisals').select('*').eq('appraisal_year', yr);
-        if (error) throw error;
-        const saved = await exportPaXlsxReport({ records: data || [], year: yr });
-        return { auditStatus: 'success', targetType: 'report', targetId: saved.fileName, summary: `Export XLSX PA ${yr} (${(data || []).length} record)`, data: saved };
+        const yr = Number(args.year) || new Date().getFullYear();
+        const { records } = await loadPaEnrichedBundle(sb, { year: yr, employeeNo: args.employeeNo || '' });
+        const saved = await exportPaXlsxReport({ records, year: yr });
+        return { auditStatus: 'success', targetType: 'report', targetId: saved.fileName, summary: `Export XLSX PA 1:1 ${yr} (${records.length} record)`, data: saved };
       }
     },
     {
@@ -892,47 +943,71 @@ export function buildToolRegistry() {
       action: 'export_pdf',
       riskTier: 'T1',
       accessKind: 'export',
-      description: 'Render PDF lembar Performance Appraisal ke folder laporan VPS.',
+      description: 'Render PDF lembar Performance Appraisal resmi Legal Landscape 1:1 langsung dari data Supabase (html opsional).',
       inputSchema: {
         type: 'object',
-        required: ['html'],
-        properties: { html: { type: 'string' }, fileTag: { type: 'string' }, year: { type: 'number' } }
+        properties: {
+          year: { type: 'number' },
+          employeeNo: { type: 'string' },
+          html: { type: 'string' },
+          fileTag: { type: 'string' }
+        }
       },
-      async handler(args) {
-        const yr = Number(args.year) || 2026;
-        const saved = await exportPaPdfReport({ html: String(args.html || ''), fileTag: args.fileTag || 'pa_sheet', year: yr });
-        return { auditStatus: 'success', targetType: 'report', targetId: saved.fileName, summary: `Export PDF PA ${yr}`, data: saved };
+      async handler(args, ctx) {
+        const yr = Number(args.year) || new Date().getFullYear();
+        let records = [];
+        let paSettings = null;
+        if (!args.html) {
+          const sb = requireSupabase(ctx);
+          const bundle = await loadPaEnrichedBundle(sb, { year: yr, employeeNo: args.employeeNo || '' });
+          records = bundle.records;
+          paSettings = bundle.settings?.pa || null;
+        }
+        const saved = await exportPaPdfReport({
+          records,
+          paSettings,
+          html: String(args.html || ''),
+          fileTag: args.fileTag || (args.employeeNo ? `pa_${args.employeeNo}` : 'pa_rekap'),
+          year: yr
+        });
+        return { auditStatus: 'success', targetType: 'report', targetId: saved.fileName, summary: `Export PDF PA 1:1 ${yr} (${records.length || 1} lembar)`, data: saved };
       }
     },
 
-    // 12. STATIONERY / ATK
+    // 12. STATIONERY / ATK (1:1 buildStationeryReports ledger + PR PDF/XLSX!)
     {
       name: 'stationery_get_stock_summary',
       module: 'stationery',
       action: 'get_stock_summary',
       riskTier: 'T1',
       accessKind: 'read',
-      description: 'Baca stok ATK terkini, normalisasi SLOC kanonik, dan saran rencana beli.',
-      inputSchema: { type: 'object', properties: { query: { type: 'string' } } },
+      description: 'Baca stok ATK terkini, mutasi per SLOC kanonik, dan saran rencana beli (1:1 web app).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          query: { type: 'string' },
+          monthKey: { type: 'string' },
+          purchasePeriod: { type: 'string' }
+        }
+      },
       async handler(args, ctx) {
         const sb = requireSupabase(ctx);
-        const settings = await loadWorkspaceSettings(sb);
-        const [itemsRes, movRes] = await Promise.all([
-          sb.from('stationery_items').select('*'),
-          sb.from('stationery_movements').select('*').order('tx_date', { ascending: false }).limit(1000)
-        ]);
-        const items = itemsRes.data || [];
-        const movements = (movRes.data || []).map(m => ({
-          ...m,
-          department: resolveCanonicalSloc(m.department || m.sloc || '', settings)
-        }));
-        const report = buildStationeryReports({ items, movements, settings });
+        const { items, report, reqRows, periodWindow } = await loadStationeryBundle(sb, {
+          monthKey: args.monthKey || '',
+          purchasePeriod: args.purchasePeriod || '1w'
+        });
         const term = String(args.query || '').trim().toLowerCase();
-        const stockRows = term ? items.filter(i => `${i.item_code || i.code || ''} ${i.item_name || i.name || ''}`.toLowerCase().includes(term)) : items;
+        const stockRows = term ? items.filter(i => `${i.item_code || ''} ${i.item_name || ''}`.toLowerCase().includes(term)) : items;
         return {
           auditStatus: 'success',
           summary: `Membaca ${stockRows.length} item ATK & laporan pergerakan`,
-          data: { itemCount: stockRows.length, items: stockRows.slice(0, 150), summary: report }
+          data: {
+            itemCount: stockRows.length,
+            periodWindow,
+            items: stockRows.slice(0, 150),
+            summary: report,
+            prSuggestionCount: (reqRows || []).length
+          }
         };
       }
     },
@@ -942,47 +1017,62 @@ export function buildToolRegistry() {
       action: 'export_report',
       riskTier: 'T1',
       accessKind: 'export',
-      description: 'Export XLSX/PDF master barang atau mutasi ATK ke folder laporan VPS.',
+      description: 'Export resmi ATK: stock, movements, atau pr (Purchase Requisition PDF/XLSX 1:1 web app).',
       inputSchema: {
         type: 'object',
         properties: {
-          reportType: { type: 'string', enum: ['stock', 'movements'] },
+          reportType: { type: 'string', enum: ['stock', 'movements', 'pr'] },
           format: { type: 'string', enum: ['xlsx', 'pdf'] },
-          period: { type: 'string' }
+          period: { type: 'string' },
+          purchasePeriod: { type: 'string' },
+          draftCode: { type: 'string' }
         }
       },
       async handler(args, ctx) {
         const sb = requireSupabase(ctx);
-        const isMov = args.reportType === 'movements';
-        const { data, error } = await sb
-          .from(isMov ? 'stationery_movements' : 'stationery_items')
-          .select('*')
-          .limit(1000);
-        if (error) throw error;
+        const rType = String(args.reportType || 'stock').toLowerCase();
+        const bundle = await loadStationeryBundle(sb, {
+          monthKey: args.period || '',
+          purchasePeriod: args.purchasePeriod || '1w',
+          draftCode: args.draftCode || ''
+        });
+        if (rType === 'pr') {
+          const saved = await exportStationeryPrOfficialReport({
+            draft: bundle.draft,
+            reqRows: bundle.reqRows,
+            periodWindow: bundle.periodWindow,
+            stationerySettings: bundle.settings.stationery,
+            format: args.format || 'pdf'
+          });
+          return { auditStatus: 'success', targetType: 'report', targetId: saved.fileName, summary: `Export ${args.format || 'pdf'} PR ATK resmi (${bundle.draft?.code || 'DRAFT'})`, data: saved };
+        }
+        const isMov = rType === 'movements';
+        const rows = isMov ? bundle.ledger.slice(0, 1000) : bundle.items;
         const saved = await exportTabularReport({
           moduleKey: 'stationery',
           reportKey: isMov ? 'atk_mutasi' : 'atk_stok',
           format: args.format || 'xlsx',
-          title: isMov ? 'Ledger Mutasi Stationery / ATK' : 'Daftar Stok Stationery / ATK',
+          title: isMov ? 'LEDGER MUTASI STATIONERY / ATK' : 'DAFTAR STOK STATIONERY / ATK',
           period: args.period || '',
+          landscape: true,
           columns: isMov
             ? [
-                { key: 'tx_date', label: 'Tanggal', width: 14 },
-                { key: 'item_code', label: 'Kode', width: 14 },
-                { key: 'item_name', label: 'Nama Barang', width: 28 },
-                { key: 'tx_type', label: 'Tipe', width: 10 },
-                { key: 'qty', label: 'Qty', align: 'right', format: 'num', width: 10 },
-                { key: 'department', label: 'Departemen', width: 22 }
+                { key: 'tx_date', label: 'Tanggal', width: 70 },
+                { key: 'item_code', label: 'Kode', width: 65 },
+                { key: 'item_name', label: 'Nama Barang', width: 150 },
+                { key: 'tx_type', label: 'Tipe', width: 55 },
+                { key: 'qty', label: 'Qty', align: 'right', format: 'num', width: 50 },
+                { key: 'department', label: 'Departemen', width: 110 }
               ]
             : [
-                { key: 'item_code', label: 'Kode', width: 14 },
-                { key: 'item_name', label: 'Nama Barang', width: 32 },
-                { key: 'unit', label: 'Satuan', width: 10 },
-                { key: 'current_stock', label: 'Stok', align: 'right', format: 'num', width: 10 },
-                { key: 'min_stock', label: 'Min Stok', align: 'right', format: 'num', width: 10 },
-                { key: 'purchase_unit_price', label: 'Harga', align: 'right', format: 'rp', width: 16 }
+                { key: 'item_code', label: 'Kode', width: 65 },
+                { key: 'item_name', label: 'Nama Barang', width: 180 },
+                { key: 'unit', label: 'Satuan', width: 55 },
+                { key: 'current_stock', label: 'Stok', align: 'right', format: 'num', width: 55 },
+                { key: 'min_stock', label: 'Min Stok', align: 'right', format: 'num', width: 55 },
+                { key: 'purchase_unit_price', label: 'Harga', align: 'right', format: 'rp', width: 95 }
               ],
-          rows: data || []
+          rows
         });
         return { auditStatus: 'success', targetType: 'report', targetId: saved.fileName, summary: `Export ${args.format || 'xlsx'} ${isMov ? 'mutasi' : 'stok'} ATK`, data: saved };
       }
@@ -1067,7 +1157,7 @@ export function buildToolRegistry() {
       }
     },
 
-    // 15. EXPLICIT T3 BLOCKED GUARDS (ensure attempts are explicitly refused & audited)
+    // 15. EXPLICIT T3 BLOCKED GUARDS
     {
       name: 'hrms_post_blocked',
       module: 'hrms',

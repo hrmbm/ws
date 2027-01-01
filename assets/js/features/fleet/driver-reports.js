@@ -1524,7 +1524,7 @@ function openDriverChecksheetEditModal({
   });
 }
 
-function buildChecksheetsPrintHtml(checksheets, settings) {
+export function buildChecksheetsPrintHtml(checksheets, settings) {
   const pairs = [];
   for (let i = 0; i < checksheets.length; i += 2) {
     const a = buildSingleChecksheetCardHtml(checksheets[i], settings, { forPrint: true });

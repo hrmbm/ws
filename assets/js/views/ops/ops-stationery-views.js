@@ -1945,7 +1945,7 @@ function enrichPrRowsWithLivePrices(rows = [], stationeryItems = [], stkMod = nu
   });
 }
 
-async function buildPurchaseRequisitionPrintPagesHtml({ draft, reqRows, periodWindow, stationerySettings }) {
+export async function buildPurchaseRequisitionPrintPagesHtml({ draft, reqRows, periodWindow, stationerySettings }) {
   const { buildPurchaseRequisitionPrintData } = await loadStationeryLogicModule();
   const { meta, purchaseItems, attachmentItems, grandTotalCost } = buildPurchaseRequisitionPrintData({
     draft: {

@@ -40,14 +40,16 @@ import {
 async function loadWorkspaceSettings(supabase) {
   if (!supabase) return normalizeOpsSettings(DEFAULT_OPS_SETTINGS);
   try {
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from('portal_settings')
-      .select('setting_value')
-      .eq('setting_key', 'ops_settings_v1')
+      .select('value')
+      .eq('key', 'hrga_ops_settings_v1')
       .maybeSingle();
-    const raw = data?.setting_value;
-    if (raw && typeof raw === 'object') return normalizeOpsSettings(raw);
-    if (typeof raw === 'string') return normalizeOpsSettings(JSON.parse(raw));
+    if (!error) {
+      const raw = data?.value;
+      if (raw && typeof raw === 'object') return normalizeOpsSettings(raw);
+      if (typeof raw === 'string') return normalizeOpsSettings(JSON.parse(raw));
+    }
   } catch {}
   return normalizeOpsSettings(DEFAULT_OPS_SETTINGS);
 }
@@ -168,7 +170,14 @@ export function buildToolRegistry() {
       async handler(args, ctx) {
         const s = await loadWorkspaceSettings(ctx.supabase);
         const section = String(args.section || '').trim();
-        const result = section && Object.prototype.hasOwnProperty.call(s, section) ? { [section]: s[section] } : s;
+        let result;
+        if (!section) {
+          result = s;
+        } else if (Object.prototype.hasOwnProperty.call(s, section)) {
+          result = { [section]: s[section] };
+        } else {
+          result = { found: false, requestedSection: section, availableSections: Object.keys(s) };
+        }
         return { auditStatus: 'success', summary: `Membaca settings (${section || 'all'})`, data: result };
       }
     },
@@ -193,16 +202,16 @@ export function buildToolRegistry() {
       async handler(args, ctx) {
         const sb = requireSupabase(ctx);
         let q = sb.from('employees')
-          .select('id,employee_no,full_name,position_name,department_name,employment_status,contract_end_date,hire_date,work_location,phone')
+          .select('id,employee_no,full_name,position,department,employment_status,contract_end_date,join_date,home_base,company_entity,phone')
           .order('full_name')
           .limit(Math.min(500, Math.max(1, Number(args.limit) || 100)));
-        if (args.department) q = q.ilike('department_name', `%${String(args.department).trim()}%`);
+        if (args.department) q = q.ilike('department', `%${String(args.department).trim()}%`);
         if (args.status) q = q.eq('employment_status', String(args.status).trim());
         const { data, error } = await q;
         if (error) throw error;
         const term = String(args.query || '').trim().toLowerCase();
         const rows = term
-          ? (data || []).filter(r => `${r.employee_no} ${r.full_name} ${r.position_name} ${r.department_name}`.toLowerCase().includes(term))
+          ? (data || []).filter(r => `${r.employee_no} ${r.full_name} ${r.position} ${r.department}`.toLowerCase().includes(term))
           : (data || []);
         return { auditStatus: 'success', summary: `Membaca ${rows.length} karyawan`, data: { count: rows.length, rows } };
       }
@@ -282,11 +291,11 @@ export function buildToolRegistry() {
       async handler(args, ctx) {
         const sb = requireSupabase(ctx);
         let q = sb.from('applicants')
-          .select('id,full_name,position_applied,city,district,status,score,created_at')
+          .select('id,full_name,nik,position,stage,created_at,updated_at')
           .order('created_at', { ascending: false })
           .limit(Math.min(300, Math.max(1, Number(args.limit) || 100)));
-        if (args.position) q = q.ilike('position_applied', `%${String(args.position).trim()}%`);
-        if (args.status) q = q.eq('status', String(args.status).trim());
+        if (args.position) q = q.ilike('position', `%${String(args.position).trim()}%`);
+        if (args.status) q = q.eq('stage', String(args.status).trim());
         const { data, error } = await q;
         if (error) throw error;
         const term = String(args.query || '').trim().toLowerCase();
@@ -315,6 +324,8 @@ export function buildToolRegistry() {
       async handler(args, ctx) {
         const sb = requireSupabase(ctx);
         const id = String(args.applicantId || '').trim();
+        const nextStage = String(args.status || '').trim();
+        const noteSuffix = args.note ? ` (${String(args.note).trim()})` : '';
         return runTwoStepWrite({
           supabase: sb,
           runtimePolicy: ctx.runtimePolicy,
@@ -323,24 +334,23 @@ export function buildToolRegistry() {
           targetType: 'applicants',
           targetId: id,
           args,
-          summaryText: `Update status kandidat ${id} -> ${args.status}`,
+          summaryText: `Update stage kandidat ${id} -> ${nextStage}${noteSuffix}`,
           loadBefore: async () => {
-            const { data, error } = await sb.from('applicants').select('id,status,notes').eq('id', id).maybeSingle();
+            const { data, error } = await sb.from('applicants').select('id,stage').eq('id', id).maybeSingle();
             if (error) throw error;
             if (!data) throw new Error(`Kandidat ${id} tidak ditemukan.`);
             return data;
           },
           computeAfter: async before => ({
             ...before,
-            status: String(args.status).trim(),
-            ...(args.note !== undefined ? { notes: String(args.note).trim() } : {})
+            stage: nextStage
           }),
           commitFn: async after => {
             const { data, error } = await sb
               .from('applicants')
-              .update({ status: after.status, notes: after.notes })
+              .update({ stage: after.stage, updated_at: new Date().toISOString() })
               .eq('id', id)
-              .select('id,status,notes')
+              .select('id,stage,updated_at')
               .single();
             if (error) throw error;
             return data;
@@ -419,7 +429,7 @@ export function buildToolRegistry() {
         const sb = requireSupabase(ctx);
         const { data, error } = await sb
           .from('employees')
-          .select('id,employee_no,full_name,department_name,employment_status,contract_start_date,contract_end_date')
+          .select('id,employee_no,full_name,department,employment_status,contract_start_date,contract_end_date')
           .not('contract_end_date', 'is', null);
         if (error) throw error;
         const ref = args.referenceDate ? new Date(`${args.referenceDate}T00:00:00Z`) : new Date();
@@ -517,7 +527,7 @@ export function buildToolRegistry() {
       async handler(args, ctx) {
         const sb = requireSupabase(ctx);
         let q = sb.from('attendance_raw_events')
-          .select('employee_no,work_date,first_in,last_out,punch_count,raw_status,source')
+          .select('*')
           .gte('work_date', String(args.startDate))
           .lte('work_date', String(args.endDate))
           .order('work_date', { ascending: true })
@@ -565,7 +575,7 @@ export function buildToolRegistry() {
         const sb = requireSupabase(ctx);
         let q = sb.from('employee_leave_balances').select('*').limit(500);
         if (args.employeeNo) q = q.eq('employee_no', String(args.employeeNo).trim().toUpperCase());
-        if (args.year) q = q.eq('year', Number(args.year));
+        if (args.year) q = q.ilike('period_label', `%${Number(args.year)}%`);
         const { data, error } = await q;
         if (error) throw error;
         return { auditStatus: 'success', summary: `Membaca ${(data || []).length} saldo cuti`, data: { count: (data || []).length, rows: data || [] } };
@@ -590,29 +600,51 @@ export function buildToolRegistry() {
       },
       async handler(args, ctx) {
         const sb = requireSupabase(ctx);
-        const { data, error } = await sb.from('staff_attendance_monthly_recaps').select('*').eq('period_key', String(args.periodKey));
+        const match = String(args.periodKey || '').trim().match(/^(\d{4})-(\d{1,2})$/);
+        if (!match) {
+          throw new Error('Format periodKey harus YYYY-MM (contoh: 2026-12).');
+        }
+        const numYear = Number(match[1]);
+        const numMonth = Number(match[2]);
+        if (numMonth < 1 || numMonth > 12) {
+          throw new Error('Bulan pada periodKey harus antara 01 sampai 12.');
+        }
+        const normPeriod = `${numYear}-${String(numMonth).padStart(2, '0')}`;
+        const { data, error } = await sb
+          .from('staff_attendance_monthly_recaps')
+          .select('*')
+          .eq('year', numYear)
+          .eq('month', numMonth)
+          .order('norm_nik', { ascending: true });
         if (error) throw error;
         const rows = data || [];
         const saved = await exportTabularReport({
           moduleKey: 'staff',
           reportKey: 'rekap_absensi_staf',
           format: args.format || 'xlsx',
-          title: `Rekap Absensi Staf — ${args.periodKey}`,
-          period: args.periodKey,
+          title: `Rekap Absensi Staf — ${normPeriod}`,
+          period: normPeriod,
           columns: [
-            { key: 'employee_no', label: 'NIK', width: 14 },
-            { key: 'full_name', label: 'Nama', width: 26 },
-            { key: 'department_name', label: 'Departemen', width: 22 },
-            { key: 'total_h', label: 'H', align: 'right', width: 8 },
-            { key: 'total_s', label: 'S', align: 'right', width: 8 },
-            { key: 'total_i', label: 'I', align: 'right', width: 8 },
-            { key: 'total_a', label: 'A', align: 'right', width: 8 },
-            { key: 'total_c', label: 'C', align: 'right', width: 8 },
-            { key: 'total_t', label: 'T', align: 'right', width: 8 }
+            { key: 'employee_no', label: 'NIK', width: 13 },
+            { key: 'employee_name', label: 'Nama', width: 24 },
+            { key: 'department', label: 'Departemen', width: 18 },
+            { key: 'h_days', label: 'H', align: 'right', format: 'num', width: 6 },
+            { key: 's_days', label: 'S', align: 'right', format: 'num', width: 6 },
+            { key: 'i_days', label: 'I', align: 'right', format: 'num', width: 6 },
+            { key: 'a_days', label: 'A', align: 'right', format: 'num', width: 6 },
+            { key: 't_days', label: 'T', align: 'right', format: 'num', width: 6 },
+            { key: 'ct_days', label: 'CT', align: 'right', format: 'num', width: 6 },
+            { key: 'pa_days', label: 'PA', align: 'right', format: 'num', width: 6 },
+            { key: 'pc_days', label: 'PC', align: 'right', format: 'num', width: 6 },
+            { key: 'l_days', label: 'L', align: 'right', format: 'num', width: 6 },
+            { key: 'ds_days', label: 'DS', align: 'right', format: 'num', width: 6 },
+            { key: 'pg_days', label: 'PG', align: 'right', format: 'num', width: 6 },
+            { key: 'ci_days', label: 'CI', align: 'right', format: 'num', width: 6 },
+            { key: 'keterangan', label: 'Keterangan', width: 20 }
           ],
           rows
         });
-        return { auditStatus: 'success', targetType: 'report', targetId: saved.fileName, summary: `Export ${args.format || 'xlsx'} rekap staf ${args.periodKey}`, data: saved };
+        return { auditStatus: 'success', targetType: 'report', targetId: saved.fileName, summary: `Export ${args.format || 'xlsx'} rekap staf ${normPeriod} (${rows.length} baris)`, data: saved };
       }
     },
 
@@ -647,7 +679,7 @@ export function buildToolRegistry() {
         const keyword = String(settings.driver.requiredPositionKeyword || 'SOPIR').toUpperCase();
         const excluded = new Set((settings.driver.excludedDriverNames || []).map(s => String(s).toUpperCase()));
         const drivers = (empRes.data || []).filter(e =>
-          String(e.position_name || '').toUpperCase().includes(keyword) &&
+          String(e.position || e.position_name || '').toUpperCase().includes(keyword) &&
           !excluded.has(String(e.full_name || '').toUpperCase())
         );
         const result = calculateDriverPayrollPeriod({
@@ -757,7 +789,7 @@ export function buildToolRegistry() {
         const keyword = String(settings.driver.requiredPositionKeyword || 'SOPIR').toUpperCase();
         const excluded = new Set((settings.driver.excludedDriverNames || []).map(s => String(s).toUpperCase()));
         const drivers = (empRes.data || []).filter(e =>
-          String(e.position_name || '').toUpperCase().includes(keyword) &&
+          String(e.position || e.position_name || '').toUpperCase().includes(keyword) &&
           !excluded.has(String(e.full_name || '').toUpperCase())
         );
         const payroll = calculateDriverPayrollPeriod({
@@ -848,7 +880,7 @@ export function buildToolRegistry() {
       async handler(args, ctx) {
         const sb = requireSupabase(ctx);
         const yr = Number(args.year) || 2026;
-        const { data, error } = await sb.from('performance_appraisals').select('*').eq('year', yr);
+        const { data, error } = await sb.from('performance_appraisals').select('*').eq('appraisal_year', yr);
         if (error) throw error;
         const saved = await exportPaXlsxReport({ records: data || [], year: yr });
         return { auditStatus: 'success', targetType: 'report', targetId: saved.fileName, summary: `Export XLSX PA ${yr} (${(data || []).length} record)`, data: saved };
@@ -896,7 +928,7 @@ export function buildToolRegistry() {
         }));
         const report = buildStationeryReports({ items, movements, settings });
         const term = String(args.query || '').trim().toLowerCase();
-        const stockRows = term ? items.filter(i => `${i.code} ${i.name}`.toLowerCase().includes(term)) : items;
+        const stockRows = term ? items.filter(i => `${i.item_code || i.code || ''} ${i.item_name || i.name || ''}`.toLowerCase().includes(term)) : items;
         return {
           auditStatus: 'success',
           summary: `Membaca ${stockRows.length} item ATK & laporan pergerakan`,
@@ -943,11 +975,12 @@ export function buildToolRegistry() {
                 { key: 'department', label: 'Departemen', width: 22 }
               ]
             : [
-                { key: 'code', label: 'Kode', width: 14 },
-                { key: 'name', label: 'Nama Barang', width: 32 },
+                { key: 'item_code', label: 'Kode', width: 14 },
+                { key: 'item_name', label: 'Nama Barang', width: 32 },
                 { key: 'unit', label: 'Satuan', width: 10 },
-                { key: 'stock_qty', label: 'Stok', align: 'right', format: 'num', width: 10 },
-                { key: 'unit_price', label: 'Harga', align: 'right', format: 'rp', width: 16 }
+                { key: 'current_stock', label: 'Stok', align: 'right', format: 'num', width: 10 },
+                { key: 'min_stock', label: 'Min Stok', align: 'right', format: 'num', width: 10 },
+                { key: 'purchase_unit_price', label: 'Harga', align: 'right', format: 'rp', width: 16 }
               ],
           rows: data || []
         });

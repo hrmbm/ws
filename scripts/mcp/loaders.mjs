@@ -385,31 +385,34 @@ export async function loadStationeryBundle(sb, { monthKey = '', purchasePeriod =
   const cleanMonth = String(monthKey || '').trim();
   const report = buildStationeryReports({ items, ledger, monthKey: cleanMonth, settings });
 
-  const periodWindow = computeNextPurchasePlanWindow(purchasePeriod || settings.stationery?.purchasePeriod || '1w', new Date());
   const manualOverrides = settingsMap.get(STATIONERY_PLAN_MANUAL_KEY) || {};
   const materialMeta = settingsMap.get(STATIONERY_MATERIAL_META_KEY) || {};
   const prDrafts = Array.isArray(settingsMap.get(STATIONERY_PR_DRAFTS_KEY)) ? settingsMap.get(STATIONERY_PR_DRAFTS_KEY) : [];
   const draft = draftCode
     ? (prDrafts.find(d => String(d.code || '').toUpperCase() === String(draftCode).trim().toUpperCase()) || prDrafts[0] || { code: draftCode })
     : (prDrafts[0] || { code: 'DRAFT', docDate: new Date().toISOString().slice(0, 10) });
-
+  const effectivePeriod = purchasePeriod || settings.stationery?.purchasePeriod || '1w';
   const planSuggestions = buildPurchasePlanSuggestions({
     items,
     ledger,
-    settings,
+    purchasePeriod: effectivePeriod,
+    referenceDate: new Date(),
     manualOverrides,
-    periodWindow
+    settings
   });
-  const reqRows = buildPurchaseRequisitionWorkspaceRows({
-    items,
-    report,
-    planSuggestions,
-    manualOverrides,
-    materialMeta,
-    stationerySettings: settings.stationery
+  const periodWindow = planSuggestions?.planWindow || computeNextPurchasePlanWindow(effectivePeriod, new Date());
+  const draftRowOverrides = draft?.rowOverrides && typeof draft.rowOverrides === 'object' ? draft.rowOverrides : {};
+  const draftManualIds = Array.isArray(draft?.manualItemIds) ? draft.manualItemIds : [];
+  const wsResult = buildPurchaseRequisitionWorkspaceRows({
+    planRows: Array.isArray(planSuggestions?.rows) ? planSuggestions.rows : [],
+    manualItemIds: draftManualIds,
+    rowOverrides: draftRowOverrides,
+    stationerySettings: settings.stationery,
+    defaultDecisionToSuggestion: Object.keys(draftRowOverrides).length === 0
   });
+  const reqRows = Array.isArray(wsResult?.rows) ? wsResult.rows : [];
 
-  return { items, ledger, report, reqRows, draft, periodWindow, settings, prDrafts };
+  return { items, ledger, report, reqRows, draft, periodWindow, settings, prDrafts, materialMeta };
 }
 
 export async function loadContractBundle(sb, { employeeNo = '' } = {}) {

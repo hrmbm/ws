@@ -3,7 +3,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import ExcelJS from 'exceljs';
-import { renderApplicationHtmlToPdf, renderPaHtmlToPdf } from '../applicant-pdf-renderer.mjs';
+import { renderApplicationHtmlToPdf, renderGenericHtmlToPdf, renderPaHtmlToPdf } from '../applicant-pdf-renderer.mjs';
 import { buildPaWorkbookBuffer } from '../pa-xlsx-exporter.mjs';
 import { buildTrackingWorkbookBuffer } from '../tracking-xlsx-exporter.mjs';
 import { escapeHtml, resolveConfinedReportPath } from './policy.mjs';
@@ -128,7 +128,7 @@ export async function exportTabularReport({
 
   if (fmt === 'pdf') {
     const html = buildGenericTablePdfHtml({ title, subtitle, columns, rows, footerLines, landscape });
-    const pdfBuf = await renderPaHtmlToPdf(html, { timeoutMs: 60_000 });
+    const pdfBuf = await renderGenericHtmlToPdf(html, { timeoutMs: 60_000 });
     return saveBufferToReports({ moduleKey, period, fileName, buffer: Buffer.from(pdfBuf) });
   }
   const buf = await buildWorkbookBufferFromSheets(
@@ -196,7 +196,7 @@ export async function exportContractPdfFromTemplate({ templateFile, replacements
     const safeVal = escapeHtml(val);
     html = html.replaceAll(`{{${key}}}`, safeVal);
   }
-  const buf = await renderPaHtmlToPdf(html, { timeoutMs: 60_000 });
+  const buf = await renderGenericHtmlToPdf(html, { timeoutMs: 60_000 });
   return saveBufferToReports({
     moduleKey: 'pkwt',
     period: period || monthStamp(),

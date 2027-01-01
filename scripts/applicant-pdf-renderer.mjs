@@ -318,10 +318,10 @@ export async function renderApplicationHtmlToPdf(html, { timeoutMs = 30_000 } = 
   }
 }
 
-export async function renderPaHtmlToPdf(html, { timeoutMs = 60_000 } = {}) {
+export async function renderGenericHtmlToPdf(html, { timeoutMs = 60_000 } = {}) {
   const markup = String(html || '');
-  if (!markup || !markup.includes('pa-master-sheet')) {
-    const err = new Error('Konten HTML Performance Appraisal tidak valid.');
+  if (!markup.trim()) {
+    const err = new Error('Konten HTML PDF tidak valid.');
     err.statusCode = 400;
     throw err;
   }
@@ -385,5 +385,15 @@ export async function renderPaHtmlToPdf(html, { timeoutMs = 60_000 } = {}) {
     }
     releaseSlot();
   }
+}
+
+export async function renderPaHtmlToPdf(html, { timeoutMs = 60_000 } = {}) {
+  const markup = String(html || '');
+  if (!markup || !markup.includes('pa-master-sheet')) {
+    const err = new Error('Konten HTML Performance Appraisal tidak valid.');
+    err.statusCode = 400;
+    throw err;
+  }
+  return renderGenericHtmlToPdf(markup, { timeoutMs });
 }
 
